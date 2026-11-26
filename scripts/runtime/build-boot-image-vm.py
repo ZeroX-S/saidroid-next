@@ -4,7 +4,7 @@ from pathlib import Path
 import argparse,subprocess,os,json,time,hashlib
 p=argparse.ArgumentParser();p.add_argument('component',type=Path);p.add_argument('output',type=Path);p.add_argument('--art',type=Path,default=Path('/tmp/art-build/art-standalone/out/host/linux-x86'));a=p.parse_args()
 assert not a.output.exists();a.output.mkdir();(a.output/'arm64').mkdir();(a.output/'data').mkdir()
-runtime=json.loads((a.component/'runtime.json').read_text());core=[name for name in runtime['boot_jars'] if '/framework29-' not in name]
+runtime=json.loads((a.component/'runtime.json').read_text());core=[name for name in runtime['boot_jars'] if not Path(name).name.startswith(('framework28-','framework29-'))]
 assert runtime['boot_jars'][:len(core)]==core,'A boot image must be a boot-classpath prefix'
 paths=[str((a.component/name).resolve())for name in core];locations=['/home/art/api29-root/'+name for name in core]
 empty=a.output/'image-classes.txt';empty.write_text('')

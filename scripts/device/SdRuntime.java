@@ -80,7 +80,9 @@ public final class SdRuntime {
             // surface maps, so Sailfish can merge its cold-start Cover too.
             android.os.Process.setArgV0(SdApkPackage.processName());
             boolean serviceProcess=System.getProperty("saidroid.service")!=null||System.getProperty("saidroid.activity")!=null||System.getProperty("saidroid.provider")!=null||System.getProperty("saidroid.receiver")!=null;
-            if(SdKernelServices.enabled())SdBridge.startBinderPool();
+            // The registry boots in parallel with this VM; wait only before
+            // the first private Binder use.
+            if(SdKernelServices.enabled()){org.saildroid.host.HostApi.awaitBroker();SdStartup.phase("broker_ready");SdBridge.startBinderPool();}
             if(!serviceProcess&&!SdInstrumentation.requested()){SdWindowHost.install(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));String desktopId=System.getenv("SAILDROID_DESKTOP_ID");SdWindowHost.start(SdApkPackage.NAME,desktopId!=null?desktopId:"saildroid-"+SdApkPackage.NAME);}
             // This is an application process. systemMain() initializes Android's
             // system-process renderer and is not its application attach path.

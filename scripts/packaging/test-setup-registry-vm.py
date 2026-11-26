@@ -43,7 +43,7 @@ for label in ['valid','invalid-record']:
  text=(a.output/(label+'.log')).read_text(errors='replace');rows.append(dict(label=label,returncode=q.returncode,seconds=time.monotonic()-started))
  if label=='valid':
   assert q.returncode==0 and 'SAILDROID_SETUP_REGISTRY=ready|apps=2|root='+str(root)in text,text[-6000:]
-  real=desktop/(key('com.example.setup')+'.desktop');assert real.exists()and'Exec='+str(root)+'/libexec/saildroid-app --package com.example.setup --desktop-token com.example.setup'in real.read_text();snapshot=real.read_bytes()
+  real=desktop/(key('com.example.setup')+'.desktop');assert real.exists()and'Exec=/home/art/api29-root/libexec/saildroid-app --package com.example.setup --desktop-token com.example.setup'in real.read_text();snapshot=real.read_bytes()
   assert not(desktop/(key('com.example.nolaunch')+'.desktop')).exists()
   assert not list(desktop.glob('saildroid-*.desktop'))and not list(services.glob('*.service'))
  else:assert q.returncode!=0 and 'SAILDROID_SETUP_REGISTRY=ready'not in text and real.read_bytes()==snapshot,text[-6000:]

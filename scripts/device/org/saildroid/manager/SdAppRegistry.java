@@ -22,6 +22,7 @@ public final class SdAppRegistry {
     public interface Progress { void update(String message); }
     private static final File APPS=new File(System.getProperty("saidroid.apps.directory","/home/art/apps"));
     private static final File DESKTOP=new File(System.getProperty("saidroid.desktop.directory",new File(System.getenv("HOME"),".local/share/applications").getAbsolutePath()));
+    static final String STABLE_LAUNCHER="/home/art/api29-root/libexec/saildroid-app";
     public static boolean validName(String name){return name!=null&&name.matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")&&!name.equals("android")&&!name.startsWith("org.saildroid.");}
     private static void directory(File file)throws IOException{if(!file.isDirectory()&&!file.mkdirs())throw new IOException("无法创建应用目录");}
     private static File child(File parent,String name)throws IOException{File file=new File(parent,name);if(!new File(parent.getCanonicalFile(),name).getAbsolutePath().equals(file.getCanonicalPath()))throw new IOException("应用目录包含无效链接");return file;}
@@ -99,7 +100,10 @@ public final class SdAppRegistry {
         directory(DESKTOP);String name=record.getString("package");File desktop=new File(DESKTOP,desktopId(name)+".desktop");File legacy=new File(DESKTOP,"saildroid-"+name+".desktop");if(record.isNull("launchActivity")){if(desktop.exists()&&!desktop.delete())throw new IOException("无法移除无启动入口的图标");if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");File activation=legacyActivationFile(name);if(activation.exists()&&!activation.delete())throw new IOException("无法移除旧启动入口");return;}
         // Sailfish scores Exec tokens against /proc cmdline. The exact Android
         // process-name token lets its shell select the existing Cover directly.
-        String launcher=System.getenv("ANDROID_ROOT")+"/libexec/saildroid-app";
+        // Launch through the stable active-runtime link. A versioned release
+        // path breaks every icon after a runtime switch: the old release's
+        // host is rejected by the active session manager.
+        String launcher=STABLE_LAUNCHER;
         String service=desktopId(name);File oldActivation=legacyActivationFile(name);if(oldActivation.exists()&&!oldActivation.delete())throw new IOException("无法清理旧启动入口");
         String text="[Desktop Entry]\nType=Application\nName="+desktopText(record.getString("label"))+"\nExec="+launcher+" --package "+name+" --desktop-token "+name+"\nIcon="+record.getString("icon")+"\nStartupNotify=true\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName="+service.substring("org.saildroid.app.".length())+"\n";atomic(desktop,text.getBytes("UTF-8"));if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");
     }

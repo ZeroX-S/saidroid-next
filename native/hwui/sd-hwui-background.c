@@ -18,6 +18,12 @@ int sd_hwui_background_create(void *native_display,void *native_window) {
     EGL(eglBindAPI,unsigned,(unsigned));EGL(eglCreateContext,Context,(Display,Config,Context,const int*));
     EGL(eglCreateWindowSurface,Surface,(Display,Config,void*,const int*));
 #undef EGL
+    /* The Android EGL bridge serializes libhybris' process-wide window map.
+     * Resolve its raw native-window path for this owned parent as well. */
+    eglGetDisplay=dlsym(RTLD_DEFAULT,"bionic_eglGetDisplay");
+    eglInitialize=dlsym(RTLD_DEFAULT,"bionic_eglInitialize");
+    eglCreateWindowSurface=dlsym(RTLD_DEFAULT,"sd_egl_host_create_window");
+    if(!eglGetDisplay||!eglInitialize||!eglCreateWindowSurface)return -1;
     display=eglGetDisplay(native_display);int major,minor,count=0;Config config=NULL;
     int attributes[]={0x3033,4,0x3040,4,0x3024,8,0x3023,8,0x3022,8,0x3021,8,0x3038};
     int context_attributes[]={0x3098,2,0x3038};
@@ -31,7 +37,7 @@ int sd_hwui_background_create(void *native_display,void *native_window) {
 int sd_hwui_background_present(void) {
     if(!context||!surface)return -1;
     unsigned(*make)(Display,Surface,Surface,Context)=dlsym(egl,"eglMakeCurrent");
-    unsigned(*swap)(Display,Surface)=dlsym(egl,"eglSwapBuffers");
+    unsigned(*swap)(Display,Surface)=dlsym(RTLD_DEFAULT,"sd_egl_host_swap");
     void(*color)(float,float,float,float)=dlsym(gles,"glClearColor");void(*clear)(unsigned)=dlsym(gles,"glClear");
     void(*finish)(void)=dlsym(gles,"glFinish");
     if(!make||!swap||!color||!clear||!finish||!make(display,surface,surface,context))return -1;
@@ -41,14 +47,14 @@ int sd_hwui_background_present(void) {
     return success?0:-1;
 }
 void sd_hwui_background_destroy(void) {
-    if(egl&&surface){unsigned(*destroy)(Display,Surface)=dlsym(egl,"eglDestroySurface");if(destroy)destroy(display,surface);surface=NULL;}
+    if(egl&&surface){unsigned(*destroy)(Display,Surface)=dlsym(RTLD_DEFAULT,"bionic_eglDestroySurface");if(destroy)destroy(display,surface);surface=NULL;}
     if(egl&&context){unsigned(*destroy)(Display,Context)=dlsym(egl,"eglDestroyContext");if(destroy)destroy(display,context);context=NULL;}
 }
 
 /* Honest native startup surface: application's installed icon, before ART. */
 int sd_hwui_background_startup(const char *path,int width,int height) {
  unsigned(*make)(Display,Surface,Surface,Context)=dlsym(egl,"eglMakeCurrent");
- unsigned(*swap)(Display,Surface)=dlsym(egl,"eglSwapBuffers");
+ unsigned(*swap)(Display,Surface)=dlsym(RTLD_DEFAULT,"sd_egl_host_swap");
  if(!make||!swap||!make(display,surface,surface,context))return -1;
 #define GL(name,result,args) result(*name)args=dlsym(gles,#name);if(!name)return -1
  GL(glClearColor,void,(float,float,float,float));GL(glClear,void,(unsigned));

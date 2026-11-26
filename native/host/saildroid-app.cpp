@@ -65,6 +65,7 @@ static std::string window_library(int argc, char **argv) {
 extern "C" int sd_host_prepare_art();
 extern "C" void sd_host_window_event(const char *, int);
 extern "C" void sd_host_java_ready();
+extern "C" void sd_host_phase(const char *);
 int sd_art_main(int argc, char **argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -107,6 +108,7 @@ int sd_art_main(int argc, char **argv) {
     fprintf(stderr, "SDHOST=early_window_failed\n");
     return 125;
   }
+  sd_host_phase("window_bootstrapped");
   int prepare = sd_host_prepare_art();
   if (prepare)
     return prepare;
@@ -160,10 +162,12 @@ int sd_art_main(int argc, char **argv) {
   args.ignoreUnrecognized = JNI_FALSE;
   JavaVM *vm = nullptr;
   JNIEnv *env = nullptr;
+  sd_host_phase("vm_create_start");
   if (JNI_CreateJavaVM(&vm, &env, &args) != JNI_OK) {
     fprintf(stderr, "SDHOST=jvm_create_failed\n");
     return 125;
   }
+  sd_host_phase("vm_created");
   bool debuggable=false;
   for(int i=1;i<class_index;i++)
     if(!strcmp(argv[i],"-Dsaidroid.package.debuggable=true"))debuggable=true;

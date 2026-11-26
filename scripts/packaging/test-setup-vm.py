@@ -48,7 +48,7 @@ class Fixture(m.Platform):
    p=directory/'record.json'
    if not p.is_file():continue
    data=m.document(p);package=data['package'];relative='.local/share/applications/'+m.desktop_id(package)+'.desktop'
-   text='[Desktop Entry]\nExec='+str(release)+'/libexec/saildroid-app --package '+package+' --desktop-token '+package+'\n'
+   text='[Desktop Entry]\nExec='+m.STABLE_LAUNCHER+' --package '+package+' --desktop-token '+package+'\n'
    updates[relative]=dict(data=base64.b64encode(text.encode()).decode(),mode=0o644)
   self.user_files(account,'restore',updates)
   if self.fail_refresh:raise RuntimeError('Fixture refresh failure after partial write')
@@ -170,9 +170,9 @@ with fixture()as host:
  host.fail_refresh=True;must_fail('partial-launcher-refresh-rolls-back',lambda:action(host,'change','api29-c'),'refresh failure');host.fail_refresh=False
  assert os.readlink(host.path('/home/art/api29-root'))==current and manager.read_bytes()==before
  assert not host.path(m.STATE+'/pending.json').exists()
- app_desktop=Path(host.account()['home'])/'.local/share/applications'/(m.desktop_id('com.example.fixture')+'.desktop');assert str(b) in app_desktop.read_text()
+ app_desktop=Path(host.account()['home'])/'.local/share/applications'/(m.desktop_id('com.example.fixture')+'.desktop');assert m.STABLE_LAUNCHER+' --package com.example.fixture' in app_desktop.read_text()
  assert len(m.document(host.path(m.STATE+'/history.json')))==2
- action(host,'rollback');assert os.readlink(host.path('/home/art/api29-root'))==str(a) and str(a) in app_desktop.read_text();record('rollback-refreshes-existing-and-new-apps')
+ action(host,'rollback');assert os.readlink(host.path('/home/art/api29-root'))==str(a) and m.STABLE_LAUNCHER+' --package com.example.fixture' in app_desktop.read_text();record('rollback-refreshes-existing-and-new-apps')
  action(host,'rollback');assert not host.path('/home/art/api29-root').is_symlink() and not manager.exists() and not app_desktop.exists();assert (app/'data/keep').read_bytes()==data_before;record('fresh-rollback-unconfigures-without-data-loss')
  action(host,'change','api29-a');action(host,'change','api29-a');assert len(m.document(host.path(m.STATE+'/history.json')))==1;record('idempotent-activate-repairs-without-history-growth')
  lock=host.path('/run/user/65534/saildroid/host-manager.lock');fd=os.open(lock,os.O_RDWR);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)

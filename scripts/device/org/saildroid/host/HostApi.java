@@ -5,6 +5,8 @@ public final class HostApi {
     static { System.load(System.getenv("ANDROID_ROOT")+"/lib/libsdhostapi.so"); }
     private HostApi(){}
     public static native void ready();
+    /** Blocks until the session's private Binder registry is ready. */
+    public static native void awaitBroker();
     public static native String audioSnapshot();
     public static native long awaitAudioRouteChange(long generation, long timeoutMs);
     public static native int ringerMode();

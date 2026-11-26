@@ -9,11 +9,27 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <time.h>
 int sd_art_main(int, char **);
 int sd_manager_main(const fs::path &);
 static GDBusConnection *bus;
 static std::string instance;
 static bool registered;
+// Monotonic startup markers. Java's System.nanoTime() uses the same clock, so
+// SDHOST=phase and SDSTARTUP=phase lines can be merged into one timeline.
+static long long launch_mono_ms = -1;
+static long long monotonic_ms() {
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+extern "C" void sd_host_phase(const char *name) {
+  if (!registered)
+    return;
+  long long now = monotonic_ms();
+  fprintf(stderr, "SDHOST=phase|name=%s|mono_ms=%lld|since_launch_ms=%lld\n",
+          name, now, launch_mono_ms >= 0 ? now - launch_mono_ms : -1);
+}
 static void state(const std::string &value) {
   auto v = call(bus, "SetState",
                 g_variant_new("(ss)", instance.c_str(), value.c_str()));
@@ -110,33 +126,13 @@ extern "C" int sd_host_prepare_art() {
     state("window-ready");
     if (instance != "org.saildroid.binder") {
       StateWakeup wakeup(bus);
+      // Only request the private Binder registry here. Its own ART boot runs
+      // in its own process while this application creates its VM and
+      // initializes the framework; Java waits for readiness through
+      // sd_host_wait_broker() immediately before its first Binder use.
       auto v = call(bus, "EnsureBroker", nullptr);
       g_variant_unref(v);
-      bool ready = false;
-      auto broker_deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(20);
-      while (std::chrono::steady_clock::now() < broker_deadline) {
-        uint64_t seen = wakeup.current();
-        auto r =
-            call(bus, "GetState", g_variant_new("(s)", "org.saildroid.binder"));
-        const char *t;
-        g_variant_get(r, "(&s)", &t);
-        Json broker = Json::parse(t);
-        g_variant_unref(r);
-        try {
-          if (alive(broker) &&
-              read_text(broker.at("ready_file").get<std::string>()) ==
-                  std::to_string(broker.at("pid").get<int>()) &&
-              control(broker, "activate") == "requested\n") {
-            ready = true;
-            break;
-          }
-        } catch (...) {
-        }
-        wakeup.wait_up_to_ms(seen, 50);
-      }
-      if (!ready)
-        throw std::runtime_error("Binder startup deadline expired");
+      sd_host_phase("broker_requested");
       bool acquired = false;
       auto admission_deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -155,11 +151,61 @@ extern "C" int sd_host_prepare_art() {
       }
       if (!acquired)
         throw std::runtime_error("ART startup admission deadline expired");
+      sd_host_phase("admission_acquired");
     }
     state("art-starting");
     return 0;
   } catch (const std::exception &e) {
     std::cerr << "SDHOST=prepare_failed|" << e.what() << '\n';
+    return 125;
+  }
+}
+// Called from Java (HostApi.awaitBroker) before the first private Binder
+// transaction. Idempotent: later callers return immediately once ready.
+extern "C" int sd_host_wait_broker() {
+  if (!registered || instance == "org.saildroid.binder")
+    return 0;
+  static std::mutex wait_mutex;
+  static bool broker_ready = false;
+  std::lock_guard<std::mutex> once(wait_mutex);
+  if (broker_ready)
+    return 0;
+  try {
+    sd_host_phase("broker_wait_start");
+    StateWakeup wakeup(bus);
+    // Re-request once: the registry may have exited since prepare.
+    auto v = call(bus, "EnsureBroker", nullptr);
+    g_variant_unref(v);
+    bool ready = false;
+    auto broker_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < broker_deadline) {
+      uint64_t seen = wakeup.current();
+      auto r =
+          call(bus, "GetState", g_variant_new("(s)", "org.saildroid.binder"));
+      const char *t;
+      g_variant_get(r, "(&s)", &t);
+      Json broker = Json::parse(t);
+      g_variant_unref(r);
+      try {
+        if (alive(broker) &&
+            read_text(broker.at("ready_file").get<std::string>()) ==
+                std::to_string(broker.at("pid").get<int>()) &&
+            control(broker, "activate") == "requested\n") {
+          ready = true;
+          break;
+        }
+      } catch (...) {
+      }
+      wakeup.wait_up_to_ms(seen, 50);
+    }
+    if (!ready)
+      throw std::runtime_error("Binder startup deadline expired");
+    broker_ready = true;
+    sd_host_phase("broker_ready");
+    return 0;
+  } catch (const std::exception &e) {
+    std::cerr << "SDHOST=broker_wait_failed|" << e.what() << '\n';
     return 125;
   }
 }
@@ -327,6 +373,17 @@ static void print_limits() {
             << prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) << "}\n";
 }
 int main(int argc, char **argv) {
+  // The launcher stage records its start; the re-executed runtime stage
+  // reports it so startup phases are relative to the user's launch.
+  if (const char *launch = getenv("SAILDROID_LAUNCH_MONO_MS")) {
+    char *end = nullptr;
+    long long value = strtoll(launch, &end, 10);
+    if (end && *end == '\0' && value > 0 && value <= monotonic_ms())
+      launch_mono_ms = value;
+    unsetenv("SAILDROID_LAUNCH_MONO_MS");
+  }
+  if (launch_mono_ms < 0)
+    launch_mono_ms = monotonic_ms();
   try {
     permissions();
     if (argc == 2 && std::string(argv[1]) == "--print-limits") {
@@ -465,6 +522,7 @@ int main(int argc, char **argv) {
       for (auto &s : args)
         raw.push_back(s.data());
       raw.push_back(nullptr);
+      env("SAILDROID_LAUNCH_MONO_MS", std::to_string(launch_mono_ms));
       execv(raw[0], raw.data());
       throw std::runtime_error("Host environment exec failed");
     }
@@ -603,6 +661,9 @@ int main(int argc, char **argv) {
     std::cerr << "SDHOST=registered|pid=" << getpid()
               << "|start_ticks=" << start_ticks(getpid())
               << "|component=" << root << "|launch=" << launch << '\n';
+    std::cerr << "SDHOST=phase|name=launch|mono_ms=" << launch_mono_ms
+              << "|since_launch_ms=0\n";
+    sd_host_phase("registered");
     if (fs::exists(root / "lib/libsdstrictmath-fdlibm.so")) {
       Dl_info owner{};
       void *entry = dlsym(RTLD_DEFAULT, "ieee_exp");
@@ -696,6 +757,38 @@ int main(int argc, char **argv) {
         "-Dsaidroid.apk=" + app.at("apk").get<std::string>(),
         "-Dsaidroid.native=" + app.at("native").get<std::string>(),
         "-Dsaidroid.data=" + data.string()};
+    if (!broker && !manager) {
+      // Android-like application heap sizing. ART's library defaults (2 MiB
+      // initial heap, 512 KiB-2 MiB free) force dozens of GCs during startup.
+      // The maximum heap size is unchanged.
+      int initial_mb = 16, min_free_mb = 4, max_free_mb = 16;
+      double target = 0.75;
+      const char *source = "default";
+      if (manifest.contains("art_heap_policy")) {
+        const auto &policy = manifest.at("art_heap_policy");
+        if (policy.at("schema") != "saidroid-art-heap-policy-v1")
+          throw std::runtime_error("Unsupported ART heap policy");
+        initial_mb = policy.at("initial_mb").get<int>();
+        min_free_mb = policy.at("min_free_mb").get<int>();
+        max_free_mb = policy.at("max_free_mb").get<int>();
+        target = policy.at("target_utilization").get<double>();
+        source = "runtime-json";
+      }
+      if (initial_mb < 2 || initial_mb > 64 || min_free_mb < 1 ||
+          max_free_mb < min_free_mb || max_free_mb > 64 || target < 0.1 ||
+          target > 0.95)
+        throw std::runtime_error("Unsupported ART heap policy values");
+      char utilization[32];
+      snprintf(utilization, sizeof(utilization), "%.2f", target);
+      args.push_back("-Xms" + std::to_string(initial_mb) + "m");
+      args.push_back("-XX:HeapMinFree=" + std::to_string(min_free_mb) + "m");
+      args.push_back("-XX:HeapMaxFree=" + std::to_string(max_free_mb) + "m");
+      args.push_back(std::string("-XX:HeapTargetUtilization=") + utilization);
+      std::cerr << "SDHOST=heap_policy|initial_mb=" << initial_mb
+                << "|min_free_mb=" << min_free_mb
+                << "|max_free_mb=" << max_free_mb << "|target=" << utilization
+                << "|max_heap=unchanged|source=" << source << '\n';
+    }
     bool debuggable=app.value("debuggable",false);
     if (manifest.contains("private_art_agent")) {
       auto art_library = fs::canonical(root / "lib/libart.so");

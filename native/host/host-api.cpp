@@ -274,6 +274,19 @@ Java_org_saildroid_host_HostApi_ready(JNIEnv *e, jclass) {
   }
 }
 
+// The native host starts the private Binder registry in parallel with this
+// VM. Block only here, immediately before the first Binder use. Processes not
+// started by the native application host have no registry lifecycle to join.
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_awaitBroker(JNIEnv *e, jclass) {
+  auto wait = (int (*)(void))dlsym(RTLD_DEFAULT, "sd_host_wait_broker");
+  if (!wait)
+    return;
+  if (wait() != 0 && !e->ExceptionCheck())
+    e->ThrowNew(e->FindClass("java/lang/IllegalStateException"),
+                "Private Binder registry did not become ready");
+}
+
 // Fixed read-only DSME endpoint. Failure is propagated, never reported as normal.
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_saildroid_host_HostApi_thermalState(JNIEnv *e, jclass) {

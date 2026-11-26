@@ -76,7 +76,7 @@ old_activation=Path(account.pw_dir)/'.local/share/dbus-1/services'/(service_name
 if old_activation.exists():
  assert 'Name='+service_name in old_activation.read_text()and 'Exec=/home/art/'in old_activation.read_text();old_activation.unlink()
 manager_launcher=base/'bin/org.saildroid.manager';manager_temporary=manager_launcher.with_name('.org.saildroid.manager-'+CONFIG['run']);manager_temporary.write_text('#!/bin/sh\nexec /home/art/bin/saildroid-open --manager "$@"\n');manager_temporary.chmod(0o755);os.replace(manager_temporary,manager_launcher)
-manager_exec=str(release/'libexec/saildroid-app')+' --manager'if native_host else'/home/art/bin/org.saildroid.manager'
+manager_exec='/home/art/api29-root/libexec/saildroid-app --manager'if native_host else'/home/art/bin/org.saildroid.manager'
 text='[Desktop Entry]\nType=Application\nName=SailDroid 安装器\nExec='+manager_exec+' --desktop-token org.saildroid.manager %u\nIcon=/home/art/api29-root/share/icons/saildroid.svg\nMimeType=application/vnd.android.package-archive;\nStartupNotify=true\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName='+service_name.rsplit('.',1)[1]+'\n'
 temporary=desktop.with_suffix('.desktop.new');temporary.write_text(text);os.chown(temporary,account.pw_uid,account.pw_gid);temporary.chmod(0o644);os.replace(temporary,desktop)
 if legacy_desktop.exists():legacy_desktop.unlink()

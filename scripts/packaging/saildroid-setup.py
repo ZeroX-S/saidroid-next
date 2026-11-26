@@ -29,6 +29,7 @@ MANIFEST = 'share/packaging/activation-manifest.json'
 REGISTRY_JAR = 'share/packaging/setup-registry.jar'
 MANAGER = 'org.saildroid.manager'
 MANAGER_ID = 'org.saildroid.app.p' + hashlib.sha256(MANAGER.encode()).hexdigest()[:20]
+STABLE_LAUNCHER = '/home/art/api29-root/libexec/saildroid-app'
 ID = re.compile(r'[a-z0-9][a-z0-9.-]{0,100}\Z')
 PACKAGE = re.compile(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\Z')
 
@@ -589,7 +590,9 @@ class Setup:
                 continue
             value = snapshot['.local/share/applications/' + desktop_id(record['package']) + '.desktop']
             require(value is not None, 'Registry did not create app launcher')
-            expected = 'Exec=' + str(release) + '/libexec/saildroid-app --package ' + record['package'] + ' --desktop-token ' + record['package']
+            # Launchers use the stable active-runtime link, never a versioned
+            # release path that breaks after the next runtime switch.
+            expected = 'Exec=' + STABLE_LAUNCHER + ' --package ' + record['package'] + ' --desktop-token ' + record['package']
             require(expected in base64.b64decode(value['data']).decode().splitlines(), 'Registry launcher targets wrong runtime')
         return snapshot
 

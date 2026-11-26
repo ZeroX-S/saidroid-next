@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,11 +15,25 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#ifndef HWCAP_CRC32
+#define HWCAP_CRC32 (1 << 7)
+#endif
+#endif
 
 /* ART extracts compressed APK DEX into an unpublished, page-aligned MemMap.
  * Replace only that allocation with identical MAP_PRIVATE file pages. ART
  * retains its original DEX location, verification, write protection and unmap.
- * Application writes remain copy-on-write, including debugger modifications. */
+ * Application writes remain copy-on-write, including debugger modifications.
+ *
+ * Cache entries are named by the ZIP entry's CRC-32 and uncompressed size.
+ * A warm launch maps the cached file and accepts it only when its CRC-32 and
+ * size equal the APK entry's: the same integrity check libziparchive applies
+ * to freshly inflated bytes. It then skips re-inflation of every DEX (about
+ * 400 MB for large applications). Any mismatch restores the anonymous
+ * allocation and takes the original inflate path, which compares the cached
+ * file byte for byte and replaces it if it differs. */
 static const char extractor_symbol[] =
     "_Z15ExtractToMemoryP10ZipArchivePK8ZipEntryPhm";
 static const char mapping_symbol[] =
@@ -26,11 +42,33 @@ typedef int32_t (*extractor_function)(void *, const void *, uint8_t *, size_t);
 static extractor_function original_extractor;
 static int (*archive_descriptor)(void *);
 static void *mapping_entry;
-/* GLib is already loaded by the native host. Keep CLI environments without
- * that dependency on the original extraction path. G_CHECKSUM_SHA256 is 2. */
-static char *(*checksum_data)(int, const uint8_t *, size_t);
-static void (*checksum_free)(void *);
 static pthread_once_t symbols_once = PTHREAD_ONCE_INIT;
+
+/* libziparchive's 32-bit ZipEntry (third_party/art-standalone/libziparchive/
+ * include/ziparchive/zip_archive.h). It is read only after the plausibility
+ * checks in entry_metadata(), and its CRC is cross-checked against inflated
+ * bytes before any cache entry is published under it. */
+struct sd_zip_entry {
+    uint16_t method;
+    int32_t mod_time;
+    uint32_t unix_mode;
+    uint8_t has_data_descriptor;
+    uint32_t crc32;
+    bool zip64_format_size;
+    int64_t offset;
+    uint16_t version_made_by;
+    uint32_t external_file_attributes;
+    uint16_t gpbf;
+    bool is_text;
+    uint16_t extra_field_size;
+    uint32_t compressed_length;
+    uint32_t uncompressed_length;
+};
+
+struct candidate {
+    int crc_known;
+    uint32_t crc;
+};
 
 static void resolve_symbols(void) {
     original_extractor = (extractor_function)dlsym(RTLD_NEXT, extractor_symbol);
@@ -51,8 +89,57 @@ static void resolve_symbols(void) {
             dlclose(handle);
         }
     }
-    checksum_data = dlsym(RTLD_DEFAULT, "g_compute_checksum_for_data");
-    checksum_free = dlsym(RTLD_DEFAULT, "g_free");
+}
+
+/* Standard (zlib/ZIP) CRC-32. AArch64 CRC32 instructions implement the same
+ * reflected 0x04C11DB7 polynomial; a table covers other CPUs and test hosts. */
+static uint32_t crc_table[256];
+static pthread_once_t crc_once = PTHREAD_ONCE_INIT;
+#if defined(__aarch64__)
+static int crc_hardware;
+#endif
+static void crc_initialize(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++)
+            c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+        crc_table[i] = c;
+    }
+#if defined(__aarch64__)
+    crc_hardware = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+#endif
+}
+#if defined(__aarch64__)
+static uint32_t crc_arm(uint32_t crc, const uint8_t *p, size_t n) {
+    while (n && ((uintptr_t)p & 7)) {
+        __asm__(".arch_extension crc\n\tcrc32b %w0, %w0, %w1" : "+r"(crc) : "r"((uint32_t)*p));
+        p++;
+        n--;
+    }
+    while (n >= 8) {
+        uint64_t value;
+        memcpy(&value, p, sizeof(value));
+        __asm__(".arch_extension crc\n\tcrc32x %w0, %w0, %x1" : "+r"(crc) : "r"(value));
+        p += 8;
+        n -= 8;
+    }
+    while (n--) {
+        __asm__(".arch_extension crc\n\tcrc32b %w0, %w0, %w1" : "+r"(crc) : "r"((uint32_t)*p));
+        p++;
+    }
+    return crc;
+}
+#endif
+uint32_t sd_shared_dex_crc32(const uint8_t *bytes, size_t size) {
+    pthread_once(&crc_once, crc_initialize);
+    uint32_t crc = 0xffffffffu;
+#if defined(__aarch64__)
+    if (crc_hardware)
+        return ~crc_arm(crc, bytes, size);
+#endif
+    for (size_t i = 0; i < size; i++)
+        crc = crc_table[(crc ^ bytes[i]) & 0xff] ^ (crc >> 8);
+    return ~crc;
 }
 
 static int private_directory(int descriptor) {
@@ -60,6 +147,34 @@ static int private_directory(int descriptor) {
     return descriptor >= 0 && fstat(descriptor, &metadata) == 0 &&
            S_ISDIR(metadata.st_mode) && metadata.st_uid == getuid() &&
            (metadata.st_mode & 077) == 0;
+}
+
+/* The first schema keyed files by a SHA-256 that cost a full extra pass per
+ * launch. Its entries are this application's own derived copies; remove them
+ * once, when the replacement directory is first created. Best effort. */
+static void remove_legacy_cache(int code) {
+    int legacy = openat(code, "shared-dex-v1", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (!private_directory(legacy)) {
+        if (legacy >= 0)
+            close(legacy);
+        return;
+    }
+    DIR *directory = fdopendir(legacy);
+    if (!directory) {
+        close(legacy);
+        return;
+    }
+    struct dirent *item;
+    while ((item = readdir(directory)) != NULL) {
+        if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, ".."))
+            continue;
+        struct stat metadata;
+        if (fstatat(dirfd(directory), item->d_name, &metadata, AT_SYMLINK_NOFOLLOW) == 0 &&
+            !S_ISDIR(metadata.st_mode) && metadata.st_uid == getuid())
+            unlinkat(dirfd(directory), item->d_name, 0);
+    }
+    closedir(directory);
+    unlinkat(code, "shared-dex-v1", AT_REMOVEDIR);
 }
 
 static int open_cache(void) {
@@ -80,8 +195,12 @@ static int open_cache(void) {
         return -1;
     }
     int result = -1;
-    if (mkdirat(code, "shared-dex-v1", 0700) == 0 || errno == EEXIST)
-        result = openat(code, "shared-dex-v1", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (mkdirat(code, "shared-dex-v2", 0700) == 0) {
+        remove_legacy_cache(code);
+        result = openat(code, "shared-dex-v2", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    } else if (errno == EEXIST) {
+        result = openat(code, "shared-dex-v2", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    }
     close(code);
     if (!private_directory(result)) {
         if (result >= 0)
@@ -91,14 +210,19 @@ static int open_cache(void) {
     return result;
 }
 
+static int trusted_entry(int descriptor, size_t size) {
+    struct stat metadata;
+    return fstat(descriptor, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
+           metadata.st_uid == getuid() && (metadata.st_mode & 022) == 0 &&
+           metadata.st_size >= 0 && (uint64_t)metadata.st_size == size;
+}
+
 static int verified_file(int cache, const char *name, const uint8_t *bytes, size_t size) {
     int descriptor = openat(cache, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (descriptor < 0)
         return -1;
     struct stat before, after;
-    if (fstat(descriptor, &before) != 0 || !S_ISREG(before.st_mode) ||
-        before.st_uid != getuid() || (before.st_mode & 022) != 0 ||
-        before.st_size < 0 || (uint64_t)before.st_size != size)
+    if (!trusted_entry(descriptor, size) || fstat(descriptor, &before) != 0)
         goto invalid;
     uint8_t buffer[65536];
     size_t offset = 0;
@@ -129,7 +253,7 @@ static int create_file(int cache, const char *name, const uint8_t *bytes, size_t
     uint64_t random;
     if (getrandom(&random, sizeof(random), 0) != sizeof(random))
         return -1;
-    char temporary[112];
+    char temporary[160];
     snprintf(temporary, sizeof(temporary), ".%s-%ld-%016llx", name,
              (long)getpid(), (unsigned long long)random);
     int descriptor = openat(cache, temporary,
@@ -181,18 +305,23 @@ static int cache_file(int cache, const char *name, const uint8_t *bytes, size_t 
     return descriptor;
 }
 
-static int32_t share_mapping(void *archive, const void *entry, uint8_t *bytes,
-                              size_t size, void *caller) {
-    Dl_info owner;
+static int dex_header_matches(const uint8_t *bytes, size_t size) {
     uint32_t dex_size;
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (!mapping_entry || !archive_descriptor || !checksum_data || !checksum_free ||
-        !dladdr(caller, &owner) || owner.dli_saddr != mapping_entry ||
-        size < 112 || page_size <= 0 || (uintptr_t)bytes % (size_t)page_size != 0 ||
-        memcmp(bytes, "dex\n", 4) != 0)
+    if (size < 112 || memcmp(bytes, "dex\n", 4) != 0)
         return 0;
     memcpy(&dex_size, bytes + 32, sizeof(dex_size));
-    if (dex_size != size)
+    return dex_size == size;
+}
+
+/* Only application APK DEX extracted by ART's ExtractToMemMap participates. */
+static int eligible(void *archive, const void *entry, uint8_t *bytes, size_t size,
+                    void *caller, struct candidate *result) {
+    Dl_info owner;
+    long page_size = sysconf(_SC_PAGESIZE);
+    memset(result, 0, sizeof(*result));
+    if (!mapping_entry || !archive_descriptor || !entry ||
+        !dladdr(caller, &owner) || owner.dli_saddr != mapping_entry ||
+        size < 112 || page_size <= 0 || (uintptr_t)bytes % (size_t)page_size != 0)
         return 0;
     const char *package = getenv("SAILDROID_PACKAGE");
     if (!package || !*package || strchr(package, '/'))
@@ -212,12 +341,75 @@ static int32_t share_mapping(void *archive, const void *entry, uint8_t *bytes,
     if (strncmp(archive_path, prefix, (size_t)length) != 0 || count < 4 ||
         strcmp(archive_path + count - 4, ".apk") != 0)
         return 0;
-    char *checksum = checksum_data(2, bytes, size);
-    if (!checksum)
+    struct stat archive_metadata;
+    const struct sd_zip_entry *metadata = entry;
+    if (fstat(archive_fd, &archive_metadata) == 0 && S_ISREG(archive_metadata.st_mode) &&
+        (metadata->method == 0 || metadata->method == 8) &&
+        metadata->uncompressed_length == size && metadata->compressed_length > 0 &&
+        metadata->offset > 0 &&
+        (uint64_t)metadata->offset + metadata->compressed_length <= (uint64_t)archive_metadata.st_size) {
+        result->crc_known = 1;
+        result->crc = metadata->crc32;
+    }
+    return 1;
+}
+
+static void crc_name(char *name, size_t capacity, uint32_t crc, size_t size) {
+    snprintf(name, capacity, "c%08x-%zx.dex", crc, size);
+}
+
+/* Warm path: no inflation. Returns 1 if the verified cache now backs the
+ * allocation, 0 if the original extraction must run, -1 if the allocation
+ * could not be restored. */
+static int map_verified(const struct candidate *c, uint8_t *bytes, size_t size) {
+    char name[96];
+    crc_name(name, sizeof(name), c->crc, size);
+    int cache = open_cache();
+    if (cache < 0)
         return 0;
-    char name[69];
-    snprintf(name, sizeof(name), "%s.dex", checksum);
-    checksum_free(checksum);
+    int descriptor = openat(cache, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(cache);
+    if (descriptor < 0)
+        return 0;
+    if (!trusted_entry(descriptor, size)) {
+        close(descriptor);
+        return 0;
+    }
+    void *mapped = mmap(bytes, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, descriptor, 0);
+    close(descriptor);
+    if (mapped != MAP_FAILED && dex_header_matches(bytes, size) &&
+        sd_shared_dex_crc32(bytes, size) == c->crc) {
+        fprintf(stderr, "SDEXCACHE=mapped|bytes=%zu|cache=crc-verified|inflate=skipped|write=copy-on-write\n", size);
+        return 1;
+    }
+    /* MAP_FIXED may already have replaced the anonymous allocation. Give the
+     * original extractor a fresh private allocation at the same address. */
+    if (mmap(bytes, size, PROT_READ | PROT_WRITE,
+             MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED)
+        return -1;
+    fprintf(stderr, "SDEXCACHE=revalidate|bytes=%zu|reason=content-differs\n", size);
+    return 0;
+}
+
+static int32_t share_mapping(struct candidate *c, void *archive, const void *entry,
+                              uint8_t *bytes, size_t size) {
+    if (!dex_header_matches(bytes, size))
+        return 0;
+    char name[96];
+    if (c->crc_known && sd_shared_dex_crc32(bytes, size) == c->crc) {
+        crc_name(name, sizeof(name), c->crc, size);
+    } else {
+        /* ZipEntry layout differs from this build's mirror: never publish a
+         * CRC name. Use the DEX header's own SHA-1 signature, adler32 and size
+         * as the lookup key; the byte comparison below still decides reuse. */
+        c->crc_known = 0;
+        int used = snprintf(name, sizeof(name), "h");
+        for (int i = 0; i < 20; i++)
+            used += snprintf(name + used, sizeof(name) - (size_t)used, "%02x", bytes[12 + i]);
+        uint32_t checksum;
+        memcpy(&checksum, bytes + 8, sizeof(checksum));
+        snprintf(name + used, sizeof(name) - (size_t)used, "-%08x-%zx.dex", checksum, size);
+    }
     int cache = open_cache();
     int created = 0;
     int descriptor = cache >= 0 ? cache_file(cache, name, bytes, size, &created) : -1;
@@ -240,8 +432,8 @@ static int32_t share_mapping(void *archive, const void *entry, uint8_t *bytes,
             return -1;
         return original_extractor(archive, entry, bytes, size);
     }
-    fprintf(stderr, "SDEXCACHE=mapped|bytes=%zu|cache=%s|write=copy-on-write\n",
-            size, created ? "created" : "reused");
+    fprintf(stderr, "SDEXCACHE=mapped|bytes=%zu|cache=%s|key=%s|write=copy-on-write\n",
+            size, created ? "created" : "reused", c->crc_known ? "crc32" : "dex-header");
     return 0;
 }
 
@@ -254,10 +446,19 @@ int32_t sd_shared_dex_extract(void *archive, const void *entry, uint8_t *bytes, 
         errno = ENOSYS;
         return -1;
     }
+    struct candidate c;
+    int shared = eligible(archive, entry, bytes, size, caller, &c);
+    if (shared && c.crc_known) {
+        int warm = map_verified(&c, bytes, size);
+        if (warm > 0)
+            return 0;
+        if (warm < 0)
+            return -1;
+    }
     int32_t result = original_extractor(archive, entry, bytes, size);
     int saved_errno = errno;
-    if (result == 0) {
-        result = share_mapping(archive, entry, bytes, size, caller);
+    if (result == 0 && shared) {
+        result = share_mapping(&c, archive, entry, bytes, size);
         if (result != 0)
             return result;
     }

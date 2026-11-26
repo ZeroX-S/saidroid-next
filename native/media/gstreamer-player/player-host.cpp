@@ -119,8 +119,24 @@ static GstFlowReturn render(GstAppSink*sink,void*data,bool preroll){
  gst_video_frame_unmap(&frame);gst_sample_unref(sample);return GST_FLOW_OK;
 }
 static GstFlowReturn sample_cb(GstAppSink*s,gpointer p){return render(s,p,false);}static GstFlowReturn preroll_cb(GstAppSink*s,gpointer p){return render(s,p,true);}
+// GStreamer (registry load, possible plugin rescan) is initialized on first
+// actual media use, not during every application's framework startup.
+static std::once_flag gstreamer_once;
+static bool gstreamer_ready=false;
+static bool ensure_gstreamer(JNIEnv*e){
+ std::call_once(gstreamer_once,[]{
+  GError*error=nullptr;
+  if(!gst_init_check(nullptr,nullptr,&error)){fprintf(stderr,"SDMEDIA=init_error|message=%s\n",error?error->message:"");g_clear_error(&error);return;}
+  // Process-local preference avoids a second Android media-service dependency.
+  const char*decoders[]={"avdec_h264","avdec_hevc","avdec_mpeg4","avdec_aac",nullptr};for(int i=0;decoders[i];i++){GstPluginFeature*f=gst_registry_find_feature(gst_registry_get(),decoders[i],GST_TYPE_ELEMENT_FACTORY);if(f){gst_plugin_feature_set_rank(f,GST_RANK_PRIMARY+100);gst_object_unref(f);}}
+  gstreamer_ready=true;fprintf(stderr,"SDMEDIA=gstreamer_ready|initialization=first-use\n");
+ });
+ if(!gstreamer_ready)fail(e,"java/io/IOException","GStreamer media backend is unavailable");
+ return gstreamer_ready;
+}
 static bool configure(JNIEnv*e,std::shared_ptr<Player>p,const char*uri,bool retrieve=false){
  if(p->configured){fail(e,"java/lang/IllegalStateException","Data source already set");return false;}
+ if(!ensure_gstreamer(e))return false;
  p->pipe=gst_element_factory_make("playbin",nullptr);p->sink=gst_element_factory_make("appsink",nullptr);p->audio=gst_element_factory_make(retrieve?"fakesink":"pulsesink",nullptr);GstElement*audio=p->audio;
  if(!p->pipe||!p->sink||!audio){fail(e,"java/io/IOException","GStreamer playbin/appsink/pulsesink unavailable");return false;}
  GstCaps*caps=gst_caps_new_simple("video/x-raw","format",G_TYPE_STRING,"RGBA",nullptr);gst_app_sink_set_caps(GST_APP_SINK(p->sink),caps);gst_caps_unref(caps);
@@ -186,10 +202,6 @@ extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jcla
  {void*lib=open(path,RTLD_NOW);if(!lib)goto failed;
  from_surface=(decltype(from_surface))symbol(lib,"ANativeWindow_fromSurface");window_release=(decltype(window_release))symbol(lib,"ANativeWindow_release");window_geometry=(decltype(window_geometry))symbol(lib,"ANativeWindow_setBuffersGeometry");window_lock=(decltype(window_lock))symbol(lib,"ANativeWindow_lock");window_post=(decltype(window_post))symbol(lib,"ANativeWindow_unlockAndPost");}
  if(!from_surface||!window_release||!window_geometry||!window_lock||!window_post||!context_field||!post_event)goto failed;
- {GError*error=nullptr;if(!gst_init_check(nullptr,nullptr,&error)){fprintf(stderr,"SDMEDIA=init_error|message=%s\n",error?error->message:"");g_clear_error(&error);goto failed;}
-  // Process-local preference avoids a second Android media-service dependency.
-  const char*decoders[]={"avdec_h264","avdec_hevc","avdec_mpeg4","avdec_aac",nullptr};for(int i=0;decoders[i];i++){GstPluginFeature*f=gst_registry_find_feature(gst_registry_get(),decoders[i],GST_TYPE_ELEMENT_FACTORY);if(f){gst_plugin_feature_set_rank(f,GST_RANK_PRIMARY+100);gst_object_unref(f);}}
- }
  if(e->RegisterNatives(mp_class,methods,sizeof(methods)/sizeof(methods[0]))<0)return;
  if(!install_retriever(e))return;
  {jclass version=e->FindClass("android/os/Build$VERSION");if(!version)return;
@@ -202,6 +214,6 @@ extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jcla
    if(registered<0)return;
   }
  }
- fprintf(stderr,"SDMEDIA=installed|backend=gstreamer|native_methods=%zu|surface=android-bufferqueue|audio=pulseaudio\n",sizeof(methods)/sizeof(methods[0]));return;
+ fprintf(stderr,"SDMEDIA=installed|backend=gstreamer|native_methods=%zu|surface=android-bufferqueue|audio=pulseaudio|gstreamer=deferred\n",sizeof(methods)/sizeof(methods[0]));return;
 failed:if(!e->ExceptionCheck())fail(e,"java/lang/IllegalStateException","MediaPlayer host backend installation failed");
 }
