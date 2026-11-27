@@ -20,6 +20,14 @@ static std::map<std::string, Entry> entries;
 static std::deque<std::string> heavy_queue;
 static std::string latest_activation;
 static uint64_t activation_serial;
+static constexpr size_t kMaxClipboardBytes = 1024 * 1024;
+struct SessionClipboard {
+  uint64_t counter = 0;
+  uint64_t seq = 0;
+  std::string origin;
+  std::string text;
+  std::string html;
+} static session_clipboard;
 static int acquire_lease(const std::string &key) {
   int fd = open((runtime_dir() / (key + ".lock")).c_str(),
                 O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -50,6 +58,8 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='Activate'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='ActivateApplication'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='Close'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
+ <method name='ClipboardPut'><arg type='t' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
+ <method name='ClipboardGet'><arg type='t' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method>
  <signal name='StateChanged'><arg type='s'/></signal>
  </interface></node>)";
 static unsigned credential(const char *sender, const char *method) {
@@ -212,6 +222,39 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
     const char *a = "", *b = "", *c = "";
     std::string m = method;
     Json out;
+    if (m == "ClipboardPut") {
+      guint64 in_seq = 0;
+      const char *origin = "", *clip_text = "", *clip_html = "";
+      g_variant_get(params, "(t&s&s&s)", &in_seq, &origin, &clip_text,
+                    &clip_html);
+      std::string pkg = origin;
+      if (!pkg.empty() && !valid_package(pkg))
+        throw std::runtime_error("Invalid clipboard origin package");
+      std::string t = clip_text, h = clip_html;
+      if (t.size() + h.size() > kMaxClipboardBytes)
+        throw std::runtime_error("Clipboard payload exceeds 1 MiB");
+      uint64_t next = ++session_clipboard.counter;
+      if (in_seq == 0) {
+        session_clipboard.seq = 0;
+        session_clipboard.origin = std::move(pkg);
+        session_clipboard.text.clear();
+        session_clipboard.html.clear();
+      } else {
+        session_clipboard.seq = next;
+        session_clipboard.origin = std::move(pkg);
+        session_clipboard.text = std::move(t);
+        session_clipboard.html = std::move(h);
+      }
+      g_dbus_method_invocation_return_value(reply, nullptr);
+      return;
+    }
+    if (m == "ClipboardGet") {
+      g_dbus_method_invocation_return_value(
+          reply, g_variant_new("(tss)", (guint64)session_clipboard.seq,
+                               session_clipboard.text.c_str(),
+                               session_clipboard.html.c_str()));
+      return;
+    }
     if (m == "RegisterHost") {
       g_variant_get(params, "(&s&s)", &a, &b);
       std::string key = a;

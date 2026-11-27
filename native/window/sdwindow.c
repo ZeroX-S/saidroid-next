@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include "native-display-events.h"
+#include "sdclipboard.h"
 void sd_control_install(JNIEnv *env);
 int sd_activation_start(const char *path,int (*request)(void),int (*close_request)(void),int (*open_request)(const char *),int (*dump_request)(void));
 void sd_activation_stop(void);
@@ -528,6 +529,7 @@ static void perf_dump(void){
     fflush(stderr);
 }
 static void wake_host(void){uint64_t one=1;if(wake_fd>=0){ssize_t result;do{result=write(wake_fd,&one,sizeof(one));}while(result<0&&errno==EINTR);}}
+void sd_window_wake(void){wake_host();}
 static int callbacks_available(void){
  if(!atomic_load_explicit(&callbacks_ready,memory_order_acquire))return 0;
  if(!thread_env&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&thread_env,NULL)!=JNI_OK)return 0;
@@ -535,7 +537,7 @@ static int callbacks_available(void){
 }
 static void drop_pending_cover_locked(void){free(cover_pixels);cover_pixels=NULL;cover_pending=0;}
 static void check_callback(void){if((*thread_env)->ExceptionCheck(thread_env)){(*thread_env)->ExceptionDescribe(thread_env);(*thread_env)->ExceptionClear(thread_env);}}
-static void emit_focus(int value){if(value){pthread_mutex_lock(&lock);drop_pending_cover_locked();pthread_mutex_unlock(&lock);wake_host();}if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
+static void emit_focus(int value){if(value){pthread_mutex_lock(&lock);drop_pending_cover_locked();pthread_mutex_unlock(&lock);wake_host();}sd_clipboard_note_window_focus(value);if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
 static void emit_input(int action,int id,float x,float y){if(!callbacks_available())return;perf_mark_input();(*thread_env)->CallStaticVoidMethod(thread_env,host_class,input_event,action,id,x*(float)source_w/width,y*(float)source_h/height,(jlong)monotonic_ns());check_callback();}
 static int request_activation(void){pthread_mutex_lock(&lock);int available=running&&extended_surface;if(available){drop_pending_cover_locked();want_raise=1;want_lower=0;}pthread_mutex_unlock(&lock);if(available){host_window_event("task-background",0);wake_host();}return available;}
 static int request_dump(void){
@@ -691,16 +693,17 @@ static struct touch_origin *touch_origin(int id,int create) {
     if(create&&empty){empty->id=id;empty->active=1;empty->x=empty->y=0;return empty;}return NULL;
 }
 static void touch_down(void*d,struct wl_touch*t,uint32_t s,uint32_t tm,struct wl_surface*su,int32_t id,wl_fixed_t x,wl_fixed_t y){
- (void)d;(void)t;(void)s;(void)tm;
+ (void)d;(void)t;(void)tm;
  fprintf(stderr,"SDINPUT=touch_down|match=%d|id=%d|x=%d|y=%d|su=%p|surface=%p\n",su==surface,id,wl_fixed_to_int(x),wl_fixed_to_int(y),(void*)su,(void*)surface);
  if(su!=surface&&!hardware_mode())return;
+ sd_clipboard_note_serial(s,1);
  struct touch_origin *origin=touch_origin(id,1);float ox=0,oy=0;gpu_surface_origin(su,&ox,&oy);
  if(origin){origin->x=ox;origin->y=oy;}
  emit_focus(1);
  emit_input(0,id,wl_fixed_to_double(x)+ox,wl_fixed_to_double(y)+oy);
 }
 static void touch_up(void*d,struct wl_touch*t,uint32_t s,uint32_t tm,int32_t id){
- (void)d;(void)t;(void)s;(void)tm;emit_input(1,id,0,0);struct touch_origin *origin=touch_origin(id,0);if(origin)origin->active=0;
+ (void)d;(void)t;(void)tm;sd_clipboard_note_serial(s,0);emit_input(1,id,0,0);struct touch_origin *origin=touch_origin(id,0);if(origin)origin->active=0;
 }
 static void touch_motion(void*d,struct wl_touch*t,uint32_t tm,int32_t id,wl_fixed_t x,wl_fixed_t y){
  (void)d;(void)t;(void)tm;struct touch_origin *origin=touch_origin(id,0);
@@ -710,27 +713,29 @@ static void touch_frame(void*d,struct wl_touch*t){(void)d;(void)t;}
 static void touch_cancel(void*d,struct wl_touch*t){(void)d;(void)t;emit_input(3,0,0,0);}
 static const struct wl_touch_listener touch_listener={touch_down,touch_up,touch_motion,touch_frame,touch_cancel};
 static float pointer_origin_x,pointer_origin_y;
-static void pointer_enter(void*d,struct wl_pointer*p,uint32_t serial,struct wl_surface*s,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;(void)serial;gpu_surface_origin(s,&pointer_origin_x,&pointer_origin_y);pointer_x=wl_fixed_to_double(x)+pointer_origin_x;pointer_y=wl_fixed_to_double(y)+pointer_origin_y;}
+static void pointer_enter(void*d,struct wl_pointer*p,uint32_t serial,struct wl_surface*s,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;if(s==surface||hardware_mode())sd_clipboard_note_serial(serial,0);gpu_surface_origin(s,&pointer_origin_x,&pointer_origin_y);pointer_x=wl_fixed_to_double(x)+pointer_origin_x;pointer_y=wl_fixed_to_double(y)+pointer_origin_y;}
 static void pointer_leave(void*d,struct wl_pointer*p,uint32_t serial,struct wl_surface*s){(void)d;(void)p;(void)serial;(void)s;}
 static void pointer_motion(void*d,struct wl_pointer*p,uint32_t tm,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;(void)tm;pointer_x=wl_fixed_to_double(x)+pointer_origin_x;pointer_y=wl_fixed_to_double(y)+pointer_origin_y;emit_input(2,0,pointer_x,pointer_y);}
-static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t tm,uint32_t button,uint32_t state){(void)d;(void)p;(void)serial;(void)tm;fprintf(stderr,"SDINPUT=pointer_button|button=%u|state=%u|x=%d|y=%d\n",button,state,wl_fixed_to_int(pointer_x),wl_fixed_to_int(pointer_y));fflush(stderr);if(button==272){if(state){emit_focus(1);}emit_input(state?0:1,0,pointer_x,pointer_y);}}
+static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t tm,uint32_t button,uint32_t state){(void)d;(void)p;(void)tm;sd_clipboard_note_serial(serial,state!=0);fprintf(stderr,"SDINPUT=pointer_button|button=%u|state=%u|x=%d|y=%d\n",button,state,wl_fixed_to_int(pointer_x),wl_fixed_to_int(pointer_y));fflush(stderr);if(button==272){if(state){emit_focus(1);}emit_input(state?0:1,0,pointer_x,pointer_y);}}
 static void pointer_axis(void*d,struct wl_pointer*p,uint32_t tm,uint32_t a,wl_fixed_t v){(void)d;(void)p;(void)tm;(void)a;(void)v;}
 static const struct wl_pointer_listener pointer_listener={pointer_enter,pointer_leave,pointer_motion,pointer_button,pointer_axis};
 /* Sailfish can deliver keyboard focus without xdg-shell's activated state.
  * wl_keyboard enter/leave is the authoritative seat focus once observed. */
 static void keyboard_keymap(void *data,struct wl_keyboard *key,uint32_t format,int fd,uint32_t size){(void)data;(void)key;(void)format;(void)size;close(fd);}
 static void keyboard_enter(void *data,struct wl_keyboard *key,uint32_t serial,struct wl_surface *target,struct wl_array *keys){
-    (void)data;(void)key;(void)serial;(void)keys;if(target!=surface)return;keyboard_focus_known=1;
+    (void)data;(void)key;(void)keys;if(target!=surface)return;keyboard_focus_known=1;
+    sd_clipboard_note_focus(serial,1);
     emit_focus(1);fprintf(stderr,"SDWINDOW=seat_focus|active=true\n");
 }
 static void keyboard_leave(void *data,struct wl_keyboard *key,uint32_t serial,struct wl_surface *target){
-    (void)data;(void)key;(void)serial;if(target!=surface)return;keyboard_focus_known=1;
+    (void)data;(void)key;if(target!=surface)return;keyboard_focus_known=1;
+    sd_clipboard_note_focus(serial,0);
     emit_focus(0);fprintf(stderr,"SDWINDOW=seat_focus|active=false\n");
 }
-static void keyboard_key(void *data,struct wl_keyboard *key,uint32_t serial,uint32_t time,uint32_t code,uint32_t state){(void)data;(void)key;(void)serial;(void)time;(void)code;(void)state;/* Text input uses the Maliit InputConnection session. */}
+static void keyboard_key(void *data,struct wl_keyboard *key,uint32_t serial,uint32_t time,uint32_t code,uint32_t state){(void)data;(void)key;(void)time;(void)code;(void)state;sd_clipboard_note_serial(serial,0);/* Text input uses the Maliit InputConnection session. */}
 static void keyboard_modifiers(void *data,struct wl_keyboard *key,uint32_t serial,uint32_t depressed,uint32_t latched,uint32_t locked,uint32_t group){(void)data;(void)key;(void)serial;(void)depressed;(void)latched;(void)locked;(void)group;}
 static const struct wl_keyboard_listener keyboard_listener={.keymap=keyboard_keymap,.enter=keyboard_enter,.leave=keyboard_leave,.key=keyboard_key,.modifiers=keyboard_modifiers};
-static void seat_caps(void*d,struct wl_seat*s,uint32_t caps){(void)d;fprintf(stderr,"SDINPUT=seat_caps|caps=%u|touch=%d|pointer=%d\n",caps,(caps&WL_SEAT_CAPABILITY_TOUCH)?1:0,(caps&WL_SEAT_CAPABILITY_POINTER)?1:0);fflush(stderr);if(caps&WL_SEAT_CAPABILITY_TOUCH){struct wl_touch*t=wl_seat_get_touch(s);wl_touch_add_listener(t,&touch_listener,NULL);}if(caps&WL_SEAT_CAPABILITY_POINTER){struct wl_pointer*p=wl_seat_get_pointer(s);wl_pointer_add_listener(p,&pointer_listener,NULL);}if((caps&WL_SEAT_CAPABILITY_KEYBOARD)&&!keyboard){keyboard=wl_seat_get_keyboard(s);wl_keyboard_add_listener(keyboard,&keyboard_listener,NULL);}else if(!(caps&WL_SEAT_CAPABILITY_KEYBOARD)&&keyboard){wl_keyboard_destroy(keyboard);keyboard=NULL;keyboard_focus_known=0;}}
+static void seat_caps(void*d,struct wl_seat*s,uint32_t caps){(void)d;fprintf(stderr,"SDINPUT=seat_caps|caps=%u|touch=%d|pointer=%d\n",caps,(caps&WL_SEAT_CAPABILITY_TOUCH)?1:0,(caps&WL_SEAT_CAPABILITY_POINTER)?1:0);fflush(stderr);if(caps&WL_SEAT_CAPABILITY_TOUCH){struct wl_touch*t=wl_seat_get_touch(s);wl_touch_add_listener(t,&touch_listener,NULL);}if(caps&WL_SEAT_CAPABILITY_POINTER){struct wl_pointer*p=wl_seat_get_pointer(s);wl_pointer_add_listener(p,&pointer_listener,NULL);}if((caps&WL_SEAT_CAPABILITY_KEYBOARD)&&!keyboard){keyboard=wl_seat_get_keyboard(s);wl_keyboard_add_listener(keyboard,&keyboard_listener,NULL);}else if(!(caps&WL_SEAT_CAPABILITY_KEYBOARD)&&keyboard){wl_keyboard_destroy(keyboard);keyboard=NULL;keyboard_focus_known=0;}sd_clipboard_ensure_device(display,s,(caps&WL_SEAT_CAPABILITY_KEYBOARD)!=0);}
 static void seat_name(void*d,struct wl_seat*s,const char*n){(void)d;(void)s;(void)n;}
 static const struct wl_seat_listener seat_listener={seat_caps,seat_name};
 static void shm_format(void*d,struct wl_shm*s,uint32_t format){(void)d;(void)s;if(format==WL_SHM_FORMAT_ABGR8888)shm_has_abgr8888=1;else if(format==WL_SHM_FORMAT_XBGR8888)shm_has_xbgr8888=1;}
@@ -762,6 +767,10 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *if
     } else if (!strcmp(iface, "wl_seat")) {
         seat = wl_registry_bind(r, name, &wl_seat_interface, version < 3 ? version : 3);
         wl_seat_add_listener(seat, &seat_listener, NULL);
+        sd_clipboard_ensure_device(display, seat, keyboard != NULL);
+    } else if (!strcmp(iface, "wl_data_device_manager")) {
+        sd_clipboard_bind_global(r, name, iface, version);
+        sd_clipboard_ensure_device(display, seat, keyboard != NULL);
     }
 }
 static void global_remove(void*d,struct wl_registry*r,uint32_t name){(void)d;(void)r;(void)name;}
@@ -829,6 +838,7 @@ static void publish(void){
   if(cached_focus>=0)emit_focus(cached_focus);
   if(cached_visibility>=0){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)cached_visibility);check_callback();}
  }
+ sd_clipboard_pump(callbacks_available()?thread_env:NULL);
  pthread_mutex_lock(&lock);
  if(early_gpu&&!hardware_mode()){
   sd_hwui_background_destroy();early_gpu=0;
@@ -924,6 +934,7 @@ static void *run_window(void *unused) {
         snprintf(failure, sizeof(failure), "Required Wayland globals unavailable");
         goto failed;
     }
+    sd_clipboard_ensure_device(display, seat, keyboard != NULL);
     surface = wl_compositor_create_surface(compositor);
     if (surface_extension) {
         extended_surface = qt_surface_extension_get_extended_surface(surface_extension, surface);
@@ -1026,6 +1037,7 @@ done:
     if (toplevel) xdg_toplevel_destroy(toplevel);
     if (xdg_surface) xdg_surface_destroy(xdg_surface);
     if (surface) wl_surface_destroy(surface);
+    sd_clipboard_shutdown();
     if (display) {
         wl_display_flush(display);
         wl_display_disconnect(display);
@@ -1041,6 +1053,7 @@ done:
     return NULL;
 failed:
     perf_dump();
+    sd_clipboard_shutdown();
     pthread_mutex_lock(&lock);
     ready = -1;
     running = 0;
@@ -1366,6 +1379,7 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeInstall(JNIEnv *e, jclass c) {
     jclass egl_cls = (*e)->FindClass(e, "android/opengl/EGL14");
     if (!egl_cls || (*e)->RegisterNatives(e, egl_cls, ew, 2) < 0) return;
     sd_control_install(e);
+    sd_clipboard_install(e);
 }
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*v,void*r){(void)r;vm=v;return JNI_VERSION_1_6;}
 /* The native per-application host loads this library before ART so it can

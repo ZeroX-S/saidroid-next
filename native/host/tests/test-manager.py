@@ -91,7 +91,19 @@ try:
  assert request(c,'ReleaseHeavy')['reply']=='()'
  woke2=request(c,f'WaitSignal {base_sig2}')
  assert woke2['woke'] and woke2['signals']>base_sig2,'StateChanged signal did not wake client on ReleaseHeavy'
- print('NATIVE_MANAGER=PASS|cases=dedup,concurrent-apps,fair-admission,lease-auth,stale-close,install-lock,service-generation,owner-cleanup,immediate-relaunch-cleanup,helper-group-cleanup,unrelated-survival,relaunch,dead-admission-release,manager-readoption,forged-executable-rejected,state-changed-signal')
+ assert request(c,'ClipboardGet')=={'seq':0,'text':'','html':''}
+ assert request(c,'ClipboardPut {"seq":1,"origin":"org.example.c","text":"héllo 世界 😀","html":"<b>héllo</b>"}')=={'reply':'()'}
+ clip1=request(again,'ClipboardGet')
+ assert clip1=={'seq':1,'text':'héllo 世界 😀','html':'<b>héllo</b>'},clip1
+ assert 'error' in request(c,'ClipboardPut {"seq":2,"origin":"bad/pkg","text":"x","html":""}')
+ assert 'error' in request(c,'ClipboardPut {"seq":2,"origin":"org.example.c","repeat_bytes":1048577,"html":""}')
+ assert request(again,'ClipboardGet')==clip1,'rejected ClipboardPut clobbered session cache'
+ assert request(again,'ClipboardPut {"seq":0,"origin":"org.example.a","text":"","html":""}')=={'reply':'()'}
+ assert request(c,'ClipboardGet')=={'seq':0,'text':'','html':''}
+ assert request(c,'ClipboardPut {"seq":1,"origin":"org.example.c","text":"after-clear","html":""}')=={'reply':'()'}
+ clip2=request(again,'ClipboardGet')
+ assert clip2['seq']>clip1['seq'] and clip2['text']=='after-clear' and clip2['html']=='',clip2
+ print('NATIVE_MANAGER=PASS|cases=dedup,concurrent-apps,fair-admission,lease-auth,stale-close,install-lock,service-generation,owner-cleanup,immediate-relaunch-cleanup,helper-group-cleanup,unrelated-survival,relaunch,dead-admission-release,manager-readoption,forged-executable-rejected,state-changed-signal,session-clipboard')
 finally:
  for p in children:
   try:stop(p)

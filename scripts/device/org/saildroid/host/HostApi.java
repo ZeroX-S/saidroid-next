@@ -25,4 +25,6 @@ public final class HostApi {
     public static native boolean mceBoolean(String method);
     public static native int acquireWakeLock(String sessionId, boolean screen, boolean renewing);
     public static native void releaseWakeLock(String sessionId, boolean cancelScreenPause);
+    public static native void clipboardPut(long seq, String originPackage, String text, String html);
+    public static native String[] clipboardGet();
 }

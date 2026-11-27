@@ -37,6 +37,7 @@ public final class SdServices {
         register("window", SdWindowManager.binder());
         register("input", SdInputManager.binder());
         register("input_method", SdInputMethods.binder());
+        register("clipboard", SdClipboard.binder());
         register("textservices", SdTextServices.binder());
         register("appwidget", SdAppWidgets.binder());
         register("display", SdDisplayShim.binder());

@@ -45,7 +45,7 @@ PRODUCT_CLASSES = ('SdBridge SdStartup SdClassLoaderNamespaces SdGraphicsEnviron
                    'SdApkPackage SdAppPermissions SdActivityManagerService '
                    'SdActivityTaskManager SdActivityHost SdServiceHost SdServiceManagerStub '
                    'SdServices SdPackageManagerService SdStorageManager SdUsers SdDisplayShim '
-                   'SdWindowHost SdCoverSnapshot SdWindowManager SdWindowSession SdDisplayFrames '
+                   'SdWindowHost SdCoverSnapshot SdClipboard SdWindowManager SdWindowSession SdDisplayFrames '
                    'SdSurfaceStore SdSurfaceControls SdMaliit SdInputMethods SdConnectivity '
                    'SdHostState SdPower SdKeyguard SdNotificationPolicy SdContentService '
                    'SdContentProviders SdSettingsProvider SdWebEngine SdWebInterfaces SdWebCookies SdWebViewProvider').split()
@@ -115,6 +115,7 @@ def native_functions():
 def java_sources():
     sources = [JAVA_DIR / (name + '.java') for name in PRODUCT_CLASSES]
     sources += sorted((JAVA_DIR / 'org/saildroid/manager').glob('*.java'))
+    sources += sorted((JAVA_DIR / 'org/saildroid/host').glob('*.java'))
     return [path for path in sources if path.exists()]
 
 
