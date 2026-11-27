@@ -893,6 +893,7 @@ int main(int argc, char **argv) {
       std::cerr << "SDHOST=app_filesystem_policy|hardlinks=denied|errno=EACCES"
                    "|existing_threads=synchronized|scope=application-process\n";
     }
+    unsetenv("LD_PRELOAD");
     int rc = sd_art_main(args.size(), raw.data());
     state("exited");
     return rc;

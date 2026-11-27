@@ -42,8 +42,10 @@ def main() -> None:
                        env=base_env, check=True)
 
         # 2. S2 (dl_iterate_phdr metadata/TLS/domain, RTLD_NOLOAD, STT_OBJECT, pthread identity/setstack),
-        #    S4 (__system_property_find_nth), and S5 (/proc/self/status bionic_open) contract harness.
+        #    S4 (__system_property_find_nth), S5 (/proc/self/status bionic_open), and pre-M &__sF[0..2] FILE*
+        #    wrappers + Bionic _chk ABI contract harness.
         (work / 'config').mkdir()
+        (work / 'config' / 'bionic_translation.cfg').write_text('libc.so libc_bio.so.0\n')
         tls_lib = work / 'tls_fixture.c'
         tls_lib.write_text(
             '__thread int guest_tls_var = 77;\n'
@@ -60,6 +62,103 @@ def main() -> None:
             'gcc', '-shared', '-fPIC', '-nostdlib', '-Wl,--hash-style=both',
             '-Wl,-z,relro', '-Wl,-z,separate-code', '-Wl,-soname,libtls_fixture.so',
             '-o', str(work / 'libtls_fixture.so'), str(tls_lib),
+        ], check=True)
+
+        stdio_lib = work / 'stdio_sf_fixture.c'
+        stdio_lib.write_text(r'''
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct __sFILE_bionic {
+    char __private[152];
+} __attribute__((aligned(sizeof(void *)))) bionic_FILE;
+
+extern bionic_FILE __sF[3];
+
+extern int fputs(const char *, void *);
+extern int fprintf(void *, const char *, ...);
+extern size_t fwrite(const void *, size_t, size_t, void *);
+extern size_t __fwrite_chk(const void *, size_t, size_t, void *, size_t);
+extern int fputc(int, void *);
+extern int fflush(void *);
+extern int fileno(void *);
+extern int feof(void *);
+extern int ferror(void *);
+extern void clearerr(void *);
+extern void flockfile(void *);
+extern int ftrylockfile(void *);
+extern void funlockfile(void *);
+extern char *fgets(char *, int, void *);
+extern char *__fgets_chk(char *, int, void *, size_t);
+extern size_t fread(void *, size_t, size_t, void *);
+extern size_t __fread_chk(void *, size_t, size_t, void *, size_t);
+extern int fscanf(void *, const char *, ...);
+extern int ungetc(int, void *);
+extern int fgetc(void *);
+extern void *fopen64(const char *, const char *);
+extern int fseeko(void *, long, int);
+extern long ftello(void *);
+extern int fseeko64(void *, long, int);
+extern long ftello64(void *);
+extern int fclose(void *);
+extern int strcmp(const char *, const char *);
+
+int exercise_bionic_sf_streams(const char *tmp_file) {
+    void *in_fp = &__sF[0];
+    void *out_fp = &__sF[1];
+    void *err_fp = &__sF[2];
+
+    if (fileno(in_fp) != 0 || fileno(out_fp) != 1 || fileno(err_fp) < 2)
+        return -1;
+    flockfile(err_fp);
+    if (ftrylockfile(err_fp) != 0) {
+        funlockfile(err_fp);
+        return -2;
+    }
+    funlockfile(err_fp);
+    funlockfile(err_fp);
+
+    if (fputs("sf-fputs|", err_fp) < 0) return -3;
+    if (fprintf(err_fp, "sf-fprintf-%d|", 28) <= 0) return -4;
+    if (fwrite("sf-fwrite|", 1, 10, err_fp) != 10) return -5;
+    if (__fwrite_chk("sf-fwchk|", 1, 9, err_fp, 32) != 9) return -6;
+    if (fputc('!', err_fp) != '!') return -7;
+    if (fflush(err_fp) != 0) return -8;
+    clearerr(err_fp);
+    if (feof(err_fp) != 0 || ferror(err_fp) != 0) return -9;
+
+    char line[32] = {0};
+    if (!fgets(line, sizeof(line), in_fp) || strcmp(line, "alpha\n") != 0)
+        return -10;
+    int a = 0, b = 0;
+    if (fscanf(in_fp, "%d %d\n", &a, &b) != 2 || a != 17 || b != 25)
+        return -11;
+    char chk_line[16] = {0};
+    if (!__fgets_chk(chk_line, 7, in_fp, sizeof(chk_line)) || strcmp(chk_line, "chkln\n") != 0)
+        return -12;
+    char rbuf[8] = {0};
+    if (__fread_chk(rbuf, 1, 4, in_fp, sizeof(rbuf)) != 4 || strcmp(rbuf, "tail") != 0)
+        return -13;
+    if (ungetc('Z', in_fp) != 'Z' || fgetc(in_fp) != 'Z')
+        return -14;
+
+    void *tf = fopen64(tmp_file, "w+b");
+    if (!tf) return -15;
+    if (fputs("0123456789", tf) < 0) return -16;
+    if (fflush(tf) != 0) return -17;
+    if (fseeko(tf, 4, 0) != 0 || ftello(tf) != 4) return -18;
+    if (fseeko64(tf, 7, 0) != 0 || ftello64(tf) != 7) return -19;
+    char tail[4] = {0};
+    if (fread(tail, 1, 3, tf) != 3 || strcmp(tail, "789") != 0) return -20;
+    if (fclose(tf) != 0) return -21;
+
+    return 0;
+}
+''')
+        subprocess.run([
+            'gcc', '-shared', '-fPIC', '-nostdlib', '-Wl,--hash-style=both',
+            '-Wl,-z,relro', '-Wl,-z,separate-code', '-Wl,-soname,libstdio_sf_fixture.so',
+            '-o', str(work / 'libstdio_sf_fixture.so'), str(stdio_lib),
         ], check=True)
 
         host_lib = work / 'host_only.c'
@@ -243,7 +342,61 @@ int main(int argc, char **argv) {
     assert(battr_destroy(attr_buf) == 0);
     free(stk);
 
-    puts("BIONIC_COMPAT_CONTRACT=PASS|s2_phdr_tls_noload_obj_pthread=ok|s4_prop_nth=ok|s5_proc_status_open=ok");
+    /* Pre-M Bionic &__sF[0..2] FILE* wrappers + Bionic _FORTIFY_SOURCE _chk ABI (XHS Gate 2) */
+    assert(bdlsym(RTLD_DEFAULT, "fputs") != NULL);
+    assert(bdlsym(RTLD_DEFAULT, "fprintf") != NULL);
+    assert(bdlsym(RTLD_DEFAULT, "fscanf") != NULL);
+    assert(bdlsym(RTLD_DEFAULT, "fwprintf") != NULL);
+    assert(bdlsym(RTLD_DEFAULT, "fseeko") != NULL);
+    assert(bdlsym(RTLD_DEFAULT, "ftello") != NULL);
+    assert(bdlsym(RTLD_DEFAULT, "__fgets_chk") != NULL);
+    assert(bdlsym(RTLD_DEFAULT, "__fread_chk") != NULL);
+    assert(bdlsym(RTLD_DEFAULT, "__fwrite_chk") != NULL);
+
+    char stdio_path[1024], tmp_io_path[1024];
+    snprintf(stdio_path, sizeof(stdio_path), "%s/libstdio_sf_fixture.so", argv[4]);
+    snprintf(tmp_io_path, sizeof(tmp_io_path), "%s/stdio-tmp.bin", argv[4]);
+    void *sh = bdlopen(stdio_path, RTLD_NOW);
+    assert(sh != NULL);
+    int (*exercise_sf)(const char *) = bdlsym(sh, "exercise_bionic_sf_streams");
+    assert(exercise_sf != NULL);
+
+    int in_pipe[2], err_pipe[2];
+    assert(pipe(in_pipe) == 0);
+    assert(pipe(err_pipe) == 0);
+    const char *in_payload = "alpha\n17 25\nchkln\ntail";
+    assert(write(in_pipe[1], in_payload, strlen(in_payload)) == (ssize_t)strlen(in_payload));
+    close(in_pipe[1]);
+
+    fflush(NULL);
+    int saved_in = dup(STDIN_FILENO);
+    int saved_err = dup(STDERR_FILENO);
+    assert(saved_in >= 0 && saved_err >= 0);
+    assert(dup2(in_pipe[0], STDIN_FILENO) == STDIN_FILENO);
+    assert(dup2(err_pipe[1], STDERR_FILENO) == STDERR_FILENO);
+    close(in_pipe[0]);
+    close(err_pipe[1]);
+
+    int sf_rc = exercise_sf(tmp_io_path);
+
+    fflush(stderr);
+    assert(dup2(saved_in, STDIN_FILENO) == STDIN_FILENO);
+    assert(dup2(saved_err, STDERR_FILENO) == STDERR_FILENO);
+    close(saved_in);
+    close(saved_err);
+
+    if (sf_rc != 0) {
+        fprintf(stderr, "exercise_bionic_sf_streams failed: %d\n", sf_rc);
+        assert(sf_rc == 0);
+    }
+    char err_captured[256] = {0};
+    ssize_t err_n = read(err_pipe[0], err_captured, sizeof(err_captured) - 1);
+    close(err_pipe[0]);
+    assert(err_n > 0);
+    assert(strcmp(err_captured, "sf-fputs|sf-fprintf-28|sf-fwrite|sf-fwchk|!") == 0);
+    assert(bdlclose(sh) == 0);
+
+    puts("BIONIC_COMPAT_CONTRACT=PASS|s2_phdr_tls_noload_obj_pthread=ok|s4_prop_nth=ok|s5_proc_status_open=ok|sf_stdio_chk=ok");
     return 0;
 }
 ''')

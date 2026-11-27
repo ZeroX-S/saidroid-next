@@ -67,7 +67,22 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
 
     # Verify required new/ported symbols and absence of broken TracerPid override.
     libc_exports = defined_exports(out_dir / 'libc_bio.so.0')
-    for sym in ('__system_property_find_nth', 'bionic___system_property_find_nth'):
+    for sym in (
+        '__system_property_find_nth',
+        'bionic___system_property_find_nth',
+        'bionic_fputs',
+        'bionic_fprintf',
+        'bionic_vfprintf',
+        'bionic_fgets',
+        'bionic_fread',
+        'bionic_fscanf',
+        'bionic_fwprintf',
+        'bionic_fseeko',
+        'bionic_ftello',
+        'bionic___fgets_chk',
+        'bionic___fread_chk',
+        'bionic___fwrite_chk',
+    ):
         assert sym in libc_exports, f'Missing {sym} in libc_bio.so.0'
     assert b'TracerPid:' not in (out_dir / 'libc_bio.so.0').read_bytes(), 'Broken TracerPid override still present in libc_bio.so.0'
 

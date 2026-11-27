@@ -1,3 +1,66 @@
+diff --git a/libc/libc-chk.c b/libc/libc-chk.c
+index bfdc771..dd1d291 100644
+--- a/libc/libc-chk.c
++++ b/libc/libc-chk.c
+@@ -18,6 +18,8 @@
+ #include <unistd.h>
+ #include <limits.h>
+ 
++#include "libc-stdio.h"
++
+ /* musl needs these, glibc implements them (and probably did even before bionic) */
+ #ifndef __GLIBC__
+ 
+@@ -114,7 +116,7 @@ char *bionic___fgets_chk(char *dest, int supplied_size, FILE* stream, size_t des
+ 		fprintf(stderr, "fgets: prevented write past end of buffer");
+ 		abort();
+ 	}
+-	return fgets(dest, supplied_size, stream);
++	return fgets(dest, supplied_size, bionic_file_to_glibc_file(stream));
+ }
+ 
+ /* these don't exist in glibc either, which also means that by definition their ABI is not copied from glibc */
+@@ -134,12 +136,30 @@ void bionic___FD_SET_chk(int fd, fd_set *set)
+ 	FD_SET(fd, set);
+ }
+ 
++size_t bionic___fread_chk(void *__restrict buf, size_t size, size_t count, FILE *__restrict stream, size_t buf_size)
++{
++	size_t total;
++	FILE *glibc_stream = bionic_file_to_glibc_file(stream);
++	if (__builtin_expect(__builtin_mul_overflow(size, count, &total), 0)) {
++		// overflow: trigger the error path in fread
++		return fread(buf, size, count, glibc_stream);
++	}
++
++	if (__builtin_expect(total > buf_size, 0)) {
++		fprintf(stderr, "*** fread read overflow detected ***\n");
++		abort();
++	}
++
++	return fread(buf, size, count, glibc_stream);
++}
++
+ size_t bionic___fwrite_chk(const void *__restrict buf, size_t size, size_t count, FILE *__restrict stream, size_t buf_size)
+ {
+ 	size_t total;
++	FILE *glibc_stream = bionic_file_to_glibc_file(stream);
+ 	if (__builtin_expect(__builtin_mul_overflow(size, count, &total), 0)) {
+ 		// overflow: trigger the error path in fwrite
+-		return fwrite(buf, size, count, stream);
++		return fwrite(buf, size, count, glibc_stream);
+ 	}
+ 
+ 	if (__builtin_expect(total > buf_size, 0)) {
+@@ -147,7 +167,7 @@ size_t bionic___fwrite_chk(const void *__restrict buf, size_t size, size_t count
+ 		abort();
+ 	}
+ 
+-	return fwrite(buf, size, count, stream);
++	return fwrite(buf, size, count, glibc_stream);
+ }
+ 
+ size_t bionic___strlen_chk(const char *s, size_t s_len)
 diff --git a/libc/libc-misc.c b/libc/libc-misc.c
 index c46c010..8c80697 100644
 --- a/libc/libc-misc.c
@@ -95,6 +158,198 @@ index c46c010..8c80697 100644
 +
 +
 +/* 无前缀的 __system_property_* 也在 libc/props.c 里，与 bionic_ 前缀版共用同一份实现。 */
+diff --git a/libc/libc-musl.c b/libc/libc-musl.c
+index dea8f14..70d434b 100644
+--- a/libc/libc-musl.c
++++ b/libc/libc-musl.c
+@@ -86,27 +86,6 @@ int bionic_ftruncate(int fd, off32_t length)
+ 	return ftruncate(fd, length);
+ }
+ 
+-off32_t bionic_ftello(FILE *stream)
+-{
+-	return (off32_t)ftello(bionic_file_to_glibc_file(stream));
+-}
+-
+-int bionic_fseeko(FILE *stream, off32_t offset, int whence)
+-{
+-	return fseeko(bionic_file_to_glibc_file(stream), offset, whence);
+-}
+-#else
+-
+-off_t bionic_ftello(FILE *stream)
+-{
+-	return ftello(bionic_file_to_glibc_file(stream));
+-}
+-
+-int bionic_fseeko(FILE *stream, off_t offset, int whence)
+-{
+-	return fseeko(bionic_file_to_glibc_file(stream), offset, whence);
+-}
+-
+ #endif
+ 
+ /* since these are always 64bit on musl, the *64 versions don't necessarily exist */
+@@ -236,16 +215,6 @@ int bionic_nftw64(const char *filename, int (*fn)(const char *, const struct sta
+ 	return nftw(filename, fn, descriptors, flag);
+ }
+ 
+-off_t bionic_ftello64(FILE *stream)
+-{
+-	return ftello(bionic_file_to_glibc_file(stream));
+-}
+-
+-int bionic_fseeko64(FILE *stream, off_t offset, int whence)
+-{
+-	return fseeko(bionic_file_to_glibc_file(stream), offset, whence);
+-}
+-
+ int bionic_aio_error64(const struct aiocb *aiocbp)
+ {
+ 	return aio_error(aiocbp);
+@@ -261,17 +230,6 @@ int bionic_aio_cancel64(int fildes, struct aiocb *aiocbp)
+ 	return aio_cancel(fildes, aiocbp);
+ }
+ 
+-FILE *bionic_fopen(char *path, const char *restrict mode);
+-FILE * bionic_fopen64(char *filename, const char *opentype)
+-{
+-	return bionic_fopen(filename, opentype);
+-}
+-
+-FILE * bionic_freopen64(const char *filename, const char *opentype, FILE *stream)
+-{
+-	return freopen(filename, opentype, bionic_file_to_glibc_file(stream));
+-}
+-
+ int bionic_scandir64(const char *dir, struct dirent ***namelist, int (*selector)(const struct dirent *), int (*cmp) (const struct dirent **, const struct dirent **))
+ {
+ 	return scandir(dir, namelist, selector, cmp);
+@@ -287,16 +245,6 @@ int bionic_versionsort64(const struct dirent **a, const struct dirent **b)
+ 	return versionsort(a, b);
+ }
+ 
+-int bionic_fgetpos64(FILE *stream, fpos_t *position)
+-{
+-	return fgetpos(bionic_file_to_glibc_file(stream), position);
+-}
+-
+-int bionic_fsetpos64(FILE *stream, const fpos_t *position)
+-{
+-	return fsetpos(bionic_file_to_glibc_file(stream), position);
+-}
+-
+ FILE * bionic_tmpfile64(void)
+ {
+ 	return tmpfile();
+@@ -317,7 +265,63 @@ int bionic_aio_suspend64(const struct aiocb *const list[], int nent, const struc
+ 	return aio_suspend(list, nent, timeout);
+ }
+ 
+-/* the rest of functions that use FILE (see libc-stdio) */
++#endif /* !__GLIBC__ */
++
++/* the rest of functions that use FILE (see libc-stdio): needed on both glibc and musl
++ * so pre-M Bionic &__sF[0..2] streams translate cleanly before dereferencing FILE internals */
++
++#ifndef __LP64__
++off32_t bionic_ftello(FILE *stream)
++{
++	return (off32_t)ftello(bionic_file_to_glibc_file(stream));
++}
++
++int bionic_fseeko(FILE *stream, off32_t offset, int whence)
++{
++	return fseeko(bionic_file_to_glibc_file(stream), offset, whence);
++}
++#else
++off_t bionic_ftello(FILE *stream)
++{
++	return ftello(bionic_file_to_glibc_file(stream));
++}
++
++int bionic_fseeko(FILE *stream, off_t offset, int whence)
++{
++	return fseeko(bionic_file_to_glibc_file(stream), offset, whence);
++}
++#endif
++
++off_t bionic_ftello64(FILE *stream)
++{
++	return ftello(bionic_file_to_glibc_file(stream));
++}
++
++int bionic_fseeko64(FILE *stream, off_t offset, int whence)
++{
++	return fseeko(bionic_file_to_glibc_file(stream), offset, whence);
++}
++
++FILE *bionic_fopen(char *path, const char *restrict mode);
++FILE * bionic_fopen64(char *filename, const char *opentype)
++{
++	return bionic_fopen(filename, opentype);
++}
++
++FILE * bionic_freopen64(const char *filename, const char *opentype, FILE *stream)
++{
++	return freopen(filename, opentype, bionic_file_to_glibc_file(stream));
++}
++
++int bionic_fgetpos64(FILE *stream, fpos_t *position)
++{
++	return fgetpos(bionic_file_to_glibc_file(stream), position);
++}
++
++int bionic_fsetpos64(FILE *stream, const fpos_t *position)
++{
++	return fsetpos(bionic_file_to_glibc_file(stream), position);
++}
+ 
+ ssize_t bionic_getline(char **lineptr, size_t *n, FILE *stream)
+ {
+@@ -684,6 +688,36 @@ int bionic_fsetpos(FILE *stream, const fpos_t *position)
+ 	return fsetpos(bionic_file_to_glibc_file(stream), position);
+ }
+ 
++int bionic_fscanf(FILE *restrict stream, const char *restrict format, ...)
++{
++	int ret;
++	va_list ap;
++	va_start(ap, format);
++	ret = vfscanf(bionic_file_to_glibc_file(stream), format, ap);
++	va_end(ap);
++	return ret;
++}
++
++int bionic_fwprintf(FILE *restrict stream, const wchar_t *restrict format, ...)
++{
++	int ret;
++	va_list ap;
++	va_start(ap, format);
++	ret = vfwprintf(bionic_file_to_glibc_file(stream), format, ap);
++	va_end(ap);
++	return ret;
++}
++
++int bionic_fwscanf(FILE *restrict stream, const wchar_t *restrict format, ...)
++{
++	int ret;
++	va_list ap;
++	va_start(ap, format);
++	ret = vfwscanf(bionic_file_to_glibc_file(stream), format, ap);
++	va_end(ap);
++	return ret;
++}
++
+ int bionic_vfscanf(FILE *stream, const char *template, va_list ap)
+ {
+ 	return vfscanf(bionic_file_to_glibc_file(stream), template, ap);
+@@ -698,5 +732,3 @@ int bionic_fwide(FILE *stream, int mode)
+ {
+ 	return fwide(bionic_file_to_glibc_file(stream), mode);
+ }
+-
+-#endif
 diff --git a/libc/libc-open-overrides.c b/libc/libc-open-overrides.c
 index e7cccdf..7547b42 100644
 --- a/libc/libc-open-overrides.c
@@ -137,8 +392,34 @@ index e7cccdf..7547b42 100644
  	if(OPEN_NEEDS_MODE(oflag)) {
  		va_list arg;
  		va_start(arg, oflag);
+diff --git a/libc/libc-stdio.c b/libc/libc-stdio.c
+index 6ec7242..437e2e6 100644
+--- a/libc/libc-stdio.c
++++ b/libc/libc-stdio.c
+@@ -16,11 +16,21 @@ int __srget(FILE *fp)
+ 	return fgetc(bionic_file_to_glibc_file(fp));
+ }
+ 
++int bionic___srget(FILE *fp)
++{
++	return __srget(fp);
++}
++
+ int __swbuf(int c, FILE *fp)
+ {
+ 	return fputc(c, bionic_file_to_glibc_file(fp));
+ }
+ 
++int bionic___swbuf(int c, FILE *fp)
++{
++	return __swbuf(c, fp);
++}
++
+ // libstdc++ uses these directly for standard streams, thus we need to wrap em
+ // and IO_file wraps aren't enough.
+ 
 diff --git a/libc/libc.c b/libc/libc.c
-index 0f57724..96b0a60 100644
+index 0f57724..8d2307f 100644
 --- a/libc/libc.c
 +++ b/libc/libc.c
 @@ -1,4 +1,10 @@
@@ -171,7 +452,15 @@ index 0f57724..96b0a60 100644
  
  pid_t gettid(void)
  {
-@@ -108,7 +106,159 @@ size_t __real_IO_file_xsputn(FILE *f, const void *buf, size_t n) { return 0; }
+@@ -101,6 +99,7 @@ int tkill(int tid, int sig)
+ size_t __real_IO_file_xsputn(FILE *f, const void *buf, size_t n) { return 0; }
+ 
+ #include "libc-ctype.h"
++#include "libc-stdio.h"
+ 
+ #ifndef __attribute_const__
+ #define __attribute_const__ __attribute__((const))
+@@ -108,7 +107,159 @@ size_t __real_IO_file_xsputn(FILE *f, const void *buf, size_t n) { return 0; }
  
  const unsigned int bionic___page_size = PAGE_SIZE;
  
@@ -211,9 +500,9 @@ index 0f57724..96b0a60 100644
 +ssize_t __sendto_chk(int fd, const void* buf, size_t n, size_t buflen, int flags, const void* addr, socklen_t alen) { if (n > buflen) abort(); return sendto(fd, buf, n, flags, addr, alen); }
 +void __FD_SET_chk(int fd, void* set, size_t setsize) { (void)setsize; FD_SET(fd, (fd_set*)set); }
 +int __FD_ISSET_chk(int fd, const void* set, size_t setsize) { (void)setsize; return FD_ISSET(fd, (const fd_set*)set); }
-+size_t __fread_chk(void* buf, size_t buflen, size_t size, size_t n, FILE* f) { if (size * n > buflen) abort(); return fread(buf, size, n, f); }
-+size_t __fwrite_chk(const void* buf, size_t buflen, size_t size, size_t n, FILE* f) { if (size * n > buflen) abort(); return fwrite(buf, size, n, f); }
-+char* __fgets_chk(char* buf, size_t buflen, int n, FILE* f) { if ((size_t)n > buflen) abort(); return fgets(buf, n, f); }
++size_t __fread_chk(void* buf, size_t buflen, size_t size, size_t n, FILE* f) { if (size * n > buflen) abort(); return fread(buf, size, n, bionic_file_to_glibc_file(f)); }
++size_t __fwrite_chk(const void* buf, size_t buflen, size_t size, size_t n, FILE* f) { if (size * n > buflen) abort(); return fwrite(buf, size, n, bionic_file_to_glibc_file(f)); }
++char* __fgets_chk(char* buf, size_t buflen, int n, FILE* f) { if ((size_t)n > buflen) abort(); return fgets(buf, n, bionic_file_to_glibc_file(f)); }
 +
 +/* bionic 其它常用入口 */
 +char* __strncpy_chk2(char* dst, const char* src, size_t n, size_t dlen, size_t slen)
@@ -332,7 +621,7 @@ index 0f57724..96b0a60 100644
  bionic___errno(void)
  {
  	return __errno_location();
-@@ -468,3 +618,265 @@ void bionic_freeaddrinfo(struct bionic_addrinfo *ai)
+@@ -468,3 +619,265 @@ void bionic_freeaddrinfo(struct bionic_addrinfo *ai)
  #ifdef VERBOSE_FUNCTIONS
  #include "libc-verbose.h"
  #endif
@@ -2004,6 +2293,17 @@ index eeb61f3..7cec69f 100644
  ElfW(Sym) *apkenv_find_containing_symbol(const void *addr, soinfo *si);
  const char *apkenv_linker_get_error(void);
  void apkenv_call_constructors_recursive(soinfo *si);
+diff --git a/linker/linker_tls.h b/linker/linker_tls.h
+index 375816e..e74a4b5 100644
+--- a/linker/linker_tls.h
++++ b/linker/linker_tls.h
+@@ -21,5 +21,6 @@ uintptr_t tlsdesc_resolver_dynamic(struct aarch64_tls_descriptor *desc);
+ #endif
+ 
+ size_t __tls_register_module(void *template_base, size_t template_size, size_t size, int align);
++void *__tls_get_module(size_t slot);
+ 
+ #endif
 diff --git a/meson.build b/meson.build
 index d741726..ed52357 100644
 --- a/meson.build
