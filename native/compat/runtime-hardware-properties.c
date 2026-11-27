@@ -1,15 +1,32 @@
 #define _GNU_SOURCE
+#include "sd-shared-props.h"
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
-#ifndef SD_HOST_PROPERTY_LIBRARY
-#define SD_HOST_PROPERTY_LIBRARY "/usr/lib64/libhybris-common.so.1"
+#if !defined(SD_HOST_PROPERTY_LIBRARY) && !defined(SD_HOST_HARDWARE_FILE) && \
+    !defined(SD_HOST_LOCALTIME_FILE) && !defined(SD_HOST_ZONEINFO_DIRECTORY)
+#define SD_ALLOW_SHARED_PROPS_MMAP 1
+#else
+#define SD_ALLOW_SHARED_PROPS_MMAP 0
+#endif
+
+#ifdef SD_HOST_PROPERTY_LIBRARY
+#define SD_HAS_EXPLICIT_PROPERTY_LIBRARY 1
+#else
+#define SD_HAS_EXPLICIT_PROPERTY_LIBRARY 0
 #endif
 
 #ifndef SD_HOST_HARDWARE_FILE
@@ -25,28 +42,19 @@
 #endif
 
 static pthread_mutex_t timezone_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t tz_watch_lock = PTHREAD_MUTEX_INITIALIZER;
+static int tz_inotify_fd = -1;
+static int tz_wd_localtime = -1;
+static int tz_wd_timed = -1;
+static int tz_wd_systemd = -1;
+static char tz_localtime_name[NAME_MAX + 1] = {0};
 
-/* Timed resolves the selected zone through /etc/localtime. Its intermediate
- * link is user-owned on Sailfish, while the resolved TZif data is system-owned.
- * Keep the IANA identifier so fractional offsets and daylight saving rules are
- * selected from the component's timezone database. */
-int sd_import_host_timezone_properties(void *private_libc, char timezone[92]) {
-    char path[PATH_MAX], directory[PATH_MAX];
-    struct stat info;
-    timezone[0] = '\0';
-    if (!realpath(SD_HOST_LOCALTIME_FILE, path) ||
-        !realpath(SD_HOST_ZONEINFO_DIRECTORY, directory))
+static int valid_timezone_identifier(const char *identifier) {
+    if (!identifier)
         return 0;
-    size_t prefix = strlen(directory);
-    if (strncmp(path, directory, prefix) || path[prefix] != '/' ||
-        stat(path, &info) || !S_ISREG(info.st_mode) ||
-        info.st_uid != 0 || (info.st_mode & 022))
-        return 0;
-    const char *identifier = path + prefix + 1;
-    if (!strncmp(identifier, "posix/", 6) || !strncmp(identifier, "right/", 6))
-        identifier += 6;
-    size_t length = strlen(identifier);
-    if (!length || length >= 92)
+    size_t length = strnlen(identifier, 92);
+    if (!length || length >= 92 || identifier[0] == '/' ||
+        identifier[length - 1] == '/' || strstr(identifier, ".."))
         return 0;
     for (size_t index = 0; index < length; ++index) {
         unsigned char byte = (unsigned char)identifier[index];
@@ -54,14 +62,172 @@ int sd_import_host_timezone_properties(void *private_libc, char timezone[92]) {
               (byte >= '0' && byte <= '9') || strchr("/_+-", byte)))
             return 0;
     }
-    FILE *file = fopen(path, "rb");
-    if (!file)
+    return 1;
+}
+
+static int valid_product_value(const char *value, int product_token) {
+    size_t length = strnlen(value, 92);
+    if (!length || length >= 92 || value[0] == ' ' || value[length - 1] == ' ')
         return 0;
-    char magic[4];
-    size_t count = fread(magic, 1, sizeof(magic), file);
-    fclose(file);
-    if (count != sizeof(magic) || memcmp(magic, "TZif", sizeof(magic)))
+    for (size_t index = 0; index < length; ++index) {
+        unsigned char byte = (unsigned char)value[index];
+        if (byte < 32 || byte == 127)
+            return 0;
+        if (product_token && !((byte >= 'A' && byte <= 'Z') ||
+                               (byte >= 'a' && byte <= 'z') ||
+                               (byte >= '0' && byte <= '9') ||
+                               strchr("._,-", byte)))
+            return 0;
+    }
+    return 1;
+}
+
+#if SD_ALLOW_SHARED_PROPS_MMAP
+static pthread_mutex_t shared_props_lock = PTHREAD_MUTEX_INITIALIZER;
+static const struct sd_shared_props_v1 *shared_props_map = NULL;
+static dev_t shared_props_dev = 0;
+static ino_t shared_props_ino = 0;
+
+static void unmap_shared_props_locked(void) {
+    if (shared_props_map) {
+        munmap((void *)shared_props_map, sizeof(struct sd_shared_props_v1));
+        shared_props_map = NULL;
+        shared_props_dev = 0;
+        shared_props_ino = 0;
+    }
+}
+
+static int read_shared_props_candidate(const char *path, uid_t uid,
+                                       struct sd_shared_props_v1 *out) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != uid ||
+        (st.st_mode & 0777) != 0600 ||
+        (size_t)st.st_size != sizeof(struct sd_shared_props_v1))
         return 0;
+
+    pthread_mutex_lock(&shared_props_lock);
+    if (!shared_props_map || shared_props_dev != st.st_dev ||
+        shared_props_ino != st.st_ino) {
+        unmap_shared_props_locked();
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) {
+            pthread_mutex_unlock(&shared_props_lock);
+            return 0;
+        }
+        struct stat fst;
+        if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+            fst.st_uid != uid || (fst.st_mode & 0777) != 0600 ||
+            (size_t)fst.st_size != sizeof(struct sd_shared_props_v1)) {
+            close(fd);
+            pthread_mutex_unlock(&shared_props_lock);
+            return 0;
+        }
+        void *mem = mmap(NULL, sizeof(struct sd_shared_props_v1), PROT_READ,
+                         MAP_SHARED, fd, 0);
+        close(fd);
+        if (mem == MAP_FAILED) {
+            pthread_mutex_unlock(&shared_props_lock);
+            return 0;
+        }
+        shared_props_map = (const struct sd_shared_props_v1 *)mem;
+        shared_props_dev = fst.st_dev;
+        shared_props_ino = fst.st_ino;
+    }
+
+    int ok = 0;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        uint32_t s1 = __atomic_load_n(&shared_props_map->serial, __ATOMIC_ACQUIRE);
+        if (s1 == 0u || (s1 & 1u) != 0u) {
+            sched_yield();
+            continue;
+        }
+        memcpy(out, shared_props_map, sizeof(*out));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&shared_props_map->serial, __ATOMIC_RELAXED);
+        if (s1 == s2 && out->magic == SD_SHARED_PROPS_MAGIC &&
+            out->version == SD_SHARED_PROPS_VERSION) {
+            ok = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&shared_props_lock);
+    return ok;
+}
+
+static int read_shared_props_snapshot(struct sd_shared_props_v1 *out) {
+    uid_t uid = getuid();
+    char xdg_path[PATH_MAX] = {0};
+    char run_path[PATH_MAX] = {0};
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    int xdg_present = 0;
+    if (xdg && xdg[0] == '/') {
+        int n = snprintf(xdg_path, sizeof(xdg_path), "%s/saildroid/host-props.bin", xdg);
+        if (n > 0 && (size_t)n < sizeof(xdg_path)) {
+            struct stat probe;
+            if (lstat(xdg_path, &probe) == 0) {
+                xdg_present = 1;
+                if (read_shared_props_candidate(xdg_path, uid, out))
+                    return 1;
+            }
+        } else {
+            xdg_path[0] = '\0';
+        }
+    }
+    if (!xdg_present) {
+        int n = snprintf(run_path, sizeof(run_path), "/run/user/%u/saildroid/host-props.bin",
+                         (unsigned)uid);
+        if (n > 0 && (size_t)n < sizeof(run_path) && strcmp(run_path, xdg_path) != 0) {
+            if (read_shared_props_candidate(run_path, uid, out))
+                return 1;
+        }
+    }
+    pthread_mutex_lock(&shared_props_lock);
+    unmap_shared_props_locked();
+    pthread_mutex_unlock(&shared_props_lock);
+    return 0;
+}
+#endif
+
+static void *open_host_property_library(
+    int (**get_host_out)(const char *, char *, const char *),
+    int *trusted_reader_found) {
+    *get_host_out = NULL;
+    *trusted_reader_found = 0;
+#if SD_HAS_EXPLICIT_PROPERTY_LIBRARY
+    const char *const single[] = {SD_HOST_PROPERTY_LIBRARY, NULL};
+    const char *const *candidates = single;
+#else
+    const char *const *candidates = sd_hybris_library_candidates();
+#endif
+    for (size_t i = 0; candidates[i]; ++i) {
+        struct stat info;
+        if (stat(candidates[i], &info) || !S_ISREG(info.st_mode) ||
+            info.st_uid != 0 || (info.st_mode & 022))
+            continue;
+        *trusted_reader_found = 1;
+        void *library = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (!library)
+            continue;
+        int (*get_host)(const char *, char *, const char *) =
+            dlsym(library, "my_property_get");
+        if (get_host) {
+            *get_host_out = get_host;
+            return library;
+        }
+        dlclose(library);
+    }
+    return NULL;
+}
+
+static int apply_host_timezone_id_with_source(void *private_libc,
+                                              const char *identifier,
+                                              const char *source,
+                                              char timezone[92]) {
+    if (timezone)
+        timezone[0] = '\0';
+    if (!private_libc || !valid_timezone_identifier(identifier))
+        return 0;
+    size_t length = strlen(identifier);
     int (*set_private)(const char *, const char *) =
         dlsym(private_libc, "bionic___system_property_set");
     int (*get_private)(const char *, char *) =
@@ -81,38 +247,222 @@ int sd_import_host_timezone_properties(void *private_libc, char timezone[92]) {
         } else if (!set_private("persist.sys.timezone", identifier)) {
             if (!setenv("TZ", identifier, 1)) {
                 tzset();
-                fprintf(stderr, "SDTIMEZONE=imported|source=host-localtime|id=%s\n", identifier);
+                fprintf(stderr, "SDTIMEZONE=imported|source=%s|id=%s\n",
+                        source, identifier);
                 result = 1;
             } else {
                 set_private("persist.sys.timezone", previous);
             }
         }
     }
-    if (result == 1)
+    if (result == 1 && timezone)
         memcpy(timezone, identifier, length + 1);
     pthread_mutex_unlock(&timezone_lock);
     return result;
 }
 
+int sd_apply_host_timezone_id(void *private_libc, const char *identifier,
+                              char timezone[92]) {
+    return apply_host_timezone_id_with_source(private_libc, identifier,
+                                              "host-dbus", timezone);
+}
+
+/* Timed resolves the selected zone through /etc/localtime. Its intermediate
+ * link is user-owned on Sailfish, while the resolved TZif data is system-owned.
+ * Keep the IANA identifier so fractional offsets and daylight saving rules are
+ * selected from the component's timezone database. */
+int sd_import_host_timezone_properties(void *private_libc, char timezone[92]) {
+    if (timezone)
+        timezone[0] = '\0';
+#if SD_ALLOW_SHARED_PROPS_MMAP
+    {
+        struct sd_shared_props_v1 snap;
+        if (read_shared_props_snapshot(&snap) &&
+            (snap.flags & SD_SHARED_PROPS_FLAG_TIMEZONE)) {
+            snap.timezone[sizeof(snap.timezone) - 1] = '\0';
+            if (valid_timezone_identifier(snap.timezone)) {
+                return apply_host_timezone_id_with_source(
+                    private_libc, snap.timezone, "host-shared-mmap", timezone);
+            }
+        }
+    }
+#endif
+    char path[PATH_MAX], directory[PATH_MAX];
+    struct stat info;
+    if (!realpath(SD_HOST_LOCALTIME_FILE, path) ||
+        !realpath(SD_HOST_ZONEINFO_DIRECTORY, directory))
+        return 0;
+    size_t prefix = strlen(directory);
+    if (strncmp(path, directory, prefix) || path[prefix] != '/' ||
+        stat(path, &info) || !S_ISREG(info.st_mode) ||
+        info.st_uid != 0 || (info.st_mode & 022))
+        return 0;
+    const char *identifier = path + prefix + 1;
+    if (!strncmp(identifier, "posix/", 6) || !strncmp(identifier, "right/", 6))
+        identifier += 6;
+    if (!valid_timezone_identifier(identifier))
+        return 0;
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return 0;
+    char magic[4];
+    size_t count = fread(magic, 1, sizeof(magic), file);
+    fclose(file);
+    if (count != sizeof(magic) || memcmp(magic, "TZif", sizeof(magic)))
+        return 0;
+    return apply_host_timezone_id_with_source(private_libc, identifier,
+                                              "host-localtime", timezone);
+}
+
+static int ensure_tz_inotify_locked(void) {
+    if (tz_inotify_fd >= 0)
+        return tz_inotify_fd;
+    const char *full = SD_HOST_LOCALTIME_FILE;
+    const char *slash = strrchr(full, '/');
+    char dir[PATH_MAX];
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+        snprintf(tz_localtime_name, sizeof(tz_localtime_name), "%s", full);
+    } else if (slash == full) {
+        snprintf(dir, sizeof(dir), "/");
+        snprintf(tz_localtime_name, sizeof(tz_localtime_name), "%s", slash + 1);
+    } else {
+        size_t dir_len = (size_t)(slash - full);
+        if (dir_len >= sizeof(dir))
+            return -1;
+        memcpy(dir, full, dir_len);
+        dir[dir_len] = '\0';
+        snprintf(tz_localtime_name, sizeof(tz_localtime_name), "%s", slash + 1);
+    }
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    const uint32_t mask =
+        IN_CREATE | IN_MOVED_TO | IN_ATTRIB | IN_DELETE | IN_CLOSE_WRITE;
+    tz_wd_localtime = inotify_add_watch(fd, dir, mask);
+    if (tz_wd_localtime < 0) {
+        close(fd);
+        return -1;
+    }
+#if SD_ALLOW_SHARED_PROPS_MMAP
+    {
+        struct stat st;
+        if (stat("/var/lib/timed", &st) == 0 && S_ISDIR(st.st_mode))
+            tz_wd_timed = inotify_add_watch(fd, "/var/lib/timed", mask);
+        if (stat("/run/systemd", &st) == 0 && S_ISDIR(st.st_mode))
+            tz_wd_systemd = inotify_add_watch(fd, "/run/systemd", mask);
+    }
+#endif
+    tz_inotify_fd = fd;
+    return fd;
+}
+
+static long long monotonic_ms_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
+
+int sd_wait_host_timezone_change(int timeout_ms) {
+    pthread_mutex_lock(&tz_watch_lock);
+    int fd = ensure_tz_inotify_locked();
+    int wd_lt = tz_wd_localtime;
+    int wd_t = tz_wd_timed;
+    int wd_s = tz_wd_systemd;
+    pthread_mutex_unlock(&tz_watch_lock);
+    if (fd < 0)
+        return -1;
+    if (timeout_ms <= 0)
+        return 0;
+
+    long long deadline = monotonic_ms_now() + (long long)timeout_ms;
+    for (;;) {
+        long long remaining = deadline - monotonic_ms_now();
+        if (remaining <= 0)
+            return 0;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, (int)remaining);
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (ready == 0)
+            return 0;
+
+        char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+        int matched = 0;
+        for (;;) {
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n <= 0) {
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                    break;
+                break;
+            }
+            ssize_t off = 0;
+            while (off < n) {
+                const struct inotify_event *ev =
+                    (const struct inotify_event *)(buf + off);
+                if (ev->mask & IN_Q_OVERFLOW) {
+                    matched = 1;
+                } else if (ev->wd == wd_lt) {
+                    if (ev->len > 0 && strcmp(ev->name, tz_localtime_name) == 0)
+                        matched = 1;
+                } else if ((wd_t >= 0 && ev->wd == wd_t) ||
+                           (wd_s >= 0 && ev->wd == wd_s)) {
+                    matched = 1;
+                }
+                off += (ssize_t)(sizeof(struct inotify_event) + ev->len);
+            }
+        }
+        if (matched)
+            return 1;
+    }
+}
+
 /* The component's Android properties describe its private userland. Hardware
  * service readiness belongs to the running phone, rather than build.prop.
- * Import only this non-secret, read-only host fact through libhybris's native
- * property reader. The setter handle is the private translator's property
- * table; no host property setter or external command is used. */
+ * Import only this non-secret, read-only host fact through host-props.bin mmap
+ * or libhybris's native property reader. The setter handle is the private
+ * translator's property table; no host property setter or external command is
+ * used. */
 int sd_import_host_hardware_properties(void *private_libc) {
     int (*set_private)(const char *, const char *) =
         dlsym(private_libc, "bionic___system_property_set");
-    struct stat info;
-    if (!set_private || stat(SD_HOST_PROPERTY_LIBRARY, &info) ||
-        !S_ISREG(info.st_mode) || info.st_uid != 0 || (info.st_mode & 022)) {
+    if (!set_private) {
         fputs("SDHARDWARE_PROPERTIES=unavailable|reason=trusted-reader-missing\n", stderr);
         return 0;
     }
-    void *library = dlopen(SD_HOST_PROPERTY_LIBRARY, RTLD_NOW | RTLD_LOCAL);
-    int (*get_host)(const char *, char *, const char *) =
-        library ? dlsym(library, "my_property_get") : NULL;
-    if (!get_host) {
-        fputs("SDHARDWARE_PROPERTIES=unavailable|reason=host-reader-missing\n", stderr);
+#if SD_ALLOW_SHARED_PROPS_MMAP
+    {
+        struct sd_shared_props_v1 snap;
+        if (read_shared_props_snapshot(&snap)) {
+            const char *key = "hwservicemanager.ready";
+            if (!(snap.flags & SD_SHARED_PROPS_FLAG_HW_READY)) {
+                fputs("SDHARDWARE_PROPERTIES=unavailable|reason=host-value-absent\n", stderr);
+                return 0;
+            }
+            snap.hw_ready[sizeof(snap.hw_ready) - 1] = '\0';
+            if (strcmp(snap.hw_ready, "true") && strcmp(snap.hw_ready, "false")) {
+                fputs("SDHARDWARE_PROPERTIES=unavailable|reason=host-value-invalid\n", stderr);
+                return 0;
+            }
+            int result = set_private(key, snap.hw_ready);
+            fprintf(stderr, "SDHARDWARE_PROPERTIES=%s|property=%s|source=host-shared-mmap|value=%s\n",
+                    result ? "error" : "imported", key, snap.hw_ready);
+            return result ? -1 : 1;
+        }
+    }
+#endif
+    int (*get_host)(const char *, char *, const char *) = NULL;
+    int trusted_reader_found = 0;
+    void *library = open_host_property_library(&get_host, &trusted_reader_found);
+    if (!library || !get_host) {
+        fprintf(stderr, "SDHARDWARE_PROPERTIES=unavailable|reason=%s\n",
+                trusted_reader_found ? "host-reader-missing" : "trusted-reader-missing");
         if (library) dlclose(library);
         return 0;
     }
@@ -135,23 +485,6 @@ int sd_import_host_hardware_properties(void *private_libc) {
             result ? "error" : "imported", key, value);
     dlclose(library);
     return result ? -1 : 1;
-}
-
-static int valid_product_value(const char *value, int product_token) {
-    size_t length = strnlen(value, 92);
-    if (!length || length >= 92 || value[0] == ' ' || value[length - 1] == ' ')
-        return 0;
-    for (size_t index = 0; index < length; ++index) {
-        unsigned char byte = (unsigned char)value[index];
-        if (byte < 32 || byte == 127)
-            return 0;
-        if (product_token && !((byte >= 'A' && byte <= 'Z') ||
-                               (byte >= 'a' && byte <= 'z') ||
-                               (byte >= '0' && byte <= '9') ||
-                               strchr("._,-", byte)))
-            return 0;
-    }
-    return 1;
 }
 
 static int read_hardware_device(char device[92]) {
@@ -202,19 +535,59 @@ static int read_hardware_device(char device[92]) {
 int sd_import_host_product_properties(void *private_libc) {
     int (*set_private)(const char *, const char *) =
         dlsym(private_libc, "bionic___system_property_set");
-    struct stat info;
-    char device[92] = {0};
-    if (!set_private || stat(SD_HOST_PROPERTY_LIBRARY, &info) ||
-        !S_ISREG(info.st_mode) || info.st_uid != 0 || (info.st_mode & 022) ||
-        !read_hardware_device(device)) {
+    if (!set_private) {
         fputs("SDPRODUCT_PROPERTIES=unavailable|reason=trusted-host-input-missing\n", stderr);
         return 0;
     }
-    void *library = dlopen(SD_HOST_PROPERTY_LIBRARY, RTLD_NOW | RTLD_LOCAL);
-    int (*get_host)(const char *, char *, const char *) =
-        library ? dlsym(library, "my_property_get") : NULL;
-    if (!get_host) {
-        fputs("SDPRODUCT_PROPERTIES=unavailable|reason=host-reader-missing\n", stderr);
+#if SD_ALLOW_SHARED_PROPS_MMAP
+    {
+        struct sd_shared_props_v1 snap;
+        if (read_shared_props_snapshot(&snap)) {
+            if (!(snap.flags & SD_SHARED_PROPS_FLAG_PRODUCT)) {
+                fputs("SDPRODUCT_PROPERTIES=unavailable|reason=unconfirmed-product-group\n", stderr);
+                return 0;
+            }
+            snap.product_source[sizeof(snap.product_source) - 1] = '\0';
+            snap.manufacturer[sizeof(snap.manufacturer) - 1] = '\0';
+            snap.brand[sizeof(snap.brand) - 1] = '\0';
+            snap.model[sizeof(snap.model) - 1] = '\0';
+            snap.name[sizeof(snap.name) - 1] = '\0';
+            snap.device[sizeof(snap.device) - 1] = '\0';
+            const char *fields[] = {"manufacturer", "brand", "model", "name", "device"};
+            const char *values[] = {snap.manufacturer, snap.brand, snap.model,
+                                    snap.name, snap.device};
+            for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
+                if (!valid_product_value(values[field], field >= 3)) {
+                    fputs("SDPRODUCT_PROPERTIES=unavailable|reason=unconfirmed-product-group\n", stderr);
+                    return 0;
+                }
+            }
+            for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
+                char key[64];
+                snprintf(key, sizeof(key), "ro.product.%s", fields[field]);
+                if (set_private(key, values[field])) {
+                    fprintf(stderr, "SDPRODUCT_PROPERTIES=error|property=%s\n", key);
+                    return -1;
+                }
+            }
+            fprintf(stderr, "SDPRODUCT_PROPERTIES=imported|source=%s|manufacturer=%s|model=%s|device=%s\n",
+                    snap.product_source[0] ? snap.product_source : "host-shared-mmap",
+                    values[0], values[2], values[4]);
+            return 1;
+        }
+    }
+#endif
+    char device[92] = {0};
+    if (!read_hardware_device(device)) {
+        fputs("SDPRODUCT_PROPERTIES=unavailable|reason=trusted-host-input-missing\n", stderr);
+        return 0;
+    }
+    int (*get_host)(const char *, char *, const char *) = NULL;
+    int trusted_reader_found = 0;
+    void *library = open_host_property_library(&get_host, &trusted_reader_found);
+    if (!library || !get_host) {
+        fprintf(stderr, "SDPRODUCT_PROPERTIES=unavailable|reason=%s\n",
+                trusted_reader_found ? "host-reader-missing" : "trusted-host-input-missing");
         if (library) dlclose(library);
         return 0;
     }

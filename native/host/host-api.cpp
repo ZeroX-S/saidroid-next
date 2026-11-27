@@ -1,6 +1,7 @@
 #include "host-common.hpp"
 #include <dlfcn.h>
 #include <jni.h>
+#include <mutex>
 static std::string text(JNIEnv *e, jstring v) {
   if (!v)
     throw std::runtime_error("Missing API argument");
@@ -503,4 +504,79 @@ Java_org_saildroid_host_HostApi_clipboardGet(JNIEnv *e, jclass) {
     error(e, ex);
     return nullptr;
   }
+}
+
+namespace {
+struct TimeZoneSubState {
+  void (*callback)(const char *, void *) = nullptr;
+  void *userdata = nullptr;
+  GDBusConnection *bus = nullptr;
+  guint filter_id = 0;
+};
+
+GDBusMessage *on_timezone_dbus_filter(GDBusConnection *, GDBusMessage *msg,
+                                      gboolean incoming, gpointer data) {
+  if (incoming &&
+      g_dbus_message_get_message_type(msg) == G_DBUS_MESSAGE_TYPE_SIGNAL &&
+      g_strcmp0(g_dbus_message_get_interface(msg), IFACE) == 0 &&
+      g_strcmp0(g_dbus_message_get_member(msg), "TimeZoneChanged") == 0) {
+    GVariant *body = g_dbus_message_get_body(msg);
+    if (body && g_variant_is_of_type(body, G_VARIANT_TYPE("(s)"))) {
+      const char *zone_id = nullptr;
+      g_variant_get(body, "(&s)", &zone_id);
+      auto *st = static_cast<TimeZoneSubState *>(data);
+      if (zone_id && zone_id[0] && st && st->callback) {
+        st->callback(zone_id, st->userdata);
+      }
+    }
+  }
+  return msg;
+}
+} // namespace
+
+// Subscribes on GIO's shared session D-Bus connection filter so timezone change
+// signals arrive on GIO's existing gdbus worker thread with zero extra threads.
+extern "C" int sd_host_subscribe_timezone_changed(
+    void (*callback)(const char *zone_id, void *userdata), void *userdata) {
+  if (!callback)
+    return -1;
+  static std::mutex sub_mutex;
+  static TimeZoneSubState sub_state;
+  std::lock_guard<std::mutex> lock(sub_mutex);
+  if (sub_state.filter_id != 0) {
+    sub_state.callback = callback;
+    sub_state.userdata = userdata;
+    return 0;
+  }
+  GError *e = nullptr;
+  GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &e);
+  if (!bus) {
+    g_clear_error(&e);
+    return -1;
+  }
+  sub_state.callback = callback;
+  sub_state.userdata = userdata;
+  sub_state.bus = bus;
+  sub_state.filter_id = g_dbus_connection_add_filter(
+      bus, on_timezone_dbus_filter, &sub_state, nullptr);
+  constexpr const char *kMatchRule =
+      "type='signal',interface='org.saildroid.HostManager1',"
+      "member='TimeZoneChanged',path='/org/saildroid/HostManager'";
+  GVariant *reply = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "AddMatch", g_variant_new("(s)", kMatchRule),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &e);
+  if (reply) {
+    g_variant_unref(reply);
+  } else {
+    g_clear_error(&e);
+    g_dbus_connection_remove_filter(bus, sub_state.filter_id);
+    sub_state.filter_id = 0;
+    sub_state.callback = nullptr;
+    sub_state.userdata = nullptr;
+    g_object_unref(bus);
+    sub_state.bus = nullptr;
+    return -1;
+  }
+  return 0;
 }

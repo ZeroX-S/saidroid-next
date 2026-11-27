@@ -286,6 +286,7 @@ def main() -> None:
             ('webview-shm', [sys.executable, 'scripts/runtime/tests/test-webview-shm.py', '--android-jar', str(framework)]),
             ('native-loader', [sys.executable, 'scripts/runtime/tests/test-native-loader-vm.py']),
             ('bionic-compat', [sys.executable, 'native/compat/tests/check-bionic-compat-vm.py']),
+            ('shared-props', [sys.executable, 'native/compat/tests/check-shared-props.py']),
             ('shared-dex-crc', [sys.executable, 'native/compat/tests/check-shared-dex-crc.py']),
             ('app-aot-cache', [sys.executable, 'scripts/perf/test-app-aot-cache-vm.py']),
             ('aarch64-contracts', [sys.executable, 'tools/test-aarch64-contracts.py']),
