@@ -91,6 +91,7 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
         'gcc', '-shared', '-fPIC', '-O2', '-Wall',
         '-o', str(out / 'libsdwindow.so'),
         str(REPO / 'native/window/sdwindow.c'),
+        str(REPO / 'native/window/sdclipboard.c'),
         str(REPO / 'native/window/native-display-events.c'),
         str(REPO / 'native/hwui/sd-hwui-host.c'),
         str(REPO / 'native/hwui/sd-hwui-background.c'),
@@ -329,6 +330,7 @@ def main() -> None:
         device_tests_with_classes = {
             'check-activity-task-id.py',
             'check-audio-speakerphone.py',
+            'check-clipboard.py',
             'check-connectivity-callbacks.py',
             'check-connectivity-snapshot.py',
             'check-cover-snapshot.py',

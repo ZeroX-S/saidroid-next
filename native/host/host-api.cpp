@@ -318,3 +318,189 @@ Java_org_saildroid_host_HostApi_thermalState(JNIEnv *e, jclass) {
     return nullptr;
   }
 }
+
+static constexpr size_t kMaxHostClipBytes = 1024 * 1024;
+
+static std::string utf8_from_jstring(JNIEnv *e, jstring value) {
+  if (!value)
+    return {};
+  jsize len = e->GetStringLength(value);
+  if (len <= 0)
+    return {};
+  std::vector<jchar> u16(static_cast<size_t>(len));
+  e->GetStringRegion(value, 0, len, u16.data());
+  if (e->ExceptionCheck())
+    throw std::runtime_error("String read failed");
+  std::string out;
+  out.reserve(static_cast<size_t>(len));
+  for (jsize i = 0; i < len; ++i) {
+    uint32_t cp = u16[static_cast<size_t>(i)];
+    if (cp == 0) {
+      // D-Bus 's' strings forbid embedded NUL bytes.
+      continue;
+    }
+    if (cp >= 0xD800 && cp <= 0xDBFF) {
+      if (i + 1 < len) {
+        uint32_t low = u16[static_cast<size_t>(i + 1)];
+        if (low >= 0xDC00 && low <= 0xDFFF) {
+          cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+          ++i;
+        } else {
+          cp = 0xFFFDu;
+        }
+      } else {
+        cp = 0xFFFDu;
+      }
+    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+      cp = 0xFFFDu;
+    }
+    if (cp < 0x80u) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+      out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+      out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+      out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+  }
+  return out;
+}
+
+static jstring jstring_from_utf8(JNIEnv *e, const char *s, size_t n) {
+  std::vector<jchar> u16;
+  u16.reserve(n);
+  size_t i = 0;
+  while (i < n) {
+    unsigned char b0 = static_cast<unsigned char>(s[i]);
+    uint32_t cp = 0xFFFDu;
+    size_t step = 1;
+    if (b0 < 0x80u) {
+      cp = b0;
+    } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      if ((b1 & 0xC0u) == 0x80u) {
+        uint32_t v = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+        if (v >= 0x80u) {
+          cp = v;
+          step = 2;
+        }
+      }
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+        uint32_t v = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+        if (v >= 0x800u && (v < 0xD800u || v > 0xDFFFu)) {
+          cp = v;
+          step = 3;
+        }
+      }
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
+      unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+      if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u &&
+          (b3 & 0xC0u) == 0x80u) {
+        uint32_t v = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) |
+                     ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+        if (v >= 0x10000u && v <= 0x10FFFFu) {
+          cp = v;
+          step = 4;
+        }
+      }
+    }
+    i += step;
+    if (cp <= 0xFFFFu) {
+      u16.push_back(static_cast<jchar>(cp));
+    } else {
+      uint32_t adj = cp - 0x10000u;
+      u16.push_back(static_cast<jchar>(0xD800u | (adj >> 10)));
+      u16.push_back(static_cast<jchar>(0xDC00u | (adj & 0x3FFu)));
+    }
+  }
+  return e->NewString(u16.empty() ? reinterpret_cast<const jchar *>("") : u16.data(),
+                      static_cast<jsize>(u16.size()));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_clipboardPut(JNIEnv *e, jclass, jlong seq,
+                                             jstring origin, jstring plain,
+                                             jstring html) {
+  try {
+    std::string pkg = utf8_from_jstring(e, origin);
+    std::string t = utf8_from_jstring(e, plain);
+    std::string h = utf8_from_jstring(e, html);
+    if (t.size() + h.size() > kMaxHostClipBytes) {
+      if (!e->ExceptionCheck())
+        e->ThrowNew(e->FindClass("java/lang/IllegalArgumentException"),
+                    "Clipboard payload exceeds 1 MiB");
+      return;
+    }
+    auto c = session();
+    auto v = call(c, "ClipboardPut",
+                  g_variant_new("(tsss)", static_cast<guint64>(seq < 0 ? 0 : seq),
+                                pkg.c_str(), t.c_str(), h.c_str()));
+    g_variant_unref(v);
+    g_object_unref(c);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_org_saildroid_host_HostApi_clipboardGet(JNIEnv *e, jclass) {
+  try {
+    auto c = session();
+    auto v = call(c, "ClipboardGet", nullptr, G_VARIANT_TYPE("(tss)"));
+    guint64 seq = 0;
+    const char *t = "", *h = "";
+    g_variant_get(v, "(t&s&s)", &seq, &t, &h);
+    if (seq == 0) {
+      g_variant_unref(v);
+      g_object_unref(c);
+      return nullptr;
+    }
+    jclass str_cls = e->FindClass("java/lang/String");
+    if (!str_cls) {
+      g_variant_unref(v);
+      g_object_unref(c);
+      return nullptr;
+    }
+    jobjectArray arr = e->NewObjectArray(3, str_cls, nullptr);
+    e->DeleteLocalRef(str_cls);
+    if (!arr) {
+      g_variant_unref(v);
+      g_object_unref(c);
+      return nullptr;
+    }
+    std::string seq_str = std::to_string(static_cast<uint64_t>(seq));
+    jstring jseq = jstring_from_utf8(e, seq_str.data(), seq_str.size());
+    jstring jtext = jstring_from_utf8(e, t, strlen(t));
+    jstring jhtml = (h && h[0]) ? jstring_from_utf8(e, h, strlen(h)) : nullptr;
+    g_variant_unref(v);
+    g_object_unref(c);
+    if (jseq) {
+      e->SetObjectArrayElement(arr, 0, jseq);
+      e->DeleteLocalRef(jseq);
+    }
+    if (jtext) {
+      e->SetObjectArrayElement(arr, 1, jtext);
+      e->DeleteLocalRef(jtext);
+    }
+    if (jhtml) {
+      e->SetObjectArrayElement(arr, 2, jhtml);
+      e->DeleteLocalRef(jhtml);
+    }
+    return arr;
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}

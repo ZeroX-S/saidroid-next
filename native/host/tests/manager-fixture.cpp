@@ -110,6 +110,26 @@ int main(int argc, char **argv) {
           in >> value;
           v = call(bus, method.c_str(),
                    g_variant_new("(ss)", arg.c_str(), value.c_str()));
+        } else if (method == "ClipboardPut") {
+          Json payload = Json::parse(line.substr(line.find(' ') + 1));
+          uint64_t seq = payload.at("seq").get<uint64_t>();
+          std::string origin = payload.value("origin", "");
+          std::string t = payload.count("repeat_bytes")
+                              ? std::string(payload.at("repeat_bytes").get<size_t>(), 'x')
+                              : payload.value("text", "");
+          std::string h = payload.value("html", "");
+          v = call(bus, "ClipboardPut",
+                   g_variant_new("(tsss)", (guint64)seq, origin.c_str(),
+                                 t.c_str(), h.c_str()));
+        } else if (method == "ClipboardGet") {
+          v = call(bus, "ClipboardGet", nullptr, G_VARIANT_TYPE("(tss)"));
+          guint64 seq = 0;
+          const char *t = "", *h = "";
+          g_variant_get(v, "(t&s&s)", &seq, &t, &h);
+          std::cout << Json{{"seq", (uint64_t)seq}, {"text", t}, {"html", h}}.dump()
+                    << std::endl;
+          g_variant_unref(v);
+          continue;
         } else
           throw std::runtime_error("Unknown test method");
         gchar *printed = g_variant_print(v, true);

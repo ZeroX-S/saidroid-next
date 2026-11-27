@@ -43,6 +43,7 @@ def build_native_library(product):
     include = JAVA.parent / 'include'
     command = ['gcc', '-shared', '-fPIC', '-O2', '-Wall', '-o', str(product / 'libsdwindow.so'),
                str(REPO / 'native/window/sdwindow.c'),
+               str(REPO / 'native/window/sdclipboard.c'),
                str(REPO / 'native/hwui/sd-hwui-host.c'),
                str(REPO / 'native/hwui/sd-hwui-background.c'),
                str(REPO / 'native/window/sdcontrol.c'),
@@ -118,6 +119,7 @@ def main():
         'libsdwindow.so': sha256(product / 'libsdwindow.so'),
         'sources': {str(f.relative_to(REPO)): sha256(f) for f in [
             REPO / 'native/window/sdwindow.c',
+            REPO / 'native/window/sdclipboard.c',
             REPO / 'native/window/sdcontrol.c',
             REPO / 'native/window/sdactivate.c',
             REPO / 'scripts/device/SdSurfaceStore.java']},
