@@ -1,4 +1,5 @@
 #include "host-common.hpp"
+#include "host-props.hpp"
 #include <deque>
 #include <map>
 #include <unordered_map>
@@ -61,6 +62,7 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='ClipboardPut'><arg type='t' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='ClipboardGet'><arg type='t' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method>
  <signal name='StateChanged'><arg type='s'/></signal>
+ <signal name='TimeZoneChanged'><arg type='s'/></signal>
  </interface></node>)";
 static unsigned credential(const char *sender, const char *method) {
   GError *e = nullptr;
@@ -555,6 +557,7 @@ int sd_manager_main(const fs::path &root) {
         }
       } catch (...) {
       }
+  sd_host_props::init(connection);
   g_timeout_add(250, monitor, nullptr);
   std::cerr << "SDHOST_MANAGER=ready|pid=" << getpid() << '\n';
   g_main_loop_run(g_main_loop_new(nullptr, false));

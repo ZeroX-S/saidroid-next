@@ -18,6 +18,8 @@ int main(int argc, char **argv) {
       std::mutex m;
       std::condition_variable cv;
       uint64_t count = 0;
+      uint64_t tz_count = 0;
+      std::string last_tz;
     } tracker;
     g_dbus_connection_add_filter(
         bus,
@@ -26,22 +28,38 @@ int main(int argc, char **argv) {
           if (incoming &&
               g_dbus_message_get_message_type(msg) ==
                   G_DBUS_MESSAGE_TYPE_SIGNAL &&
-              g_strcmp0(g_dbus_message_get_interface(msg), IFACE) == 0 &&
-              g_strcmp0(g_dbus_message_get_member(msg), "StateChanged") == 0) {
-            auto *t = static_cast<SignalTracker *>(data);
-            std::lock_guard<std::mutex> lock(t->m);
-            ++t->count;
-            t->cv.notify_all();
+              g_strcmp0(g_dbus_message_get_interface(msg), IFACE) == 0) {
+            const char *member = g_dbus_message_get_member(msg);
+            if (g_strcmp0(member, "StateChanged") == 0) {
+              auto *t = static_cast<SignalTracker *>(data);
+              std::lock_guard<std::mutex> lock(t->m);
+              ++t->count;
+              t->cv.notify_all();
+            } else if (g_strcmp0(member, "TimeZoneChanged") == 0) {
+              GVariant *body = g_dbus_message_get_body(msg);
+              const char *zone = "";
+              if (body && g_variant_is_of_type(body, G_VARIANT_TYPE("(s)")))
+                g_variant_get(body, "(&s)", &zone);
+              auto *t = static_cast<SignalTracker *>(data);
+              std::lock_guard<std::mutex> lock(t->m);
+              ++t->tz_count;
+              t->last_tz = zone ? zone : "";
+              t->cv.notify_all();
+            }
           }
           return msg;
         },
         &tracker, nullptr);
-    if (auto mr = g_dbus_connection_call_sync(
-            bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-            "org.freedesktop.DBus", "AddMatch",
-            g_variant_new("(s)", "type='signal',interface='org.saildroid.HostManager1',member='StateChanged',path='/org/saildroid/HostManager'"),
-            nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr))
-      g_variant_unref(mr);
+    for (const char *rule : {
+             "type='signal',interface='org.saildroid.HostManager1',member='StateChanged',path='/org/saildroid/HostManager'",
+             "type='signal',interface='org.saildroid.HostManager1',member='TimeZoneChanged',path='/org/saildroid/HostManager'"}) {
+      if (auto mr = g_dbus_connection_call_sync(
+              bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+              "org.freedesktop.DBus", "AddMatch",
+              g_variant_new("(s)", rule),
+              nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr))
+        g_variant_unref(mr);
+    }
     std::string key = argv[1], role = argc > 2 ? argv[2] : "activity",
                 owner = argc > 3 ? argv[3] : "";
     std::string package = role == "service" ? "org.example.a" : key;
@@ -84,6 +102,22 @@ int main(int argc, char **argv) {
               lock, std::chrono::milliseconds(1500),
               [&] { return tracker.count > baseline; });
           std::cout << Json{{"woke", woke}, {"signals", tracker.count}}.dump()
+                    << std::endl;
+          continue;
+        }
+        if (method == "TzSignalCount") {
+          std::lock_guard<std::mutex> lock(tracker.m);
+          std::cout << Json{{"signals", tracker.tz_count}, {"zone", tracker.last_tz}}.dump()
+                    << std::endl;
+          continue;
+        }
+        if (method == "WaitTzSignal") {
+          uint64_t baseline = std::stoull(arg);
+          std::unique_lock<std::mutex> lock(tracker.m);
+          bool woke = tracker.cv.wait_for(
+              lock, std::chrono::milliseconds(1500),
+              [&] { return tracker.tz_count > baseline; });
+          std::cout << Json{{"woke", woke}, {"signals", tracker.tz_count}, {"zone", tracker.last_tz}}.dump()
                     << std::endl;
           continue;
         }

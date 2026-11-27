@@ -8,6 +8,8 @@ public final class SdTimeZone extends TimezoneGetter implements Runnable {
     private static final SdTimeZone instance = new SdTimeZone();
 
     private static native String refreshNative();
+    private static native boolean subscribeHostSignalNative();
+    private static native int waitHostChangeNative(int timeoutMs);
 
     public static synchronized void install() {
         if (current != null) return;
@@ -20,12 +22,60 @@ public final class SdTimeZone extends TimezoneGetter implements Runnable {
         if (TimezoneGetter.getInstance() == null) TimezoneGetter.setInstance(instance);
         System.setProperty("user.timezone", identifier);
         TimeZone.setDefault(null);
-        Thread watcher = new Thread(instance, "Saildroid timezone");
-        watcher.setDaemon(true);
-        watcher.start();
+        boolean subscribed = false;
+        String hostInstance = System.getenv("SAILDROID_HOST_INSTANCE");
+        if (hostInstance != null && !hostInstance.isEmpty()) {
+            try {
+                subscribed = subscribeHostSignalNative();
+            } catch (UnsatisfiedLinkError ignored) {
+                subscribed = false;
+            }
+            if (subscribed) {
+                syncFromNative();
+            }
+        }
+        if (!subscribed) {
+            try {
+                waitHostChangeNative(0);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+            Thread watcher = new Thread(instance, "Saildroid timezone");
+            watcher.setDaemon(true);
+            watcher.start();
+        }
         TimeZone zone = TimeZone.getDefault();
-        System.err.println("SDTIMEZONE=ready|id=" + identifier + "|java_id=" + zone.getID()
-                + "|offset_ms=" + zone.getOffset(System.currentTimeMillis()) + "|source=host-localtime");
+        System.err.println("SDTIMEZONE=ready|id=" + current + "|java_id=" + zone.getID()
+                + "|offset_ms=" + zone.getOffset(System.currentTimeMillis())
+                + "|source=" + (subscribed ? "host-dbus" : "host-localtime"));
+    }
+
+    public static void onHostTimeZoneChanged(String identifier) {
+        if (identifier == null || identifier.isEmpty() || identifier.equals(current)) {
+            return;
+        }
+        synchronized (SdTimeZone.class) {
+            if (identifier.equals(current)) return;
+            current = identifier;
+            System.setProperty("user.timezone", identifier);
+            TimeZone.setDefault(null);
+        }
+        try {
+            SdServices.notifyTimeZoneChanged(identifier);
+            System.err.println("SDTIMEZONE=changed|id=" + identifier);
+        } catch (Exception failure) {
+            System.err.println("SDTIMEZONE=refresh_failed|type=" + failure.getClass().getName());
+        }
+    }
+
+    public static void syncFromNative() {
+        try {
+            String identifier = refreshNative();
+            if (identifier != null && !identifier.equals(current)) {
+                onHostTimeZoneChanged(identifier);
+            }
+        } catch (Exception failure) {
+            System.err.println("SDTIMEZONE=refresh_failed|type=" + failure.getClass().getName());
+        }
     }
 
     @Override
@@ -36,23 +86,20 @@ public final class SdTimeZone extends TimezoneGetter implements Runnable {
     @Override
     public void run() {
         while (!Thread.currentThread().isInterrupted()) {
+            int changed;
             try {
-                Thread.sleep(5000);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
+                changed = waitHostChangeNative(250);
+            } catch (Exception failure) {
+                System.err.println("SDTIMEZONE=watch_failed|type=" + failure.getClass().getName());
                 return;
             }
-            try {
-                String identifier = refreshNative();
-                if (identifier != null && !identifier.equals(current)) {
-                    current = identifier;
-                    System.setProperty("user.timezone", identifier);
-                    TimeZone.setDefault(null);
-                    SdServices.notifyTimeZoneChanged(identifier);
-                    System.err.println("SDTIMEZONE=changed|id=" + identifier);
-                }
-            } catch (Exception failure) {
-                System.err.println("SDTIMEZONE=refresh_failed|type=" + failure.getClass().getName());
+            if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
+            if (changed > 0) {
+                syncFromNative();
+            } else if (changed < 0) {
+                return;
             }
         }
     }

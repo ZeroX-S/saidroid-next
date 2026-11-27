@@ -149,6 +149,45 @@ void bionic_free_malloc_leak_info(uint8_t *info) { free(info); }
 extern int sd_import_host_hardware_properties(void *private_libc);
 extern int sd_import_host_product_properties(void *private_libc);
 extern int sd_import_host_timezone_properties(void *private_libc, char timezone[92]);
+extern int sd_apply_host_timezone_id(void *private_libc, const char *identifier, char timezone[92]);
+extern int sd_wait_host_timezone_change(int timeout_ms);
+
+static jclass g_timezone_class = NULL;
+static jmethodID g_timezone_on_changed = NULL;
+
+static void on_host_dbus_timezone_changed(const char *zone_id, void *userdata) {
+    (void)userdata;
+    if (!zone_id || !zone_id[0] || !g_private_libc || !g_vm ||
+        !g_timezone_class || !g_timezone_on_changed) {
+        return;
+    }
+    char applied[92] = {0};
+    if (sd_apply_host_timezone_id(g_private_libc, zone_id, applied) <= 0 || !applied[0]) {
+        return;
+    }
+    JNIEnv *env = NULL;
+    int attached = 0;
+    jint status = (*g_vm)->GetEnv(g_vm, (void **)&env, JNI_VERSION_1_6);
+    if (status == JNI_EDETACHED) {
+        if ((*g_vm)->AttachCurrentThreadAsDaemon(g_vm, (void **)&env, NULL) != JNI_OK || !env) {
+            return;
+        }
+        attached = 1;
+    } else if (status != JNI_OK || !env) {
+        return;
+    }
+    jstring jid = (*env)->NewStringUTF(env, applied);
+    if (jid) {
+        (*env)->CallStaticVoidMethod(env, g_timezone_class, g_timezone_on_changed, jid);
+        (*env)->DeleteLocalRef(env, jid);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    if (attached) {
+        (*g_vm)->DetachCurrentThread(g_vm);
+    }
+}
 
 JNIEXPORT jstring JNICALL
 Java_SdTimeZone_refreshNative(JNIEnv *env, jclass cls) {
@@ -161,6 +200,47 @@ Java_SdTimeZone_refreshNative(JNIEnv *env, jclass cls) {
         return NULL;
     }
     return result ? (*env)->NewStringUTF(env, timezone) : NULL;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_SdTimeZone_subscribeHostSignalNative(JNIEnv *env, jclass cls) {
+    typedef int (*subscribe_tz_fn)(void (*)(const char *, void *), void *);
+    if (!g_timezone_class) {
+        g_timezone_class = (*env)->NewGlobalRef(env, cls);
+        if (!g_timezone_class) return JNI_FALSE;
+    }
+    if (!g_timezone_on_changed) {
+        g_timezone_on_changed = (*env)->GetStaticMethodID(
+            env, cls, "onHostTimeZoneChanged", "(Ljava/lang/String;)V");
+        if (!g_timezone_on_changed || (*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            return JNI_FALSE;
+        }
+    }
+    subscribe_tz_fn subscribe =
+        (subscribe_tz_fn)dlsym(RTLD_DEFAULT, "sd_host_subscribe_timezone_changed");
+    if (!subscribe) {
+        const char *root = g_system_root[0] ? g_system_root : getenv("ANDROID_ROOT");
+        if (root && root[0] == '/') {
+            char path[1200];
+            int n = snprintf(path, sizeof(path), "%s/lib/libsdhostapi.so", root);
+            if (n > 0 && (size_t)n < sizeof(path)) {
+                void *hostapi = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+                if (hostapi) {
+                    subscribe = (subscribe_tz_fn)dlsym(hostapi, "sd_host_subscribe_timezone_changed");
+                }
+            }
+        }
+    }
+    if (!subscribe) return JNI_FALSE;
+    return subscribe(on_host_dbus_timezone_changed, NULL) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_SdTimeZone_waitHostChangeNative(JNIEnv *env, jclass cls, jint timeout_ms) {
+    (void)env;
+    (void)cls;
+    return (jint)sd_wait_host_timezone_change((int)timeout_ms);
 }
 
 JNIEXPORT jboolean JNICALL

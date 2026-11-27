@@ -17,6 +17,7 @@ PRIVATE = r'''
 static char timezone[92] = "UTC";
 static int fail_set;
 int sd_import_host_timezone_properties(void *, char [92]);
+int sd_wait_host_timezone_change(int);
 int bionic___system_property_get(const char *key, char *value) {
     if (strcmp(key, "persist.sys.timezone")) abort();
     strcpy(value, timezone);
@@ -42,6 +43,14 @@ JNIEXPORT jstring JNICALL Java_SdTimeZone_refreshNative(JNIEnv *env, jclass type
         return NULL;
     }
     return result ? (*env)->NewStringUTF(env, value) : NULL;
+}
+JNIEXPORT jboolean JNICALL Java_SdTimeZone_subscribeHostSignalNative(JNIEnv *env, jclass type) {
+    (void)env; (void)type;
+    return JNI_FALSE;
+}
+JNIEXPORT jint JNICALL Java_SdTimeZone_waitHostChangeNative(JNIEnv *env, jclass type, jint timeout_ms) {
+    (void)env; (void)type;
+    return (jint)sd_wait_host_timezone_change((int)timeout_ms);
 }
 JNIEXPORT jstring JNICALL Java_HostTimeZoneWatchProbe_privateZone(JNIEnv *env, jclass type) {
     (void)type;
@@ -87,13 +96,16 @@ public final class HostTimeZoneWatchProbe {
         Path selected = Paths.get(arguments[0]);
         Path replacement = selected.resolveSibling("replacement");
         Files.createSymbolicLink(replacement, Paths.get(arguments[1]));
+        long changeStart = System.nanoTime();
         Files.move(replacement, selected, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        long deadline = System.nanoTime() + 10000000000L;
+        long deadline = changeStart + 10000000000L;
         while ((SdServices.changes == 0 || !TimeZone.getDefault().getID().equals("America/New_York"))
-                && System.nanoTime() < deadline) Thread.sleep(50);
+                && System.nanoTime() < deadline) Thread.sleep(5);
+        long reactionMs = (System.nanoTime() - changeStart) / 1000000L;
         check(privateZone().equals("America/New_York"), "Changed private property differs");
         check(TimeZone.getDefault().getID().equals("America/New_York"), "Live Java timezone did not change");
         check(SdServices.changes == 1, "Timezone change notification differs");
+        check(reactionMs < 500, "Event-driven timezone reaction exceeded 500ms: " + reactionMs + "ms");
         check(TimeZone.getDefault().getOffset(1577836800000L) == -18000000, "Winter offset differs");
         check(TimeZone.getDefault().getOffset(1593561600000L) == -14400000, "Summer offset differs");
         TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
@@ -184,6 +196,7 @@ def main():
                         '-sourcepath', '', '-cp', str(arguments.framework), '-d', str(classes),
                         *sources, str(repository / 'scripts/device/SdTimeZone.java')], check=True)
         environment = dict(os.environ, SD_TIMEZONE_TEST_LIBRARY=str(library))
+        environment.pop('SAILDROID_HOST_INSTANCE', None)
         subprocess.run(['java', '-cp', str(classes) + os.pathsep + str(arguments.framework),
                         'HostTimeZoneWatchProbe', str(selected), str(zones / 'America/New_York')],
                        env=environment, check=True, timeout=35)

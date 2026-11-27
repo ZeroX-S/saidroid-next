@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real-process native manager gates on a disposable VM session bus."""
 from pathlib import Path
-import subprocess,json,sys,time,fcntl,os,select
+import subprocess,json,sys,time,fcntl,os,select,struct
 root=Path(sys.argv[1]);exe=root/'libexec/saildroid-host';children=[]
 def line(p):
  assert select.select([p.stdout],[],[],6)[0], 'fixture response deadline'
@@ -103,10 +103,37 @@ try:
  assert request(c,'ClipboardPut {"seq":1,"origin":"org.example.c","text":"after-clear","html":""}')=={'reply':'()'}
  clip2=request(again,'ClipboardGet')
  assert clip2['seq']>clip1['seq'] and clip2['text']=='after-clear' and clip2['html']=='',clip2
- print('NATIVE_MANAGER=PASS|cases=dedup,concurrent-apps,fair-admission,lease-auth,stale-close,install-lock,service-generation,owner-cleanup,immediate-relaunch-cleanup,helper-group-cleanup,unrelated-survival,relaunch,dead-admission-release,manager-readoption,forged-executable-rejected,state-changed-signal,session-clipboard')
+ props_path=rt_base/'saildroid/host-props.bin'
+ props_st=props_path.lstat()
+ assert (props_st.st_mode&0o777)==0o600 and props_st.st_size==616,props_st
+ raw_props=props_path.read_bytes()
+ magic,version,serial1,flags=struct.unpack_from('<IIII',raw_props,0)
+ tz1=raw_props[616-92:616].split(b'\0',1)[0].decode()
+ assert magic==0x53445052 and version==1 and serial1>=2 and (serial1&1)==0,(magic,version,serial1)
+ assert (flags&4)!=0 and tz1=='Asia/Shanghai',(flags,tz1)
+ tz_base=request(c,'TzSignalCount')['signals']
+ lt_link=root/'etc/localtime'
+ lt_tmp=root/'etc/localtime.next'
+ lt_tmp.unlink(missing_ok=True)
+ lt_tmp.symlink_to('/usr/share/zoneinfo/America/New_York')
+ tz_t0=time.monotonic()
+ os.replace(lt_tmp,lt_link)
+ woke_tz=request(c,f'WaitTzSignal {tz_base}')
+ tz_elapsed_ms=(time.monotonic()-tz_t0)*1000.0
+ assert woke_tz['woke'] and woke_tz['zone']=='America/New_York' and tz_elapsed_ms<500,(woke_tz,tz_elapsed_ms)
+ raw_props2=props_path.read_bytes()
+ _,_,serial2,flags2=struct.unpack_from('<IIII',raw_props2,0)
+ tz2=raw_props2[616-92:616].split(b'\0',1)[0].decode()
+ assert serial2>serial1 and (serial2&1)==0 and (flags2&4)!=0 and tz2=='America/New_York',(serial1,serial2,flags2,tz2)
+ print('NATIVE_MANAGER=PASS|cases=dedup,concurrent-apps,fair-admission,lease-auth,stale-close,install-lock,service-generation,owner-cleanup,immediate-relaunch-cleanup,helper-group-cleanup,unrelated-survival,relaunch,dead-admission-release,manager-readoption,forged-executable-rejected,state-changed-signal,session-clipboard,host-props-mmap,timezone-changed-signal')
 finally:
  for p in children:
   try:stop(p)
   except Exception:
    if p.poll() is None:p.terminate();p.wait(timeout=3)
  daemon.terminate();daemon.wait(timeout=3)
+ try:
+  rt_cleanup=Path(f'/run/user/{os.getuid()}')
+  if not rt_cleanup.exists():rt_cleanup=Path(os.environ['XDG_RUNTIME_DIR'])
+  (rt_cleanup/'saildroid/host-props.bin').unlink(missing_ok=True)
+ except Exception:pass
