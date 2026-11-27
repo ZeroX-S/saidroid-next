@@ -1,4 +1,4 @@
-"""Bounded official API29 CTS input access with a cached remote ZIP index."""
+"""Bounded official API 28 CTS input access with a cached remote ZIP index."""
 from pathlib import Path
 import concurrent.futures,hashlib,json,struct,urllib.request,zlib,time,threading,os,fcntl
 URL='https://dl.google.com/dl/android/cts/android-cts-10_r16-linux_x86-arm.zip'

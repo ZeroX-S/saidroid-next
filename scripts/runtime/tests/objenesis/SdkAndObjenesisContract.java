@@ -3,7 +3,7 @@ public final class SdkAndObjenesisContract {
     public static void main(String[]args)throws Exception {
         System.load(System.getProperty("saidroid.bridge.library"));
         Class<?> bridge=Class.forName("SdBridge");
-        String root="/var/tmp/saidroid-next-api29-native-20261025-r1";
+        String root="/var/tmp/saidroid-next-native-20261025-r1";
         String dirs=root+"/lib64:"+root+"/apex/com.android.runtime.debug/lib64:"
                 +root+"/apex/com.android.conscrypt/lib64:"+root+"/apex/com.android.resolv/lib64";
         if(!(Boolean)bridge.getMethod("loadBionicLibrary",String.class,String.class).invoke(null,root+"/lib64/libandroid_runtime.so",dirs))

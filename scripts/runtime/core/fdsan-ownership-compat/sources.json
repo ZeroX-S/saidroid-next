@@ -30,7 +30,7 @@
       "reference_sha256": "6283b3ab98e8332b8e500d90b44c7805e1d30574707fc0c2f3a10b572abbcf83"
     },
     "libcore/io/IoUtils.java": {
-      "sha256": "2b66412ae8f309f29aa78969699b22ad89e957f743691f255721507c8b62c81f",
+      "sha256": "8d0c24ce5dc36dcae5ee92ab12897555ad4e4c35c50aec80a9094530fb284d7e",
       "baseline_source": "scripts/runtime/core/IoUtils.java",
       "baseline_sha256": "1d85df773264026d1b9dea9a28439ddd8f6e193265677d967ff835f04ae187c5",
       "reference": "build/evidence/cts-frame-repair-20261031/aosp-extra/fdsan219-inputs-v1/IoUtils.java",

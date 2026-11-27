@@ -21,7 +21,7 @@ try:
   ANDROID_ROOT=str(root),ANDROID_DATA='/home/art/data',LD_LIBRARY_PATH='/home/art/lib',
   ICU_DATA=str(root/'usr/icu'),SD_BUILD_PROP=str(root/'build.prop'),
   BIONIC_TRANSLATION_CONFIG_DIR=str(root/'linker-config'),SAILDROID_STRICT_LINK='1',
-  LD_PRELOAD=str(root/'lib/libsdhost29.so')+':'+str(root/'lib/libdl_bio.so.0')+':libresolv.so.2',
+  LD_PRELOAD=str(root/'lib/libsdcompat.so')+':'+str(root/'lib/libdl_bio.so.0')+':libresolv.so.2',
   EXTERNAL_STORAGE='/home/art/data/shared',SAILDROID_HWUI='1',EGL_PLATFORM='wayland',
   HYBRIS_EGLPLATFORM='wayland',SAILDROID_ANDROID_LOG_STDERR='1',WAYLAND_DEBUG='1')
  if (root/'lib/libpthread_bio.so.0').exists():env['LD_PRELOAD']=str(root/'lib/libpthread_bio.so.0')+':'+env['LD_PRELOAD']

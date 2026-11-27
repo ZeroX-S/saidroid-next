@@ -23,7 +23,7 @@ import subprocess,pwd,os,json,hashlib
 def digest(path):
  with Path(path).open('rb')as source:return hashlib.file_digest(source,'sha256').hexdigest()
 assert Path('/home/art/test/.device-lock/owner').is_file()
-root=Path('/home/art/api29-root');recipe=CONFIG['recipe']
+root=Path('/home/art/current');recipe=CONFIG['recipe']
 assert digest(root/'lib/runtime.jar')==recipe['runtime_jar_sha256']
 for name,sha in recipe['boot_files'].items():assert digest(root/name)==sha
 assert json.loads((root/'runtime.json').read_text())['boot_image']==recipe['boot_image']

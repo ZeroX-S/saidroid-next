@@ -36,7 +36,7 @@ public final class PreparePlatformDex {
                 || value.startsWith("/system/etc/font_")
                 || value.startsWith("/system/usr/hyphen-data")
                 || value.startsWith("/system/framework/framework-res.apk")) {
-            return "/home/art/api29-root" + value;
+            return "/home/art/current" + value;
         }
         return value;
     }

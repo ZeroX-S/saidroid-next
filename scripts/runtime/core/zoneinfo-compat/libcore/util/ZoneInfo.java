@@ -610,7 +610,7 @@ public final class ZoneInfo extends TimeZone {
         return mIsDsts[offsetIndex] == 1;
     }
 
-    // Keep the existing synthetic accessors stable while restoring the API29
+    // Keep the existing synthetic accessors stable while restoring the API 28
     // WallTime read of this private field.
     int getEarliestRawOffsetForWallTime() { return mEarliestRawOffset; }
 

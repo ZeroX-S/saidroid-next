@@ -76,7 +76,7 @@ def validate_native_icu(directory, repo, product_manifest):
     assert change['before'] == 'icu_74' and change['after'] == 'icu_63'
     assert change['no_existing_private_runtime_imports'] is True
     assert change['removed'] == boundary['removed'] and change['added'] == boundary['added']
-    if flags := manifest.get('socket_flags_api29'):
+    if flags := manifest.get('socket_flags_compat'):
         assert flags['fields'] == ['SOCK_CLOEXEC', 'SOCK_NONBLOCK']
         assert flags['native_library_sha256'] == manifest['files']['libjavacore.so']['sha256']
         assert flags['native_boundary']['symbols_unchanged'] is True

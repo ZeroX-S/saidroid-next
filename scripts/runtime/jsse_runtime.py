@@ -6,7 +6,7 @@ def validate_jsse(directory,repo):
     sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
     source=repo/'scripts/runtime/jsse-compat';expected=json.loads((source/'sources.json').read_text())
     value=json.loads((directory/'manifest.json').read_text())
-    assert value['schema']=='saildroid-jsse-compat-api29-v1'
+    assert value['schema']=='saildroid-jsse-compat-v1'
     assert value['source']==expected and value['source_manifest_sha256']==sha(source/'sources.json')
     assert value['baseline_classes_sha256']=='37c6bdf7e937c6d4b9938512e9655f5c58544de5d42de7300cff7b21c21cbe83'
     assert value['original_class_count']==73 and value['existing_other_classfiles_unchanged']==68

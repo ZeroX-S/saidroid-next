@@ -21,7 +21,7 @@ tests=[
  'android.view.animation.cts.AccelerateDecelerateInterpolatorTest#testAccelerateDecelerateInterpolator',
  'android.view.animation.cts.AccelerateInterpolatorTest#testAccelerateInterpolator',
 ]
-plan.update(label='cts'+tag[1:]+'-view-timing-repeat'+suffix,root='/home/art/releases/api29-'+a.release,timeout=100,arguments=dict(timeout_msec='15000',**{'class':','.join(tests)}))
+plan.update(label='cts'+tag[1:]+'-view-timing-repeat'+suffix,root='/opt/saildroid/releases/'+a.release,timeout=100,arguments=dict(timeout_msec='15000',**{'class':','.join(tests)}))
 if a.bounded_visible:plan['visible_seconds']=45
 apk=out/'CtsViewTestCases.apk'
 archive=Archive(base/'official-index.json')

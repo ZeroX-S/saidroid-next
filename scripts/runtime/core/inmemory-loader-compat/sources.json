@@ -9,14 +9,14 @@
       "reference_sha256": "da2a742976ff129e7560929595fc12c3668d33f1ea21bc33292ef4816bab37ae"
     },
     "dalvik/system/BaseDexClassLoader.java": {
-      "sha256": "436ecf284f2ec631791f522c34d2f5aa0f7c3918d8b452ed6fe1b769b40f9e46",
+      "sha256": "01d96fdcc8b0ace0df36e9b4b784dd868c17c27a7b5ff8b701c3c0e4c49dad89",
       "baseline_source": "scripts/runtime/core/BaseDexClassLoader.java",
       "baseline_sha256": "7ab81e8d92cba2bbe4857cd4ab570da06f086ef26f3975686a11ea22aec612cf",
       "reference": "build/evidence/cts-frame-repair-20261031/aosp-extra/loader203-inputs-v1/BaseDexClassLoader.java",
       "reference_sha256": "fe0c92134011ca3bb78ac3a34d4c2e7cd5e9693fe887e4b34f9ccbccf12fa387"
     },
     "dalvik/system/DexPathList.java": {
-      "sha256": "40f435263f03ddd807f339c4e5fb1f399dee33659d8c6cb479a7da0acbc6d38b",
+      "sha256": "8ace5c1210484f50392b516eb36cab8a8e00ff5f564dd5de4c1ed6b1b7df6238",
       "baseline_source": "scripts/runtime/core/DexPathList.java",
       "baseline_sha256": "236c7b144e92296ece105399058c94b53c8f1881c7850a53ab9ccb4adf770987",
       "reference": "build/evidence/cts-frame-repair-20261031/aosp-extra/loader203-inputs-v1/DexPathList.java",

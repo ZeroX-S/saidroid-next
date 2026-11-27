@@ -142,7 +142,7 @@ python3 -m unittest discover -s scripts/compat/tests -v
 应用代码保留在应用 classloader 中，boot 侧测试桥只暴露一个编码后的入口。
 AOSP 测试以规范 LF 字节校验官方哈希，并在临时目录编译规范副本。
 
-## API29 device regression
+## API 28 device regression
 
 This is a focused device regression for the independent ART implementation. It
 is not the Android CTS/VTS runner and does not establish Android certification.
@@ -175,7 +175,7 @@ python3 scripts/compat/build-apk-vm.py unique-apk-tag
 # The WebView flow uses its own signed VerificationProbeActivity APK.
 python3 native/webview/qt-helper/build-probe-apk-vm.py r86-verification2 VerificationProbeActivity
 # Existing HWUI/scroll probes are prerequisites (see native/hwui/README.md).
-bash scripts/compat/run-suite-vm.sh unique-run api29-staged-release unique-apk-tag
+bash scripts/compat/run-suite-vm.sh unique-run api28-staged-release unique-apk-tag
 ```
 
 Set `SD_WEBVIEW_APK_TAG` to a different built WebView APK tag when rerunning.

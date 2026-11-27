@@ -22,7 +22,7 @@ public final class SdAppRegistry {
     public interface Progress { void update(String message); }
     private static final File APPS=new File(System.getProperty("saidroid.apps.directory","/home/art/apps"));
     private static final File DESKTOP=new File(System.getProperty("saidroid.desktop.directory",new File(System.getenv("HOME"),".local/share/applications").getAbsolutePath()));
-    static final String STABLE_LAUNCHER="/home/art/api29-root/libexec/saildroid-app";
+    static final String STABLE_LAUNCHER="/home/art/current/libexec/saildroid-app";
     public static boolean validName(String name){return name!=null&&name.matches("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")&&!name.equals("android")&&!name.startsWith("org.saildroid.");}
     private static void directory(File file)throws IOException{if(!file.isDirectory()&&!file.mkdirs())throw new IOException("无法创建应用目录");}
     private static File child(File parent,String name)throws IOException{File file=new File(parent,name);if(!new File(parent.getCanonicalFile(),name).getAbsolutePath().equals(file.getCanonicalPath()))throw new IOException("应用目录包含无效链接");return file;}

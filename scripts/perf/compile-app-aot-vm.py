@@ -178,7 +178,7 @@ def compile_cache(args):
     require(all(n in files for n in names), 'Boot input absent from accepted reference')
     command = reference['command']
     boot = ':'.join(str(root / n) for n in names)
-    locations = ':'.join('/home/art/api29-root/' + n for n in names)
+    locations = ':'.join('/home/art/current/' + n for n in names)
     reference_boot = ':'.join(str(reference_root / n) for n in names)
     require(option(command, '-Xbootclasspath:') == reference_boot, 'Reference boot order/path differs')
     require(option(command, '-Xbootclasspath-locations:') == locations, 'Logical boot locations differ')

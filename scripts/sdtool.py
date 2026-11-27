@@ -29,7 +29,7 @@ import sys
 import time
 from pathlib import Path
 
-ART_ROOT = Path('/home/art/api29-root')
+ART_ROOT = Path('/home/art/current')
 OPEN = '/home/art/bin/saildroid-open'
 SHOT_DIR = Path('/home/defaultuser/Downloads/SailDroid-Screenshots')
 STATE_DIR = Path('/run/user/100000/saildroid')

@@ -1,9 +1,9 @@
 {
-  "scope": "API29 Int64Ref sendfile carrier over unchanged native MutableLong ABI; null offset retains kernel file-position behavior; success-only copyout; all legacy methods retained",
+  "scope": "API 28 Int64Ref sendfile carrier over unchanged native MutableLong ABI; null offset retains kernel file-position behavior; success-only copyout; all legacy methods retained",
   "baseline_source": "scripts/runtime/core/os-ioctl/android/system/Os.java",
   "baseline_sha256": "850e1c9cfa9a406b21b296362ab02585733a9c24833183ebeee92be15db0dbcd",
   "source": "android/system/Os.java",
-  "sha256": "eaa4d347bf6edc8d2e282a09def559c382976ec391c7d3658201c85665565cb9",
+  "sha256": "422d2c0d513d4256e971c61beb9b7703d38add535d2731357b57735945e69fb2",
   "upstream": {
     "url": "https://android.googlesource.com/platform/libcore/+/android-10.0.0_r16/luni/src/main/java/android/system/Os.java?format=TEXT",
     "sha256": "2f79f9b8c8b5fb4ca045126b16c2be7af893df37eda4a4a75e4f6e120416c252"

@@ -1,4 +1,4 @@
-/* API29-side Surface identity for the host EGL buffer queue. Compile with the
+/* API 28-side Surface identity for the host EGL buffer queue. Compile with the
  * matching Android headers/libc++ ABI; no glibc C++ object crosses this boundary.
  * EGL owns gralloc allocation, dequeue/queue and fences in libhybris. This
  * producer supplies Surface metadata, and rejects any accidental CPU/Android

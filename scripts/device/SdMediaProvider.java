@@ -26,7 +26,7 @@ public final class SdMediaProvider extends ContentProvider {
         db=SQLiteDatabase.create(null);
         db.execSQL("CREATE TABLE media (_id INTEGER PRIMARY KEY,_data TEXT UNIQUE,_display_name TEXT,_size INTEGER,mime_type TEXT,title TEXT,date_added INTEGER,date_modified INTEGER,datetaken INTEGER,width INTEGER,height INTEGER,orientation INTEGER,duration INTEGER,bucket_id INTEGER,bucket_display_name TEXT,media_type INTEGER,is_pending INTEGER DEFAULT 0,is_favorite INTEGER DEFAULT 0,relative_path TEXT,volume_name TEXT)");
         for(String name:COLUMNS)projection.put(name,name);
-        // API29 location columns are redacted without ACCESS_MEDIA_LOCATION.
+        // API 28 location columns are redacted without ACCESS_MEDIA_LOCATION.
         projection.put("latitude","NULL AS latitude");projection.put("longitude","NULL AS longitude");
         projection.put("COUNT(*)","COUNT(*)");projection.put("count(*)","count(*)");
         try{
@@ -119,7 +119,7 @@ public final class SdMediaProvider extends ContentProvider {
     }
     @Override public synchronized Cursor query(Uri uri,String[] columns,String selection,String[] args,String order){
         readPermission();String where=uriWhere(uri);try{refresh();}catch(IOException failure){throw new IllegalStateException("Cannot refresh host media",failure);}SQLiteQueryBuilder query=new SQLiteQueryBuilder();query.setTables("media");query.setProjectionMap(projection);query.setStrict(true);query.appendWhere(where);
-        String limit=uri.getQueryParameter("limit");if(limit!=null){if(!limit.matches("[0-9]{1,10}(,[0-9]{1,10})?"))throw new IllegalArgumentException("Invalid media limit");for(String value:limit.split(","))if(Long.parseLong(value)>Integer.MAX_VALUE)throw new IllegalArgumentException("Media limit exceeds API29 bounds");}
+        String limit=uri.getQueryParameter("limit");if(limit!=null){if(!limit.matches("[0-9]{1,10}(,[0-9]{1,10})?"))throw new IllegalArgumentException("Invalid media limit");for(String value:limit.split(","))if(Long.parseLong(value)>Integer.MAX_VALUE)throw new IllegalArgumentException("Media limit exceeds API 28 bounds");}
         Cursor result=query.query(db,columns==null?COLUMNS:columns,selection,args,null,null,order,limit);
         System.err.println("SDMEDIASTORE=query|collection="+uri.getPathSegments().get(1)+"|columns="+Arrays.toString(columns)+"|rows="+result.getCount());return result;
     }

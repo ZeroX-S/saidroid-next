@@ -21,7 +21,7 @@ import java.lang.reflect.*;
 import java.util.*;
 
 /**
- * API29 WebView provider using an isolated host Qt/WPE process. Pixel and event
+ * API 28 WebView provider using an isolated host Qt/WPE process. Pixel and event
  * traffic is asynchronous and bounded; the host never creates a visible window.
  * An absent or failed renderer produces an error callback and a diagnostic page.
  * See native/webview/qt-helper/UPSTREAM.md for verified scope and current gaps.
@@ -663,7 +663,7 @@ public final class SdWebViewProvider {
             log("state|phase=error_no_renderer|url=" + target + "|ms=" + ms
                     + "|code=" + errorCode + "|renderer=" + (engine == null ? "none" : "qt-wpe"));
             if (client != null) {
-                // Both overloads exist in API29. The base WebViewClient forwards the
+                // Both overloads exist in API 28. The base WebViewClient forwards the
                 // API23 one to the legacy one, so blindly calling both would deliver
                 // the same error twice to anyone overriding only the legacy method.
                 // Instead: call the overload(s) this client actually overrides, so the

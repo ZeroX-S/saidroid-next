@@ -96,7 +96,7 @@ def main():
      result['attempt_limits']['runner_test_timeouts_msec'][str(n)]=int(args['timeout_msec'])
      values=set(result['attempt_limits']['runner_test_timeouts_msec'].values())
      result['attempt_limits']['runner_test_timeout_msec']=next(iter(values))if len(values)==1 else None
-     runlabel=label+'-'+str(n);spec=dict(label=runlabel,module=name,root='/home/art/releases/api29-'+a.release,package=target,test_package=package,component=package+'/'+selected_instrument['name'],arguments=args,timeout=maximum,expected_boot=a.expected_boot,apks=[dict(**{k:x[k]for k in ['package','file','sha256']},debuggable=x['manifest']['application'].get('debuggable',False))for x in apks],dynamic_configs=configs,pushed_files=pushed)
+     runlabel=label+'-'+str(n);spec=dict(label=runlabel,module=name,root='/opt/saildroid/releases/'+a.release,package=target,test_package=package,component=package+'/'+selected_instrument['name'],arguments=args,timeout=maximum,expected_boot=a.expected_boot,apks=[dict(**{k:x[k]for k in ['package','file','sha256']},debuggable=x['manifest']['application'].get('debuggable',False))for x in apks],dynamic_configs=configs,pushed_files=pushed)
      directories=directory_spec(module['preparers'])
      if directories:spec['directory_preparation']=directories
      spec['hidden_api_checks']=hidden_api_checks(runner)

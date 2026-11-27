@@ -5,7 +5,7 @@ import java.lang.ref.WeakReference;
 import java.io.*;
 import java.util.*;
 
-/** Real API29 JNI / private-kernel Binder regression; no UI or fabricated events. */
+/** Real API 28 JNI / private-kernel Binder regression; no UI or fabricated events. */
 public final class SensorServiceProbe {
     private static Object call(Class<?> type,String name,Class<?>[] types,Object...args)throws Exception{
         Method method=type.getDeclaredMethod(name,types);method.setAccessible(true);return method.invoke(null,args);
@@ -34,7 +34,7 @@ public final class SensorServiceProbe {
         registry.addService("saidroid.process.sensorprobe."+android.os.Process.myPid(),new Binder(),false,0);
         IBinder sensor=registry.getService("sensorservice");if(sensor==null||!sensor.isBinderAlive())throw new AssertionError("Sensor service absent");
         if(args[0].equals("leak")){for(int i=0;i<8;i++)connection(sensor);System.err.println("SENSOR_PROBE=abandoned|channels=8");Runtime.getRuntime().halt(0);}
-        // API29's native-compatible addService proxy ignores exception replies.
+        // API 28's native-compatible addService proxy ignores exception replies.
         // Check the service identity rather than expecting a Java exception.
         try{registry.addService("sensorservice",new Binder(),false,0);}catch(SecurityException expected){}
         if(!sensor.equals(registry.getService("sensorservice")))throw new AssertionError("Platform service overwrite accepted");

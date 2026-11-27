@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise API28 and API29 BlockGuard callbacks over the loaded JNI collector."""
+"""Exercise API28 and API 28 BlockGuard callbacks over the loaded JNI collector."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -52,11 +52,11 @@ public final class GcProbe {
 
 variants = (
     ("api28", "", "", "null", 0),
-    ("api29", "void onExplicitGc();", "public void onExplicitGc() { ++calls; }", "null", 1),
-    ("api29-policy-failure", "void onExplicitGc();",
+    ("explicit-gc", "void onExplicitGc();", "public void onExplicitGc() { ++calls; }", "null", 1),
+    ("explicit-gc-policy-failure", "void onExplicitGc();",
      "public void onExplicitGc() { ++calls; throw (RuntimeException)FAILURE; }",
      'new IllegalStateException("policy failure")', 1),
-    ("api29-policy-method-error", "void onExplicitGc();",
+    ("explicit-gc-policy-method-error", "void onExplicitGc();",
      "public void onExplicitGc() { ++calls; throw (Error)FAILURE; }",
      'new NoSuchMethodError("callback failure")', 1),
 )

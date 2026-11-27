@@ -500,7 +500,7 @@ public final class VMDebug {
         nativeAttachAgent(agent, null);
     }
 
-    /** API29 overload: preserve the agent's actual application class loader. */
+    /** API 28 overload: preserve the agent's actual application class loader. */
     public static void attachAgent(String agent, ClassLoader classLoader) throws IOException {
         nativeAttachAgent(agent, classLoader);
     }

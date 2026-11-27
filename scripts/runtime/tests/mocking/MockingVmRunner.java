@@ -3,7 +3,7 @@ public final class MockingVmRunner {
     public static void main(String[] args) throws Exception {
         System.load(System.getProperty("saidroid.bridge.library"));
         Class<?> bridge=Class.forName("SdBridge");
-        String nativeRoot="/var/tmp/saidroid-next-api29-native-20261025-r1";
+        String nativeRoot="/var/tmp/saidroid-next-native-20261025-r1";
         String dirs=nativeRoot+"/lib64:"+nativeRoot+"/apex/com.android.runtime.debug/lib64:"
                 +nativeRoot+"/apex/com.android.conscrypt/lib64:"+nativeRoot+"/apex/com.android.resolv/lib64";
         if(!(Boolean)bridge.getMethod("loadBionicLibrary",String.class,String.class).invoke(null,

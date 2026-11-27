@@ -58,7 +58,7 @@ int main(int argc,char **argv){
         void(*parse)(const char*,const char*)=dlsym(linker,"dl_parse_library_path");assert(parse);
         char *directory=strdup(argv[2]);assert(directory);char *slash=strrchr(directory,'/');assert(slash);*slash=0;parse(directory,":");free(directory);
         void *guest=open_guest(argv[2],RTLD_NOW);assert(guest);int(*check)(void)=symbol(guest,"regex_guest_check");assert(check&&check()==0);
-        puts("API29_REGEX_GUEST=PASS|loader=bionic|symbols=regcomp-regexec-regfree");
+        puts("SDREGEX_GUEST=PASS|loader=bionic|symbols=regcomp-regexec-regfree");
     }
-    munmap(area,page*4);printf("API29_REGEX_ABI=PASS|legacy_guard_fault=%s|android_object=32|android_offsets=64bit|flags=translated|startend=verified|threads=4|cycles=2000\n",negative?"reproduced":"skipped");return 0;
+    munmap(area,page*4);printf("SDREGEX_ABI=PASS|legacy_guard_fault=%s|android_object=32|android_offsets=64bit|flags=translated|startend=verified|threads=4|cycles=2000\n",negative?"reproduced":"skipped");return 0;
 }

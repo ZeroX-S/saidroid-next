@@ -2,7 +2,7 @@
   "scope": "All BaseDexClassLoader classpath resource and zip-native lookups use scoped real archives: lookup closes immediately; resource streams own/close archive. No permanent lazy classpath JAR FD; original explicit cached public handler retained. Signed-resource verification and actual CloseGuard remain enabled.",
   "files": {
     "dalvik/system/DexPathList.java": {
-      "sha256": "2063ba6a40ba8398a49cf6417e3155373b59f9b13877c5e1315fa6c1b208f8ba",
+      "sha256": "f4da51d9dee92852f447cc4cf5f033b71fc42b5ae05dff2a3bb2947312f7caa7",
       "baseline_source": "scripts/runtime/core/inmemory-loader-compat/dalvik/system/DexPathList.java",
       "baseline_sha256": "40f435263f03ddd807f339c4e5fb1f399dee33659d8c6cb479a7da0acbc6d38b",
       "reference": "scripts/runtime/core/inmemory-loader-compat/dalvik/system/DexPathList.java",

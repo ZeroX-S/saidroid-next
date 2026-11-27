@@ -1,6 +1,6 @@
 # 源码与构建
 
-本仓库维护面向 Sailfish OS（aarch64）的 Android 9（API 28）独立 ART 兼容运行时源码、固定上游依赖与兼容性检查工具链。不再支持构建或打包 API 29 运行时目标。
+本仓库维护面向 Sailfish OS（aarch64）的 Android 9（API 28）独立 ART 兼容运行时源码、固定上游依赖与兼容性检查工具链。
 
 ## 获取源码
 

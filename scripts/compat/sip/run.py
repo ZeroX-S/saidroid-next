@@ -44,8 +44,8 @@ def art_command(root, mode, peer, raw, binder=False):
                 installed + '/bin/dalvikvm', *options, *arguments]
     boot = [installed + '/' + name for name in runtime['boot_jars']]
     boot.extend([installed + '/lib/runtime.jar', installed + '/lib/java-cli-bootstrap.jar'])
-    locations = ['/home/art/api29-root/' + name for name in runtime['boot_jars']]
-    locations.extend(['/home/art/api29-root/lib/runtime.jar', installed + '/lib/java-cli-bootstrap.jar'])
+    locations = ['/home/art/current/' + name for name in runtime['boot_jars']]
+    locations.extend(['/home/art/current/lib/runtime.jar', installed + '/lib/java-cli-bootstrap.jar'])
     environment.extend([
         'ANDROID_ROOT=' + installed,
         'ANDROID_RUNTIME_ROOT=' + installed + '/apex/com.android.runtime.debug',
@@ -55,7 +55,7 @@ def art_command(root, mode, peer, raw, binder=False):
         'LD_LIBRARY_PATH=' + installed + '/lib:/home/art/lib',
         'LD_PRELOAD=' + ':'.join(installed + '/lib/' + name for name in
             ('libsdmath-precision.so', 'libsdstrictmath-fdlibm.so', 'libsdcharacter-icu63.so',
-             'libsdhost29.so', 'libdl_bio.so.0')) + ':libresolv.so.2'])
+             'libsdcompat.so', 'libdl_bio.so.0')) + ':libresolv.so.2'])
     options = ['-XXlib:' + installed + '/lib/libart.so', '-Xnoimage-dex2oat', '-Xusejit:false',
                '-Ximage:/home/art/data/sip-fixture/missing-boot.art',
                '-Xbootclasspath:' + ':'.join(boot), '-Xbootclasspath-locations:' + ':'.join(locations),

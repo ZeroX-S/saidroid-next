@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Extract system from a GPT/dynamic-partition emulator image, read-only.
 
-Layout: AOSP system/core/fs_mgr/liblp/include/liblp/metadata_format.h (API 29).
+Layout: AOSP system/core/fs_mgr/liblp/include/liblp/metadata_format.h (API 28).
 Only linear and zero extents are accepted; no device nodes, mounts or loop devices.
 """
 from pathlib import Path
@@ -55,6 +55,6 @@ def unpack(image:Path,out:Path):
    (out/(name+'-root.txt')).write_text(result.stdout+result.stderr)
    record.append(dict(name=name,bytes=total,extents=count,attributes=attributes));print(result.stdout)
   assert len(record)==1
- (out/'partitions.json').write_text(json.dumps(record,indent=2)+'\n');print('API29_SYSTEM=unpacked|'+str(record))
+ (out/'partitions.json').write_text(json.dumps(record,indent=2)+'\n');print('SDSYSTEM=unpacked|'+str(record))
 if __name__=='__main__':
  parser=argparse.ArgumentParser();parser.add_argument('image',type=Path);parser.add_argument('output',type=Path);args=parser.parse_args();unpack(args.image,args.output)

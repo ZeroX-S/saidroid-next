@@ -2,7 +2,7 @@
 from pathlib import Path
 import os,subprocess,shutil,json
 assert 'ID=sailfishos'in Path('/etc/sailfish-release').read_text()
-root=Path('/home/art/api29-root').resolve()
+root=Path('/home/art/current').resolve()
 server=subprocess.run(['pidof','system_server'],capture_output=True,text=True,timeout=4)
 commands={n:shutil.which(n)for n in ['adbd','am','pm','cmd','getprop','dumpsys']}
 identity={}

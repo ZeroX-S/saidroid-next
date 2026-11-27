@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Build the isolated Android API29 compatibility APK inside the build VM.
+"""Build the isolated Android API 28 compatibility APK inside the build VM.
 """
 from pathlib import Path
 import hashlib, json, os, subprocess, sys, zipfile
 
 REPO = Path('/media/psf/Home/WorkSpace/saidroid-next')
-INPUTS = REPO / 'build/codex-api29/inputs'
+INPUTS = REPO / 'build/inputs'
 FRAMEWORK_JAR = INPUTS / 'android-all-10-robolectric-5803371.jar'
 R8 = INPUTS / 'r8-8.3.37.jar'
 JAVA = Path(os.environ.get('JAVA_HOME', '/tmp/jdkfull/jdk-21.0.13+9')) / 'bin'
 AAPT_TOOL = Path('/var/tmp/saidroid-next-aapt-tools-20261025-r1/root')
 SIGNING = Path('/var/tmp/saidroid-next-private-signing-20261025')
-FRAMEWORK_APK = Path('/home/art/api29-root/system/framework/framework-res.apk')
+FRAMEWORK_APK = Path('/home/art/current/system/framework/framework-res.apk')
 PACKAGE = 'org.example.saildroid.compatprobe'
 ACTIVITY = 'CompatibilityActivity'
 
@@ -21,7 +21,7 @@ def main():
         raise SystemExit('usage: build-apk-vm.py <tag>')
     tag = sys.argv[1]
     software = tag.endswith('-software')
-    out = Path('/var/tmp/saidroid-next-api29-compatprobe-' + tag)
+    out = Path('/var/tmp/saidroid-next-compatprobe-' + tag)
     assert str(out).startswith('/var/tmp/saidroid-next-'), 'keep outputs under /var/tmp'
     out.mkdir(parents=True, exist_ok=False)
     classes = out / 'classes'

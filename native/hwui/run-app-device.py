@@ -2,7 +2,7 @@ from pathlib import Path
 import os,sys,json,subprocess,time,signal,pwd
 label=sys.argv[1];pkg='org.example.saildroid.hwuiprobe';tool='/home/art/bin/sdtool.py'
 account=pwd.getpwnam('defaultuser')
-root=Path('/home/art/api29-root');old=root.resolve();candidate=Path('/home/art/releases')/sys.argv[2];assert candidate.is_dir()
+root=Path('/home/art/current');old=root.resolve();candidate=Path('/home/art/releases')/sys.argv[2];assert candidate.is_dir()
 boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip();lip=subprocess.check_output(['pidof','lipstick'],text=True).strip()
 software=len(sys.argv)>3 and sys.argv[3]=='software'
 expect=str(not software).lower()

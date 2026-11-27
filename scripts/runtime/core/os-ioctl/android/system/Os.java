@@ -270,7 +270,7 @@ public final class Os {
   /** @hide */ public static InetAddress ioctlInetAddress(FileDescriptor fd, int cmd, String interfaceName) throws ErrnoException { return Libcore.os.ioctlInetAddress(fd, cmd, interfaceName); }
   /** @hide */ public static int ioctlInt(FileDescriptor fd, int cmd, MutableInt arg) throws ErrnoException { return Libcore.os.ioctlInt(fd, cmd, arg); }
 
-  /** API29 carrier type, delegated to the same existing native ioctl.
+  /** API 28 carrier type, delegated to the same existing native ioctl.
    * The legacy MutableInt overload remains for old callers and native ABI.
    * Copy output only on success, as Android10 Linux_ioctlInt does.
    * @hide

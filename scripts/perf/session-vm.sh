@@ -48,13 +48,13 @@ echo "=== deploy $release"
 # A failed earlier deploy can leave its staging directory behind, and the
 # deployer refuses to start while it exists. It only ever holds our own
 # half-installed tree under /home/art/test.
-stage=/home/art/test/api29-deploy-20261026-$release
+stage=/home/art/test/sd-deploy-20261026-$release
 sshpass -e ssh -o StrictHostKeyChecking=no -o ConnectTimeout=8 root@bonito \
   "if [ -e '$stage' ]; then rm -rf '$stage' && echo stage_removed=$stage; fi" 2>&1 | tail -1
 python3 scripts/perf/deploy-perf-release-vm.py "$release" || exit 4
 echo "=== deploy done at $(date -Is) ($(( $(date +%s) - start ))s)"
 else
-echo "=== deploy skipped (--no-deploy), measuring the installed release: $(sshpass -e ssh -o StrictHostKeyChecking=no root@bonito 'readlink /home/art/api29-root' 2>/dev/null)"
+echo "=== deploy skipped (--no-deploy), measuring the installed release: $(sshpass -e ssh -o StrictHostKeyChecking=no root@bonito 'readlink /home/art/current' 2>/dev/null)"
 fi
 
 if [ "$apk" -eq 1 ]; then

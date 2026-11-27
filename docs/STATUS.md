@@ -1,6 +1,6 @@
 # 当前验证范围（Android 9 / API 28）
 
-主线运行时已统一收敛为 Android 9（API 28）兼容目标，移除了旧的 API 29 运行时支持与 `r321o` 历史快照。
+主线运行时统一采用 Android 9（API 28）独立 ART 架构与 `/home/art/current` 激活目录布局。
 
 ## 已整合与验证的关键范围
 

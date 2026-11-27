@@ -1,4 +1,4 @@
-"""Compile optional API29 array/null and timezone behavior corrections.
+"""Compile optional API 28 array/null and timezone behavior corrections.
 
 The original public, package and native declarations remain available. Only
 explicitly changed nested implementations are replaced; other generated nested

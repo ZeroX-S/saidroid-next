@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix='media-profile-contract-', dir=REPO / 'b
     reject('wrong_result', lambda p, r, f: p[0].update(result_sha256='0' * 64))
     reject('wrong_log', lambda p, r, f: p[0].update(source_log_sha256='0' * 64))
     reject('underpopulated_other_size', lambda p, r, f: p[-1].update(width=640, height=360))
-    reject('mixed_runtime', lambda p, r, f: p[-1].update(runtime='/home/art/releases/api29-r184-native-candidate'))
+    reject('mixed_runtime', lambda p, r, f: p[-1].update(runtime='/opt/saildroid/releases/r184-native-candidate'))
     reject('mixed_boot', lambda p, r, f: r['implementation_identity'].update(boot='00000000-0000-0000-0000-000000000000'))
     reject('wrong_native_library', lambda p, r, f: r['implementation_identity']['host_encoder'].update(sha256='0' * 64))
     reject('no_identity_mapping', lambda p, r, f: r['implementation_identity'].update(host_codec_processes=[]))

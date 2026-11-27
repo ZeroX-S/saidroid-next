@@ -9,7 +9,7 @@
 SailDroid 采用**独立 ART + Bionic 符号转译 + 进程内伪系统服务 + Wayland 原生窗口宿主**路线，每个 Android 应用（及其声明的 `:service`/`:provider`/`:receiver` 子进程）以普通用户身份运行在独立 Linux 进程中：
 
 - **宿主控制平面**：`saildroid-app`（文件 capability 初始化调度与 `oom_score_adj` 后立即降权）→ `saildroid-host --session`（Session D-Bus 上的 `org.saildroid.HostManager1`）+ `SdBinderRegistry`（私有 Binder 上的服务注册表）。
-- **应用运行时平面**：`saildroid-host` + `libsdhost29.so`（运行时兼容名，源码位于 [`native/compat/runtime-*.c`](../native/compat/)）→ [`SdRuntime`](../scripts/device/SdRuntime.java) + [`SdServices`](../scripts/device/SdServices.java)（23 个进程内系统服务适配）+ [`sdbridge.c`](../scripts/device/sdbridge.c)（`bionic_translation` 加载 Android 原生库）。
+- **应用运行时平面**：`saildroid-host` + `libsdcompat.so`（源码位于 [`native/compat/runtime-*.c`](../native/compat/)）→ [`SdRuntime`](../scripts/device/SdRuntime.java) + [`SdServices`](../scripts/device/SdServices.java)（进程内系统服务适配）+ [`sdbridge.c`](../scripts/device/sdbridge.c)（`bionic_translation` 加载 Android 原生库）。
 - **图形、WebView 与媒体辅助平面**：[`sdwindow.c`](../native/window/sdwindow.c)（Wayland 主窗口、HWUI `wl_subsurface` 与软件 SHM 合成）、[`sdwebviewd.cpp`](../native/webview/qt-helper/sdwebviewd.cpp)（外部 Qt5 + Atlantic WPE 进程）、[`camera-host.cpp`](../native/media/droid-camera/camera-host.cpp)（`sdcamera-helper` Camera1 桥接）、GStreamer 播放器与 PulseAudio 音频/RTP 通话。
 
 ---
@@ -49,7 +49,7 @@ SailDroid 采用**独立 ART + Bionic 符号转译 + 进程内伪系统服务 + 
 ### 阶段 P0：工程消债与热路径止血（已完成）
 
 - [x] 将散落在历史兼容实验目录中的活跃生产源码（`SdPendingIntents`、`SdManifestReceivers`、`audio-connection.hpp`）迁回标准目录。
-- [x] 清理 700+ 个无引用的历史一次性调试脚本与 `baseline` 快照副本；将活跃源码路径从 `api29` 中性化为 `scripts/runtime/` 与 `native/compat/runtime-*`（保留设备端 `/home/art/api29-root` 与 `libsdhost29.so` 运行时兼容契约）。
+- [x] 清理 700+ 个无引用的历史一次性调试脚本与 `baseline` 快照副本；将活跃源码路径与设备端运行时链接统一收敛为 `scripts/runtime/`、`native/compat/runtime-*`、`/home/art/current` 与 `libsdcompat.so`。
 - [x] 展开 [`sdwindow.c`](../native/window/sdwindow.c) 超长单行代码；全量缓存窗口/音频 JNI `jmethodID` 与 Direct `ByteBuffer` 引用；缓存 [`host-manager.cpp`](../native/host/host-manager.cpp) D-Bus 调用方凭据；复用 [`SdWindowSession.java`](../scripts/device/SdWindowSession.java) 窗口序与触控事件数组、惰性初始化 [`SdSurfaceStore.java`](../scripts/device/SdSurfaceStore.java) 合成画笔并缓存 [`SdApkPackage.java`](../scripts/device/SdApkPackage.java) 权限表。
 - [x] 建立统一回归测试入口 [`tools/run-tests.py`](../tools/run-tests.py)（含隔离 D-Bus / PulseAudio / Weston Wayland 实装守护进程、`fakeroot` 打包属性夹具与 `qemu-aarch64-static` 跨架构验证）及 GitHub Actions 自动预检门禁。
 

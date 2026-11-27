@@ -2,7 +2,7 @@ from pathlib import Path
 import os,sys,json,subprocess,time,signal,pwd
 label=sys.argv[1];pkg='org.example.saildroid.compatprobe';tool='/home/art/bin/sdtool.py'
 account=pwd.getpwnam('defaultuser')
-root=Path('/home/art/api29-root');old=root.resolve();candidate=Path('/home/art/releases')/sys.argv[2];assert candidate.is_dir()
+root=Path('/home/art/current');old=root.resolve();candidate=Path('/home/art/releases')/sys.argv[2];assert candidate.is_dir()
 boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip();lip=subprocess.check_output(['pidof','lipstick'],text=True).strip()
 watch=subprocess.Popen(['/bin/sh','-c','sleep 48; mcetool --blank-screen'],start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 record=None
@@ -32,7 +32,7 @@ try:
  assert text.count('SDCOMPAT=pass|case=')==24
  wait_marker('SDHWUI=first_app_frame_presented|parent_mapped=true',8)
  assert 'SDRUNTIME=failed' not in text
- print('ANDROID_API29_CONTRACTS=ready|cases=24|signed_apk=true|screen_off=true')
+ print('SDCONTRACTS=ready|cases=24|signed_apk=true|screen_off=true')
 
 finally:
  close_result=subprocess.run(['python3',tool,'--package',pkg,'close'],timeout=15)

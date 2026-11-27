@@ -39,5 +39,5 @@ int main(int argc,char **argv){
     assert(bionic_sigprocmask(SIG_SETMASK,&previous,NULL)==0);
     errno=EBUSY;assert(bionic_pthread_sigmask(999,&empty,NULL)==EINVAL&&errno==EBUSY);
     munmap(region,page*2);
-    puts("API29_SIGNAL_ABI=PASS|guard_page=8-byte-mask|claimed_handler=first|user_handler=delivered|pthread_errors=preserved");return 0;
+    puts("SDSIGNAL_ABI=PASS|guard_page=8-byte-mask|claimed_handler=first|user_handler=delivered|pthread_errors=preserved");return 0;
 }

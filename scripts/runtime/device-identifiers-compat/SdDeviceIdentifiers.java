@@ -2,7 +2,7 @@ import android.os.Binder;
 import android.os.IBinder;
 import android.os.IDeviceIdentifiersPolicyService;
 
-/** API29 identifier access boundary for hosted ordinary applications.
+/** API 28 identifier access boundary for hosted ordinary applications.
  *
  * The current host has no Android privileged-phone-state grants, carrier
  * privileges, device/profile owners, identifier AppOp grants or dangerous

@@ -110,7 +110,7 @@ class Store {
   uint8_t extra=0;ssize_t more;do{more=::read(f.value,&extra,1);}while(more<0&&errno==EINTR);wipe_bytes(&extra,1);check(more==0,"Private key blob grew during read");
   check(bytes.size()>=16,"Incomplete private key blob");uint32_t header[4];memcpy(header,bytes.data(),sizeof(header));check(header[0]==0x53444b31&&header[1]==1&&kinds.count(header[2])&&(header[3]>0||header[2]==4)&&header[3]==bytes.size()-16,"Invalid private key blob format");return {header[2],std::vector<uint8_t>(bytes.begin()+16,bytes.end())};
  }
- // API29 getmtime uses actual pinned file st_mtime in whole Unix seconds.
+ // API 28 getmtime uses actual pinned file st_mtime in whole Unix seconds.
  // Validate the same UID namespace/file/header as other record access, without
  // returning or allocating the private payload.
  int64_t modification_time(uid_t caller,const std::string&alias)const {

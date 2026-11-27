@@ -59,7 +59,7 @@ INJECTORS = (
 ACTIVE_INJECTOR = INJECTORS[0]
 SHOTS = Path('/home/defaultuser/Downloads/SailDroid-Screenshots')
 EXPECTED_ROOT = os.environ.get('SAILDROID_EXPECT_COMPONENT',
-                               '/home/art/releases/api29-20261026-r63')
+                               '/opt/saildroid/releases/20261026-r63')
 EXPECTED_BOOT = '5db879ed-48ea-4bf0-b5c1-64e271c11045'
 PREFLIGHT_LIPSTICK = ['']
 EXPECTED_LIPSTICK = '9800'
@@ -713,7 +713,7 @@ class Matrix:
                        'lipstick_at_start': run(['pidof', 'lipstick']).stdout.strip(),
                        'boot': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                        'lipstick': run(['pidof', 'lipstick']).stdout.strip(),
-                       'component': str(Path('/home/art/api29-root').resolve())}
+                       'component': str(Path('/home/art/current').resolve())}
         self.report['lipstick_start_ticks'] = proc_start_ticks(
             self.report['lipstick_at_start'])
 
@@ -1323,7 +1323,7 @@ def main():
                              'Android window and require native+Java+handled evidence '
                              '(e.g. 791,1900 = centre of the QQ login button)')
     parser.add_argument('--expect-component', default=None,
-                        help='expected /home/art/api29-root target (defaults to the r63 '
+                        help='expected /home/art/current target (defaults to the r63 '
                              'delivery build; pass the perf/webview build when testing one)')
     args = parser.parse_args()
     if getattr(args, 'expect_component', None):

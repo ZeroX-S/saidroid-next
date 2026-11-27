@@ -5,7 +5,7 @@ import android.os.Process;
 import java.lang.reflect.*;
 import java.util.*;
 
-/** API 29 package service. Answers derive from the real selected APK. */
+/** API 28 package service. Answers derive from the real selected APK. */
 public final class SdPackageManagerService implements InvocationHandler {
     private static final SdPackageManagerService instance=new SdPackageManagerService();
     private final Binder binder=new Binder();private final IPackageManager service;

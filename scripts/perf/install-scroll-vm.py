@@ -23,7 +23,7 @@ SCP = ['sshpass', '-e', 'scp', '-o', 'StrictHostKeyChecking=no', '-O',
 def main():
     if len(sys.argv) != 2:
         raise SystemExit('usage: install-scroll-vm.py <tag>')
-    apk = Path('/var/tmp/saidroid-next-api29-perfscroll-' + sys.argv[1]) / 'scroll.apk'
+    apk = Path('/var/tmp/saidroid-next-perfscroll-' + sys.argv[1]) / 'scroll.apk'
     assert apk.is_file(), 'build the APK first'
     env = dict(os.environ, SSHPASS=os.environ['SSHPASS'])
     subprocess.run(SSH + ['install -d -m0755 ' + BASE + ' ' + BASE + '/lib ' + BASE + '/data'],

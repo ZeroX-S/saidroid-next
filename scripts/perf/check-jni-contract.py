@@ -30,7 +30,7 @@ import argparse, os, re, shutil, subprocess, sys, tempfile, zipfile
 REPO = Path(__file__).resolve().parents[2]
 NATIVE_DIR = REPO / 'native/window'
 JAVA_DIR = REPO / 'scripts/device'
-INPUTS = REPO / 'build/codex-api29/inputs'
+INPUTS = REPO / 'build/inputs'
 FRAMEWORK_JAR = INPUTS / 'android-all-10-robolectric-5803371.jar'
 JAVA_BIN = Path(os.environ.get('JAVA_HOME', '/tmp/jdkfull/jdk-21.0.13+9')) / 'bin'
 

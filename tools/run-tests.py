@@ -102,7 +102,7 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
     ], check=True)
     subprocess.run([
         'gcc', '-shared', '-fPIC', '-O2', '-Wall',
-        '-o', str(out / 'libsdhost29.so'),
+        '-o', str(out / 'libsdcompat.so'),
         *[str(REPO / f'native/compat/runtime-{part}.c') for part in (
             'host', 'fdsan', 'signal', 'diagnostics', 'regex', 'egl-host',
             'thread', 'cfi', 'renderscript', 'native-loader', 'hardware-loader', 'shared-dex',

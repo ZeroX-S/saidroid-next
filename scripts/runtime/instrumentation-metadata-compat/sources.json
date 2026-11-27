@@ -8,7 +8,7 @@
       "patch_sha256": "3c6fc1717f19b7ba95034f1ee88eb88c899de74b31dfab8e07d5e74fc066f7ce"
     },
     "SdPackageManagerService.java": {
-      "sha256": "bfb32ac54925182cda1d24dc60c5f33b8e1ce1d0e103c69658831f2af3e94c56",
+      "sha256": "94e5a3f84186032c351d87a28c54dab7d7353fff21b69943c01821e6ae7ed13b",
       "baseline_source": "scripts/device/SdPackageManagerService.java",
       "baseline_sha256": "9d31c7a0c813aeaca9623841c1be8a61167aa17c397e16c13a947fa2abe9c3eb",
       "patch_sha256": "6729748add588da56db437fb94d9b1be7d04559799af2546f3f6862a4de28a27"

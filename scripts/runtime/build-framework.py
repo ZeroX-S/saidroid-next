@@ -41,7 +41,7 @@ for file in args.platform_dex:
  platform_types.update(types)
  platform_files[str(file)]=hashlib.sha256(data).hexdigest()
 included=[];excluded=[];platform_replaced=[];path_changes=[]
-private_root=b'/home/art/api29-root'
+private_root=b'/home/art/current'
 def private_paths(name,data):
  # Keep Android's implementation; relocate only platform-owned file resources.
  # Do not touch system properties, version constants, class names or methods.

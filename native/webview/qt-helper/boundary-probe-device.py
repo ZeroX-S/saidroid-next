@@ -1,7 +1,7 @@
 from pathlib import Path
 import os,sys,re,pwd,subprocess,time,json,struct,threading,queue,signal,http.server,base64,hashlib
 label=sys.argv[1];release=sys.argv[2]
-assert re.fullmatch('[a-z0-9-]+',label) and re.fullmatch('api29-[a-z0-9-]+',release)
+assert re.fullmatch('[a-z0-9-]+',label) and re.fullmatch('[a-z0-9][a-z0-9.-]*',release)
 user=pwd.getpwnam('defaultuser');base=Path('/home/art/test')/label;base.mkdir(exist_ok=False);os.chown(base,user.pw_uid,user.pw_gid)
 def compositor_health():
  e=dict(os.environ,XDG_RUNTIME_DIR='/run/user/100000',WAYLAND_DISPLAY='../../display/wayland-0')

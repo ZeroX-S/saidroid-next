@@ -2,7 +2,7 @@ import android.opengl.*;
 import android.graphics.Bitmap;
 import java.nio.*;
 
-/** Ordinary-user API29 JNI/backend test; no window, input, account, or system changes. */
+/** Ordinary-user API 28 JNI/backend test; no window, input, account, or system changes. */
 public final class EglPbufferProbe {
     static void check(boolean value,String step){if(!value)throw new AssertionError(step+"|egl_error=0x"+Integer.toHexString(EGL14.eglGetError()));}
     public static void main(String[] args){try{
@@ -29,6 +29,6 @@ public final class EglPbufferProbe {
         String renderer=GLES20.glGetString(GLES20.GL_RENDERER);
         GLES20.glDeleteTextures(1,texture,0);GLES20.glDeleteProgram(program);GLES20.glDeleteShader(vertex);GLES20.glDeleteShader(fragment);
         EGL14.eglMakeCurrent(display,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_SURFACE,EGL14.EGL_NO_CONTEXT);check(EGL14.eglDestroySurface(display,surface),"destroySurface");check(EGL14.eglDestroyContext(display,context),"destroyContext");check(EGL14.eglTerminate(display),"terminate");
-        System.err.println("API29_EGL=PASS|version="+version[0]+"."+version[1]+"|renderer="+renderer+"|pbuffer=2x2|shader=compiled-linked|Bitmap_upload=pass|readback=255,0,0,255|uid="+android.os.Process.myUid());Runtime.getRuntime().halt(0);
-    }catch(Throwable error){error.printStackTrace();System.err.println("API29_EGL=failed");Runtime.getRuntime().halt(9);}}
+        System.err.println("SDEGL=PASS|version="+version[0]+"."+version[1]+"|renderer="+renderer+"|pbuffer=2x2|shader=compiled-linked|Bitmap_upload=pass|readback=255,0,0,255|uid="+android.os.Process.myUid());Runtime.getRuntime().halt(0);
+    }catch(Throwable error){error.printStackTrace();System.err.println("SDEGL=failed");Runtime.getRuntime().halt(9);}}
 }

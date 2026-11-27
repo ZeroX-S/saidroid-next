@@ -48,5 +48,5 @@ int main(void){
     for(int i=0;i<4;i++)assert(pthread_join(threads[i],NULL)==0);
     int fd=open("/dev/null",O_RDONLY);uint64_t tag=android_fdsan_create_owner_tag(3,123);
     android_fdsan_exchange_owner_tag(fd,0,tag);assert(close(fd)==0);assert(android_fdsan_get_owner_tag(fd)==0);
-    puts("API29_FDSAN=PASS|tagged_closes=2000|threads=4|host_close=retired|forks=8|parent_tags=preserved");return 0;
+    puts("SDFDSAN=PASS|tagged_closes=2000|threads=4|host_close=retired|forks=8|parent_tags=preserved");return 0;
 }

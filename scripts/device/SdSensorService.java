@@ -3,7 +3,7 @@ import android.system.*;
 import java.io.*;
 import java.util.*;
 
-/** API29 native sensor protocol. No host sensors are exposed by this component. */
+/** API 28 native sensor protocol. No host sensors are exposed by this component. */
 public final class SdSensorService extends Binder {
     private static final String SERVER="android.gui.SensorServer",EVENT="android.gui.SensorEventConnection";
     private final SdBinderRegistry registry;

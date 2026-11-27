@@ -1,7 +1,7 @@
 from pathlib import Path
 import os,subprocess,hashlib,json,shutil,zipfile,importlib.util
 os.umask(0o022)
-repo=Path('/media/psf/Home/WorkSpace/saidroid-next');b=repo/'build/evidence/qq-service-lifecycle305-20261103-v1';base=Path('/var/tmp/saidroid-pending-intent301-runtime-v2');out=Path('/var/tmp/saidroid-service-lifecycle305-runtime-v1');out.mkdir();sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest();source=b/'source';java=Path('/tmp/jdkfull/jdk-21.0.13+9/bin');inputs=repo/'build/codex-api29/inputs';fw=inputs/'android-all-10-robolectric-5803371.jar';r8=inputs/'r8-8.3.37.jar';commands=[]
+repo=Path('/media/psf/Home/WorkSpace/saidroid-next');b=repo/'build/evidence/qq-service-lifecycle305-20261103-v1';base=Path('/var/tmp/saidroid-pending-intent301-runtime-v2');out=Path('/var/tmp/saidroid-service-lifecycle305-runtime-v1');out.mkdir();sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest();source=b/'source';java=Path('/tmp/jdkfull/jdk-21.0.13+9/bin');inputs=repo/'build/inputs';fw=inputs/'android-all-10-robolectric-5803371.jar';r8=inputs/'r8-8.3.37.jar';commands=[]
 names=[str(p.relative_to(source))for p in (source/'scripts/device').rglob('*.java')];assert len(names)==2
 before={str(p.relative_to(base/'classes')):sha(p)for p in(base/'classes').rglob('*.class')};oldmeta=json.loads((repo/'build/evidence/qq-pending-intent301-20261102-v1/runtime-build.json').read_text());assert before==oldmeta['classfiles_after']
 def run(c,n):

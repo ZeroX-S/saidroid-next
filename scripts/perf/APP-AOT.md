@@ -108,7 +108,7 @@ requires a new component manifest, exact-input cache rebuilds, and target tests.
 `--input-root` can select the final RPM-extracted payload for compilation. Every
 boot JAR/image and runtime input is still checked against both the successful
 reference's recorded hash and the new component manifest. Boot ordering and
-logical `/home/art/api29-root` locations retain the reviewed native-host recipe.
+logical `/home/art/current` locations retain the reviewed native-host recipe.
 The accepted compiler executable and its reviewed dependency environment remain
 independently pinned; this option does not reinterpret an unexecuted recipe as a
 successful reference. Final cache records carry the final component-manifest

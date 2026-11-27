@@ -9,7 +9,7 @@
     "com/wolfssl/provider/jsse/WolfSSLTrustManager.java": {
       "baseline_source": "third_party/art-standalone/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLTrustManager.java",
       "baseline_sha256": "654e55dd98a54f4ee291f29ff40e5a432e035c9ba121940dc9ed0d3d3c5042c8",
-      "sha256": "b671ef21602798b9e4b3a5d02a112bd7b0084c5f65ccb34d67a1bc817e0e6cf3"
+      "sha256": "cf7b0ddded9761cb6d08954b8d6bb3c0688885cea473444e97ced2fbf644b80f"
     },
     "com/wolfssl/provider/jsse/WolfSSLKeyX509.java": {
       "baseline_source": "third_party/art-standalone/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLKeyX509.java",

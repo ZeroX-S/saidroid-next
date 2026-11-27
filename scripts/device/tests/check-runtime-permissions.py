@@ -120,7 +120,7 @@ public final class RuntimePermissionsProbe {
         other.decide(choice(READ,false));check(!first.holds(READ)&&first.shouldShowRationale(READ),"Revocation did not propagate");
         Path record=Paths.get(SdApkPackage.DATA,"saildroid-runtime-permissions.properties");
         Properties previous=new Properties();try(java.io.InputStream input=Files.newInputStream(record)){previous.load(input);}
-        check(previous.getProperty(WRITE).equals("granted"),"API29 record compatibility lost");
+        check(previous.getProperty(WRITE).equals("granted"),"API 28 record compatibility lost");
         try(java.util.stream.Stream<Path> paths=Files.list(record.getParent())){check(paths.noneMatch(path->path.getFileName().toString().startsWith(".saildroid-permissions-")),"Temporary decision leaked");}
         Files.delete(record);Files.createSymbolicLink(record,Paths.get(SdApkPackage.APK));
         try{first.holds(READ);throw new AssertionError("Symbolic decision record followed");}catch(IllegalStateException expected){cases++;}

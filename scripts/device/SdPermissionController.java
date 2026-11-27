@@ -18,7 +18,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** The API29 permission prompt and per-app choices hosted in the requesting task. */
+/** The API 28 permission prompt and per-app choices hosted in the requesting task. */
 public final class SdPermissionController {
     public static final String PACKAGE = "org.saildroid.permissioncontroller";
     private static final Map<IBinder, AlertDialog> pending = new HashMap<IBinder, AlertDialog>();

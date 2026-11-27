@@ -3,7 +3,7 @@ import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 
-/** Runs in the actual API29 ART/native framework without mapping a window. */
+/** Runs in the actual API 28 ART/native framework without mapping a window. */
 public final class InputManagerContract {
     private static void require(boolean value,String message){if(!value)throw new AssertionError(message);}
     public static void main(String[] args){try{

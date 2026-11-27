@@ -10,7 +10,7 @@ classes=['AndroidExceptionTest','AndroidRuntimeExceptionTest','ArrayMapTest','Ar
 for path in [base,apk,files,files/'plan.json']:os.chown(path,u.pw_uid,u.pw_gid)
 result=files/'result.json';result.unlink(missing_ok=True)
 env=dict(os.environ,HOME=u.pw_dir,USER=u.pw_name,LOGNAME=u.pw_name,XDG_RUNTIME_DIR='/run/user/100000',WAYLAND_DISPLAY='../../display/wayland-0',DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/100000/dbus/user_bus_socket');kw=dict(env=env,user=u.pw_uid,group=u.pw_gid,extra_groups=os.getgrouplist(u.pw_name,u.pw_gid))
-host='/home/art/releases/api29-r114-native-candidate/libexec/saildroid-app';record=None
+host='/opt/saildroid/releases/r114-native-candidate/libexec/saildroid-app';record=None
 watch=subprocess.Popen(['python3','-c',"import time,subprocess;time.sleep(135);subprocess.run(['mcetool','--set-never-blank=disabled','--blank-screen'])"],start_new_session=True)
 try:
  subprocess.run(['mcetool','--set-never-blank=disabled','--blank-screen'],check=True,timeout=5)

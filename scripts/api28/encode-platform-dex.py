@@ -18,7 +18,7 @@ from pathlib import Path
 def api28_public_members():
     # Public/protected declarations from the official API28 revision 6 SDK.
     # Pin the inventory so ordinary rebuilds also restore API28 signatures
-    # which changed declaring class in the API29 baseline.
+    # whose declaring class changed across upstream revisions.
     data = gzip.decompress(Path(__file__).with_name('sdk28-public-members.txt.gz').read_bytes())
     assert hashlib.sha256(data).hexdigest() == \
         '3890fab86c518a724806d8875eba0d6e230e6c05ca3d683f60f7581395272836', \
@@ -168,7 +168,7 @@ def encode_jar(source, baselines, output, public_members=None):
     struct.pack_into('<I', result, 8, zlib.adler32(result[12:]) & 0xffffffff)
     assert read_members(result)[1] == flags
     spec = importlib.util.spec_from_file_location('dex_validator',
-        Path(__file__).resolve().parents[1]/'api29/encode-hiddenapi-vm.py')
+        Path(__file__).resolve().parents[1]/'runtime/encode-hiddenapi-vm.py')
     validator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(validator)
     assert validator.dex_members(original) == validator.dex_members(result)

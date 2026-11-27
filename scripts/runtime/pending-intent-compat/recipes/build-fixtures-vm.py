@@ -1,6 +1,6 @@
 from pathlib import Path
 import os,subprocess,zipfile,hashlib,json
-repo=Path('/media/psf/Home/WorkSpace/saidroid-next');b=repo/'build/evidence/qq-pending-intent301-20261102-v1';w=Path('/var/tmp/saidroid-pending-intent301-fixtures-v1');w.mkdir();classes=w/'classes';classes.mkdir();java=Path('/tmp/jdkfull/jdk-21.0.13+9/bin');inputs=repo/'build/codex-api29/inputs';fw=inputs/'android-all-10-robolectric-5803371.jar';r8=inputs/'r8-8.3.37.jar';sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest();sources=list((b/'test-source').rglob('*.java'))
+repo=Path('/media/psf/Home/WorkSpace/saidroid-next');b=repo/'build/evidence/qq-pending-intent301-20261102-v1';w=Path('/var/tmp/saidroid-pending-intent301-fixtures-v1');w.mkdir();classes=w/'classes';classes.mkdir();java=Path('/tmp/jdkfull/jdk-21.0.13+9/bin');inputs=repo/'build/inputs';fw=inputs/'android-all-10-robolectric-5803371.jar';r8=inputs/'r8-8.3.37.jar';sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest();sources=list((b/'test-source').rglob('*.java'))
 cmds=[]
 def run(c,name,env=None):
  cmds.append(c)

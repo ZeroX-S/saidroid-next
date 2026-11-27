@@ -8,7 +8,7 @@ keystore daemon, hardware claim, original CTS run, or phone deployment.
 
 The original exported `soft_keymaster2_device_module` has null module methods,
 so it is not a factory. The probe compiles `sizeof` and `alignof` from the
-unchanged official API29 SoftKeymasterDevice, libc++, BoringSSL and public HAL
+unchanged official API 28 SoftKeymasterDevice, libc++, BoringSSL and public HAL
 headers, then uses the actual native allocation backend and original exported
 constructor/get-device functions. The computed 904-byte size independently
 matches the original keystore binary's allocation before the same constructor.
@@ -87,7 +87,7 @@ real Binder behavior are established by the earlier independent contracts.
 
 ## Standard IKeystoreService interface prototype (VM only)
 
-The new `java/SoftwareKeystoreService.java` extends the unchanged original API29
+The new `java/SoftwareKeystoreService.java` extends the unchanged original API 28
 IKeystoreService.Stub. `software-keystore-jni.cpp` decodes the original tagged
 KeymasterArguments into real native parameters and returns genuine native
 characteristics, public exports and streaming operation results. Incoming caller
@@ -229,7 +229,7 @@ on the extended known record-kind set (v4/v2 evidence respectively).
 ## Service key-use policy and operation lifecycle (VM only)
 
 Build17 adds service-side no-auth purpose/date/nonce policy from the original
-API29 enforcement rules. Each begin obtains genuine native characteristics;
+API 28 enforcement rules. Each begin obtains genuine native characteristics;
 private operations must have an authorized purpose and valid active/expiry
 window, using the actual service's kernel realtime clock. Original asymmetric
 public encrypt/verify behavior is retained. Supplied origination nonces require
@@ -393,7 +393,7 @@ public binary/process/device metadata and hashes, verifies the known boot and
 OLED brightness0, and performs no HAL RPC or credential/key storage access.
 This establishes a concrete hardware-client target; it does not prove that a
 SailDroid client can authenticate, call it or obtain hardware-backed keys.
-The available API29 ART build tree initially lacked generated Keymaster4 HIDL
+The available API 28 ART build tree initially lacked generated Keymaster4 HIDL
 C++ headers. Original Android10 interfaces now generate31 headers with a private
 HIDL10 tool; a privately extracted ARM64 Clang18 compiles the actual libc++/HIDL
 client. Its17-library Android closure loads through the real translated linker

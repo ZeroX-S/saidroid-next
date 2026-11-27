@@ -43,7 +43,7 @@ public final class SdInputManager implements InvocationHandler {
     private void key(int code,int normal,int shift){keys.put(code,new int[]{normal,shift});}
     private static void behavior(Parcel p,int meta,int value){p.writeInt(1);p.writeInt(meta);p.writeInt(value);p.writeInt(0);p.writeInt(0);}
     private KeyCharacterMap characterMap(){
-        // API29's public Parcelable creator constructs a real native KCM. The
+        // API 28's public Parcelable creator constructs a real native KCM. The
         // wire format is KeyCharacterMap::{read,write}ToParcel in Android 10;
         // no guessed native pointer or disabled KeyEvent path is involved.
         Parcel p=Parcel.obtain();

@@ -5,7 +5,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 label=${1:?unique-label}
 release=${2:?staged-release}
 tag=${3:?built-apk-tag}
-[[ $label =~ ^[a-z0-9-]+$ && $release =~ ^api29-[a-z0-9-]+$ && $tag =~ ^[a-z0-9-]+$ ]] || exit 2
+[[ $label =~ ^[a-z0-9-]+$ && $release =~ ^[a-z0-9][a-z0-9.-]*$ && $tag =~ ^[a-z0-9-]+$ ]] || exit 2
 export SSHPASS=${SSHPASS:?Set SSHPASS for device development}
 mkdir -p "$repo/build/compat"
 bash "$repo/scripts/devlock.sh" acquire 0 codex-compat

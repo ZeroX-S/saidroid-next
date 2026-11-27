@@ -227,11 +227,11 @@ class SourceContractTests(unittest.TestCase):
     def test_extern_c_preserves_sdk_condition_scope(self):
         result = self.scan('''extern "C" JNIEXPORT void JNICALL Java_Fixture_install(JNIEnv *env, jclass cls) {
             int SDK_INT = 28;
-            if (SDK_INT >= 29) env->FindClass("Api29OnlyClass");
+            if (SDK_INT >= 29) env->FindClass("FutureSdkOnlyClass");
         }''')
         self.assertFalse(result['problems'])
         self.assertEqual(result['unresolved'][0]['function'], 'Java_Fixture_install')
-        self.assertEqual(result['unresolved'][0]['owner'], 'Api29OnlyClass')
+        self.assertEqual(result['unresolved'][0]['owner'], 'FutureSdkOnlyClass')
 
     def test_inherited_jni_member(self):
         self.inventory.classes['Child'] = ClassInfo('Child', 'Fixture', (), 1)

@@ -15,7 +15,7 @@ import pwd
 import subprocess
 import sys
 
-ROOT = os.path.realpath('/home/art/api29-root')
+ROOT = os.path.realpath('/home/art/current')
 LOG_DIR = '/home/art/test'
 
 

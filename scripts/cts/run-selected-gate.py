@@ -29,7 +29,7 @@ def main():
  out=base/'gates'/('selected-'+tag+'-'+name+'-'+selection+suffix);assert not out.exists();out.mkdir(parents=True)
  label='cts'+tag[1:]+'-selected-'+hashlib.sha256(name.encode()).hexdigest()[:8]+'-'+selection+suffix
  runner=next(r for r in module['runners']if r.get('class','').endswith('AndroidJUnitTest')and any(o.get('name')=='package'and o.get('value')==plan['test_package']for o in r['options']))
- plan.update(label=label,root='/home/art/releases/api29-'+a.release,expected_boot=a.expected_boot,timeout=a.max_seconds,arguments=dict(timeout_msec=str(test_timeout_msec(runner)),**{'class':a.test}))
+ plan.update(label=label,root='/opt/saildroid/releases/'+a.release,expected_boot=a.expected_boot,timeout=a.max_seconds,arguments=dict(timeout_msec=str(test_timeout_msec(runner)),**{'class':a.test}))
  plan['hidden_api_checks']=hidden_api_checks(runner)
  plan['official_config_sha256']=module['config_sha256']
  # Diagnostics do not leak from an archived source plan into ordinary checks.

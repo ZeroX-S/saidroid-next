@@ -38,6 +38,6 @@ int main(int argc,char **argv) {
         value=find_symbol(library,"capacity_value");
         if(!value||value()!=i){fprintf(stderr,"library identity differs at %d\n",i);return 1;}
     }
-    puts("API29_LINKER=PASS|soname=matched|distinct_libraries=143|symbol_identity=verified|hybris_data_collision=isolated");
+    puts("SDLINKER=PASS|soname=matched|distinct_libraries=143|symbol_identity=verified|hybris_data_collision=isolated");
     return 0;
 }

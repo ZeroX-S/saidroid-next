@@ -158,7 +158,7 @@ class PEMUtil
             }
         }
 
-        // An empty PEM record contains no certificate, matching the API29 parser.
+        // An empty PEM record contains no certificate, matching the API 28 parser.
         // Nonempty records still require the matching footer before ASN.1 parsing.
         if (pemBuf.length() == 0)
         {

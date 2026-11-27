@@ -21,13 +21,13 @@ REPO = HERE.parents[2]
 ROWS = [
     # image, expected covers, expected blank, why
     ('build/screens/int-home-covers2.png', 1, False, 'Home, manager cover only'),
-    ('build/codex-api29/screens/two-cards-r23.png', 2, False, 'Home, QQ + lifecycle card'),
-    ('build/codex-api29/screens/multi-shell-r18.png', 3, False, 'Home, three covers'),
+    ('build/screens/two-cards-r23.png', 2, False, 'Home, QQ + lifecycle card'),
+    ('build/screens/multi-shell-r18.png', 3, False, 'Home, three covers'),
     ('build/screens/int-home-manager2.png', 0, False, 'app drawer (icons, no cards)'),
-    ('build/codex-api29/screens/r49-manager-exec-one-cover.png', 1, False, 'Home, manager cover'),
-    ('build/codex-api29/screens/r47-actual-drawer.png', 0, False, 'app drawer'),
-    ('build/codex-api29/screens/r45-user-duplicate-cover.png', 0, False, 'QQ login page'),
-    ('build/codex-api29/screens/r45-qq-delivery.png', 0, False, 'QQ LoginActivity'),
+    ('build/screens/r49-manager-exec-one-cover.png', 1, False, 'Home, manager cover'),
+    ('build/screens/r47-actual-drawer.png', 0, False, 'app drawer'),
+    ('build/screens/r45-user-duplicate-cover.png', 0, False, 'QQ login page'),
+    ('build/screens/r45-qq-delivery.png', 0, False, 'QQ LoginActivity'),
     ('build/screens/int-calib-01.png', 0, True, 'flat white frame (blank host window)'),
     ('build/screens/int-calib-03.png', 0, True, 'white frame + screenshot toast'),
 ]

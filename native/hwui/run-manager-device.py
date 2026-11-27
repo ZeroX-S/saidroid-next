@@ -2,7 +2,7 @@
 from pathlib import Path
 import json,os,pwd,signal,subprocess,sys,time
 label,release=sys.argv[1:3]
-account=pwd.getpwnam('defaultuser');root=Path('/home/art/api29-root');old=root.resolve()
+account=pwd.getpwnam('defaultuser');root=Path('/home/art/current');old=root.resolve()
 candidate=Path('/home/art/releases')/release;assert candidate.is_dir()
 boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 lip=subprocess.check_output(['pidof','lipstick'],text=True).strip()

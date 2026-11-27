@@ -6,7 +6,7 @@
       "sha256": "c282f1fcee4ed5da88a21167470f6155049b7ff7eeac6d76aeeaf307f5ab51c7",
       "baseline_source": "third_party/art-standalone/libcore/ojluni/src/main/java/java/util/Arrays.java",
       "baseline_sha256": "288f7c7f578c39b9a30ef8b220ccb4e0c92ec7691fa5adea5a87aab379df0cb8",
-      "upstream_source": "build/evidence/cts-frame-repair-20261031/aosp-extra/Arrays-api29.java",
+      "upstream_source": "build/evidence/cts-frame-repair-20261031/aosp-extra/Arrays-api28.java",
       "upstream_sha256": "4def8ff589eaff7a38878af25979ea41f964908b5098e62e8cb4dd338602f142",
       "upstream_method_sha256": "1a3946b6f3ba96fe5b5044424a233624bea21c4211b792714b4045764b30d054"
     },

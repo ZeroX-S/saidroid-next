@@ -51,7 +51,7 @@ bool bionic__ZN7android12renderscript17rsuExecuteCommandEPKciPKS2_(const char *e
     char **argv=calloc((size_t)count+2,sizeof(char*)),**environment=calloc(8,sizeof(char*));
     bool success=false;pid_t child=-1;
     if(!linker||!binary||!libpath||!argv||!environment)goto done;
-    /* API29's linker executable accepts the absolute program path, not the
+    /* API 28's linker executable accepts the absolute program path, not the
      * glibc linker's --library-path option. LD_LIBRARY_PATH below supplies it. */
     argv[0]=linker;argv[1]=binary;
     for(int i=1;i<count;i++){

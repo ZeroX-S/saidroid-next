@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build the Android ELF helper using matching API29 headers and libc++.
+"""Build the Android ELF helper using matching API 28 headers and libc++.
 
 The Linux compiler emits an AArch64 ELF with no host runtime linked in. All
-Android C++ classes and allocations are provided by the selected API29 release.
+Android C++ classes and allocations are provided by the selected API 28 release.
 """
 from pathlib import Path
 import argparse,subprocess,json,hashlib,os

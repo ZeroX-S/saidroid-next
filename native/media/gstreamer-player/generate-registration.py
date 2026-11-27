@@ -13,4 +13,4 @@ for i,(n,sig)in enumerate(rows):
  if not fn:
   fn=f'unsupported_{i}';kind=sig.rsplit(')',1)[1];ret=rt.get(kind,'jobject');lines.append(f'static {ret} {fn}(JNIEnv*e,jobject,...){{unsupported(e,"{n}{sig}");'+('return nullptr;'if ret=='jobject'else'return 0;'if ret!='void'else'')+'}')
  entries.append(' {const_cast<char*>("'+n+'"),const_cast<char*>("'+sig+'"),(void*)'+fn+'},')
-(p/'registration.inc').write_text('\n'.join(lines)+'\nstatic JNINativeMethod methods[]={\n'+'\n'.join(entries)+'\n};\n');assert rows==[tuple(v)for v in json.loads((p/'media-player-api29-natives.json').read_text())];print('MediaPlayer native registrations:',len(rows))
+(p/'registration.inc').write_text('\n'.join(lines)+'\nstatic JNINativeMethod methods[]={\n'+'\n'.join(entries)+'\n};\n');assert rows==[tuple(v)for v in json.loads((p/'media-player-natives.json').read_text())];print('MediaPlayer native registrations:',len(rows))

@@ -26,13 +26,13 @@ public final class SdTls {
         if (Security.insertProviderAt(jsse, 2) != 2)
             throw new IllegalStateException("Cannot install platform key/trust provider");
         System.err.println("SDTLS=platform_jsse|provider=" + jsse.getName()
-                + "|backend=matching-api29|legacy_providers=retained");
+                + "|backend=matching-api28|legacy_providers=retained");
         // Standalone libcore's resource explicitly names WolfSSL factories.
         // Restore the matching platform factory names as well as provider order;
         // SSLSocketFactory observes Security's version and refreshes its cache.
         Security.setProperty("ssl.SocketFactory.provider","com.android.org.conscrypt.OpenSSLSocketFactoryImpl");
         Security.setProperty("ssl.ServerSocketFactory.provider","com.android.org.conscrypt.OpenSSLServerSocketFactoryImpl");
         installed=true;
-        System.err.println("SDTLS=platform_provider|provider="+provider.getName()+"|native=matching-api29-javacrypto|trust=application-network-security-config");
+        System.err.println("SDTLS=platform_provider|provider="+provider.getName()+"|native=matching-api28-javacrypto|trust=application-network-security-config");
     }
 }

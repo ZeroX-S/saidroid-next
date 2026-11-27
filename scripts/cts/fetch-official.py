@@ -22,7 +22,7 @@ def get(url,start,end):
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--archive',default='android-cts-10_r16-linux_x86-arm.zip');p.add_argument('--out',type=Path,required=True);p.add_argument('--all-configs',action='store_true');p.add_argument('entries',nargs='*');a=p.parse_args()
-    if a.archive not in ['android-cts-10_r16-linux_x86-arm.zip','android-cts-verifier-10_r16-linux_x86-arm.zip']:p.error('Pinned official API29 archives only')
+    if a.archive not in ['android-cts-10_r16-linux_x86-arm.zip','android-cts-verifier-10_r16-linux_x86-arm.zip']:p.error('Pinned official API 28 archives only')
     u=BASE+a.archive
     with urllib.request.urlopen(urllib.request.Request(u,headers={'Range':'bytes=-65536'}),timeout=40)as r:
         if r.status!=206:raise RuntimeError('Range unsupported')

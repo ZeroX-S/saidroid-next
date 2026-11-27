@@ -361,7 +361,7 @@ public final class VMRuntime {
      * from excessively increasing.
      */
     public native void registerNativeAllocation(long bytes);
-    // API 29 framework callers retain the int descriptor. Use the standalone
+    // API 28 framework callers retain the int descriptor. Use the standalone
     // ART backend's full-width accounting instead of dropping notifications.
     public void registerNativeAllocation(int bytes){registerNativeAllocation((long)bytes);}
 

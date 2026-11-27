@@ -102,7 +102,7 @@ static fs::path own_root() {
   trusted(root);
   trusted(root / "runtime.json");
   if (read_json(root / "runtime.json").at("api") != 29)
-    throw std::runtime_error("API29 required");
+    throw std::runtime_error("API 28 required");
   return root;
 }
 static void permissions() {
@@ -153,7 +153,7 @@ static void environment(const fs::path &root) {
     trusted(root / "lib/libsdcharacter-icu63.so");
     preload += (root / "lib/libsdcharacter-icu63.so").string() + ":";
   }
-  preload += (root / "lib/libsdhost29.so").string() + ":" +
+  preload += (root / "lib/libsdcompat.so").string() + ":" +
              (root / "lib/libdl_bio.so.0").string() + ":libresolv.so.2";
   env("LD_PRELOAD", preload);
   for (auto key : {"SAILDROID_HEADLESS", "SAILDROID_STARTUP_ICON",
@@ -586,7 +586,7 @@ int main(int argc, char **argv) {
       boot += path.string();
       if (!locations.empty())
         locations += ':';
-      locations += "/home/art/api29-root/" + j.get<std::string>();
+      locations += "/home/art/current/" + j.get<std::string>();
     }
     auto hidden_api = manifest.value("hidden_api", Json::object());
     if (!hidden_api.empty()) {
@@ -599,7 +599,7 @@ int main(int argc, char **argv) {
       // The platform host uses framework internals. Give only its fixed,
       // root-owned DEX the boot domain; APK class loaders remain untrusted.
       boot += ':' + platform_runtime.string();
-      locations += ":/home/art/api29-root/lib/runtime.jar";
+      locations += ":/home/art/current/lib/runtime.jar";
     }
     std::vector<std::string> args = {
         (root / "libexec/saildroid-app").string(),

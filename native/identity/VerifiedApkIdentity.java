@@ -105,7 +105,7 @@ public final class VerifiedApkIdentity {
             services.put(item);
         }
         result.put("declared_services", services);
-        result.put("backend", "matching-api29-PackageParser.collectCertificates");
+        result.put("backend", "matching-api28-PackageParser.collectCertificates");
         System.out.println("VERIFIED_APK_IDENTITY=" + result.toString());
     }
 }

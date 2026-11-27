@@ -1,9 +1,9 @@
 {
-  "scope": "API29 Int32Ref ioctlInt overload marshals to existing real native MutableInt ioctl; success-only copyout; old Java/native signatures retained",
+  "scope": "API 28 Int32Ref ioctlInt overload marshals to existing real native MutableInt ioctl; success-only copyout; old Java/native signatures retained",
   "baseline_source": "third_party/art-standalone/libcore/luni/src/main/java/android/system/Os.java",
   "baseline_sha256": "68385b1a48ecbe5a3d3546fa7ef2337094f25b1fd779ba4d56151b20599948b5",
   "source": "android/system/Os.java",
-  "sha256": "850e1c9cfa9a406b21b296362ab02585733a9c24833183ebeee92be15db0dbcd",
+  "sha256": "99ba5152bf8374ab25470c4a6e4c21bfb96278efb4727bca94cb86c9761b3a1b",
   "upstream": {
     "url": "https://android.googlesource.com/platform/libcore/+/android-10.0.0_r16/luni/src/main/java/android/system/Os.java?format=TEXT",
     "sha256": "2f79f9b8c8b5fb4ca045126b16c2be7af893df37eda4a4a75e4f6e120416c252"

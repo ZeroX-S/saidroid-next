@@ -3,7 +3,7 @@ from pathlib import Path
 import os,sys,json,subprocess,time,signal,pwd,re
 label,release=sys.argv[1:3];assert label.replace('-','').isalnum()
 pkg='org.example.saildroid.perfscroll';tool='/home/art/bin/sdtool.py';account=pwd.getpwnam('defaultuser')
-root=Path('/home/art/api29-root');old=root.resolve();candidate=Path('/home/art/releases')/release;assert candidate.is_dir()
+root=Path('/home/art/current');old=root.resolve();candidate=Path('/home/art/releases')/release;assert candidate.is_dir()
 hardware=json.loads((candidate/'runtime.json').read_text())['renderer']=='hwui-gles-wayland'
 boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip();lip=subprocess.check_output(['pidof','lipstick'],text=True).strip()
 watch=subprocess.Popen(['/bin/sh','-c','sleep 35; mcetool --blank-screen'],start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)

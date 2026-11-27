@@ -12,6 +12,6 @@ for f in args.output.rglob('*'):
  if f.is_file()and not f.is_symlink():files[str(f.relative_to(args.output))]=dict(size=f.stat().st_size,sha256=hashlib.sha256(f.read_bytes()).hexdigest())
 assert 'lib64/libandroid_runtime.so'in files and 'framework/framework-res.apk'in files
 (args.output/'extraction.json').write_text(json.dumps(dict(api=29,files=files),indent=2)+'\n')
-print('API29_NATIVE=extracted|files='+str(len(files)))
+print('SDNATIVE=extracted|files='+str(len(files)))
 for name in ['lib64/libandroid_runtime.so','lib64/libhwui.so','framework/framework-res.apk']:
  print(name,files[name])

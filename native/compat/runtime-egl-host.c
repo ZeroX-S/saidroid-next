@@ -12,7 +12,7 @@ typedef void *EGLDisplay;typedef void *EGLConfig;typedef void *EGLContext;typede
 typedef unsigned EGLBoolean;typedef unsigned EGLenum;typedef int EGLint;typedef intptr_t EGLAttrib;typedef uint64_t EGLTime;
 enum { EGL_BUFFER_AGE_EXT = 0x313d };
 typedef unsigned GLenum;typedef unsigned GLuint;typedef int GLint;typedef int GLsizei;typedef unsigned char GLboolean;typedef float GLfloat;typedef char GLchar;typedef intptr_t GLintptr;typedef intptr_t GLsizeiptr;typedef int64_t GLint64;
-_Static_assert(sizeof(void*)==8&&sizeof(EGLint)==4,"API29 ARM64 EGL ABI");
+_Static_assert(sizeof(void*)==8&&sizeof(EGLint)==4,"API 28 ARM64 EGL ABI");
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static void *egl_library,*gles_library;
 static void *(*get_proc)(const char*);

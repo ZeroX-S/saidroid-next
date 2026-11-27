@@ -1,5 +1,5 @@
 import java.util.*;
-/** API 29 graphics configuration for the selected host Wayland renderer. */
+/** API 28 graphics configuration for the selected host Wayland renderer. */
 public final class SdGraphicsEnvironment {
     private static final WeakHashMap<ClassLoader,String> layerPaths=new WeakHashMap<ClassLoader,String>();
     private static String debugLayers="",debugLayersGles="";

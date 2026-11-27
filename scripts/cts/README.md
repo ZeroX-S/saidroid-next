@@ -1,4 +1,4 @@
-# Official API29 compatibility attempts
+# Official API 28 compatibility attempts
 
 `run-modules.py` runs a reproducible, bounded first pass across the 377 official
 Android 10_r16 ARM configuration files. It is not an Android CTS certificate.
@@ -82,7 +82,7 @@ The optional
 CTS/Tradefed. `reconcile-results.py` only rebuilds aggregates from retained raw
 evidence and preserves the original aggregate file for audit.
 
-Official inputs come from Google's published API29 archives via HTTP ranges.
+Official inputs come from Google's published API 28 archives via HTTP ranges.
 `official_archive.py` verifies ZIP sizes and CRC, records SHA-256, and bounds
 individual input sizes. The large full CTS ZIP is never retained. Canonical
 inputs are kept only when useful for reproduction; duplicated phone/test input

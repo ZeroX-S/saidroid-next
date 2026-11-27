@@ -35,4 +35,4 @@ with zipfile.ZipFile(apk,'a',zipfile.ZIP_DEFLATED)as target,zipfile.ZipFile(a.ou
 private=Path('/var/tmp/saidroid-next-private-signing-20261025')
 env=dict(os.environ,SAILDROID_BUILD_KEY_PASSWORD=(private/'password').read_text())
 subprocess.run([str(java/'jarsigner'),'-keystore',str(private/'manager.jks'),'-storepass:env','SAILDROID_BUILD_KEY_PASSWORD','-keypass:env','SAILDROID_BUILD_KEY_PASSWORD','-sigalg','SHA256withRSA','-digestalg','SHA-256',str(apk),'saildroid'],env=env,check=True,capture_output=True)
-print('API29_INPUT_APK=compiled|sha256='+hashlib.sha256(apk.read_bytes()).hexdigest())
+print('SDINPUT_APK=compiled|sha256='+hashlib.sha256(apk.read_bytes()).hexdigest())

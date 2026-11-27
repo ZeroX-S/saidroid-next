@@ -477,7 +477,7 @@ def main():
                         help='hard wall-clock cap for the device phase, seconds')
     parser.add_argument('--expect-component', default='',
                         help='release directory the run is allowed to test '
-                             '(default: /home/art/releases/api29-20261026-r63)')
+                             '(default: /opt/saildroid/releases/20261026-r63)')
     parser.add_argument('--in-app-tap', default='',
                         help='X,Y inside the Android window to tap after LoginActivity '
                              'is drawn (e.g. 791,1900); asserts the full delivery chain '

@@ -8,12 +8,12 @@ assert 'ID=sailfishos'in Path('/etc/sailfish-release').read_text()
 assert Path('/proc/sys/kernel/random/boot_id').read_text().strip()=='4fab5d11-f3fd-4a5f-8724-f20785e27485'
 assert subprocess.check_output(['pidof','lipstick'],text=True).strip()=='9463'
 assert Path('/sys/class/backlight/panel0-backlight/actual_brightness').read_text().strip()=='0'
-assert str(Path('/home/art/api29-root').resolve())=='/home/art/releases/api29-r293-native-candidate'
-base=Path('/home/art/releases/api29-r304-native-candidate');assert sha(base/'install-manifest.json')=='4a578c62268d5092cd92558f8a8b951a3199ca36ee99527216bb2590ed64d3d6'
+assert str(Path('/home/art/current').resolve())=='/opt/saildroid/releases/r293-native-candidate'
+base=Path('/opt/saildroid/releases/r304-native-candidate');assert sha(base/'install-manifest.json')=='4a578c62268d5092cd92558f8a8b951a3199ca36ee99527216bb2590ed64d3d6'
 old=json.loads((base/'install-manifest.json').read_text());assert old==BEFORE
 for n,v in old['files'].items():
  p=base/n;assert p.is_file()and not p.is_symlink()and p.stat().st_size==v['size']and stat.S_IMODE(p.stat().st_mode)==v['mode']and sha(p)==v['sha256'],n
-release=Path('/home/art/releases/api29-r305-native-candidate');assert not release.exists()
+release=Path('/opt/saildroid/releases/r305-native-candidate');assert not release.exists()
 assert (base/'system/etc/hosts').stat().st_nlink==1
 inventory=[]
 free_before=shutil.disk_usage('/home/art').free
@@ -36,7 +36,7 @@ assert (base/'system/etc/hosts').stat().st_nlink==1 and (release/'system/etc/hos
 assert subprocess.check_output(['getcap',str(base/'libexec/saildroid-host')],text=True).split(' ',1)[-1]==subprocess.check_output(['getcap',str(release/'libexec/saildroid-host')],text=True).split(' ',1)[-1]
 (release/'install-manifest.json').write_text(json.dumps(WANTED,indent=2)+'\n');(release/'install-manifest.json').chmod(0o644)
 assert {str(p.relative_to(release))for p in release.rglob('*')if p.is_file()and not p.is_symlink()}==set(WANTED['files'])|{'install-manifest.json'}
-print(json.dumps(dict(passed=True,release=str(release),files=len(WANTED['files']),links=len(WANTED['symlinks']),shared_immutable_files=len(WANTED['files'])-len(FILES),copied_files=len(FILES),copied_bytes=sum(len(base64.b64decode(v))for v in FILES.values()),manifest_sha256=sha(release/'install-manifest.json'),free_before=free_before,free_after=shutil.disk_usage('/home/art').free,hosts_nlink=(release/'system/etc/hosts').stat().st_nlink,source_hosts_nlink=(base/'system/etc/hosts').stat().st_nlink,brightness=Path('/sys/class/backlight/panel0-backlight/actual_brightness').read_text().strip(),daily=str(Path('/home/art/api29-root').resolve()),incomplete_inventory=inventory)))
+print(json.dumps(dict(passed=True,release=str(release),files=len(WANTED['files']),links=len(WANTED['symlinks']),shared_immutable_files=len(WANTED['files'])-len(FILES),copied_files=len(FILES),copied_bytes=sum(len(base64.b64decode(v))for v in FILES.values()),manifest_sha256=sha(release/'install-manifest.json'),free_before=free_before,free_after=shutil.disk_usage('/home/art').free,hosts_nlink=(release/'system/etc/hosts').stat().st_nlink,source_hosts_nlink=(base/'system/etc/hosts').stat().st_nlink,brightness=Path('/sys/class/backlight/panel0-backlight/actual_brightness').read_text().strip(),daily=str(Path('/home/art/current').resolve()),incomplete_inventory=inventory)))
 '''
 try:
  p=subprocess.run(['bash',str(r/'scripts/devlock.sh'),'acquire','0','lifecycle305-incremental-v2'],env=env,capture_output=True,text=True,timeout=20);print(p.stdout,p.stderr,flush=True);assert p.returncode==0;held=True

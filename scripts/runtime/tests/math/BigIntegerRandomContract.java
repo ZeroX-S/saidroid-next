@@ -1,6 +1,6 @@
 import java.math.BigInteger;
 import java.util.Random;
-/** API29 input-boundary contract; no allocation-heavy valid large inputs. */
+/** API 28 input-boundary contract; no allocation-heavy valid large inputs. */
 public final class BigIntegerRandomContract {
  static final class CountingRandom extends Random {
   int calls;

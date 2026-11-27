@@ -25,7 +25,7 @@ class ServiceAccess {
     root_caller();validate(identities);
     for(const auto& apk:actual_verified_apks) {
       require(apk.at("schema")=="saildroid-verified-apk-identity-v1"&&
-                  apk.at("backend")=="matching-api29-PackageParser.collectCertificates"&&
+                  apk.at("backend")=="matching-api28-PackageParser.collectCertificates"&&
                   apk.at("verifier_uid").is_number_integer()&&apk.at("verifier_uid").get<int>()!=0,
               "Real ordinary-UID APK verifier result required");
       const auto package=apk.at("package").get<std::string>();

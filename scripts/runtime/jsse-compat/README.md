@@ -1,4 +1,4 @@
-# API29 legacy JSSE compatibility
+# API 28 legacy JSSE compatibility
 
 These five repository-owned Java source overlays preserve the existing legacy
 provider and its native TLS engine. The original nested repository stays intact.

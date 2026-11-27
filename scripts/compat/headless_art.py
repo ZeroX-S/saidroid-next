@@ -65,7 +65,7 @@ def prepare_paths(root, work):
     for name in ('home', 'homeart/data/compat', 'homeart/apps', 'homeart/runtime/binder',
                  'system/etc', 'system/fonts', 'system/framework', 'wayland'):
         (work / name).mkdir(parents=True, exist_ok=True)
-    (work / 'homeart/api29-root').symlink_to(installed)
+    (work / 'homeart/current').symlink_to(installed)
     if runtime['api'] == 28:
         (work / 'system/etc/ld.config.28.txt').write_text(
             '# API28 loader selection inside the compatibility mount namespace.\n')

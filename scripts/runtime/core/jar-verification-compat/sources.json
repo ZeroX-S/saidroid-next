@@ -1,5 +1,5 @@
 {
-  "scope": "Use the exact Android10 JAR-verification provider allowlist (Conscrypt/BC/JSSE/backup). Existing normal provider list, legacy provider implementations and API29 deprecation policy retained. Prevent JAR verification from falling back to old process-lifetime Harmony urandom stream. No trust/certificate/assertion/clock/SDK changes.",
+  "scope": "Use the exact Android10 JAR-verification provider allowlist (Conscrypt/BC/JSSE/backup). Existing normal provider list, legacy provider implementations and API 28 deprecation policy retained. Prevent JAR verification from falling back to old process-lifetime Harmony urandom stream. No trust/certificate/assertion/clock/SDK changes.",
   "files": {
     "sun/security/jca/Providers.java": {
       "sha256": "9203b73527f5e535345db9ac740218eb1e36ed315d0a0c1ce71f98efe56eec16",

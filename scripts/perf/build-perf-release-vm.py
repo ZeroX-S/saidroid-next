@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build one API29 component whose only difference from the installed baseline
+"""Build one API 28 component whose only difference from the installed baseline
 is the rebuilt native window library (per-frame perf sampling included).
 
 Run inside the MeeGo Build VM:
@@ -19,16 +19,16 @@ from pathlib import Path
 import argparse, hashlib, json, os, shutil, subprocess, sys
 
 REPO = Path('/media/psf/Home/WorkSpace/saidroid-next')
-INPUTS = REPO / 'build/codex-api29/inputs'
-BASELINE_PRODUCT = Path('/var/tmp/saidroid-next-api29-product-r78')
+INPUTS = REPO / 'build/inputs'
+BASELINE_PRODUCT = Path('/var/tmp/saidroid-next-product-r78')
 # Team baseline since r78: r63 inputs + the perf sampler/fast path + the fixed
 # provider + the framework LayoutParams patches. A perf build must differ from the
 # baseline in libsdwindow.so only, otherwise before/after is not a comparison.
-FRAMEWORK = Path('/var/tmp/saidroid-next-api29-framework-20261027-r6')
-CORE = Path('/var/tmp/saidroid-next-api29-core-20261025-r10')
-NATIVE = Path('/var/tmp/saidroid-next-api29-native-20261025-r1')
-LINKER = Path('/var/tmp/saidroid-next-api29-linker-20261026-r6')
-MANAGER = Path('/var/tmp/saidroid-next-api29-manager-20261026-r18')
+FRAMEWORK = Path('/var/tmp/saidroid-next-framework-20261027-r6')
+CORE = Path('/var/tmp/saidroid-next-core-20261025-r10')
+NATIVE = Path('/var/tmp/saidroid-next-native-20261025-r1')
+LINKER = Path('/var/tmp/saidroid-next-linker-20261026-r6')
+MANAGER = Path('/var/tmp/saidroid-next-manager-20261026-r18')
 JAVA = Path(os.environ.get('JAVA_HOME', '/tmp/jdkfull/jdk-21.0.13+9')) / 'bin'
 
 
@@ -92,8 +92,8 @@ def main():
                     help='override the framework input (default: the r78 framework)')
     args = ap.parse_args()
     assert args.tag and all(c.isalnum() or c == '-' for c in args.tag), 'tag must be [a-z0-9-]'
-    product = Path('/var/tmp/saidroid-next-api29-product-perf-' + args.tag)
-    component = Path('/var/tmp/saidroid-next-api29-component-perf-' + args.tag)
+    product = Path('/var/tmp/saidroid-next-product-perf-' + args.tag)
+    component = Path('/var/tmp/saidroid-next-component-perf-' + args.tag)
     assert not product.exists() and not component.exists(), 'refuse to overwrite an existing build'
 
     jni_contract_gate()

@@ -1,4 +1,4 @@
-# API29 Activity finish compatibility
+# API 28 Activity finish compatibility
 
 The source overlay changes only finishActivity's already-absent token handling.
 Android 10 ActivityTaskManagerService returns true when no ActivityRecord remains;

@@ -57,7 +57,7 @@ int main(int argc,char **argv) {
     auto metadata=root/"runtime.json";trusted(metadata,true);
     Json runtime=Json::parse(read(metadata));
     int api=runtime.at("api").get<int>();
-    if(api!=28&&api!=29)throw std::runtime_error("Java CLI requires API28/API29 metadata");
+    if(api!=28)throw std::runtime_error("Java CLI requires API 28 metadata");
     auto executable=root/"libexec/dalvikvm-real";trusted(executable,true);
     auto art=root/"lib/libart.so";trusted(art,true);
     auto image=root/"system/framework/arm64/boot.art";trusted(image,true);
@@ -65,11 +65,11 @@ int main(int argc,char **argv) {
     for(const auto &entry:runtime.at("boot_jars")) {
       auto name=entry.get<std::string>();fs::path p(name);
       if(p.is_absolute()||name.find("..")!=std::string::npos)throw std::runtime_error("Invalid boot classpath");
-      trusted(root/p,true);jars.push_back((root/p).string());locations.push_back("/home/art/api29-root/"+name);
+      trusted(root/p,true);jars.push_back((root/p).string());locations.push_back("/home/art/current/"+name);
     }
-    if(jars.size()!=static_cast<size_t>(api==28?13:14))throw std::runtime_error("Unexpected boot classpath");
+    if(jars.size()<13||jars.size()>15)throw std::runtime_error("Unexpected boot classpath");
     auto framework_runtime=root/"lib/runtime.jar";trusted(framework_runtime,true);
-    jars.push_back(framework_runtime.string());locations.push_back("/home/art/api29-root/lib/runtime.jar");
+    jars.push_back(framework_runtime.string());locations.push_back("/home/art/current/lib/runtime.jar");
     trusted(root/"lib/libsdbridge.so",true);trusted(root/"android-libs",false);
     trusted(root/"android-libs/libandroid_runtime.so",true);
     auto cli_boot=root/"lib/java-cli-bootstrap.jar";trusted(cli_boot,true);
@@ -105,7 +105,7 @@ int main(int argc,char **argv) {
     environment("BIONIC_TRANSLATION_CONFIG_DIR",(root/"linker-config").string());
     environment("LD_LIBRARY_PATH",(root/"lib").string()+":/home/art/lib");
     std::vector<std::string> preload;
-    for(const auto &name:{"libsdmath-precision.so","libsdstrictmath-fdlibm.so","libsdcharacter-icu63.so","libsdhost29.so","libdl_bio.so.0"}) {
+    for(const auto &name:{"libsdmath-precision.so","libsdstrictmath-fdlibm.so","libsdcharacter-icu63.so","libsdcompat.so","libdl_bio.so.0"}) {
       auto p=root/"lib"/name;trusted(p,true);preload.push_back(p.string());
     }
     preload.push_back("libresolv.so.2");environment("LD_PRELOAD",joined(preload));

@@ -50,7 +50,7 @@
 -        for(Window w:instance.windows.values())w.client.insetsChanged(instance.imeState());
 +        for(Window w:instance.windows.values()){
 +            w.client.insetsChanged(instance.imeState());
-+            // API29 defaults to legacy insets. InsetsState alone does not update
++            // API 28 defaults to legacy insets. InsetsState alone does not update
 +            // ViewRoot's pending content/visible insets or trigger its resize.
 +            int overlap=instance.imeOverlap(w);
 +            boolean resize=(w.attributes.softInputMode&WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)==WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;

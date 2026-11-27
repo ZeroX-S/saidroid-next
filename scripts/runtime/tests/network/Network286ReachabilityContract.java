@@ -14,7 +14,7 @@ public final class Network286ReachabilityContract {
     public static void main(String[] args) throws Exception {
         if (args.length != 1 || Os.getuid() != 65534 || Os.geteuid() != 65534
                 || Os.prctl(39, 0, 0, 0, 0) != 1 || android.os.Build.VERSION.SDK_INT != 29)
-            throw new SecurityException("Expected genuine ordinary UID65534/API29/no_new_privs");
+            throw new SecurityException("Expected genuine ordinary UID65534/API 28/no_new_privs");
         String root = System.getenv("ANDROID_ROOT");
         String maps = new String(Files.readAllBytes(Paths.get("/proc/self/maps")), "UTF-8");
         if (!maps.contains(root + "/lib/libart.so") || !maps.contains(root + "/lib/libjavacore.so"))

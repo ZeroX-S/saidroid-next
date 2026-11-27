@@ -76,7 +76,7 @@ static int initialize(JNIEnv *env) {
 fail:
     new_surface=NULL;
     (*env)->ThrowNew(env,(*env)->FindClass(env,"java/lang/IllegalStateException"),
-        "API29 HWUI native-window helper could not be initialized");
+        "API 28 HWUI native-window helper could not be initialized");
     return 0;
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeHardwareInitialize(JNIEnv *env,jclass type) {

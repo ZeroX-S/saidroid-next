@@ -13,6 +13,6 @@ public final class SignalJitProbe {
         boolean caught=false;try{read(null);}catch(NullPointerException expected){caught=true;}
         int count=hits();restore();
         if(!caught||count!=0||sum!=14000000)throw new AssertionError("Signal chaining: caught="+caught+", user_hits="+count);
-        System.err.println("API29_SIGNAL_JIT=PASS|managed_null=caught|user_handler_hits=0");
+        System.err.println("SDSIGNAL_JIT=PASS|managed_null=caught|user_handler_hits=0");
     }
 }

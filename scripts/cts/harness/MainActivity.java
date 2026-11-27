@@ -13,8 +13,8 @@ import java.io.*;
  */
 public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state){
-        super.onCreate(state);TextView status=new TextView(this);status.setText("Official API29 test diagnostics");setContentView(status);
-        new Thread(new Runnable(){public void run(){execute();}},"official-api29-tests").start();
+        super.onCreate(state);TextView status=new TextView(this);status.setText("Official API 28 test diagnostics");setContentView(status);
+        new Thread(new Runnable(){public void run(){execute();}},"official-api28-tests").start();
     }
     private void injectContext(Object test,ClassLoader loader)throws Exception{
         Class<?> suite=loader.loadClass("junit.framework.TestSuite");

@@ -11,7 +11,7 @@ in the binder broker, which has no graphics natives, so the broker died with
     SDBINDER=registry_failed  -> System.exit(12)
 
 and every app launch on the device failed. This checker is run by
-native/webview/tools/vm-javac-provider.sh before javac, so the mistake cannot come
+scripts/runtime/build-product.py before javac, so the mistake cannot come
 back quietly.
 
 Rule: every static field initialiser and every `static { }` block may contain only

@@ -577,7 +577,7 @@ public final class DexPathList {
      * Returns the list of all individual dex files paths from the current list.
      * The list will contain only file paths (i.e. no directories).
      */
-    /** Append API 29 native library search entries to this actual path list. */
+    /** Append API 28 native library search entries to this actual path list. */
     public synchronized void addNativePath(Collection<String> paths) {
         for(String path:paths){File directory=new File(path);if(!nativeLibraryDirectories.contains(directory))nativeLibraryDirectories.add(directory);}
         ArrayList<File> all=new ArrayList<File>(nativeLibraryDirectories);all.addAll(systemNativeLibraryDirectories);

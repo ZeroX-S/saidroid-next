@@ -77,7 +77,7 @@ public class BaseDexClassLoader extends ClassLoader {
         this(dexPath, librarySearchPath, parent, null);
     }
 
-    /** API29 signature; the real ART native gate permits per-DEX trust only in debug VMs. */
+    /** API 28 signature; the real ART native gate permits per-DEX trust only in debug VMs. */
     public BaseDexClassLoader(String dexPath, File optimizedDirectory,
             String librarySearchPath, ClassLoader parent, boolean isTrusted) {
         super(parent);
@@ -87,7 +87,7 @@ public class BaseDexClassLoader extends ClassLoader {
         if(reporter!=null)reportClassLoaderChain();
     }
 
-    /** API 29 shared-library lookup order, backed by the real loader array. */
+    /** API 28 shared-library lookup order, backed by the real loader array. */
     public BaseDexClassLoader(String dexPath, String librarySearchPath,
             ClassLoader parent, ClassLoader[] sharedLibraries) {
         super(parent);

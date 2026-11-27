@@ -39,5 +39,5 @@
       "sha256": "511c79b70b00e11faa757026eb168b08b05b64e41b5545a7ce859b7dd2147f5d"
     }
   },
-  "scope": "App-process MediaPlayer backend with real GStreamer decode/PulseAudio and Android BufferQueue Surface; all 49 API29 MediaPlayer native entries replaced, unimplemented entries throw or report unsupported status. Host services untouched."
+  "scope": "App-process MediaPlayer backend with real GStreamer decode/PulseAudio and Android BufferQueue Surface; all 49 API 28 MediaPlayer native entries replaced, unimplemented entries throw or report unsupported status. Host services untouched."
 }

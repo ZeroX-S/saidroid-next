@@ -60,7 +60,7 @@ static std::string window_library(int argc, char **argv) {
     if (!strncmp(argv[i], prefix, n))
       return argv[i] + n;
   }
-  return "/home/art/api29-root/lib/libsdwindow.so";
+  return "/home/art/current/lib/libsdwindow.so";
 }
 extern "C" int sd_host_prepare_art();
 extern "C" void sd_host_window_event(const char *, int);

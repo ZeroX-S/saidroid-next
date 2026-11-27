@@ -5,7 +5,7 @@ import argparse,hashlib,json,os,shutil,subprocess,importlib.util,zipfile
 p=argparse.ArgumentParser(description=__doc__)
 for n in ['baseline','component','output']:p.add_argument('--'+n,type=Path,required=True)
 a=p.parse_args();repo=Path(__file__).resolve().parents[2];os.umask(0o022);assert not a.output.exists();a.output.mkdir(parents=True);sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest();beforemeta=json.loads((a.baseline/'manifest.json').read_text());assert beforemeta['passed']and sha(a.baseline/'runtime.jar')==beforemeta['runtime_sha256'];source=repo/'scripts/runtime/crypto-provider-alias-compat';meta=json.loads((source/'sources.json').read_text());v=meta['files']['SdCryptoProvider.java'];assert sha(source/'SdCryptoProvider.java')==v['sha256']and sha(repo/v['baseline_source'])==v['baseline_sha256']and sha(source/'SdCryptoProvider.patch')==v['patch_sha256']
-java=Path('/tmp/jdkfull/jdk-21.0.13+9/bin');inputs=repo/'build/codex-api29/inputs';framework=inputs/'android-all-10-robolectric-5803371.jar';r8=inputs/'r8-8.3.37.jar';commands=[]
+java=Path('/tmp/jdkfull/jdk-21.0.13+9/bin');inputs=repo/'build/inputs';framework=inputs/'android-all-10-robolectric-5803371.jar';r8=inputs/'r8-8.3.37.jar';commands=[]
 def run(c,n):
  commands.append(c)
  with(a.output/n).open('x')as log:subprocess.run(c,stdout=log,stderr=subprocess.STDOUT,check=True)

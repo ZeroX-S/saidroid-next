@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read official API 29 image into an isolated build tree. No mounts or deploy."""
+"""Read official API 28 image into an isolated build tree. No mounts or deploy."""
 from pathlib import Path
 import argparse,zipfile,subprocess,json,hashlib,struct
 p=argparse.ArgumentParser();p.add_argument('inputs',type=Path);p.add_argument('output',type=Path);args=p.parse_args()
@@ -17,4 +17,4 @@ with image.open('rb')as f:magic=f.read(4)
 if magic==b'\x3a\xff\x26\xed':
  raw=args.output/'system.raw.img';subprocess.run(['simg2img',str(image),str(raw)],check=True);image=raw
 listing=subprocess.run(['debugfs','-R','ls -l /',str(image)],capture_output=True,text=True,check=True);(args.output/'root-list.txt').write_text(listing.stdout+listing.stderr);print(listing.stdout)
-print('API29_IMAGE=extracted|image='+str(image))
+print('SDIMAGE=extracted|image='+str(image))

@@ -21,7 +21,7 @@ SSH="sshpass -e ssh $SSH_OPTS root@192.168.2.15"
 SCP="sshpass -e scp $SSH_OPTS"
 REMOTE=/home/art/test/webview-spike
 REPO=/media/psf/Home/WorkSpace/saidroid-next
-DEST="$REPO/build/codex-api29/webview-spike"
+DEST="$REPO/build/webview-spike"
 BIN="${SD_SPIKE_BIN:-/var/tmp/sd-webview-spike/wpe_offscreen_spike}"
 LOCK=/home/art/test/.device-lock
 

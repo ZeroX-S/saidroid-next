@@ -336,7 +336,7 @@ Accepted VM checks:
   Its loader uses the private captured atomic library.
 - `rpm-v3/result.json`: the corrected RPM identity/hash and exact extraction
   verification. The source manifest is `distribution-manifest-v2.json`.
-  NEVRA: `saildroid-runtime-api29-r321d-dev-20261104-0.321.4-2.aarch64`;
+  NEVRA: `saildroid-runtime-api28-r321d-dev-20261104-0.321.4-2.aarch64`;
   size: 358,535,953 bytes; RPM SHA-256:
   `d5c74114b27f01cdad0888162d4141c0ee141ce27e0a77f1ae8d2f791b156626`.
   The 2507 files and 5 links match distribution manifest
@@ -432,7 +432,7 @@ the preferred backend when available.
 Close all SailDroid hosts, including its native session manager, before activation.
 The helper never kills them. It holds both a root setup lock and the existing
 native manager startup lock, scans owned processes, and atomically replaces
-`/home/art/api29-root`. A native launch whose old executable was resolved just
+`/home/art/current`. A native launch whose old executable was resolved just
 before the final switch can still race the last process scan; the existing host
 has no shared activation-generation protocol. Do not launch apps during setup.
 This limitation is explicit rather than being hidden by stopping system services.
@@ -496,8 +496,8 @@ provider; the helper also checks Python >= 3.9 and the `rpm`/`getcap` tools.
 
 `performance/distribution-v4/rpm/result.json` records the H snapshot package:
 
-- NEVRA: `saildroid-runtime-api29-r321h-dev-20261105-0.321.8-1.aarch64`.
-- Installed root: `/opt/saildroid/releases/api29-r321h-dev-20261105`.
+- NEVRA: `saildroid-runtime-api28-r321h-dev-20261105-0.321.8-1.aarch64`.
+- Installed root: `/opt/saildroid/releases/api28-r321h-dev-20261105`.
 - RPM SHA-256: `17a302b5d490f709497bfe0d45dea0ec3dd771c58952c62c1c9732c1c99aa181`;
   size 358,762,555 bytes.
 - Distribution manifest: `80c1c2869325758e21816042439181359b0f00a92512604e6281dcc29808db83`;
@@ -522,8 +522,8 @@ owner's subsequent run and are not implied by RPM extraction verification.
 `performance/distribution-v5/distribution-summary.json` records the complete I
 snapshot and links its independent evidence:
 
-- NEVRA: `saildroid-runtime-api29-r321i-dev-20261105-0.321.9-1.aarch64`.
-- Installed root: `/opt/saildroid/releases/api29-r321i-dev-20261105`.
+- NEVRA: `saildroid-runtime-api28-r321i-dev-20261105-0.321.9-1.aarch64`.
+- Installed root: `/opt/saildroid/releases/api28-r321i-dev-20261105`.
 - RPM SHA-256: `6e085ff5d49045bbe2fbd0b5a79c3c969d853fe7249ed80850885cce399cdfea`;
   size 358,791,225 bytes; extracted payload 773,235,063 bytes.
 - Distribution manifest: `7a28db244b72a7c3ca90b9e76b7b994b3f046bc20a22800d8cbaa93cefc4b441`;
@@ -543,8 +543,8 @@ framework ZIP repacking was applied.
 
 `performance/distribution-v6/distribution-summary.json` records the J package:
 
-- NEVRA: `saildroid-runtime-api29-r321j-dev-20261105-0.321.10-1.aarch64`.
-- Root: `/opt/saildroid/releases/api29-r321j-dev-20261105`.
+- NEVRA: `saildroid-runtime-api28-r321j-dev-20261105-0.321.10-1.aarch64`.
+- Root: `/opt/saildroid/releases/api28-r321j-dev-20261105`.
 - RPM SHA-256: `ec8b02cfb9da68595264cbd546fb745e921d84b26939ef521204d2bf070aa716`;
   size 358,791,071 bytes; 2551 files and 5 links verified after extraction.
 - Manifest: `4893df570d5f9b094471bc1831f521877458880c680f27231e6fe47f14ad5deb`.
@@ -572,8 +572,8 @@ measurements. No historical performance result or old cache is relabelled as J.
 `performance/distribution-v9/distribution-summary.json` records the L package
 and the five independently verified caches:
 
-- NEVRA: `saildroid-runtime-api29-r321l-dev-20261105-0.321.12-1.aarch64`.
-- Root: `/opt/saildroid/releases/api29-r321l-dev-20261105`.
+- NEVRA: `saildroid-runtime-api28-r321l-dev-20261105-0.321.12-1.aarch64`.
+- Root: `/opt/saildroid/releases/api28-r321l-dev-20261105`.
 - RPM SHA-256: `0e372a547afb60008b79cc797dd887f12ca0584edc281dd6cb52679d146ef67d`;
   size 420,456,289 bytes; all 2586 files and 5 links verified after extraction.
 - Manifest: `4f29b0972b63727227565c9ee5411e01f39f2d9b0e75ede84a313f2f23b670f8`.

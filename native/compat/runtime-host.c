@@ -135,7 +135,7 @@ void bionic___system_property_read_callback(const void *property,
 static void unavailable_heap_walk(void) {
     static atomic_flag reported=ATOMIC_FLAG_INIT;
     if(!atomic_flag_test_and_set(&reported))
-        fputs("API29_CAPABILITY=unavailable|name=allocator-address-walk|host=glibc\n",stderr);
+        fputs("SDCAPABILITY=unavailable|name=allocator-address-walk|host=glibc\n",stderr);
     errno=ENOTSUP;
 }
 int bionic_malloc_iterate(uintptr_t base,size_t size,
@@ -162,7 +162,7 @@ ssize_t bionic___pwrite64_chk(int fd,const void *buffer,size_t count,
     return pwrite64(fd,buffer,count,offset);
 }
 
-/* AArch64 uses 64-bit off_t for both API29 fortified entry points. */
+/* AArch64 uses 64-bit off_t for both API 28 fortified entry points. */
 ssize_t bionic___pwrite_chk(int fd,const void *buffer,size_t count,
         off_t offset,size_t buffer_size) {
     _Static_assert(sizeof(off_t)==sizeof(off64_t), "AArch64 off_t required");

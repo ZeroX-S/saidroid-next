@@ -13,7 +13,7 @@ repo=Path(__file__).resolve().parents[2]
 def copy(source,relative):
  target=root/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,target);target.chmod(0o644);return target
 # Current-process glibc helpers are kept separate from Android ELF libraries.
-for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdhost29.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so']:copy(a.product/name,'lib/'+name)
+for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so']:copy(a.product/name,'lib/'+name)
 for name in ['saildroid-app','saildroid-host']:copy(a.product/name,'libexec/'+name).chmod(0o755)
 for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']:
  copy(a.product/'webview-host'/name,'libexec/'+name).chmod(0o644 if name.endswith(('.qml','.json')) else 0o755)
@@ -52,7 +52,7 @@ for name in sorted(host):
  if name not in libraries:raise RuntimeError('Missing Android core ELF '+name)
  copy(libraries[name],'android-libs/'+name)
 # The Java framework's exact resources, not a different system build's IDs.
-resources=Path('/home/art/api29-root/system/framework/framework-res.apk');copy(resources,'system/framework/framework-res.apk')
+resources=Path('/home/art/current/system/framework/framework-res.apk');copy(resources,'system/framework/framework-res.apk')
 for directory in ['fonts','etc','usr']:
  source=a.native/directory;target=root/'system'/directory
  shutil.copytree(source,target,symlinks=False,ignore_dangling_symlinks=True)

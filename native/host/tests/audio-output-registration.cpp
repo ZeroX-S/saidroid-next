@@ -92,9 +92,9 @@ int main() {
         registrations.clear();
         Java_SdAudio_nativeInstall(&environment, &bridge, &audio_system);
         check(registrations[&audio_system].size() == 8 && registrations[&audio_track].empty(),
-              "API29 channel owner compatibility changed");
+              "API 28 channel owner compatibility changed");
         check(call(&environment, &audio_system, "native_get_FCC_8") == 8,
-              "API29 channel constant callback changed");
+              "API 28 channel constant callback changed");
         std::puts("AUDIO_OUTPUT_REGISTRATION=PASS|cases=6");
         return 0;
     } catch (const std::exception &failure) {

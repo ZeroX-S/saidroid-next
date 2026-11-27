@@ -16,7 +16,7 @@ OUT=/home/art/test
 ech() { echo "=== $* ==="; }
 
 ech "1. 定位 d8 / android.jar"
-INPUTS=$REPO/build/codex-api29/inputs
+INPUTS=$REPO/build/inputs
 D8=$INPUTS/r8-8.3.37.jar
 if [ ! -f "$D8" ]; then echo "FAIL=no_r8_jar|$D8"; exit 1; fi
 echo "D8=$D8"
@@ -34,7 +34,7 @@ echo "JAVAC_OK"
 
 ech "3. d8 -> classes.dex"
 mkdir -p $W/dex
-java -Xmx2g -cp "$D8" com.android.tools.r8.D8 --release --min-api 29 --lib "$ANDROIDJAR" --output $W/dex $W/cls/TlsNetProbe.class 2>&1 | head -10
+java -Xmx2g -cp "$D8" com.android.tools.r8.D8 --release --min-api28 --lib "$ANDROIDJAR" --output $W/dex $W/cls/TlsNetProbe.class 2>&1 | head -10
 if [ ! -f $W/dex/classes.dex ]; then echo "FAIL=d8"; exit 1; fi
 ls -l $W/dex/classes.dex
 (cd $W/dex && zip -q $W/probe.jar classes.dex)

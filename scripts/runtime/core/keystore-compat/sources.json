@@ -16,6 +16,6 @@
       "package_relocation": "org.bouncycastle to com.android.org.bouncycastle, matching existing Android jarjar namespace"
     }
   },
-  "api29_reference": "build/evidence/cts-frame-repair-20261031/aosp-extra/BcKeyStoreSpi-api29-194.java",
-  "api29_reference_sha256": "a27e14c5d1111009bcb61bc6cd6ca2940495125420bdaa5d8ad3f88a765ae508"
+  "api28_reference": "build/evidence/cts-frame-repair-20261031/aosp-extra/BcKeyStoreSpi-api28-194.java",
+  "api28_reference_sha256": "a27e14c5d1111009bcb61bc6cd6ca2940495125420bdaa5d8ad3f88a765ae508"
 }

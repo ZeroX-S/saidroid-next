@@ -7,7 +7,7 @@ import android.os.*;
 import java.lang.reflect.*;
 import java.util.*;
 
-/** Real API 29 ActivityThread lifecycle, hosted asynchronously behind Wayland. */
+/** Real API 28 ActivityThread lifecycle, hosted asynchronously behind Wayland. */
 public final class SdActivityHost {
     private static final ArrayList<Entry> stack=new ArrayList<Entry>();
     private static boolean hostVisible=true;
@@ -219,7 +219,7 @@ public final class SdActivityHost {
         }});
     }
     public static boolean requestFinish(final IBinder token,final int resultCode,final Intent result){
-        // API29 ActivityTaskManagerService accepts a finish whose ActivityRecord
+        // API 28 ActivityTaskManagerService accepts a finish whose ActivityRecord
         // has already gone away. A delayed second click must not kill the app.
         if(result!=null&&result.hasFileDescriptors())throw new IllegalArgumentException("File descriptors passed in Intent");
         Entry found=null;for(Entry candidate:stack)if(candidate.token==token){found=candidate;break;}

@@ -7,7 +7,7 @@ import android.os.IBinder;
 import java.lang.reflect.*;
 import java.util.*;
 
-/** API 29 display service for the actual process-owned Wayland output. */
+/** API 28 display service for the actual process-owned Wayland output. */
 public final class SdDisplayShim {
     public static volatile int WIDTH=dimension("SAILDROID_DISPLAY_WIDTH",1080);
     public static volatile int HEIGHT=dimension("SAILDROID_DISPLAY_HEIGHT",2160);
@@ -86,8 +86,8 @@ public final class SdDisplayShim {
     public static IBinder binder(){return local.asBinder();}
     public static String install()throws Exception{
         Constructor<DisplayManagerGlobal> constructor=DisplayManagerGlobal.class.getDeclaredConstructor(IDisplayManager.class);constructor.setAccessible(true);
-        Field instance=DisplayManagerGlobal.class.getDeclaredField("sInstance");instance.setAccessible(true);instance.set(null,constructor.newInstance(local.service()));return "API29 display connected";
+        Field instance=DisplayManagerGlobal.class.getDeclaredField("sInstance");instance.setAccessible(true);instance.set(null,constructor.newInstance(local.service()));return "API 28 display connected";
     }
-    public static String installWindowManager()throws Exception{Field f=Class.forName("android.view.WindowManagerGlobal").getDeclaredField("sWindowManagerService");f.setAccessible(true);f.set(null,SdWindowManager.service());return "API29 window service connected";}
-    public static String installPackageManager()throws Exception{Field f=Class.forName("android.app.ActivityThread").getDeclaredField("sPackageManager");f.setAccessible(true);f.set(null,SdPackageManagerService.service());return "API29 package service connected";}
+    public static String installWindowManager()throws Exception{Field f=Class.forName("android.view.WindowManagerGlobal").getDeclaredField("sWindowManagerService");f.setAccessible(true);f.set(null,SdWindowManager.service());return "API 28 window service connected";}
+    public static String installPackageManager()throws Exception{Field f=Class.forName("android.app.ActivityThread").getDeclaredField("sPackageManager");f.setAccessible(true);f.set(null,SdPackageManagerService.service());return "API 28 package service connected";}
 }

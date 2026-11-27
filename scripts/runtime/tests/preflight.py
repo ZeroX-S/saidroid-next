@@ -28,7 +28,7 @@ INJECTORS = (
 TOUCH = INJECTORS[1]['path']
 OPEN = '/home/art/bin/saildroid-open'
 EXPECTED_ROOT = os.environ.get('SAILDROID_EXPECT_COMPONENT',
-                               '/home/art/releases/api29-20261026-r63')
+                               '/opt/saildroid/releases/20261026-r63')
 EXPECTED_BOOT = '5db879ed-48ea-4bf0-b5c1-64e271c11045'
 EXPECTED_LIPSTICK = '9800'
 PACKAGES = ('com.tencent.mobileqq', 'org.saildroid.manager',
@@ -52,7 +52,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--expect-component', default=EXPECTED_ROOT,
-                        help='/home/art/api29-root must point here')
+                        help='/home/art/current must point here')
     options = parser.parse_args()
     expected_root = os.path.realpath(options.expect_component)
     results = []
@@ -63,8 +63,8 @@ def main():
 
     check('root', os.getuid() == 0, 'uid=%d' % os.getuid())
     check('phone_user', Path('/home/defaultuser').is_dir())
-    check('component', os.path.realpath('/home/art/api29-root') == expected_root,
-          '%s (expected %s)' % (os.path.realpath('/home/art/api29-root'),
+    check('component', os.path.realpath('/home/art/current') == expected_root,
+          '%s (expected %s)' % (os.path.realpath('/home/art/current'),
                                 expected_root))
     check('boot_id', Path('/proc/sys/kernel/random/boot_id').read_text().strip() == EXPECTED_BOOT)
     # Lipstick is a session process, not a reboot-stable daemon: it was

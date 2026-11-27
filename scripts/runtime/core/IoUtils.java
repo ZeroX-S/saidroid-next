@@ -139,7 +139,7 @@ public final class IoUtils {
         exchangeOwnerTag(fd.getInt$(), previousOwnerId, ownerId);
     }
 
-    // Connect API 29 ownership to the process-private host fdsan backend.
+    // Connect API 28 ownership to the process-private host fdsan backend.
     private static native void exchangeOwnerTag(int fd, long previous, long owner);
 
     /**

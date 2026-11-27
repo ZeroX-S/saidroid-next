@@ -2,7 +2,7 @@
   "scope": "Only original Android10 public realpath adapter, splice forwarding/interface/native declarations with genuine BlockGuard disk notifications and four native-initialized O_DIRECT/splice flag fields. All previous methods/native declarations retained; requires matching native JNI/constant additions. Native-initialized fields are declared before the static native initialization block, preserving runtime values.",
   "files": {
     "android/system/Os.java": {
-      "sha256": "8b03ad610b08defd42ebb70f8c57728decd101b2bba36a15fc70e05cd7ed4f68",
+      "sha256": "70451656ddd43b7ab96fcd4677c523b3d4a37b479df125f7489c4750ead4559e",
       "baseline_source": "scripts/runtime/core/os-sendfile/android/system/Os.java",
       "baseline_sha256": "eaa4d347bf6edc8d2e282a09def559c382976ec391c7d3658201c85665565cb9",
       "reference": "build/evidence/cts-frame-repair-20261031/aosp-extra/os199-inputs-v1/Os.java",

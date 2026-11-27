@@ -23,4 +23,4 @@ with zipfile.ZipFile(source)as incoming,zipfile.ZipFile(apk,'x',zipfile.ZIP_DEFL
    data=incoming.read(name);outgoing.writestr(name,data);files[name]=hashlib.sha256(data).hexdigest()
  assert 'AndroidManifest.xml'in files and 'resources.arsc'in files
 (args.root/'resources.json').write_text(json.dumps(dict(api=29,sha256=hashlib.sha256(apk.read_bytes()).hexdigest(),entries=files),indent=2)+'\n')
-print('API29_ROOT=prepared|resource_entries='+str(len(files))+'|framework_apk_sha256='+hashlib.sha256(apk.read_bytes()).hexdigest())
+print('SDROOT=prepared|resource_entries='+str(len(files))+'|framework_apk_sha256='+hashlib.sha256(apk.read_bytes()).hexdigest())

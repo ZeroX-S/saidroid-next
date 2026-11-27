@@ -47,7 +47,7 @@ public final class SdDownloadsProvider extends ContentProvider {
             projection.put(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR,"current_bytes AS bytes_so_far");
             projection.put(DownloadManager.COLUMN_LOCAL_URI,"NULL AS local_uri");
             projection.put(DownloadManager.COLUMN_REASON,"0 AS reason");
-            // API29 DownloadManager supplies these exact, fixed SQL aliases.
+            // API 28 DownloadManager supplies these exact, fixed SQL aliases.
             // Accept only the known projection entries; arbitrary expressions
             // remain rejected by SQLiteQueryBuilder's strict projection map.
             for(String expression:new ArrayList<String>(projection.values()))projection.put(expression,expression);

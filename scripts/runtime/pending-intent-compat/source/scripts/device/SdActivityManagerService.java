@@ -316,7 +316,7 @@ public final class SdActivityManagerService implements InvocationHandler {
         android.os.Debug.MemoryInfo[] result=new android.os.Debug.MemoryInfo[targets.length];
         for(int i=0;i<targets.length;i++){
             result[i]=new android.os.Debug.MemoryInfo();
-            if(!processOwned(targets[i]))continue; // API29 hides unrelated app memory.
+            if(!processOwned(targets[i]))continue; // API 28 hides unrelated app memory.
             try{android.os.Debug.getMemoryInfo(targets[i],result[i]);}
             catch(IllegalStateException unavailable){if(targets[i]==pid)throw unavailable;}
         }

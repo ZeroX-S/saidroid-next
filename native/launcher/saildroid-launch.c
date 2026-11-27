@@ -34,17 +34,17 @@ int main(int argc,char **argv){
     struct passwd *account=getpwuid(uid);if(!account||!account->pw_dir||account->pw_dir[0]!='/'){fputs("Phone user account unavailable\n",stderr);return 1;}
     setenv("HOME",account->pw_dir,1);setenv("USER",account->pw_name,1);setenv("LOGNAME",account->pw_name,1);
     char runtime_directory[128];snprintf(runtime_directory,sizeof(runtime_directory),"/run/user/%u",uid);
-    setenv("ANDROID_ROOT","/home/art/api29-root",1);setenv("ANDROID_DATA","/home/art/data",1);
-    setenv("LD_LIBRARY_PATH","/home/art/lib",1);setenv("ICU_DATA","/home/art/api29-root/usr/icu",1);
-    setenv("SD_BUILD_PROP","/home/art/api29-root/build.prop",1);
-    setenv("BIONIC_TRANSLATION_CONFIG_DIR","/home/art/api29-root/linker-config",1);
+    setenv("ANDROID_ROOT","/home/art/current",1);setenv("ANDROID_DATA","/home/art/data",1);
+    setenv("LD_LIBRARY_PATH","/home/art/lib",1);setenv("ICU_DATA","/home/art/current/usr/icu",1);
+    setenv("SD_BUILD_PROP","/home/art/current/build.prop",1);
+    setenv("BIONIC_TRANSLATION_CONFIG_DIR","/home/art/current/linker-config",1);
     setenv("SAILDROID_STRICT_LINK","1",1);
-    if(access("/home/art/api29-root/lib/libpthread_bio.so.0",R_OK)==0)
-        setenv("LD_PRELOAD","/home/art/api29-root/lib/libpthread_bio.so.0:/home/art/api29-root/lib/libsdhost29.so:/home/art/api29-root/lib/libdl_bio.so.0:libresolv.so.2",1);
-    else setenv("LD_PRELOAD","/home/art/api29-root/lib/libsdhost29.so:/home/art/api29-root/lib/libdl_bio.so.0:libresolv.so.2",1);
+    if(access("/home/art/current/lib/libpthread_bio.so.0",R_OK)==0)
+        setenv("LD_PRELOAD","/home/art/current/lib/libpthread_bio.so.0:/home/art/current/lib/libsdcompat.so:/home/art/current/lib/libdl_bio.so.0:libresolv.so.2",1);
+    else setenv("LD_PRELOAD","/home/art/current/lib/libsdcompat.so:/home/art/current/lib/libdl_bio.so.0:libresolv.so.2",1);
     /* Components that ship the matching Android Surface adapter use HWUI by
      * default. An explicit 0 keeps the diagnostic software backend available. */
-    if(access("/home/art/api29-root/android-libs/libsdhwui-native.so",R_OK)==0)
+    if(access("/home/art/current/android-libs/libsdhwui-native.so",R_OK)==0)
         setenv("SAILDROID_HWUI","1",0);
     const char *hardware=getenv("SAILDROID_HWUI");
     if(hardware&&!strcmp(hardware,"1")){

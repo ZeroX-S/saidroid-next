@@ -7,5 +7,5 @@
     "url": "https://android.googlesource.com/platform/frameworks/base/+/android-10.0.0_r1/services/core/java/com/android/server/wm/ActivityTaskManagerService.java?format=TEXT",
     "sha256": "13e2196f908d9fdd141f2fbd9bd3bfbf1bb394f9996e5b86909630098d1aa91c"
   },
-  "scope": "API29 finishActivity already-absent token acceptance, preserving descriptor rejection."
+  "scope": "API 28 finishActivity already-absent token acceptance, preserving descriptor rejection."
 }

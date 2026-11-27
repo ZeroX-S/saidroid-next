@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise production Java viewport/packets and native input mapping, without a phone.
 
-Requires a JDK, g++, and the fixed API29 android-all input. This is a geometry
+Requires a JDK, g++, and the fixed API 28 android-all input. This is a geometry
 and protocol contract test; it does not claim to render a real WPE page.
 """
 from pathlib import Path

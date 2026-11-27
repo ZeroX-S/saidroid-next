@@ -91,7 +91,7 @@ static void memory_info_pid(JNIEnv *env,jclass type,jint pid,jobject info){
     (*env)->SetBooleanField(env,info,has_swap_pss,data.swap_pss?JNI_TRUE:JNI_FALSE);
     jintArray array=(*env)->GetObjectField(env,info,other_stats);if(!array)return;
     jint extra[(HEAPS-3)*METRICS];for(int h=3;h<HEAPS;h++)for(int m=0;m<METRICS;m++)extra[(h-3)*METRICS+m]=integer(data.heap[h][m]);
-    if((*env)->GetArrayLength(env,array)<(HEAPS-3)*METRICS){(*env)->ThrowNew(env,(*env)->FindClass(env,"java/lang/IllegalStateException"),"MemoryInfo ABI differs from API29");return;}
+    if((*env)->GetArrayLength(env,array)<(HEAPS-3)*METRICS){(*env)->ThrowNew(env,(*env)->FindClass(env,"java/lang/IllegalStateException"),"MemoryInfo ABI differs from API 28");return;}
     (*env)->SetIntArrayRegion(env,array,0,(HEAPS-3)*METRICS,extra);
 }
 static void memory_info(JNIEnv *env,jclass type,jobject info){memory_info_pid(env,type,getpid(),info);}

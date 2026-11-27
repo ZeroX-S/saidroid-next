@@ -39,7 +39,7 @@ public final class AttestationStandardContract {
                         KeymasterArguments a=new KeymasterArguments();a.addBytes(KeymasterDefs.KM_TAG_ATTESTATION_CHALLENGE,challenge);Chain c=attest(service,alias,a,1);List<byte[]> certificates=c.chain.getCertificates();check(certificates.size()==3,"Original native three-certificate chain");
                         for(int i=0;i<certificates.size();i++)Files.write(Paths.get(args[3],"alg"+alg+"-ch"+length+"-cert"+i+".der"),certificates.get(i));
                     }
-                    KeymasterArguments forged=new KeymasterArguments();forged.addBytes(KeymasterDefs.KM_TAG_ATTESTATION_CHALLENGE,new byte[17]);forged.addBytes(0x900002c5 /* official API29 native KM_BYTES|709 */,"forged caller identity".getBytes("UTF-8"));Chain denied=attest(service,alias,forged,6);check(denied.chain.getCertificates().isEmpty(),"No certificate for caller-forged app identity");
+                    KeymasterArguments forged=new KeymasterArguments();forged.addBytes(KeymasterDefs.KM_TAG_ATTESTATION_CHALLENGE,new byte[17]);forged.addBytes(0x900002c5 /* official API 28 native KM_BYTES|709 */,"forged caller identity".getBytes("UTF-8"));Chain denied=attest(service,alias,forged,6);check(denied.chain.getCertificates().isEmpty(),"No certificate for caller-forged app identity");
                     KeymasterArguments tooLarge=new KeymasterArguments();tooLarge.addBytes(KeymasterDefs.KM_TAG_ATTESTATION_CHALLENGE,new byte[129]);attest(service,alias,tooLarge,-21);
                     attest(service,alias,new KeymasterArguments(),-63);
                 }finally{check(service.del(alias,-1)==1&&service.exist(alias,-1)==7,"Ephemeral native key removed");}

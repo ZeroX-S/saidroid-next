@@ -2,7 +2,7 @@
 """Ordinary-user desktop entry point for one installed SailDroid application."""
 from pathlib import Path
 import argparse,ctypes,fcntl,json,os,pwd,re,stat,subprocess,sys,time,socket,struct,signal,uuid,hashlib
-ROOT=Path('/home/art/api29-root')
+ROOT=Path('/home/art/current')
 APPS=Path('/home/art/apps')
 NAME=re.compile(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+')
 BROKER='org.saildroid.binder'
@@ -241,7 +241,7 @@ def main():
     if args.process and not args.service:raise ValueError('A secondary process requires a declared service')
     if args.install and not args.manager:raise ValueError('APK installation belongs to the installer')
     trusted(ROOT);manifest=json.loads(trusted(ROOT/'runtime.json').read_text())
-    if manifest['api']!=29:raise RuntimeError('API 29 component manifest required')
+    if manifest['api']!=28:raise RuntimeError('API 28 component manifest required')
     if args.broker:
         if not manifest.get('binder_device'):raise RuntimeError('Private Binder is not enabled in this component')
         name=BROKER;app=dict(package=name,apk=str(ROOT/'share/manager.apk'),native=str(ROOT/'empty-libs'),data='/home/art/data/binder')

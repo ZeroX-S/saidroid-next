@@ -1,7 +1,7 @@
 # Frame-path performance work (sd-runtime)
 
 Everything in this directory exists to answer one question with numbers: **where does
-one frame of a SailDroid (standalone ART / API 29) application go?** Nothing here counts
+one frame of a SailDroid (standalone ART / API 28) application go?** Nothing here counts
 "the process is alive" or "the screenshot worked" as a performance result.
 
 ## The pipeline being measured

@@ -42,7 +42,7 @@ extern "C" JNIEXPORT void JNICALL Java_SdSurfaceViews_nativeInstall(JNIEnv*e,jcl
  jclass version=e->FindClass("android/os/Build$VERSION");if(!version)return;
  jfieldID sdk=e->GetStaticFieldID(version,"SDK_INT","I");if(!sdk)return;
  jint api=e->GetStaticIntField(version,sdk);e->DeleteLocalRef(version);
- // GLSurfaceView uses the API29 EGL10/GLImpl JNI entry points even when its
+ // GLSurfaceView uses the API 28 EGL10/GLImpl JNI entry points even when its
  // renderer requests GLES2. Register the shipped upstream implementation so
  // it reaches the same process-private EGL/window bridge as EGL14.
  void *linker=dlopen("libdl_bio.so.0",RTLD_NOW|RTLD_GLOBAL);

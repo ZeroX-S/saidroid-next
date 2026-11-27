@@ -387,7 +387,7 @@ public class WolfSSLTrustManager extends TrustManagerFactorySpi {
         WolfSSLDebug.log(getClass(), WolfSSLDebug.INFO,
             "entered engineGetTrustManagers()");
 
-        // This API29 runtime uses the matching Android10 PKIX validator for
+        // This API 28 runtime uses the matching Android10 PKIX validator for
         // legacy JSSE factories too. It handles configured leaf/intermediate
         // trust anchors and purpose checks using real platform native crypto.
         // The exact supplied KeyStore remains the only trust input.

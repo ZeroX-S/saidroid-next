@@ -90,7 +90,7 @@ JNIEXPORT void JNICALL Java_SdTexture_nativeInstall(JNIEnv*env,jclass type) {
         windows++;
     }
     if(windows!=2)goto failed;
-    installed=1;fprintf(stderr,"SDTEXTURE=installed|SurfaceTexture=upstream-api29|TextureView=upstream-api29|TextureLayer=upstream-api29|Surface=mixed-owner|EGL=real-bufferqueue\n");return;
+    installed=1;fprintf(stderr,"SDTEXTURE=installed|SurfaceTexture=upstream-api28|TextureView=upstream-api28|TextureLayer=upstream-api28|Surface=mixed-owner|EGL=real-bufferqueue\n");return;
 failed:
     if(!(*env)->ExceptionCheck(env))(*env)->ThrowNew(env,(*env)->FindClass(env,"java/lang/IllegalStateException"),"SurfaceTexture native backend installation failed");
 }

@@ -27,10 +27,10 @@ private to the workspace; it installs no phone packages:
 python3 native/hwui/fetch-headers.py build/hwui
 python3 native/hwui/build-helper-vm.py \
   build/hwui/headers build/hwui/libcxx-source \
-  /var/tmp/saidroid-next-api29-native-20261025-r1/lib64 \
+  /var/tmp/saidroid-next-native-20261025-r1/lib64 \
   build/hwui/native --compiler clang++
-python3 scripts/runtime/build-product.py build/codex-api29/inputs \
-  /var/tmp/saidroid-next-api29-product-hwui \
+python3 scripts/runtime/build-product.py build/inputs \
+  /var/tmp/saidroid-next-product-hwui \
   --hwui-helper build/hwui/native/libsdhwui-native.so
 ```
 
@@ -60,13 +60,13 @@ staged component. Device tests are serial. Do not run them against a busy phone.
 
 ```sh
 python3 native/hwui/build-apk-vm.py hwui1
-bash native/hwui/run-app-vm.sh my-hwui-lifecycle api29-my-staged-component
+bash native/hwui/run-app-vm.sh my-hwui-lifecycle api28-my-staged-component
 
 python3 scripts/perf/build-scroll-apk-vm.py hwui1
-bash native/hwui/run-performance-vm.sh my-hwui-perf api29-my-staged-component
+bash native/hwui/run-performance-vm.sh my-hwui-perf api28-my-staged-component
 
-bash native/hwui/run-qq-vm.sh my-hwui-qq api29-my-staged-component
-bash native/hwui/run-manager-vm.sh my-hwui-manager api29-my-staged-component
+bash native/hwui/run-qq-vm.sh my-hwui-qq api28-my-staged-component
+bash native/hwui/run-manager-vm.sh my-hwui-manager api28-my-staged-component
 ```
 
 The Activity probe requires actual hardware View/Canvas flags, touch-handled
@@ -95,7 +95,7 @@ Full results and remaining limits: [HWUI report](../../docs/HWUI-NATIVE-2026-10-
 
 See [UPSTREAM.md](UPSTREAM.md) for the ABI contract and current API boundaries.
 
-The later r86 API29 compatibility gate additionally verifies first-frame mapping
+The later r86 API 28 compatibility gate additionally verifies first-frame mapping
 and resumed static content before input can trigger a redraw. See
 [the compatibility report](../../docs/ANDROID-COMPATIBILITY-2026-10-29.md) and
 [`scripts/compat/README.md`](../../scripts/compat/README.md) for the upstream

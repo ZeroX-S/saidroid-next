@@ -2,7 +2,7 @@
 
 The application uses Android 10's real `HardwareRenderer`, Skia GLES backend,
 RenderNode display lists, RenderThread and `android::Surface` from the installed
-API29 component. It does not replace HWUI with a raster image viewer.
+API 28 component. It does not replace HWUI with a raster image viewer.
 
 `sd-hwui-native.cpp` is a small Android-ABI library compiled against the AOSP
 `android-10.0.0_r47` native headers and libc++ commit

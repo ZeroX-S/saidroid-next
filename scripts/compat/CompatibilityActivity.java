@@ -16,7 +16,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.zip.*;
 
-/** Public API29 contract regression; deliberately not a CTS certification runner. */
+/** Public API 28 contract regression; deliberately not a CTS certification runner. */
 public final class CompatibilityActivity extends Activity {
     int passed, failed;
     interface Check { void run() throws Exception; }
@@ -27,7 +27,7 @@ public final class CompatibilityActivity extends Activity {
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        TextView content=new TextView(this);content.setText("Android API29 compatibility checks");content.setTextSize(24);content.setBackgroundColor(0xff125930);content.setTextColor(-1);setContentView(content);
+        TextView content=new TextView(this);content.setText("Android API 28 compatibility checks");content.setTextSize(24);content.setBackgroundColor(0xff125930);content.setTextColor(-1);setContentView(content);
         new Thread(() -> { checks(); runOnUiThread(() -> { content.setText("Compatibility: "+passed+" passed, "+failed+" failed");System.err.println("SDCOMPAT=complete|passed="+passed+"|failed="+failed+"|api="+Build.VERSION.SDK_INT); }); },"sd-compat-worker").start();
     }
     void checks() {

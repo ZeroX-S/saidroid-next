@@ -32,7 +32,7 @@ python3 /opt/saildroid/releases/<release-id>/bin/saildroid-setup status
 python3 /opt/saildroid/releases/<release-id>/bin/saildroid-setup activate <release-id>
 ```
 
-若软件包在封签的 `runtime.json` 中声明了 `saildroid-rpm-activation-v1`（`posttrans` 模式），RPM 仅包含固定的 `%pre`（检查任意已安装版本无运行中的 SailDroid 进程）与 `%posttrans`（调用该版本的 `saildroid-setup activate`）脚本，由 `saildroid-setup` 精确核对脚本内容。激活会校验完整性、配置私有 Binder（`binderfs` 或受信任的 `/dev/anbox-binder`、`/dev/puddlejumper` 节点）、原子切换兼容运行根链接 `/home/art/api29-root` 并通过真实应用注册表刷新桌面入口。
+若软件包在封签的 `runtime.json` 中声明了 `saildroid-rpm-activation-v1`（`posttrans` 模式），RPM 仅包含固定的 `%pre`（检查任意已安装版本无运行中的 SailDroid 进程）与 `%posttrans`（调用该版本的 `saildroid-setup activate`）脚本，由 `saildroid-setup` 精确核对脚本内容。激活会校验完整性、配置私有 Binder（`binderfs` 或受信任的 `/dev/anbox-binder`、`/dev/puddlejumper` 节点）、原子切换兼容运行根链接 `/home/art/current` 并通过真实应用注册表刷新桌面入口。
 
 包中唯一带文件 capability 的可执行文件是原生 bootstrap `libexec/saildroid-app`（`cap_dac_override,cap_sys_resource=ep`，用于在 `0400` 权限内核上重置继承自桌面会话的 `oom_score_adj` 并设置 `RLIMIT_NICE=40`，随后在 `exec` 无特权宿主前清空全部 capability 并启用 `no_new_privs`）。应用宿主不会以 root 身份运行。
 
@@ -55,7 +55,7 @@ SAILDROID_DISPLAY_WIDTH=1080
 SAILDROID_DISPLAY_HEIGHT=2340
 ```
 
-Android 9（API 28）底包上 `libsdhost29.so` 会把 ART 自带的 `libjavacore.so`/`libopenjdk*.so` 交给 glibc 加载，以匹配随包发布的 Java 核心。WebView 的 Qt/WPE 宿主视口上限为宽 2160、高 4096（RGBA 帧预算 33.75 MiB），超限时按比例缩放并换算触摸坐标。
+Android 9（API 28）底包上 `libsdcompat.so` 会把 ART 自带的 `libjavacore.so`/`libopenjdk*.so` 交给 glibc 加载，以匹配随包发布的 Java 核心。WebView 的 Qt/WPE 宿主视口上限为宽 2160、高 4096（RGBA 帧预算 33.75 MiB），超限时按比例缩放并换算触摸坐标。
 
 机型/厂商等公开身份由 `scripts/runtime/capture-hardware-identity-phone.py` 在目标机抓取，打包时经 `package-component.py --hardware-profile` 写入组件 `build.prop`（端口别名登记在 `scripts/runtime/hardware-identity-aliases.json`）。
 

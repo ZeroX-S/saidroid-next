@@ -12,7 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 FRAMES = REPO / 'build/evidence/int-perf3-i1/frames'
-FIXTURE_ICON = REPO / 'build/codex-api29/fixtures/qq-icon.png'
+FIXTURE_ICON = REPO / 'build/fixtures/qq-icon.png'
 
 DRAWER = FRAMES / 'drawer-precondition.png'
 HOME_ONE = FRAMES / 'home-cold-before-1.png'

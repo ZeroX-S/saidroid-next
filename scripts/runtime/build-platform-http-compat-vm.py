@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Compose one canonical API29 HTTP implementation and remove its framework duplicates.
+"""Compose one canonical API 28 HTTP implementation and remove its framework duplicates.
 
-All Java class bytes come from the pinned matching API29 input. Every other
+All Java class bytes come from the pinned matching API 28 input. Every other
 accepted framework class/resource remains byte-identical. This explicitly
-migrates obsolete pre-API29 HTTP implementation internals; it is not an ABI-
+migrates obsolete pre-API 28 HTTP implementation internals; it is not an ABI-
 identical replacement and requires original HTTP and runtime regression gates.
 """
 from pathlib import Path

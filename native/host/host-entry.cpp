@@ -15,6 +15,7 @@ int sd_manager_main(const fs::path &);
 static GDBusConnection *bus;
 static std::string instance;
 static bool registered;
+static constexpr const char *kStableRoot = "/home/art/current";
 // Monotonic startup markers. Java's System.nanoTime() uses the same clock, so
 // SDHOST=phase and SDSTARTUP=phase lines can be merged into one timeline.
 static long long launch_mono_ms = -1;
@@ -272,7 +273,7 @@ static void environment(const fs::path &root) {
     trusted(root / "lib/libsdcharacter-icu63.so");
     preload += (root / "lib/libsdcharacter-icu63.so").string() + ":";
   }
-  preload += (root / "lib/libsdhost29.so").string() + ":" +
+  preload += (root / "lib/libsdcompat.so").string() + ":" +
              (root / "lib/libdl_bio.so.0").string() + ":libresolv.so.2";
   env("LD_PRELOAD", preload);
   for (auto key : {"SAILDROID_HEADLESS", "SAILDROID_STARTUP_ICON",
@@ -727,7 +728,7 @@ int main(int argc, char **argv) {
       boot += path.string();
       if (!locations.empty())
         locations += ':';
-      locations += "/home/art/api29-root/" + j.get<std::string>();
+      locations += std::string(kStableRoot) + "/" + j.get<std::string>();
     }
     auto hidden_api = manifest.value("hidden_api", Json::object());
     if (!hidden_api.empty()) {
@@ -740,7 +741,7 @@ int main(int argc, char **argv) {
       // The platform host uses framework internals. Give only its fixed,
       // root-owned DEX the boot domain; APK class loaders remain untrusted.
       boot += ':' + platform_runtime.string();
-      locations += ":/home/art/api29-root/lib/runtime.jar";
+      locations += std::string(":") + kStableRoot + "/lib/runtime.jar";
     }
     std::vector<std::string> args = {
         (root / "libexec/saildroid-app").string(),

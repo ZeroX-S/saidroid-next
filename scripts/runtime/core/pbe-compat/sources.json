@@ -1,0 +1,14 @@
+{
+  "scope": "Restore canonical Android10 deprecated BCPBEKey-without-IV behavior only for initialized target SDK1..29. Copy actual Android10 warning/zero-IV paths; target0 or>29 remains strict. Other algorithms, provided/random IVs, key derivation, trust, provider inventory and original tests unchanged. Private candidate only, not daily default.",
+  "files": {
+    "com/android/org/bouncycastle/jcajce/provider/symmetric/util/BaseBlockCipher.java": {
+      "sha256": "4b09de2d40ba3102e884f4032027b23a745299ba184498d934ba21044842922a",
+      "baseline_source": "third_party/art-standalone/external/bouncycastle/bcprov/src/main/java/org/bouncycastle/jcajce/provider/symmetric/util/BaseBlockCipher.java",
+      "baseline_sha256": "79451f9b6c972fdf63c0d28ece2269ad643fc156999b25aa6c2b9ab86e729be7",
+      "relocated_baseline_sha256": "16a0d433817acdfdb6adf7d45a1e940737b4354ddb3b4776057b1794901ab515",
+      "reference": "build/evidence/cts-frame-repair-20261031/aosp-extra/pbe274-canonical10-v1/BaseBlockCipher.java",
+      "reference_sha256": "30ad2b472de43b3fba399b0e0660b1d6768f3957e4d355cb03f1f667c0bb2c0c",
+      "patch_sha256": "fe9d0f9c71692fbd1b6aad01bd19c8ab670d22c35cc423b931629c04c3a9c50a"
+    }
+  }
+}

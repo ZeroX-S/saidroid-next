@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check API28 public channel queries and the retained API29 argument layout."""
+"""Check API28 public channel queries and the retained API 28 argument layout."""
 import argparse
 import importlib.util
 import os
@@ -69,7 +69,7 @@ import java.lang.reflect.Proxy;
 import java.util.concurrent.FutureTask;
 
 public class NotificationChannelArgumentsProbe {
-    interface Api29 {
+    interface ExtendedChannelApi {
         Object getNotificationChannel(String pkg, int user, String targetPkg, String id);
         Object getNotificationChannels(String pkg, String targetPkg, int user);
     }
@@ -111,21 +111,21 @@ public class NotificationChannelArgumentsProbe {
             throw new AssertionError("Foreign UID query accepted");
         } catch (SecurityException expected) {}
         InvocationHandler handler = Proxy.getInvocationHandler(service);
-        require(handler.invoke(service, Api29.class.getMethod("getNotificationChannel", String.class, int.class, String.class, String.class),
-                new Object[]{"com.tencent.mm", 1, "com.tencent.mm", "missing"}) == null, "API29 channel arguments changed");
+        require(handler.invoke(service, ExtendedChannelApi.class.getMethod("getNotificationChannel", String.class, int.class, String.class, String.class),
+                new Object[]{"com.tencent.mm", 1, "com.tencent.mm", "missing"}) == null, "API 28 channel arguments changed");
         ParceledListSlice<?> list = (ParceledListSlice<?>) handler.invoke(service,
-                Api29.class.getMethod("getNotificationChannels", String.class, String.class, int.class),
+                ExtendedChannelApi.class.getMethod("getNotificationChannels", String.class, String.class, int.class),
                 new Object[]{"com.tencent.mm", "com.tencent.mm", 1});
-        require(list.getList().isEmpty(), "API29 list arguments changed");
+        require(list.getList().isEmpty(), "API 28 list arguments changed");
         try {
-            handler.invoke(service, Api29.class.getMethod("getNotificationChannel", String.class, int.class, String.class, String.class),
+            handler.invoke(service, ExtendedChannelApi.class.getMethod("getNotificationChannel", String.class, int.class, String.class, String.class),
                     new Object[]{"com.tencent.mm", 2, "com.tencent.mm", "missing"});
-            throw new AssertionError("Foreign API29 user accepted");
+            throw new AssertionError("Foreign API 28 user accepted");
         } catch (SecurityException expected) {}
         try {
-            handler.invoke(service, Api29.class.getMethod("getNotificationChannels", String.class, String.class, int.class),
+            handler.invoke(service, ExtendedChannelApi.class.getMethod("getNotificationChannels", String.class, String.class, int.class),
                     new Object[]{"com.tencent.mm", "foreign.package", 1});
-            throw new AssertionError("Foreign API29 target package accepted");
+            throw new AssertionError("Foreign API 28 target package accepted");
         } catch (SecurityException expected) {}
         FutureTask<Void> worker = new FutureTask<Void>(() -> {
             for (int i = 0; i < 100; i++) {

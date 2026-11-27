@@ -98,8 +98,8 @@ while time.monotonic() < deadline:
         try:
             command = (process / 'cmdline').read_bytes()
             executable = os.readlink(process / 'exe')
-            if executable == '/home/art/bin/dalvikvm' or (executable.startswith(('/home/art/releases/', '/opt/saildroid/releases/')) and executable.endswith('/libexec/saildroid-host')) or b'api29-root/lib/runtime.jar' in command \
-                    or b'api29-root/libexec/saildroid-open' in command \
+            if executable == '/home/art/bin/dalvikvm' or (executable.startswith(('/home/art/releases/', '/opt/saildroid/releases/')) and executable.endswith('/libexec/saildroid-host')) or b'current/lib/runtime.jar' in command \
+                    or b'current/libexec/saildroid-open' in command \
                     or command.startswith((b'org.saildroid.manager\0', b'saildroid-supervisor:')):
                 remaining.append(process.name)
         except (OSError, PermissionError):

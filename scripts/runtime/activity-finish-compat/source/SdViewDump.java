@@ -70,7 +70,7 @@ public final class SdViewDump {
 
     private static Object decorView(Object client)throws ReflectiveOperationException{
         /* ViewRootImpl.W 在不同 AOSP 版本里保存外围实例的方式不同：
-           API 29 是 `private final WeakReference<ViewRootImpl> mViewAncestor`，
+           API 28 是 `private final WeakReference<ViewRootImpl> mViewAncestor`，
            更老的实现才有合成字段 `this$0`。两种都要试，否则诊断代码自己在
            最需要它的时候抛 NoSuchFieldException（2026-10-27 真机实测）。 */
         Object viewRoot=null;

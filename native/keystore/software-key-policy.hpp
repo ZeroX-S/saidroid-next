@@ -1,4 +1,4 @@
-// API29 no-auth software subset. Based on the original AOSP KeymasterEnforcement
+// API 28 no-auth software subset. Based on the original AOSP KeymasterEnforcement
 // purpose/date/nonce rules; full auth, hardware and lock-state are unsupported.
 #pragma once
 #include <hardware/keymaster_defs.h>
@@ -16,7 +16,7 @@ inline keymaster_error_t authorize(const keymaster_key_characteristics_t& chars,
   else if(p.tag==KM_TAG_CALLER_NONCE)caller_nonce=true;
  }
  if(algorithms!=1||!noauth)return KM_ERROR_INVALID_KEY_BLOB;
- // Like original API29, operations on asymmetric public keys need no private
+ // Like original API 28, operations on asymmetric public keys need no private
  // key-use authorization. The native implementation still checks algorithm.
  if((algorithm==KM_ALGORITHM_RSA||algorithm==KM_ALGORITHM_EC)&&
     (purpose==KM_PURPOSE_ENCRYPT||purpose==KM_PURPOSE_VERIFY))return KM_ERROR_OK;

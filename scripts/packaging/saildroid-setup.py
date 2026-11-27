@@ -29,7 +29,10 @@ MANIFEST = 'share/packaging/activation-manifest.json'
 REGISTRY_JAR = 'share/packaging/setup-registry.jar'
 MANAGER = 'org.saildroid.manager'
 MANAGER_ID = 'org.saildroid.app.p' + hashlib.sha256(MANAGER.encode()).hexdigest()[:20]
-STABLE_LAUNCHER = '/home/art/api29-root/libexec/saildroid-app'
+STABLE_ROOT = '/home/art/current'
+LEGACY_LINK_NAME = 'api' + '29-root'
+LEGACY_ROOT = '/home/art/' + LEGACY_LINK_NAME
+STABLE_LAUNCHER = STABLE_ROOT + '/libexec/saildroid-app'
 ID = re.compile(r'[a-z0-9][a-z0-9.-]{0,100}\Z')
 PACKAGE = re.compile(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\Z')
 
@@ -199,6 +202,27 @@ def user_files(home, operation, values):
             result[relative] = dict(data=base64.b64encode(path.read_bytes()).decode(),
                                     mode=stat.S_IMODE(path.stat().st_mode))
         return result
+    if operation == 'migrate':
+        apps_dir = home / '.local/share/applications'
+        if not apps_dir.exists():
+            return {'rewritten': []}
+        no_links(apps_dir)
+        require(apps_dir.is_dir(), 'Invalid user applications directory')
+        rewritten = []
+        for path in sorted(apps_dir.iterdir()):
+            if not (path.name.startswith(('org.saildroid.app.p', 'saildroid-')) and path.suffix == '.desktop'):
+                continue
+            no_links(path)
+            require(path.is_file() and path.stat().st_size <= 1024 * 1024,
+                    'Invalid launcher file: ' + path.name)
+            text = path.read_text(encoding='utf-8')
+            updated = text.replace(LEGACY_ROOT + '/', STABLE_ROOT + '/').replace(LEGACY_ROOT, STABLE_ROOT)
+            if updated != text:
+                mode = stat.S_IMODE(path.stat().st_mode)
+                require(mode in (0o600, 0o644, 0o700, 0o755), 'Unexpected launcher mode')
+                atomic_file(path, updated.encode('utf-8'), mode)
+                rewritten.append(path.name)
+        return {'rewritten': rewritten}
     require(operation == 'restore', 'Unknown user operation')
     for relative, value in values.items():
         path = path_for(relative)
@@ -327,7 +351,8 @@ class Platform:
                 scoped = any(exe.startswith(root + '/') for root in (RELEASES, LEGACY_RELEASES))
                 if ((scoped and Path(exe).name in ('saildroid-host', 'saildroid-app', 'dalvikvm', 'dalvikvm-real'))
                     or exe == '/home/art/bin/dalvikvm'
-                    or b'api29-root/lib/runtime.jar' in command
+                    or b'current/lib/runtime.jar' in command
+                    or (LEGACY_LINK_NAME + '/lib/runtime.jar').encode() in command
                     or command.startswith((b'org.saildroid.manager\0', b'saildroid-supervisor:'))):
                     result.append(dict(pid=int(p.name), executable=exe))
             except (FileNotFoundError, ProcessLookupError):
@@ -382,7 +407,8 @@ class Setup:
         self.host = host
         self.account = host.account()
         self.state = host.path(STATE)
-        self.link = host.path('/home/art/api29-root')
+        self.link = host.path(STABLE_ROOT)
+        self.legacy_link = host.path(LEGACY_ROOT)
         self.handles = []
 
     def make_directory(self, absolute, owner, mode):
@@ -461,7 +487,7 @@ class Setup:
     def read_link(self):
         if not self.link.exists() and not self.link.is_symlink():
             return None
-        require(self.link.is_symlink(), 'api29-root must be a symlink; directories are never replaced')
+        require(self.link.is_symlink(), 'current must be a symlink; directories are never replaced')
         return os.readlink(self.link)
 
     def switch(self, value):
@@ -470,7 +496,7 @@ class Setup:
                 self.link.unlink()
                 fsync_directory(self.link.parent)
             return
-        temporary = self.link.with_name('.api29-root-' + str(os.getpid()))
+        temporary = self.link.with_name('.current-' + str(os.getpid()))
         require(not temporary.exists() and not temporary.is_symlink(), 'Temporary activation link already exists')
         temporary.symlink_to(value)
         try:
@@ -572,8 +598,8 @@ class Setup:
 
     def manager_file(self):
         text = ('[Desktop Entry]\nType=Application\nName=SailDroid\n'
-                'Exec=/home/art/api29-root/libexec/saildroid-app --manager --desktop-token org.saildroid.manager %u\n'
-                'Icon=/home/art/api29-root/share/icons/saildroid.svg\nMimeType=application/vnd.android.package-archive;\n'
+                'Exec=' + STABLE_ROOT + '/libexec/saildroid-app --manager --desktop-token org.saildroid.manager %u\n'
+                'Icon=' + STABLE_ROOT + '/share/icons/saildroid.svg\nMimeType=application/vnd.android.package-archive;\n'
                 'StartupNotify=true\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\n'
                 'OrganizationName=org.saildroid.app\nApplicationName=' + MANAGER_ID.rsplit('.', 1)[1] + '\n')
         return dict(data=base64.b64encode(text.encode()).decode(), mode=0o644)
@@ -599,13 +625,117 @@ class Setup:
     def wrapper(self, create=True):
         path = self.host.path('/home/art/bin/saildroid-open')
         require(not path.exists() or path.is_symlink(), 'Existing saildroid-open must be the supported native symlink')
+        expected = '../current/libexec/saildroid-app'
+        legacy_expected = '../' + LEGACY_LINK_NAME + '/libexec/saildroid-app'
         if path.is_symlink():
-            require(os.readlink(path) == '../api29-root/libexec/saildroid-app', 'Existing launcher wrapper is not the native bootstrap')
+            target = os.readlink(path)
+            require(target in (expected, legacy_expected), 'Existing launcher wrapper is not the native bootstrap')
+            if create and target != expected:
+                temporary = path.with_name('.saildroid-open-' + str(os.getpid()))
+                require(not temporary.exists() and not temporary.is_symlink(), 'Temporary wrapper link already exists')
+                temporary.symlink_to(expected)
+                try:
+                    os.replace(temporary, path)
+                    fsync_directory(path.parent)
+                finally:
+                    if temporary.is_symlink():
+                        temporary.unlink()
             return True
         if create:
-            path.symlink_to('../api29-root/libexec/saildroid-app')
+            path.symlink_to(expected)
             fsync_directory(path.parent)
         return False
+
+    def _migrate_paths(self):
+        user_result = self.host.user_files(self.account, 'migrate', {})
+        system_desktops = []
+        sys_apps = self.host.path('/usr/share/applications')
+        if sys_apps.exists():
+            trusted(sys_apps, self.host.prefix, True)
+            for entry in sorted(sys_apps.iterdir()):
+                if not (entry.name.startswith(('org.saildroid.', 'saildroid-')) and entry.suffix == '.desktop'):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                trusted(entry, self.host.prefix)
+                raw = entry.read_text(encoding='utf-8')
+                updated = raw.replace(LEGACY_ROOT + '/', STABLE_ROOT + '/').replace(LEGACY_ROOT, STABLE_ROOT)
+                if updated != raw:
+                    atomic_file(entry, updated.encode('utf-8'), stat.S_IMODE(entry.stat().st_mode))
+                    system_desktops.append(entry.name)
+        bin_links = []
+        sdtool_updated = False
+        bin_dir = self.host.path('/home/art/bin')
+        if bin_dir.exists():
+            trusted(bin_dir, self.host.prefix, True)
+            for entry in sorted(bin_dir.iterdir()):
+                if entry.is_symlink():
+                    target = os.readlink(entry)
+                    new_target = (target
+                                  .replace('/' + LEGACY_LINK_NAME + '/', '/current/')
+                                  .replace('../' + LEGACY_LINK_NAME + '/', '../current/'))
+                    if target == LEGACY_ROOT:
+                        new_target = STABLE_ROOT
+                    elif target == '../' + LEGACY_LINK_NAME:
+                        new_target = '../current'
+                    if new_target != target:
+                        tmp = bin_dir / ('.saildroid-link-' + entry.name + '-' + str(os.getpid()))
+                        require(not tmp.exists() and not tmp.is_symlink(), 'Temporary bin link already exists')
+                        tmp.symlink_to(new_target)
+                        try:
+                            os.replace(tmp, entry)
+                            fsync_directory(bin_dir)
+                        finally:
+                            if tmp.is_symlink():
+                                tmp.unlink()
+                        bin_links.append(entry.name)
+            sdtool = bin_dir / 'sdtool.py'
+            if sdtool.exists() or sdtool.is_symlink():
+                trusted(sdtool, self.host.prefix)
+                raw = sdtool.read_text(encoding='utf-8')
+                updated = raw.replace(LEGACY_ROOT, STABLE_ROOT)
+                if updated != raw:
+                    atomic_file(sdtool, updated.encode('utf-8'), stat.S_IMODE(sdtool.stat().st_mode))
+                    sdtool_updated = True
+        systemd_units = []
+        unit = self.host.path('/etc/systemd/system/saildroid-permissions.service')
+        if unit.exists() or unit.is_symlink():
+            trusted(unit, self.host.prefix)
+            lines = unit.read_text(encoding='utf-8').splitlines(keepends=True)
+            changed = False
+            out_lines = []
+            for line in lines:
+                if line.lstrip().startswith('ExecStart=') and LEGACY_ROOT in line:
+                    line = line.replace(LEGACY_ROOT, STABLE_ROOT)
+                    changed = True
+                out_lines.append(line)
+            if changed:
+                atomic_file(unit, ''.join(out_lines).encode('utf-8'), stat.S_IMODE(unit.stat().st_mode))
+                systemd_units.append('/etc/systemd/system/saildroid-permissions.service')
+        legacy_removed = False
+        if self.legacy_link.exists() or self.legacy_link.is_symlink():
+            require(self.legacy_link.is_symlink(), LEGACY_LINK_NAME + ' must be a symlink; directories are never replaced')
+            require(self.link.is_symlink(), 'Cannot remove legacy link before /home/art/current exists')
+            self.legacy_link.unlink()
+            fsync_directory(self.legacy_link.parent)
+            legacy_removed = True
+        return dict(user_desktops=user_result['rewritten'], system_desktops=system_desktops,
+                    bin_links=bin_links, sdtool_updated=sdtool_updated,
+                    systemd_units=systemd_units, legacy_link_removed=legacy_removed)
+
+    def migrate(self):
+        self.host.check_session(self.account)
+        self.prepare(binder=False)
+        self.check_pending()
+        self.quiet()
+        if self.legacy_link.exists() or self.legacy_link.is_symlink():
+            require(self.legacy_link.is_symlink(), LEGACY_LINK_NAME + ' must be a symlink; directories are never replaced')
+            if self.read_link() is None:
+                self.switch(os.readlink(self.legacy_link))
+        require(self.read_link() is not None, 'No active runtime link to migrate')
+        migrated = self._migrate_paths()
+        self.quiet()
+        return dict(status='migrated', active_link=self.read_link(), **migrated)
 
     def history(self):
         path = self.state / 'history.json'
@@ -628,6 +758,9 @@ class Setup:
         self.host.prepare_binder(self.account, release)
         self.make_directory('/home/art/runtime/binder', self.account['uid'], 0o700)
         old_link = self.read_link()
+        if old_link is None and (self.legacy_link.exists() or self.legacy_link.is_symlink()):
+            require(self.legacy_link.is_symlink(), LEGACY_LINK_NAME + ' must be a symlink; directories are never replaced')
+            old_link = os.readlink(self.legacy_link)
         old = self.previous(old_link)
         same = bool(old and old['path'] == target['path'])
         records = self.installed()
@@ -652,6 +785,7 @@ class Setup:
             self.wrapper()
             self.switch(str(release))
             self.refresh(release, release, records)
+            self._migrate_paths()
             self.quiet()
             committed = history if same else history + [transaction]
             if same and history and history[-1]['after']['path'] == target['path']:
@@ -793,6 +927,7 @@ def main():
     activate.add_argument('release')
     sub.add_parser('rollback')
     sub.add_parser('recover')
+    sub.add_parser('migrate')
     args = parser.parse_args()
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
     host = Platform()

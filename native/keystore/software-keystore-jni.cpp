@@ -205,7 +205,7 @@ extern "C" JNIEXPORT jobject JNICALL Java_org_saildroid_keystore_NativeSoftwareK
      for(size_t i=0;i<out.chars.sw_enforced.length;++i){const auto&entry=out.chars.sw_enforced.params[i];if(entry.tag==KM_TAG_UNLOCKED_DEVICE_REQUIRED)++locks;if(entry.tag==KM_TAG_USER_ID){++users;user=entry.integer;}}
      if(locks){
       if(locks!=1||users!=1||user!=uid/100000)code=KM_ERROR_INVALID_KEY_BLOB;
-      // API29 allows public encrypt/verify while locked; sign/decrypt require
+      // API 28 allows public encrypt/verify while locked; sign/decrypt require
       // a fresh authenticated system-service query. Unknown/disconnected is locked.
       else if((purpose==KM_PURPOSE_SIGN||purpose==KM_PURPOSE_DECRYPT)&&(!lock_state||!lock_state->unlocked(user)))code=KM_ERROR_DEVICE_LOCKED;
      }

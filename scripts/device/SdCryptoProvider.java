@@ -6,7 +6,7 @@ public final class SdCryptoProvider extends Provider {
     public SdCryptoProvider(){
         super("SailDroidCryptoCompat",1.0,"Android BC algorithm aliases retained for app compatibility");
         // The Android BouncyCastle source contains these implementations but its
-        // API29 build removes their registration as an unsupported-algorithm
+        // API 28 build removes their registration as an unsupported-algorithm
         // policy. QQ/TBS still requests both names during WebView startup.
         put("SecretKeyFactory.DESede","com.android.org.bouncycastle.jcajce.provider.symmetric.DESede$KeyFactory");
         put("SecretKeyFactory.DESEDE","com.android.org.bouncycastle.jcajce.provider.symmetric.DESede$KeyFactory");

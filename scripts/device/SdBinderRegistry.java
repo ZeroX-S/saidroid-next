@@ -9,7 +9,7 @@ public final class SdBinderRegistry extends ServiceManagerNative {
     public SdBinderRegistry(){entries.put("sensorservice",new SdSensorService(this));}
     synchronized IBinder endpointForPid(int pid){return processes.get(pid);}
     @Override public boolean onTransact(int code,Parcel data,Parcel reply,int flags){
-        // API29's Java proxy uses the native servicemanager's indexed protocol;
+        // API 28's Java proxy uses the native servicemanager's indexed protocol;
         // ServiceManagerNative's array reply does not match its own proxy.
         if(code==IServiceManager.LIST_SERVICES_TRANSACTION){
             data.enforceInterface("android.os.IServiceManager");int index=data.readInt();String[] names=listServices(data.readInt());

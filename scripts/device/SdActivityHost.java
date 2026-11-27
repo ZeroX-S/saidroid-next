@@ -8,7 +8,7 @@ import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
-/** Real API 29 ActivityThread lifecycle, hosted asynchronously behind Wayland. */
+/** Real API 28 ActivityThread lifecycle, hosted asynchronously behind Wayland. */
 public final class SdActivityHost {
     // Process-local endpoint for PackageManager.buildRequestPermissionsIntent.
     static final String PERMISSION_CONTROLLER_PACKAGE="org.saildroid.permissioncontroller";

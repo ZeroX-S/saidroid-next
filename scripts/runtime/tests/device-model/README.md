@@ -26,7 +26,7 @@ stock Android build or device certification.
 
 `check-hardware-identity.py` exercises coherent selection and invalid input.
 `DeviceModelContract.java` is an ordinary application-loader Java main class.
-Compile it against API29, DEX it, and run it through each component's real
+Compile it against API 28, DEX it, and run it through each component's real
 `bin/dalvikvm`, supplying the five expected fields. Independently compare the
 same values through that component's `bin/getprop` as the ordinary phone user.
 Use a device lock and the existing display cleanup during phone checks. An

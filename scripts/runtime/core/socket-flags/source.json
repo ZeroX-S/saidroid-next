@@ -1,5 +1,5 @@
 {
-  "scope": "Two original API29 declarations initialized by matching actual native constants; no old Java/native signature changes",
+  "scope": "Two original API 28 declarations initialized by matching actual native constants; no old Java/native signature changes",
   "source": "android/system/OsConstants.java",
   "sha256": "abf62c698a59352cb99706f76e0d247c1eb10ac2ce5d187e9d7cd31a9712db36",
   "baseline_source": "third_party/art-standalone/libcore/luni/src/main/java/android/system/OsConstants.java",

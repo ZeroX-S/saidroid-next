@@ -24,7 +24,7 @@ shared={str(f.relative_to(a.art_source)):sha(f)for d in shared_roots for f in d.
 objects=a.output/'objects';shutil.copytree(a.baseline/'objects',objects)
 original=json.loads((a.original_build/'compile-commands.json').read_text())
 commands=[];metadata={};shared_sources={}
-for filename,patchname in [('libcore_io_Linux.cpp','libcore-linux-io-splice-api29-v2.patch'),('android_system_OsConstants.cpp','libcore-io-constants-api29-v1.patch')]:
+for filename,patchname in [('libcore_io_Linux.cpp','libcore-linux-io-splice-v2.patch'),('android_system_OsConstants.cpp','libcore-io-constants-v1.patch')]:
     name='libcore/luni/src/main/native/'+filename
     patch=repo/'native/compat/patches'/patchname
     meta=json.loads(patch.with_suffix('.source.json').read_text())

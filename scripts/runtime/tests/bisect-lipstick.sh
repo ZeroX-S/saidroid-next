@@ -31,10 +31,10 @@ dev() { $SSH "$1"; }
 
 case "$MODE" in A|B) ;; *) echo "MODE must be A or B" >&2; exit 2 ;; esac
 
-# --- gate 1: api29-root must be a real release ------------------------------
-ROOT=$(dev 'readlink -f /home/art/api29-root')
+# --- gate 1: current must be a real release ------------------------------
+ROOT=$(dev 'readlink -f /home/art/current')
 echo "COMPONENT=$ROOT"
-case "$ROOT" in /home/art/releases/api29-*) ;; *) echo "BISECT=REFUSED|api29-root=$ROOT" >&2; exit 2 ;; esac
+case "$ROOT" in /opt/saildroid/releases/*) ;; *) echo "BISECT=REFUSED|current=$ROOT" >&2; exit 2 ;; esac
 
 # --- gate 2: lock must be held by this line --------------------------------
 LOCK=$(dev 'cat /home/art/test/.device-lock/owner 2>/dev/null')

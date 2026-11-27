@@ -88,38 +88,38 @@ def application(host,package='com.example.fixture'):
 
 q=subprocess.run(['python3',str(module_path),'status'],capture_output=True,text=True);assert q.returncode==1 and 'Sailfish OS 5.2 and 5.3' in q.stderr;record('production-cli-refuses-build-vm')
 with fixture()as host:
- release(host,'api29-rejected',api=29)
- must_fail('api29-runtime-refused',lambda:action(host,'change','api29-rejected'),'Only the native API28 bootstrap is supported')
+ release(host,'legacy-rejected',api=29)
+ must_fail('legacy-runtime-refused',lambda:action(host,'change','legacy-rejected'),'Only the native API28 bootstrap is supported')
 with fixture()as host:
  root=release(host,'api28-a',api=28)
  assert action(host,'status')['status']=='unconfigured'
- action(host,'change','api28-a');assert os.readlink(host.path('/home/art/api29-root'))==str(root)
+ action(host,'change','api28-a');assert os.readlink(host.path('/home/art/current'))==str(root)
  status=action(host,'status');assert status['active']['api']==28 and status['active']['available'] and status['status']=='ready'
- action(host,'rollback');assert not host.path('/home/art/api29-root').is_symlink()
+ action(host,'rollback');assert not host.path('/home/art/current').is_symlink()
  record('api28-activate-and-rollback')
 with fixture()as host:
- old=release(host,'api29-removed');new=release(host,'api28-new',api=28)
- action(host,'change','api29-removed');shutil.rmtree(old)
+ old=release(host,'rel-removed');new=release(host,'api28-new',api=28)
+ action(host,'change','rel-removed');shutil.rmtree(old)
  status=action(host,'status');assert status['status']=='missing-runtime' and not status['active']['available']
  action(host,'change','api28-new');status=action(host,'status')
  assert status['active']['api']==28 and status['previous']is None and not status['previous_available']
  action(host,'rollback');assert action(host,'status')['status']=='unconfigured'
  record('removed-runtime-link-replaced-without-invalid-rollback-target')
 with fixture()as host:
- old=release(host,'api29-removed');new=release(host,'api28-new',api=28)
- action(host,'change','api29-removed');action(host,'change','api28-new');shutil.rmtree(old)
+ old=release(host,'rel-removed');new=release(host,'api28-new',api=28)
+ action(host,'change','rel-removed');action(host,'change','api28-new');shutil.rmtree(old)
  status=action(host,'status');assert status['active']['api']==28 and status['previous']['path']==str(old) and not status['previous_available']
- host.path('/home/art/api29-root').unlink();status=action(host,'status')
+ host.path('/home/art/current').unlink();status=action(host,'status')
  assert status['status']=='unconfigured' and status['previous']is None
  action(host,'change','api28-new');assert action(host,'status')['previous']is None
  record('uninstalled-history-is-separated-from-current-runtime')
 with fixture()as host:
- old=release(host,'api29-old');new=release(host,'api28-new',api=28)
- action(host,'change','api29-old');action(host,'change','api28-new')
+ old=release(host,'rel-old');new=release(host,'api28-new',api=28)
+ action(host,'change','rel-old');action(host,'change','api28-new')
  (new/'runtime.json').write_text(json.dumps(dict(api=28,native_host=True,updated=True)));seal(new)
  action(host,'change','api28-new');history=m.document(host.path(m.STATE+'/history.json'))
  assert len(history)==2 and history[-1]['after']['manifest_sha256']==m.digest(new/m.MANIFEST)
- action(host,'rollback');assert os.readlink(host.path('/home/art/api29-root'))==str(old)
+ action(host,'rollback');assert os.readlink(host.path('/home/art/current'))==str(old)
  record('same-directory-rpm-update-refreshes-active-manifest-without-history-growth')
 runtime=dict(rpm_activation=dict(schema='saildroid-rpm-activation-v1',mode='posttrans',release_id='api28-a'))
 scripts=m.rpm_install_scripts('api28-a')
@@ -143,63 +143,63 @@ with fixture()as host:
   finally:child.terminate();child.wait(timeout=10)
  record('rpm-preinstall-blocks-overwriting-a-running-runtime')
 with fixture()as host:
- a=release(host,'api29-a');previous=os.umask(0o077)
- try:action(host,'change','api29-a')
+ a=release(host,'rel-a');previous=os.umask(0o077)
+ try:action(host,'change','rel-a')
  finally:os.umask(previous)
  for path,owner,mode in (('/home/art',0,0o755),('/home/art/bin',0,0o755),(m.STATE,0,0o700),('/home/art/data',65534,0o700)):
   info=host.path(path).stat();assert info.st_uid==owner and stat.S_IMODE(info.st_mode)==mode
  record('restrictive-umask-storage-modes')
 with fixture()as host:
- a=release(host,'api29-a');b=release(host,'api29-b');c=release(host,'api29-c')
+ a=release(host,'rel-a');b=release(host,'rel-b');c=release(host,'rel-c')
  assert action(host,'status')['active_link']is None
- action(host,'change','api29-a');assert os.readlink(host.path('/home/art/api29-root'))==str(a)
+ action(host,'change','rel-a');assert os.readlink(host.path('/home/art/current'))==str(a)
  manager=Path(host.account()['home'])/'.local/share/applications'/ (m.MANAGER_ID+'.desktop')
- assert manager.stat().st_uid==65534 and 'api29-root/libexec/saildroid-app --manager' in manager.read_text();record('fresh-activate-user-owned-manager-entry')
+ assert manager.stat().st_uid==65534 and 'current/libexec/saildroid-app --manager' in manager.read_text();record('fresh-activate-user-owned-manager-entry')
  app=application(host);record_before=(app/'record.json').read_bytes();data_before=(app/'data/keep').read_bytes()
- action(host,'change','api29-b');assert (app/'record.json').read_bytes()==record_before and (app/'data/keep').read_bytes()==data_before;record('upgrade-preserves-app-record-and-data')
- current=os.readlink(host.path('/home/art/api29-root'));before=manager.read_bytes()
- host.busy_records=[dict(pid=778,executable='/opt/saildroid/releases/api29-a/libexec/saildroid-host')]
- must_fail('busy-host-refused',lambda:action(host,'change','api29-c'),'Close SailDroid-owned');host.busy_records=[]
- assert os.readlink(host.path('/home/art/api29-root'))==current and manager.read_bytes()==before
- (c/'libexec/saildroid-host').write_text('tampered');must_fail('hash-mismatch-refused',lambda:action(host,'change','api29-c'),'Payload hash mismatch');(c/'libexec/saildroid-host').write_text('fixture host')
- (c/'libexec/saildroid-host').chmod(0o777);must_fail('writable-payload-refused',lambda:action(host,'change','api29-c'),'immutable');(c/'libexec/saildroid-host').chmod(0o755)
- (c/'unexpected').write_text('extra');must_fail('unexpected-payload-refused',lambda:action(host,'change','api29-c'),'unexpected payload');(c/'unexpected').unlink()
- (c/'libexec/escape').symlink_to('/etc/passwd');must_fail('extra-symlink-refused',lambda:action(host,'change','api29-c'),'unexpected payload');(c/'libexec/escape').unlink()
- host.fail_package=True;must_fail('dependency-failure-refused',lambda:action(host,'change','api29-c'),'dependency');host.fail_package=False
- host.fail_caps=True;must_fail('wrong-capability-refused',lambda:action(host,'change','api29-c'),'capability');host.fail_caps=False
- host.fail_refresh=True;must_fail('partial-launcher-refresh-rolls-back',lambda:action(host,'change','api29-c'),'refresh failure');host.fail_refresh=False
- assert os.readlink(host.path('/home/art/api29-root'))==current and manager.read_bytes()==before
+ action(host,'change','rel-b');assert (app/'record.json').read_bytes()==record_before and (app/'data/keep').read_bytes()==data_before;record('upgrade-preserves-app-record-and-data')
+ current=os.readlink(host.path('/home/art/current'));before=manager.read_bytes()
+ host.busy_records=[dict(pid=778,executable='/opt/saildroid/releases/rel-a/libexec/saildroid-host')]
+ must_fail('busy-host-refused',lambda:action(host,'change','rel-c'),'Close SailDroid-owned');host.busy_records=[]
+ assert os.readlink(host.path('/home/art/current'))==current and manager.read_bytes()==before
+ (c/'libexec/saildroid-host').write_text('tampered');must_fail('hash-mismatch-refused',lambda:action(host,'change','rel-c'),'Payload hash mismatch');(c/'libexec/saildroid-host').write_text('fixture host')
+ (c/'libexec/saildroid-host').chmod(0o777);must_fail('writable-payload-refused',lambda:action(host,'change','rel-c'),'immutable');(c/'libexec/saildroid-host').chmod(0o755)
+ (c/'unexpected').write_text('extra');must_fail('unexpected-payload-refused',lambda:action(host,'change','rel-c'),'unexpected payload');(c/'unexpected').unlink()
+ (c/'libexec/escape').symlink_to('/etc/passwd');must_fail('extra-symlink-refused',lambda:action(host,'change','rel-c'),'unexpected payload');(c/'libexec/escape').unlink()
+ host.fail_package=True;must_fail('dependency-failure-refused',lambda:action(host,'change','rel-c'),'dependency');host.fail_package=False
+ host.fail_caps=True;must_fail('wrong-capability-refused',lambda:action(host,'change','rel-c'),'capability');host.fail_caps=False
+ host.fail_refresh=True;must_fail('partial-launcher-refresh-rolls-back',lambda:action(host,'change','rel-c'),'refresh failure');host.fail_refresh=False
+ assert os.readlink(host.path('/home/art/current'))==current and manager.read_bytes()==before
  assert not host.path(m.STATE+'/pending.json').exists()
  app_desktop=Path(host.account()['home'])/'.local/share/applications'/(m.desktop_id('com.example.fixture')+'.desktop');assert m.STABLE_LAUNCHER+' --package com.example.fixture' in app_desktop.read_text()
  assert len(m.document(host.path(m.STATE+'/history.json')))==2
- action(host,'rollback');assert os.readlink(host.path('/home/art/api29-root'))==str(a) and m.STABLE_LAUNCHER+' --package com.example.fixture' in app_desktop.read_text();record('rollback-refreshes-existing-and-new-apps')
- action(host,'rollback');assert not host.path('/home/art/api29-root').is_symlink() and not manager.exists() and not app_desktop.exists();assert (app/'data/keep').read_bytes()==data_before;record('fresh-rollback-unconfigures-without-data-loss')
- action(host,'change','api29-a');action(host,'change','api29-a');assert len(m.document(host.path(m.STATE+'/history.json')))==1;record('idempotent-activate-repairs-without-history-growth')
+ action(host,'rollback');assert os.readlink(host.path('/home/art/current'))==str(a) and m.STABLE_LAUNCHER+' --package com.example.fixture' in app_desktop.read_text();record('rollback-refreshes-existing-and-new-apps')
+ action(host,'rollback');assert not host.path('/home/art/current').is_symlink() and not manager.exists() and not app_desktop.exists();assert (app/'data/keep').read_bytes()==data_before;record('fresh-rollback-unconfigures-without-data-loss')
+ action(host,'change','rel-a');action(host,'change','rel-a');assert len(m.document(host.path(m.STATE+'/history.json')))==1;record('idempotent-activate-repairs-without-history-growth')
  lock=host.path('/run/user/65534/saildroid/host-manager.lock');fd=os.open(lock,os.O_RDWR);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
- try:must_fail('native-manager-startup-lock-refused',lambda:action(host,'change','api29-b'),'holds the lock')
+ try:must_fail('native-manager-startup-lock-refused',lambda:action(host,'change','rel-b'),'holds the lock')
  finally:os.close(fd)
  # Emulate a power loss after history fsync but before pending journal removal.
- action(host,'change','api29-b');history=m.document(host.path(m.STATE+'/history.json'));saved=history[-1];m.atomic_json(host.path(m.STATE+'/pending.json'),dict(saved,history_before=history[:-1]))
- action(host,'recover');assert os.readlink(host.path('/home/art/api29-root'))==str(a) and len(m.document(host.path(m.STATE+'/history.json')))==1;record('interrupted-activation-recovers-history-and-launchers')
- action(host,'change','api29-b');history=m.document(host.path(m.STATE+'/history.json'));saved=history[-1]
+ action(host,'change','rel-b');history=m.document(host.path(m.STATE+'/history.json'));saved=history[-1];m.atomic_json(host.path(m.STATE+'/pending.json'),dict(saved,history_before=history[:-1]))
+ action(host,'recover');assert os.readlink(host.path('/home/art/current'))==str(a) and len(m.document(host.path(m.STATE+'/history.json')))==1;record('interrupted-activation-recovers-history-and-launchers')
+ action(host,'change','rel-b');history=m.document(host.path(m.STATE+'/history.json'));saved=history[-1]
  snapshot=host.user_files(host.account(),'snapshot',m.Setup(host).launcher_paths(m.Setup(host).installed()))
  m.atomic_json(host.path(m.STATE+'/pending.json'),dict(saved,rollback=True,rollback_launchers=snapshot,history_before=history))
  setup=m.Setup(host);setup.switch(saved['before_link']);m.atomic_json(host.path(m.STATE+'/history.json'),history[:-1])
- action(host,'recover');assert os.readlink(host.path('/home/art/api29-root'))==str(b) and len(m.document(host.path(m.STATE+'/history.json')))==2;record('interrupted-rollback-restores-pre-operation-state')
+ action(host,'recover');assert os.readlink(host.path('/home/art/current'))==str(b) and len(m.document(host.path(m.STATE+'/history.json')))==2;record('interrupted-rollback-restores-pre-operation-state')
  assert (app/'record.json').read_bytes()==record_before and (app/'data/keep').read_bytes()==data_before
 with fixture()as host:
- owned(host.path('/home/art'));owned(host.path('/home/art/releases'));legacy=release(host,'api29-old',True);new=release(host,'api29-new')
- host.path('/home/art/api29-root').symlink_to('releases/api29-old')
- action(host,'change','api29-new');action(host,'rollback');assert os.readlink(host.path('/home/art/api29-root'))=='releases/api29-old';record('legacy-relative-symlink-restored-verbatim')
+ owned(host.path('/home/art'));owned(host.path('/home/art/releases'));legacy=release(host,'rel-old',True);new=release(host,'rel-new')
+ host.path('/home/art/current').symlink_to('releases/rel-old')
+ action(host,'change','rel-new');action(host,'rollback');assert os.readlink(host.path('/home/art/current'))=='releases/rel-old';record('legacy-relative-symlink-restored-verbatim')
 with fixture()as host:
- release(host,'api29-a');outside=host.path('/outside');owned(outside,65534);(Path(host.account()['home'])/'.local').symlink_to(outside)
- must_fail('user-directory-symlink-refused',lambda:action(host,'change','api29-a'),'Unexpected symlink');assert not list(outside.iterdir())
+ release(host,'rel-a');outside=host.path('/outside');owned(outside,65534);(Path(host.account()['home'])/'.local').symlink_to(outside)
+ must_fail('user-directory-symlink-refused',lambda:action(host,'change','rel-a'),'Unexpected symlink');assert not list(outside.iterdir())
 with fixture()as host:
- release(host,'api29-a');owned(host.path('/home/art'));host.path('/home/art/api29-root').write_text('do not overwrite')
- must_fail('non-symlink-active-root-refused',lambda:action(host,'change','api29-a'),'must be a symlink');assert host.path('/home/art/api29-root').read_text()=='do not overwrite'
+ release(host,'rel-a');owned(host.path('/home/art'));host.path('/home/art/current').write_text('do not overwrite')
+ must_fail('non-symlink-active-root-refused',lambda:action(host,'change','rel-a'),'must be a symlink');assert host.path('/home/art/current').read_text()=='do not overwrite'
 with fixture()as host:
- release(host,'api29-a');owned(host.path('/home/art'),mode=0o777)
- must_fail('writable-root-refused',lambda:action(host,'change','api29-a'),'immutable')
+ release(host,'rel-a');owned(host.path('/home/art'),mode=0o777)
+ must_fail('writable-root-refused',lambda:action(host,'change','rel-a'),'immutable')
 # A real character node in the isolated VM fixture models already-provisioned
 # kernel binder. Never open it; prove activation/rollback do not alter its inode,
 # rdev, ownership, mode, or provisioning contents.
@@ -216,7 +216,7 @@ def binder_snapshot(paths):
   st=p.lstat();result.append((str(p),st.st_ino,st.st_uid,st.st_gid,st.st_mode,st.st_rdev,st.st_ctime_ns,p.read_bytes()if stat.S_ISREG(st.st_mode)else None))
  return result
 with fixture()as host:
- a=release(host,'api29-a');attempts=[]
+ a=release(host,'rel-a');attempts=[]
  def retry_binder(account,release):
   attempts.append(str(release))
   if len(attempts)==1:
@@ -225,21 +225,21 @@ with fixture()as host:
    raise RuntimeError('Fixture interrupted Binder provisioning')
   kernel_binder(host)
  host.prepare_binder=retry_binder
- must_fail('partial-binder-provisioning-refused',lambda:action(host,'change','api29-a'),'interrupted Binder')
- assert not host.path('/home/art/api29-root').is_symlink()
+ must_fail('partial-binder-provisioning-refused',lambda:action(host,'change','rel-a'),'interrupted Binder')
+ assert not host.path('/home/art/current').is_symlink()
  assert not host.path(m.STATE+'/pending.json').exists()
- action(host,'change','api29-a')
- assert len(attempts)==2 and os.readlink(host.path('/home/art/api29-root'))==str(a)
+ action(host,'change','rel-a')
+ assert len(attempts)==2 and os.readlink(host.path('/home/art/current'))==str(a)
  record('partial-binder-provisioning-retry-finishes-activation')
 
 with fixture()as host:
- a=release(host,'api29-a');b=release(host,'api29-b');paths=kernel_binder(host);before=binder_snapshot(paths)
- action(host,'change','api29-a');action(host,'change','api29-b');action(host,'rollback')
- assert os.readlink(host.path('/home/art/api29-root'))==str(a)and binder_snapshot(paths)==before
+ a=release(host,'rel-a');b=release(host,'rel-b');paths=kernel_binder(host);before=binder_snapshot(paths)
+ action(host,'change','rel-a');action(host,'change','rel-b');action(host,'rollback')
+ assert os.readlink(host.path('/home/art/current'))==str(a)and binder_snapshot(paths)==before
  record('trusted-root-kernel-binder-preserved-across-activation-and-rollback')
 for case,error in [('directory-mode','immutable'),('directory-group','kernel-binder directory'),('regular-device','kernel-binder device'),('device-owner','kernel-binder device'),('device-mode','kernel-binder device'),('linked-device','missing or linked'),('metadata-owner','provision metadata'),('metadata-mode','provision metadata'),('linked-metadata','missing or linked')]:
  with fixture()as host:
-  release(host,'api29-a');folder,node,provision=kernel_binder(host)
+  release(host,'rel-a');folder,node,provision=kernel_binder(host)
   if case=='directory-mode':folder.chmod(0o777)
   elif case=='directory-group':os.chown(folder,0,65534)
   elif case=='regular-device':node.unlink();node.write_text('not a device');node.chmod(0o600);os.chown(node,65534,65534)
@@ -250,11 +250,11 @@ for case,error in [('directory-mode','immutable'),('directory-group','kernel-bin
   elif case=='metadata-mode':provision.chmod(0o666)
   elif case=='linked-metadata':provision.unlink();provision.symlink_to('/etc/os-release')
   before=binder_snapshot((folder,node,provision))
-  must_fail('kernel-binder-'+case+'-refused',lambda:action(host,'change','api29-a'),error)
-  assert not host.path('/home/art/api29-root').is_symlink()and binder_snapshot((folder,node,provision))==before
+  must_fail('kernel-binder-'+case+'-refused',lambda:action(host,'change','rel-a'),error)
+  assert not host.path('/home/art/current').is_symlink()and binder_snapshot((folder,node,provision))==before
 with fixture()as host:
- release(host,'api29-a');owned(host.path('/home/art'));owned(host.path('/home/art/apps'))
- must_fail('unrelated-root-owned-app-storage-still-refused',lambda:action(host,'change','api29-a'),'Existing storage ownership differs')
+ release(host,'rel-a');owned(host.path('/home/art'));owned(host.path('/home/art/apps'))
+ must_fail('unrelated-root-owned-app-storage-still-refused',lambda:action(host,'change','rel-a'),'Existing storage ownership differs')
 for declared in (None, 'cap_sys_resource=ep', 'cap_dac_override,cap_sys_resource=ep'):
  with fixture() as host:
   root = release(host, 'api28-cap-policy', api=28)
@@ -295,6 +295,30 @@ for policy in (
  must_fail('unsupported-native-bootstrap-policy-refused-' + json.dumps(policy),
            lambda: m.native_bootstrap_capability({'native_bootstrap': policy}),
            'Unsupported native bootstrap capability policy')
+with fixture() as host:
+ root = release(host, 'api28-mig', api=28)
+ owned(host.path('/home/art')); owned(host.path('/home/art/bin')); owned(host.path('/etc/systemd/system')); owned(host.path('/usr/share/applications'))
+ legacy_link = host.path(m.LEGACY_ROOT); legacy_link.symlink_to(str(root))
+ (host.path('/home/art/bin/saildroid-open')).symlink_to('../' + m.LEGACY_LINK_NAME + '/libexec/saildroid-app')
+ sdtool = host.path('/home/art/bin/sdtool.py'); sdtool.write_text("ART_ROOT = Path('" + m.LEGACY_ROOT + "')\n"); sdtool.chmod(0o755); os.chown(sdtool, 0, 0)
+ unit = host.path('/etc/systemd/system/saildroid-permissions.service')
+ unit.write_text('[Service]\nExecStart=' + m.LEGACY_ROOT + '/libexec/saildroid-permission-broker\n'); unit.chmod(0o644); os.chown(unit, 0, 0)
+ sys_desk = host.path('/usr/share/applications/org.saildroid.manager.desktop')
+ sys_desk.write_text('[Desktop Entry]\nExec=' + m.LEGACY_ROOT + '/libexec/saildroid-app --manager\n'); sys_desk.chmod(0o644); os.chown(sys_desk, 0, 0)
+ user_apps = Path(host.account()['home']) / '.local/share/applications'; owned(user_apps.parent.parent, 65534); owned(user_apps.parent, 65534); owned(user_apps, 65534)
+ user_desk = user_apps / (m.MANAGER_ID + '.desktop')
+ user_desk.write_text('[Desktop Entry]\nExec=' + m.LEGACY_ROOT + '/libexec/saildroid-app --manager\nIcon=' + m.LEGACY_ROOT + '/share/icons/saildroid.svg\n')
+ user_desk.chmod(0o644); os.chown(user_desk, 65534, 65534)
+ migrated = action(host, 'migrate')
+ assert migrated['status'] == 'migrated' and migrated['legacy_link_removed'] is True
+ assert os.readlink(host.path('/home/art/current')) == str(root)
+ assert not legacy_link.exists() and not legacy_link.is_symlink()
+ assert os.readlink(host.path('/home/art/bin/saildroid-open')) == '../current/libexec/saildroid-app'
+ assert m.LEGACY_LINK_NAME not in sdtool.read_text() and '/home/art/current' in sdtool.read_text()
+ assert 'ExecStart=/home/art/current/libexec/saildroid-permission-broker' in unit.read_text()
+ assert m.LEGACY_LINK_NAME not in sys_desk.read_text() and '/home/art/current/libexec/saildroid-app' in sys_desk.read_text()
+ assert user_desk.stat().st_uid == 65534 and m.LEGACY_LINK_NAME not in user_desk.read_text() and '/home/art/current/share/icons/saildroid.svg' in user_desk.read_text()
+ record('one-time-legacy-root-migration')
 if args.legacy_bootstrap_root:
  # Exercise actual getcap output from real, never-executed native bootstrap
  # copies. The VM's local temporary filesystem preserves security.capability.
@@ -307,16 +331,16 @@ if args.legacy_bootstrap_root:
    subprocess.run(['setcap','cap_sys_resource=ep',str(dest)],check=True)
   seal(root,legacy);return root
  with fixture()as host:
-  owned(host.path('/home/art'));owned(host.path('/home/art/releases'));old=native_pair(host,'api29-old',True);new=release(host,'api29-new');host.real_legacy_caps=True
-  host.path('/home/art/api29-root').symlink_to('releases/api29-old')
+  owned(host.path('/home/art'));owned(host.path('/home/art/releases'));old=native_pair(host,'rel-old',True);new=release(host,'rel-new');host.real_legacy_caps=True
+  host.path('/home/art/current').symlink_to('releases/rel-old')
   before={n:(m.digest(old/'libexec'/n),(old/'libexec'/n).stat().st_ino,os.getxattr(old/'libexec'/n,'security.capability'))for n in expected_hashes}
-  action(host,'change','api29-new');action(host,'rollback')
-  assert os.readlink(host.path('/home/art/api29-root'))=='releases/api29-old'
+  action(host,'change','rel-new');action(host,'rollback')
+  assert os.readlink(host.path('/home/art/current'))=='releases/rel-old'
   assert before=={n:(m.digest(old/'libexec'/n),(old/'libexec'/n).stat().st_ino,os.getxattr(old/'libexec'/n,'security.capability'))for n in expected_hashes}
   record('reviewed-legacy-native-pair-preserved-across-activate-rollback')
  for case in ['changed-launcher-bytes','changed-bootstrap-bytes','extra-path','extra-capability','new-root-known-pair']:
   with fixture()as host:
-   owned(host.path('/home/art'));owned(host.path('/home/art/releases'));legacy=case!='new-root-known-pair';root=native_pair(host,'api29-cap-test',legacy)
+   owned(host.path('/home/art'));owned(host.path('/home/art/releases'));legacy=case!='new-root-known-pair';root=native_pair(host,'rel-cap-test',legacy)
    if case.startswith('changed-'):
     node=root/'libexec'/('saildroid-launch'if case=='changed-launcher-bytes'else'saildroid-app');node.write_bytes(node.read_bytes()+b'altered');node.chmod(0o755);subprocess.run(['setcap','cap_sys_resource=ep',str(node)],check=True);seal(root,legacy)
    elif case=='extra-path':subprocess.run(['setcap','cap_sys_resource=ep',str(root/'libexec/saildroid-host')],check=True)
@@ -324,7 +348,7 @@ if args.legacy_bootstrap_root:
    error='Unrecognized legacy capability bootstrap'if case.startswith('changed-')else'Only the native bootstrap'
    must_fail('legacy-capability-'+case+'-refused',lambda:m.Platform.check_capabilities(host,root,legacy=legacy),error)
  with fixture()as host:
-  root=native_pair(host,'api29-new',False);subprocess.run(['setcap','-r',str(root/'libexec/saildroid-launch')],check=True)
+  root=native_pair(host,'rel-new',False);subprocess.run(['setcap','-r',str(root/'libexec/saildroid-launch')],check=True)
   m.Platform.check_capabilities(host,root,legacy=False);record('new-release-still-requires-single-native-bootstrap-capability')
 result=dict(passed=True,scope='VM-only isolated temporary filesystem. Package/registry and baseline capability calls use explicit platform doubles; optional legacy-capability cases use real getcap/setcap and never execute the copied ELFs. User desktop operations run as UID65534 through the real unprivileged subprocess.',tests=results,implementation_sha256=m.digest(module_path),fixture_sha256=m.digest(Path(__file__)))
 (args.output/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result,indent=2))

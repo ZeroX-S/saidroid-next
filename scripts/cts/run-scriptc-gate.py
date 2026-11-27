@@ -17,7 +17,7 @@ if a.classes:
 out=base/'gates'/('scriptc-'+tag+suffix);assert not out.exists();out.mkdir(parents=True)
 plan=json.loads((base/'modules'/a.module/'inputs/plan.json').read_text())
 test=','.join(a.classes)if a.classes else a.test or'android.renderscript.cts.AllocationCopy2DRangeTest#testAllocationCopy2DRange'
-plan.update(label='cts'+tag[1:]+'-scriptc-allocation'+suffix,root='/home/art/releases/api29-'+a.release,timeout=a.max_seconds,arguments=dict(timeout_msec='15000',**{'class':test}))
+plan.update(label='cts'+tag[1:]+'-scriptc-allocation'+suffix,root='/opt/saildroid/releases/'+a.release,timeout=a.max_seconds,arguments=dict(timeout_msec='15000',**{'class':test}))
 plan['capture_process_maps']=True
 if a.linker_debug:plan.update(linker_verbose=True,capture_rs_cache=True)
 if a.trace_files:plan.update(trace_rs_files=True,capture_rs_cache=True)

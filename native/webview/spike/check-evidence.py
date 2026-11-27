@@ -182,7 +182,7 @@ def analyse(path, samples=40000):
 
 # ------------------------------------------------- placeholder (provider) check
 #
-# The API29 provider in this build has no renderer, so what it draws is a
+# The API 28 provider in this build has no renderer, so what it draws is a
 # self-describing placeholder with one solid colour per state. That makes the
 # "is this a real page or our fallback?" question answerable without OCR:
 # the modal colour of the frame IS the state.

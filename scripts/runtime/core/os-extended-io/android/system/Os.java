@@ -270,7 +270,7 @@ public final class Os {
   /** @hide */ public static InetAddress ioctlInetAddress(FileDescriptor fd, int cmd, String interfaceName) throws ErrnoException { return Libcore.os.ioctlInetAddress(fd, cmd, interfaceName); }
   /** @hide */ public static int ioctlInt(FileDescriptor fd, int cmd, MutableInt arg) throws ErrnoException { return Libcore.os.ioctlInt(fd, cmd, arg); }
 
-  /** API29 carrier type, delegated to the same existing native ioctl.
+  /** API 28 carrier type, delegated to the same existing native ioctl.
    * The legacy MutableInt overload remains for old callers and native ABI.
    * Copy output only on success, as Android10 Linux_ioctlInt does.
    * @hide
@@ -463,7 +463,7 @@ public final class Os {
    */
   public static long sendfile(FileDescriptor outFd, FileDescriptor inFd, MutableLong inOffset, long byteCount) throws ErrnoException { return Libcore.os.sendfile(outFd, inFd, inOffset, byteCount); }
 
-  /** API29 carrier over the existing real native sendfile; legacy ABI retained. */
+  /** API 28 carrier over the existing real native sendfile; legacy ABI retained. */
   public static long sendfile(FileDescriptor outFd, FileDescriptor inFd, Int64Ref offset, long byteCount) throws ErrnoException {
     MutableLong value = offset == null ? null : new MutableLong(offset.value);
     long result = Libcore.os.sendfile(outFd, inFd, value, byteCount);

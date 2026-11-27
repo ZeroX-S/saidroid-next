@@ -10,7 +10,7 @@ with(a.output/'build.log').open('x')as log:subprocess.run(cmd,stdout=log,stderr=
 shutil.copyfile(a.raw_vm,a.output/'dalvikvm-real')
 for n in ['dalvikvm','dalvikvm-real']:
  (a.output/n).chmod(0o755);elf=subprocess.check_output(['readelf','-h',str(a.output/n)],text=True);assert 'AArch64'in elf and'ELF64'in elf
-java=Path('/tmp/jdkfull/jdk-21.0.13+9/bin');inputs=r/'build/codex-api29/inputs';framework=inputs/'android-all-10-robolectric-5803371.jar';classes=a.output/'classes';classes.mkdir();bootstrap=source.with_name('SdJavaCommand.java')
+java=Path('/tmp/jdkfull/jdk-21.0.13+9/bin');inputs=r/'build/inputs';framework=inputs/'android-all-10-robolectric-5803371.jar';classes=a.output/'classes';classes.mkdir();bootstrap=source.with_name('SdJavaCommand.java')
 subprocess.run([str(java/'javac'),'--release','8','-nowarn','-cp',str(framework),'-d',str(classes),str(bootstrap)],check=True)
 rawjar=a.output/'bootstrap-raw.jar';subprocess.run([str(java/'java'),'-cp',str(inputs/'r8-8.3.37.jar'),'com.android.tools.r8.D8','--release','--min-api','29','--lib',str(framework),'--output',str(rawjar),str(classes/'SdJavaCommand.class')],check=True)
 spec=importlib.util.spec_from_file_location('java_cli_encoder',r/'scripts/runtime/encode-hiddenapi-vm.py');encoder=importlib.util.module_from_spec(spec);spec.loader.exec_module(encoder)

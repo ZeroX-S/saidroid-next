@@ -6,4 +6,4 @@ $SSH 'for a in --manager --package=com.tencent.mobileqq --broker; do
   su - defaultuser -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket /home/art/bin/saildroid-open $a --close" 2>&1 | tail -1
 done
 sleep 2
-echo OWNED_NOW:; pgrep -af "saildroid-supervisor|/home/art/api29-root|org.saildroid" | grep -v pgrep | head -5; echo END'
+echo OWNED_NOW:; pgrep -af "saildroid-supervisor|/home/art/current|org.saildroid" | grep -v pgrep | head -5; echo END'

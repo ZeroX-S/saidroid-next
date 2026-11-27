@@ -5,7 +5,7 @@
      }
      public static boolean requestFinish(final IBinder token,final int resultCode,final Intent result){
 -        final Entry e=find(token);
-+        // API29 ActivityTaskManagerService accepts a finish whose ActivityRecord
++        // API 28 ActivityTaskManagerService accepts a finish whose ActivityRecord
 +        // has already gone away. A delayed second click must not kill the app.
 +        if(result!=null&&result.hasFileDescriptors())throw new IllegalArgumentException("File descriptors passed in Intent");
 +        Entry found=null;for(Entry candidate:stack)if(candidate.token==token){found=candidate;break;}

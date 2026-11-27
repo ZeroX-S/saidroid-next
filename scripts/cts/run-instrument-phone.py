@@ -7,7 +7,7 @@ assert Path('/home/art/test/.device-lock/owner').read_text().startswith('cts-mod
 assert 'ID=sailfishos'in Path('/etc/sailfish-release').read_text()
 label=CONFIG['label'];assert label.replace('-','').isalnum();base=Path('/home/art/test')/label
 assert base.is_dir()and not base.is_symlink();root=Path(CONFIG['root']);assert root.is_dir()and root.resolve()==root and not root.is_symlink()and root.parent in[Path('/home/art/releases'),Path('/opt/saildroid/releases')]
-boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip();assert not CONFIG.get('expected_boot')or CONFIG['expected_boot']==boot,'Suite boot identity changed';lip=subprocess.check_output(['pidof','lipstick'],text=True).strip();active=Path('/home/art/api29-root').resolve();u=pwd.getpwnam('defaultuser');installed=[];record=None;p=None;watch=None;pushed=[];created_dirs=[]
+boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip();assert not CONFIG.get('expected_boot')or CONFIG['expected_boot']==boot,'Suite boot identity changed';lip=subprocess.check_output(['pidof','lipstick'],text=True).strip();active=Path('/home/art/current').resolve();u=pwd.getpwnam('defaultuser');installed=[];record=None;p=None;watch=None;pushed=[];created_dirs=[]
 visible_seconds=CONFIG.get('visible_seconds',0);assert isinstance(visible_seconds,int)and 0<=visible_seconds<=60
 visible_watch=None
 file_trace=None
@@ -274,7 +274,7 @@ finally:
  if visible_watch is not None:visible_watch.terminate();visible_watch.wait(timeout=3)
  if watch is not None:watch.terminate();watch.wait(timeout=3)
  result['brightness']=Path('/sys/class/backlight/panel0-backlight/actual_brightness').read_text().strip()
- result['boot_unchanged']=boot==Path('/proc/sys/kernel/random/boot_id').read_text().strip();result['lipstick_unchanged']=lip==subprocess.check_output(['pidof','lipstick'],text=True).strip();result['daily_root_unchanged']=active==Path('/home/art/api29-root').resolve()
+ result['boot_unchanged']=boot==Path('/proc/sys/kernel/random/boot_id').read_text().strip();result['lipstick_unchanged']=lip==subprocess.check_output(['pidof','lipstick'],text=True).strip();result['daily_root_unchanged']=active==Path('/home/art/current').resolve()
  result['compositor_after']=compositor_health()
  atomic(base/'run-result.json',result);print('MODULE_RUN='+json.dumps({k:v for k,v in result.items()if k not in['logs','instrumentation']}),flush=True)
  assert result['display_cleanup']['ready']and result['brightness']=='0'and result['boot_unchanged']and result['lipstick_unchanged']and result['daily_root_unchanged']

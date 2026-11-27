@@ -1,6 +1,6 @@
 # Service process defaults and unowned audio focus release
 
-The API29 parser can leave a service process name unset when the manifest does
+The API 28 parser can leave a service process name unset when the manifest does
 not declare `android:process`. The component returned that empty name to its
 service router, allowing a default service to be created in the caller's
 secondary process. Normalize both `getServiceInfo` and `GET_SERVICES` inventory

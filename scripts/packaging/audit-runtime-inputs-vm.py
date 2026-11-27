@@ -12,7 +12,7 @@ assert hashlib.sha256(manifest_bytes).hexdigest()==a.expected_manifest
 repo=Path('/media/psf/Home/WorkSpace/saidroid-next')
 roots=[a.overlay.parent/'domain-payload',a.overlay.parent/'segment-payload',
        Path('/var/tmp/saidroid-icmp-cleanup286-v1-formal-vm-component/root'),
-       Path('/var/tmp/saidroid-next-api29-component-r86-web/root')]
+       Path('/var/tmp/saidroid-next-component-r86-web/root')]
 for parent,maxdepth in [(repo/'build/evidence',5),(Path('/var/tmp'),4)]:
  for directory,children,files in os.walk(parent):
   current=Path(directory);depth=len(current.relative_to(parent).parts)

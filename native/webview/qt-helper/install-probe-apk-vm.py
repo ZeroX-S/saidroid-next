@@ -23,7 +23,7 @@ SCP = ['sshpass', '-e', 'scp', '-o', 'StrictHostKeyChecking=no', '-O',
 def main():
     if len(sys.argv) != 2:
         raise SystemExit('usage: install-probe-apk-vm.py <tag>')
-    apk = Path('/var/tmp/saidroid-next-api29-webviewprobe-' + sys.argv[1]) / 'webview.apk'
+    apk = Path('/var/tmp/saidroid-next-webviewprobe-' + sys.argv[1]) / 'webview.apk'
     assert apk.is_file(), 'build the APK first'
     env = dict(os.environ, SSHPASS=os.environ['SSHPASS'])
     preflight = r"""
