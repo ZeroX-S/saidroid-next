@@ -3,7 +3,11 @@
 
 Usage:
   # Collect 5-round baseline on target Sailfish OS device:
-  python3 tools/bench-device.py --host defaultuser@192.168.3.14 --rounds 5 \
+  python3 tools/bench-device.py --host user@<device-ip> --rounds 5 \
+      --output build/bench/baseline-p1.json
+
+  # Or via environment variable:
+  SAILDROID_BENCH_HOST=user@<device-ip> python3 tools/bench-device.py --rounds 5 \
       --output build/bench/baseline-p1.json
 
   # Compare two benchmark JSON files offline:
@@ -17,14 +21,17 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 
 
 SCHEMA = "saildroid-bench-device-v1"
-DEFAULT_HOST = "defaultuser@192.168.3.14"
+ENV_HOST = "SAILDROID_BENCH_HOST"
 DEFAULT_PACKAGE = "com.tencent.mobileqq"
 
 METRIC_SPECS: list[tuple[str, str, str]] = [
@@ -33,8 +40,8 @@ METRIC_SPECS: list[tuple[str, str, str]] = [
     ("broker_ready_ms", "EnsureBroker -> Ready", "ms"),
     ("broker_wait_ms", "App Broker Wait", "ms"),
     ("remote_proc_ms", "Child Process Launch", "ms"),
-    ("bg_idle_ctx_switches_per_sec", "30s BG Idle Ctx Switches/s (threads)", "/s"),
-    ("bg_proc_status_ctx_switches_per_sec", "30s BG Idle Ctx Switches/s (tgid)", "/s"),
+    ("bg_idle_ctx_switches_per_sec", "BG Idle Ctx Switches/s (threads)", "/s"),
+    ("bg_proc_status_ctx_switches_per_sec", "BG Idle Ctx Switches/s (tgid)", "/s"),
     ("total_pss_kb", "Total Family + Broker PSS", "KB"),
     ("pss_app_kb", "Main App PSS", "KB"),
     ("pss_children_kb", "Child Services PSS", "KB"),
@@ -44,6 +51,7 @@ METRIC_SPECS: list[tuple[str, str, str]] = [
 
 
 REMOTE_PROBE = r"""
+import ctypes
 import errno
 import json
 import os
@@ -62,11 +70,49 @@ TIMEOUT_S = float(CFG["timeout"])
 BG_SETTLE_S = float(CFG["bg_settle"])
 BG_WINDOW_S = float(CFG["bg_seconds"])
 
+def _detect_active_session_user():
+    run_user = Path("/run/user")
+    if run_user.is_dir():
+        candidates = []
+        for entry in run_user.iterdir():
+            if not entry.name.isdigit():
+                continue
+            uid = int(entry.name)
+            if uid < 1000:
+                continue
+            has_dbus = (entry / "dbus" / "user_bus_socket").exists()
+            has_wayland = any(entry.glob("wayland-*"))
+            if has_dbus or has_wayland:
+                candidates.append((0 if has_dbus else 1, uid))
+        for _, uid in sorted(candidates):
+            try:
+                return pwd.getpwuid(uid)
+            except KeyError:
+                continue
+    for fallback_name in ("defaultuser", "nemo"):
+        try:
+            return pwd.getpwnam(fallback_name)
+        except KeyError:
+            continue
+    non_system = [
+        p for p in sorted(pwd.getpwall(), key=lambda x: x.pw_uid)
+        if p.pw_uid >= 1000 and p.pw_name not in ("nobody", "nfsnobody")
+    ]
+    interactive = [
+        p for p in non_system
+        if not (p.pw_shell.endswith("nologin") or p.pw_shell.endswith("/false"))
+    ]
+    if interactive:
+        return interactive[0]
+    if non_system:
+        return non_system[0]
+    return pwd.getpwuid(os.getuid())
+
 def resolve_target_user():
-    try:
-        u = pwd.getpwnam("defaultuser")
-    except KeyError:
+    if os.getuid() != 0:
         u = pwd.getpwuid(os.getuid())
+    else:
+        u = _detect_active_session_user()
     env = dict(os.environ)
     runtime_dir = f"/run/user/{u.pw_uid}"
     env.update(
@@ -86,6 +132,180 @@ def resolve_target_user():
     return u, Path(runtime_dir) / "saildroid", env, run_kw
 
 USER_INFO, STATE_DIR, USER_ENV, USER_KW = resolve_target_user()
+
+def parse_cpu_list(spec: str) -> list[int]:
+    cpus: set[int] = set()
+    for part in spec.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            if lo_s.isdigit() and hi_s.isdigit():
+                lo, hi = int(lo_s), int(hi_s)
+                if hi >= lo:
+                    cpus.update(range(lo, hi + 1))
+        elif part.isdigit():
+            cpus.add(int(part))
+    return sorted(cpus)
+
+def read_int_file(path: Path) -> int | None:
+    try:
+        raw = path.read_text(errors="replace").strip()
+        if raw.isdigit():
+            return int(raw)
+    except OSError:
+        pass
+    return None
+
+def probe_cpu_metadata() -> dict:
+    cpu_root = Path("/sys/devices/system/cpu")
+    online_raw = ""
+    try:
+        online_raw = (cpu_root / "online").read_text(errors="replace").strip()
+    except OSError:
+        pass
+    cpu_online = parse_cpu_list(online_raw) if online_raw else list(range(os.cpu_count() or 1))
+
+    present_raw = ""
+    try:
+        present_raw = (cpu_root / "present").read_text(errors="replace").strip()
+    except OSError:
+        pass
+    cpu_present = parse_cpu_list(present_raw) if present_raw else list(cpu_online)
+
+    cpu_dirs: list[tuple[int, Path]] = []
+    if cpu_root.is_dir():
+        for entry in cpu_root.iterdir():
+            if entry.name.startswith("cpu") and entry.name[3:].isdigit():
+                cpu_dirs.append((int(entry.name[3:]), entry))
+    cpu_dirs.sort(key=lambda item: item[0])
+
+    cap_map: dict[int, list[int]] = {}
+    freq_map: dict[int, list[int]] = {}
+    for cid, cdir in cpu_dirs:
+        cap = read_int_file(cdir / "cpu_capacity")
+        if cap is not None:
+            cap_map.setdefault(cap, []).append(cid)
+        freq = read_int_file(cdir / "cpufreq" / "cpuinfo_max_freq")
+        if freq is None:
+            freq = read_int_file(cdir / "cpufreq" / "scaling_max_freq")
+        if freq is not None:
+            freq_map.setdefault(freq, []).append(cid)
+
+    clusters = []
+    if cap_map:
+        for val in sorted(cap_map):
+            clusters.append({"metric": "cpu_capacity", "value": val, "cpus": sorted(cap_map[val])})
+    elif freq_map:
+        for val in sorted(freq_map):
+            clusters.append({"metric": "cpuinfo_max_freq", "value": val, "cpus": sorted(freq_map[val])})
+    else:
+        all_cpus = [cid for cid, _ in cpu_dirs] or cpu_present
+        clusters.append({"metric": "unknown", "value": None, "cpus": sorted(all_cpus)})
+
+    return {
+        "cpu_online": cpu_online,
+        "cpu_present": cpu_present,
+        "cpu_clusters": clusters,
+    }
+
+def probe_mem_total_kb() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text(errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1])
+    except OSError:
+        pass
+    return None
+
+def probe_pidfd_open_supported() -> bool:
+    if hasattr(os, "pidfd_open"):
+        try:
+            fd = os.pidfd_open(os.getpid(), 0)
+            os.close(fd)
+            return True
+        except OSError as exc:
+            return exc.errno != errno.ENOSYS
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        machine = os.uname().machine.lower()
+        if machine.startswith("mips64"):
+            sysno = 5434
+        elif machine.startswith("mips"):
+            sysno = 4434
+        elif machine == "alpha":
+            sysno = 544
+        else:
+            sysno = 434
+        ctypes.set_errno(0)
+        fd = libc.syscall(ctypes.c_long(sysno), ctypes.c_int(os.getpid()), ctypes.c_uint(0))
+        if fd >= 0:
+            os.close(fd)
+            return True
+        return ctypes.get_errno() != errno.ENOSYS
+    except Exception:
+        return False
+
+def _parse_resolution(text: str) -> tuple[int, int] | None:
+    match = re.search(r"(\d+)\s*[xX,]\s*(\d+)", text)
+    if not match:
+        return None
+    w, h = int(match.group(1)), int(match.group(2))
+    if w >= 100 and h >= 100:
+        return w, h
+    return None
+
+def detect_display_size() -> tuple[int, int, str]:
+    fb0 = Path("/sys/class/graphics/fb0/virtual_size")
+    try:
+        if fb0.is_file():
+            parsed = _parse_resolution(fb0.read_text(errors="replace"))
+            if parsed:
+                return parsed[0], parsed[1], "fb0"
+    except OSError:
+        pass
+
+    drm_root = Path("/sys/class/drm")
+    if drm_root.is_dir():
+        candidates = []
+        for modes_path in sorted(drm_root.glob("*/modes")):
+            try:
+                lines = [ln.strip() for ln in modes_path.read_text(errors="replace").splitlines() if ln.strip()]
+            except OSError:
+                continue
+            parsed = None
+            for ln in lines:
+                parsed = _parse_resolution(ln)
+                if parsed:
+                    break
+            if not parsed:
+                continue
+            cdir = modes_path.parent
+            try:
+                enabled = (cdir / "enabled").read_text(errors="replace").strip().lower()
+            except OSError:
+                enabled = ""
+            try:
+                status = (cdir / "status").read_text(errors="replace").strip().lower()
+            except OSError:
+                status = ""
+            is_virtual = "virtual" in cdir.name.lower()
+            rank = (
+                0 if enabled == "enabled" else 1,
+                0 if status == "connected" else 1,
+                1 if is_virtual else 0,
+                cdir.name,
+            )
+            candidates.append((rank, parsed[0], parsed[1], f"drm:{cdir.name}"))
+        if candidates:
+            candidates.sort(key=lambda item: item[0])
+            _, w, h, src = candidates[0]
+            return w, h, src
+
+    return 1080, 1920, "default"
 
 def resolve_launcher() -> str:
     candidates = [
@@ -433,6 +653,9 @@ def launch_and_measure_ttff() -> dict:
         "pid": active_state.get("pid"),
     }
 
+def _is_backgrounded(st: dict) -> bool:
+    return bool(st.get("task_background")) or st.get("visibility") == 0 or st.get("focused") is False
+
 def background_application() -> dict:
     methods_tried = []
     dbus_cmds = [
@@ -448,11 +671,23 @@ def background_application() -> dict:
             "/org/nemomobile/lipstick/windowmanager",
             "org.nemomobile.lipstick.WindowManager.showHome",
         ],
+        [
+            "gdbus", "call", "--session",
+            "--dest", "org.nemomobile.lipstick",
+            "--object-path", "/org/nemomobile/lipstick/windowmanager",
+            "--method", "org.nemomobile.lipstick.WindowManager.minimizeActiveWindow",
+        ],
+        [
+            "dbus-send", "--session", "--print-reply",
+            "--dest=org.nemomobile.lipstick",
+            "/org/nemomobile/lipstick/windowmanager",
+            "org.nemomobile.lipstick.WindowManager.minimizeActiveWindow",
+        ],
     ]
     for cmd in dbus_cmds:
         try:
             r = subprocess.run(cmd, env=USER_ENV, capture_output=True, text=True, timeout=5, **USER_KW)
-            methods_tried.append(f"{cmd[0]}:{r.returncode}")
+            methods_tried.append(f"{cmd[0]}:{cmd[-1].rsplit('.', 1)[-1]}:{r.returncode}")
             if r.returncode == 0:
                 break
         except Exception as exc:
@@ -460,20 +695,32 @@ def background_application() -> dict:
 
     time.sleep(0.4)
     st = read_json_safe(STATE_DIR / f"{PKG}.json") or {}
-    is_bg = bool(st.get("task_background")) or st.get("visibility") == 0 or st.get("focused") is False
+    is_bg = _is_backgrounded(st)
+    disp_w, disp_h, disp_src = detect_display_size()
     if not is_bg and os.path.isfile("/home/art/bin/sdinput") and os.access("/home/art/bin/sdinput", os.X_OK):
+        x1, y1 = max(1, disp_w - 2), max(1, disp_h // 2)
+        x2, y2 = max(1, disp_w // 3), y1
         try:
             r = subprocess.run(
-                ["/home/art/bin/sdinput", "swipe", "1079", "800", "400", "800", "300", "24"],
+                ["/home/art/bin/sdinput", "swipe", str(x1), str(y1), str(x2), str(y2), "300", "24"],
                 capture_output=True, text=True, timeout=8,
             )
-            methods_tried.append(f"sdinput:{r.returncode}")
-            time.sleep(0.5)
-            st = read_json_safe(STATE_DIR / f"{PKG}.json") or {}
-            is_bg = bool(st.get("task_background")) or st.get("visibility") == 0 or st.get("focused") is False
+            methods_tried.append(f"sdinput({x1},{y1}->{x2},{y2}):{r.returncode}")
+            wait_deadline = time.monotonic() + 1.5
+            while time.monotonic() < wait_deadline:
+                st = read_json_safe(STATE_DIR / f"{PKG}.json") or {}
+                is_bg = _is_backgrounded(st)
+                if is_bg:
+                    break
+                time.sleep(0.1)
         except Exception as exc:
             methods_tried.append(f"sdinput:{type(exc).__name__}")
-    return {"backgrounded": is_bg, "methods": methods_tried}
+    return {
+        "backgrounded": is_bg,
+        "methods": methods_tried,
+        "display_size": [disp_w, disp_h],
+        "display_source": disp_src,
+    }
 
 def measure_pss_and_bg_idle() -> dict:
     family = discover_family_pids()
@@ -552,13 +799,23 @@ for idx in range(1, ROUNDS + 1):
 
 stop_processes(cold=False)
 uname = os.uname()
+cpu_meta = probe_cpu_metadata()
+disp_w, disp_h, disp_src = detect_display_size()
 print(json.dumps({
     "device": {
         "nodename": uname.nodename,
         "release": uname.release,
+        "kernel_release": uname.release,
         "machine": uname.machine,
         "uid": USER_INFO.pw_uid,
+        "user": USER_INFO.pw_name,
         "launcher": LAUNCHER,
+        "display_size": {"width": disp_w, "height": disp_h, "source": disp_src},
+        "cpu_online": cpu_meta["cpu_online"],
+        "cpu_present": cpu_meta["cpu_present"],
+        "cpu_clusters": cpu_meta["cpu_clusters"],
+        "mem_total_kb": probe_mem_total_kb(),
+        "pidfd_open_supported": probe_pidfd_open_supported(),
     },
     "rounds": rounds_out,
 }))
@@ -672,13 +929,22 @@ def compare_reports(before_path: Path, after_path: Path) -> tuple[dict[str, Any]
 
 
 def run_remote_benchmark(args: argparse.Namespace) -> dict[str, Any]:
-    import shutil
-
     ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    run_env = dict(os.environ)
+    askpass_path: str | None = None
     if os.environ.get("SSHPASS"):
         sshpass = shutil.which("sshpass")
         if sshpass:
             ssh_cmd = [sshpass, "-e", "ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"]
+        else:
+            with tempfile.NamedTemporaryFile("w", prefix="sd-askpass-", suffix=".sh", delete=False) as tf:
+                tf.write("#!/bin/sh\nprintf '%s\\n' \"$SSHPASS\"\n")
+                askpass_path = tf.name
+            os.chmod(askpass_path, 0o700)
+            ssh_cmd = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"]
+            run_env["SSH_ASKPASS"] = askpass_path
+            run_env["SSH_ASKPASS_REQUIRE"] = "force"
+            run_env.setdefault("DISPLAY", ":0")
     for opt in args.ssh_opt:
         ssh_cmd.extend(["-o", opt])
     ssh_cmd.append(args.host)
@@ -698,13 +964,21 @@ def run_remote_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "import io; sys.stdin = io.StringIO(cfg); exec(compile(code, \"<bench-probe>\", \"exec\"))'"
     ]
     combined_input = REMOTE_PROBE + "\n__SD_BENCH_CFG__\n" + payload
-    proc = subprocess.run(
-        remote_invocation,
-        input=combined_input,
-        text=True,
-        capture_output=True,
-        timeout=total_timeout,
-    )
+    try:
+        proc = subprocess.run(
+            remote_invocation,
+            input=combined_input,
+            text=True,
+            capture_output=True,
+            timeout=total_timeout,
+            env=run_env,
+        )
+    finally:
+        if askpass_path:
+            try:
+                os.unlink(askpass_path)
+            except OSError:
+                pass
     if proc.stderr:
         sys.stderr.write(proc.stderr)
         sys.stderr.flush()
@@ -732,12 +1006,13 @@ def run_remote_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-import time  # noqa: E402
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Target Sailfish OS SSH host (default: {DEFAULT_HOST})")
+    parser.add_argument(
+        "--host",
+        default=os.environ.get(ENV_HOST) or None,
+        help=f"Target Sailfish OS SSH host (or set {ENV_HOST})",
+    )
     parser.add_argument("--package", default=DEFAULT_PACKAGE, help=f"Android package to benchmark (default: {DEFAULT_PACKAGE})")
     parser.add_argument("--rounds", type=int, default=5, help="Number of benchmark rounds (default: 5)")
     parser.add_argument("--bg-seconds", type=float, default=30.0, help="Background idle observation window in seconds (default: 30)")
@@ -765,6 +1040,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nWrote diff JSON to {args.output}", file=sys.stderr)
         return 0
 
+    if not args.host:
+        raise SystemExit(f"ERROR: --host or {ENV_HOST} is required")
     if args.rounds < 1:
         raise SystemExit("ERROR: --rounds must be >= 1")
 
