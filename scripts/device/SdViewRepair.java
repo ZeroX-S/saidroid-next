@@ -37,7 +37,7 @@ final class SdViewRepair{
     static boolean enabled(){return enabled;}
 
     static void repair(){
-        if(!enabled)return;
+        if(!enabled||!SdActivityHost.isHostVisible())return;
         Object[] clients;
         try{clients=SdWindowSession.windowClients();}
         catch(Throwable failure){return;}

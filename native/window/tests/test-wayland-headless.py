@@ -135,12 +135,18 @@ public final class WaylandHeadlessProbe {
         Method nativeDirectAcquire = SdWindowHost.class.getDeclaredMethod("nativeDirectAcquire");
         Method nativeDirectCommit = SdWindowHost.class.getDeclaredMethod("nativeDirectCommit");
         Method nativeRequestFrame = SdWindowHost.class.getDeclaredMethod("nativeRequestFrame");
+        Method nativeSelectHardware = SdWindowHost.class.getDeclaredMethod("nativeSelectHardware", boolean.class);
+        Method nativeCoverFrame = SdWindowHost.class.getDeclaredMethod("nativeCoverFrame", int[].class, int.class, int.class);
+        Method nativeCoverCancel = SdWindowHost.class.getDeclaredMethod("nativeCoverCancel");
         Method nativeStop = SdWindowHost.class.getDeclaredMethod("nativeStop");
         Method nativeClientHeight = SdWindowHost.class.getDeclaredMethod("nativeClientHeight");
         nativeStart.setAccessible(true);
         nativeDirectAcquire.setAccessible(true);
         nativeDirectCommit.setAccessible(true);
         nativeRequestFrame.setAccessible(true);
+        nativeSelectHardware.setAccessible(true);
+        nativeCoverFrame.setAccessible(true);
+        nativeCoverCancel.setAccessible(true);
         nativeStop.setAccessible(true);
         nativeClientHeight.setAccessible(true);
 
@@ -175,9 +181,29 @@ public final class WaylandHeadlessProbe {
         require(bufferIdentities.size() >= 1 && bufferIdentities.size() <= 3,
                 "DirectByteBuffer GlobalRefs were not cached per triple-buffer slot: count=" + bufferIdentities.size());
 
+        // Exercise HWUI Cover SHM ping-pong commits (2x upscale 160x240 -> 320x480) and guard checks.
+        nativeSelectHardware.invoke(null, true);
+        try {
+            nativeCoverFrame.invoke(null, null, 160, 240);
+            throw new AssertionError("Expected IllegalArgumentException for null cover pixels");
+        } catch (java.lang.reflect.InvocationTargetException expected) {
+            require(expected.getCause() instanceof IllegalArgumentException,
+                    "Unexpected exception for null cover frame: " + expected.getCause());
+        }
+        int cw = w / 2, ch = h / 2;
+        int[] coverPixels = new int[cw * ch];
+        for (int cycle = 0; cycle < 3; cycle++) {
+            int color = cycle == 0 ? 0xFFFF0000 : (cycle == 1 ? 0xFF00FF00 : 0xFF0000FF);
+            java.util.Arrays.fill(coverPixels, color);
+            nativeCoverFrame.invoke(null, coverPixels, cw, ch);
+            Thread.sleep(35L);
+        }
+        nativeCoverCancel.invoke(null);
+        nativeSelectHardware.invoke(null, false);
+
         nativeStop.invoke(null);
         Thread.sleep(80L);
-        System.out.println("WAYLAND_HEADLESS=PASS|committed=" + committed + "|cached_buffers=" + bufferIdentities.size());
+        System.out.println("WAYLAND_HEADLESS=PASS|committed=" + committed + "|cached_buffers=" + bufferIdentities.size() + "|cover_cycles=3");
     }
 }
 '''
@@ -317,6 +343,10 @@ def main() -> None:
             if run.returncode != 0:
                 raise RuntimeError(f'WaylandHeadlessProbe failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}')
             assert 'WAYLAND_HEADLESS=PASS|' in run.stdout, run.stdout
+            assert run.stderr.count('SDCOVER=committed|') == 3, f'Expected 3 SDCOVER commits in stderr:\n{run.stderr}'
+            assert 'buffer_slot=0' in run.stderr and 'buffer_slot=1' in run.stderr, (
+                f'Expected Cover SHM ping-pong across slots 0 and 1:\n{run.stderr}'
+            )
             perf_text = perf_file.read_text(encoding='utf-8') if perf_file.is_file() else ''
             assert 'SDPERF=meta|api=5|' in perf_text, f'Missing SDPERF meta line in {perf_text!r}'
             print(run.stdout.strip())

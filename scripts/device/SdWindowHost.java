@@ -13,6 +13,8 @@ public final class SdWindowHost {
     private static native void nativeRequestFrame();
     private static native void nativePresent(int[] pixels,int width,int height);
     private static native void nativeStop();
+    private static native void nativeCoverFrame(int[] pixels,int width,int height);
+    private static native void nativeCoverCancel();
     private static native boolean nativeMoveTaskToBack();
     private static native int nativeClientHeight();
     private static native void nativeHardwareInitialize();
@@ -68,6 +70,17 @@ public final class SdWindowHost {
     private static native boolean nativeDirectCommit();
     public static void stop(){if(started){nativeStop();started=false;}}
     public static boolean moveTaskToBack(){return started&&nativeMoveTaskToBack();}
+    static SdCoverSnapshot.Frame captureCover(){
+        if(!started||!hardware())return null;
+        return SdCoverSnapshot.capture();
+    }
+    static void commitCover(SdCoverSnapshot.Frame cover){
+        if(cover==null||!started||!hardware())return;
+        nativeCoverFrame(cover.pixels,cover.width,cover.height);
+    }
+    static void cancelCover(){
+        if(started&&hardware())nativeCoverCancel();
+    }
     private static void postEvent(Runnable callback){Message event=Message.obtain(main,callback);event.setAsynchronous(true);main.sendMessage(event);}
     private static void onNativeFrame(long timestamp){SdDisplayFrames.onFrame(timestamp);}
     private static void onNativeInput(final int action,final int id,final float x,final float y,final long timestamp){

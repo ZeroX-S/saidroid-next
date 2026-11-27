@@ -320,18 +320,42 @@ static int direct_target = -1;
    written by the staging path has to swap red and blue; the direct path already
    writes RGBA bytes and must not be swizzled. */
 static int abgr_buffers(void);
-static inline uint32_t swizzle_if_needed(uint32_t pixel){
-    if(!abgr_buffers())return pixel;
+static inline uint32_t swizzle_argb(uint32_t pixel){
     return (pixel&0xff00ff00u)|((pixel&0x00ff0000u)>>16)|((pixel&0x000000ffu)<<16);
 }
+static inline uint32_t swizzle_if_needed(uint32_t pixel){
+    return abgr_buffers()?swizzle_argb(pixel):pixel;
+}
 static void copy_scaled(uint32_t*dst,const uint32_t*src,int sw,int sh,int dw,int dh){
+    const int swizzle=abgr_buffers();
     if(sw==dw&&sh==dh){
-        if(!abgr_buffers()){memcpy(dst,src,(size_t)dw*dh*4);return;}
-        for(size_t i=0;i<(size_t)dw*dh;i++)dst[i]=swizzle_if_needed(src[i]);
+        if(!swizzle){memcpy(dst,src,(size_t)dw*dh*4);return;}
+        for(size_t i=0;i<(size_t)dw*dh;i++)dst[i]=swizzle_argb(src[i]);
+        return;
+    }
+    if(dw==sw*2&&dh==sh*2){
+        for(int sy=0;sy<sh;sy++){
+            const uint32_t *srow=src+(size_t)sy*sw;
+            uint32_t *drow0=dst+(size_t)(sy*2)*dw;
+            uint32_t *drow1=drow0+dw;
+            if(!swizzle){
+                for(int x=0;x<sw;x++){uint32_t v=srow[x];drow0[x*2]=v;drow0[x*2+1]=v;}
+            }else{
+                for(int x=0;x<sw;x++){uint32_t v=swizzle_argb(srow[x]);drow0[x*2]=v;drow0[x*2+1]=v;}
+            }
+            memcpy(drow1,drow0,(size_t)dw*4);
+        }
         return;
     }
     for(int y=0;y<dh;y++){int sy=(int)((int64_t)y*sh/dh);
-        for(int x=0;x<dw;x++)dst[(size_t)y*dw+x]=swizzle_if_needed(src[(size_t)sy*sw+(int)((int64_t)x*sw/dw)]);}
+        const uint32_t *srow=src+(size_t)sy*sw;
+        uint32_t *drow=dst+(size_t)y*dw;
+        if(!swizzle){
+            for(int x=0;x<dw;x++)drow[x]=srow[(int)((int64_t)x*sw/dw)];
+        }else{
+            for(int x=0;x<dw;x++)drow[x]=swizzle_argb(srow[(int)((int64_t)x*sw/dw)]);
+        }
+    }
 }
 #define MAX_BUFFERS 3
 static struct buffer buffers[MAX_BUFFERS];
@@ -509,10 +533,11 @@ static int callbacks_available(void){
  if(!thread_env&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&thread_env,NULL)!=JNI_OK)return 0;
  return 1;
 }
+static void drop_pending_cover_locked(void){free(cover_pixels);cover_pixels=NULL;cover_pending=0;}
 static void check_callback(void){if((*thread_env)->ExceptionCheck(thread_env)){(*thread_env)->ExceptionDescribe(thread_env);(*thread_env)->ExceptionClear(thread_env);}}
-static void emit_focus(int value){if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
+static void emit_focus(int value){if(value){pthread_mutex_lock(&lock);drop_pending_cover_locked();pthread_mutex_unlock(&lock);wake_host();}if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
 static void emit_input(int action,int id,float x,float y){if(!callbacks_available())return;perf_mark_input();(*thread_env)->CallStaticVoidMethod(thread_env,host_class,input_event,action,id,x*(float)source_w/width,y*(float)source_h/height,(jlong)monotonic_ns());check_callback();}
-static int request_activation(void){pthread_mutex_lock(&lock);int available=running&&extended_surface;if(available){want_raise=1;want_lower=0;}pthread_mutex_unlock(&lock);if(available){host_window_event("task-background",0);wake_host();}return available;}
+static int request_activation(void){pthread_mutex_lock(&lock);int available=running&&extended_surface;if(available){drop_pending_cover_locked();want_raise=1;want_lower=0;}pthread_mutex_unlock(&lock);if(available){host_window_event("task-background",0);wake_host();}return available;}
 static int request_dump(void){
     if(!atomic_load(&callbacks_ready))return 0;
     JNIEnv *env=NULL;if((*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
@@ -550,7 +575,7 @@ static int request_close(void){
     }else{running=0;wake_host();}
     return active;
 }
-static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_t visible){(void)data;(void)ext;fprintf(stderr,"SDWINDOW=visibility|value=%d\n",visible);if(visible==0||visible==3){emit_focus(0);}if(cached_visibility!=visible)host_window_event("visibility",visible);cached_visibility=visible;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}}
+static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_t visible){(void)data;(void)ext;fprintf(stderr,"SDWINDOW=visibility|value=%d\n",visible);if(visible==0||visible==3){emit_focus(0);}if(cached_visibility!=visible)host_window_event("visibility",visible);cached_visibility=visible;if(visible!=0&&visible!=3)wake_host();if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}}
 static void generic_property(void *data,struct qt_extended_surface *ext,const char *name,struct wl_array *value){(void)data;(void)ext;(void)name;(void)value;/* No Qt QVariant property is advertised by this native client. */}
 static void extended_close(void *data,struct qt_extended_surface *ext){(void)data;(void)ext;request_close();}
 static const struct qt_extended_surface_listener extended_listener={visibility_changed,generic_property,extended_close};
@@ -812,28 +837,30 @@ static void publish(void){
   fprintf(stderr,"SDHOST=backend_handoff|target=software|same_surface=true\n");
  }
  gpu_apply_layout();
- /* A stopped Android renderer can unmap its EGL buffer before the shell
-  * copies a thumbnail. Commit one app-render-tree snapshot after stop settles.
-  * This path is used only on background transitions, never during app draws. */
+ /* Lipstick's WindowPixmapItem samples only the top-level wl_surface, never
+  * child wl_subsurfaces. Commit one app-render-tree snapshot to double-buffered
+  * wl_shm on background transitions, with zero per-frame foreground readback. */
  if(cover_pending){
-  if(cached_focus==1){free(cover_pixels);cover_pixels=NULL;cover_pending=0;}
-  else{
-   struct buffer *target=NULL;
-   for(unsigned i=0;i<2;i++)if(!cover_buffers[i].busy){target=&cover_buffers[i];break;}
-   if(target){
-    if(!target->object&&allocate_buffer(target)!=0){fprintf(stderr,"SDCOVER=failed|reason=shm-allocation\n");free(cover_pixels);cover_pixels=NULL;cover_pending=0;}
-    else{
-     copy_scaled(target->pixels,cover_pixels,cover_width,cover_height,width,height);
-     target->busy=1;wl_surface_attach(surface,target->object,0,0);wl_surface_damage(surface,0,0,width,height);wl_surface_commit(surface);
-     fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cover_width,cover_height,(long)(target-cover_buffers));
-     free(cover_pixels);cover_pixels=NULL;cover_pending=0;
-    }
+  struct buffer *target=NULL;
+  for(unsigned i=0;i<2;i++)if(!cover_buffers[i].busy){target=&cover_buffers[i];break;}
+  if(target){
+   if(!target->object&&allocate_buffer(target)!=0){fprintf(stderr,"SDCOVER=failed|reason=shm-allocation\n");drop_pending_cover_locked();}
+   else{
+    copy_scaled(target->pixels,cover_pixels,cover_width,cover_height,width,height);
+    target->busy=1;wl_surface_attach(surface,target->object,0,0);wl_surface_damage(surface,0,0,width,height);wl_surface_commit(surface);
+    fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cover_width,cover_height,(long)(target-cover_buffers));
+    drop_pending_cover_locked();
    }
   }
  }
  if(want_lower&&extended_surface){qt_extended_surface_lower(extended_surface);want_lower=0;}
  if(want_raise&&extended_surface&&(!hardware_mode()||gpu_startup_mapped||gpu_parent_mapped)){qt_extended_surface_raise(extended_surface);want_raise=0;}
  int frame=want_frame,has_frame=0,bootstrap=0;struct buffer*b=NULL;
+ /* Do not pump 60Hz Wayland frame commits while minimized to a Home Cover or
+  * hidden in the background; retain want_frame and resume on foreground wake. */
+ if((cached_visibility==0||cached_visibility==3)&&cached_focus!=1&&(gpu_parent_mapped||software_first_frame)){
+  frame=0;
+ }
  /* A new unmapped parent cannot receive Wayland frame callbacks. Android's
     display vsync exists independently of window mapping, so provide a bounded
     16ms bootstrap clock until the first real HWUI buffer can map this parent.
@@ -1091,11 +1118,15 @@ JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeStart(JNIEnv*e,jclass c,jstri
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jintArray data,jint w,jint h){
  (void)c;
- if(!hardware_mode()||w<1||h<1||w>1080||h>2160||(*e)->GetArrayLength(e,data)!=w*h){(*e)->ThrowNew(e,(*e)->FindClass(e,"java/lang/IllegalArgumentException"),"Invalid cover frame");return;}
+ if(!data||!hardware_mode()||w<1||h<1||w>2160||h>4096||(*e)->GetArrayLength(e,data)!=w*h){(*e)->ThrowNew(e,(*e)->FindClass(e,"java/lang/IllegalArgumentException"),"Invalid cover frame");return;}
  uint32_t *pixels=malloc((size_t)w*h*4);if(!pixels)return;
  (*e)->GetIntArrayRegion(e,data,0,w*h,(jint*)pixels);
  if((*e)->ExceptionCheck(e)){free(pixels);return;}
  pthread_mutex_lock(&lock);free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;pthread_mutex_unlock(&lock);wake_host();
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverCancel(JNIEnv*e,jclass c){
+ (void)e;(void)c;
+ pthread_mutex_lock(&lock);drop_pending_cover_locked();pthread_mutex_unlock(&lock);
 }
 int sd_window_display_available(void){return atomic_load(&running);}
 void sd_window_request_display_frame(void){pthread_mutex_lock(&lock);if(perf_on)perf_request_frame_calls++;want_frame=1;pthread_mutex_unlock(&lock);wake_host();}

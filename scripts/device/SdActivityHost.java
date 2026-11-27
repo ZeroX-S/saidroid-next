@@ -87,11 +87,18 @@ public final class SdActivityHost {
     private static void pause(Entry e){if(!e.resumed)return;ActivityThread.currentActivityThread().handlePauseActivity(e.token,false,false,0,new PendingTransactionActions(),"SailDroid host background");e.resumed=false;}
     private static void stop(Entry e){if(e.stopped)return;ActivityThread.currentActivityThread().handleStopActivity(e.token,false,0,new PendingTransactionActions(),false,"SailDroid host background");e.stopped=true;}
     private static void resume(Entry e){if(e.resumed)return;ActivityThread.currentActivityThread().handleResumeActivity(e.token,true,false,"SailDroid host foreground");e.resumed=true;e.stopped=false;}
+    public static boolean isHostVisible(){return hostVisible;}
     public static void hostVisibility(boolean active){
         SdRuntimeDiagnostics.captureUncaught();
         if(hostVisible==active)return;hostVisible=active;
+        if(active)SdWindowHost.cancelCover();
         if(stack.isEmpty())return;Entry e=stack.get(stack.size()-1);if(e.activity==null)return;
-        if(active)resume(e);else{pause(e);if(!remoteLaunchPending())stop(e);}
+        if(active)resume(e);
+        else{
+            SdCoverSnapshot.Frame cover=SdWindowHost.captureCover();
+            pause(e);if(!remoteLaunchPending())stop(e);
+            SdWindowHost.commitCover(cover);
+        }
         refreshTask();
         System.err.println("SDACTIVITY=host_visibility|foreground="+active+"|activity="+e.info.name);
     }

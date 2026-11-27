@@ -301,6 +301,7 @@ def main() -> None:
             'check-activity-task-id.py',
             'check-audio-speakerphone.py',
             'check-connectivity-callbacks.py',
+            'check-cover-snapshot.py',
             'check-foreign-broadcast.py',
             'check-input-method-finish.py',
             'check-package-safe-mode.py',

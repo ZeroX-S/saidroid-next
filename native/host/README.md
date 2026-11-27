@@ -30,10 +30,14 @@ surface. Android HWUI continues through GLES/libhybris; no CPU readback or
 software replacement was added to the GPU path.
 
 The parent retains the installed application icon beneath real Android
-subsurfaces. This is a native startup backdrop, including a fallback during
-Activity surface replacement, not a simulated Android UI. The real app's
-opaque buffers cover it. Sailfish Home currently snapshots that parent, so
-these generic Cover cards show the app icon, **not live Android thumbnails**.
+subsurfaces during startup and Activity surface replacement, without simulating
+an Android UI. While in the foreground, opaque Android subsurfaces cover the
+parent. On a foreground-to-background transition, the UI thread captures a
+one-shot 540px-wide snapshot of visible non-secure windows (via API 28 HWUI
+`RenderNode`/`ThreadedRenderer.createHardwareBitmap` with a software `Canvas`
+fallback) and commits it to double-buffered `wl_shm` on the parent `wl_surface`,
+so Sailfish Home Cover cards display real application content with zero
+steady-state readback or background rendering load.
 
 The ordinary-user session manager owns `org.saildroid.HostManager`. It checks
 D-Bus UID/PID, executable identity, boot ID and start ticks. Registration
