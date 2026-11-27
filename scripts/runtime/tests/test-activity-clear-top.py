@@ -318,5 +318,818 @@ class ActivityClearTopTest(unittest.TestCase):
                 self.assertIn('ACTIVITY_CLEAR_TOP=PASS', result.stdout)
 
 
+def find_framework_jar() -> Path | None:
+    candidates = []
+    if os.environ.get('SAILDROID_INPUTS'):
+        candidates.append(Path(os.environ['SAILDROID_INPUTS']) / 'android-all-9-robolectric-4913185-2.jar')
+    candidates.append(REPO / 'build/inputs/android-all-9-robolectric-4913185-2.jar')
+    candidates.append(Path.home() / '.cache/saidroid-inputs/android-all-9-robolectric-4913185-2.jar')
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+TRANSITION_STUBS = {
+    'android/os/SystemProperties.java': r'''
+package android.os;
+public final class SystemProperties {
+    public static boolean getBoolean(String key, boolean def) { return def; }
+    public static int getInt(String key, int def) { return def; }
+    public static long getLong(String key, long def) { return def; }
+    public static String get(String key) { return ""; }
+    public static String get(String key, String def) { return def; }
+}
+''',
+    'android/os/SystemClock.java': r'''
+package android.os;
+public final class SystemClock {
+    public static long elapsedRealtime() { return Handler.nowMs; }
+    public static long uptimeMillis() { return Handler.nowMs; }
+}
+''',
+    'android/graphics/Region.java': r'''
+package android.graphics;
+public class Region {
+    public Region() {}
+    public boolean set(Region region) { return true; }
+}
+''',
+    'android/view/Surface.java': r'''
+package android.view;
+public class Surface {
+    public Surface() {}
+}
+''',
+    'android/content/res/Resources.java': r'''
+package android.content.res;
+public class Resources {
+    private final Configuration config = new Configuration();
+    public Resources(AssetManager assets, android.util.DisplayMetrics metrics, Configuration config) {
+        if (config != null) this.config.setTo(config);
+    }
+    public Configuration getConfiguration() { return config; }
+}
+''',
+    'android/os/Looper.java': r'''
+package android.os;
+public final class Looper {
+    private static final Looper MAIN = new Looper();
+    public static Looper getMainLooper() { return MAIN; }
+    public static Looper myLooper() { return MAIN; }
+}
+''',
+    'android/os/Message.java': r'''
+package android.os;
+public final class Message {
+    public Runnable callback;
+    public Handler target;
+    public boolean asynchronous;
+    public static Message obtain(Handler h, Runnable r) {
+        Message m = new Message();
+        m.target = h;
+        m.callback = r;
+        return m;
+    }
+    public Handler getTarget() { return target; }
+    public void setAsynchronous(boolean async) { asynchronous = async; }
+}
+''',
+    'android/os/Handler.java': r'''
+package android.os;
+import java.util.*;
+public class Handler {
+    public static final class Scheduled {
+        final long dueMs;
+        final long seq;
+        final Runnable callback;
+        Scheduled(long dueMs, long seq, Runnable callback) {
+            this.dueMs = dueMs;
+            this.seq = seq;
+            this.callback = callback;
+        }
+    }
+    public static long nowMs = 0;
+    private static long nextSeq = 1;
+    private static final ArrayList<Scheduled> queue = new ArrayList<Scheduled>();
+    public Handler() {}
+    public Handler(Looper looper) {}
+    public boolean sendMessage(Message msg) {
+        if (msg != null && msg.callback != null) post(msg.callback);
+        return true;
+    }
+    public boolean post(Runnable r) { return postDelayed(r, 0); }
+    public boolean postDelayed(Runnable r, long delayMillis) {
+        queue.add(new Scheduled(nowMs + Math.max(0, delayMillis), nextSeq++, r));
+        return true;
+    }
+    public void removeCallbacks(Runnable r) {
+        Iterator<Scheduled> it = queue.iterator();
+        while (it.hasNext()) {
+            if (it.next().callback == r) it.remove();
+        }
+    }
+    public static void drainReady() {
+        while (true) {
+            Scheduled next = null;
+            for (Scheduled item : queue) {
+                if (item.dueMs <= nowMs) {
+                    if (next == null || item.dueMs < next.dueMs || (item.dueMs == next.dueMs && item.seq < next.seq)) {
+                        next = item;
+                    }
+                }
+            }
+            if (next == null) break;
+            queue.remove(next);
+            next.callback.run();
+        }
+    }
+    public static void advanceBy(long deltaMs) {
+        long target = nowMs + deltaMs;
+        while (true) {
+            Scheduled next = null;
+            for (Scheduled item : queue) {
+                if (item.dueMs <= target) {
+                    if (next == null || item.dueMs < next.dueMs || (item.dueMs == next.dueMs && item.seq < next.seq)) {
+                        next = item;
+                    }
+                }
+            }
+            if (next == null) break;
+            if (next.dueMs > nowMs) nowMs = next.dueMs;
+            queue.remove(next);
+            next.callback.run();
+        }
+        nowMs = target;
+    }
+}
+''',
+    'android/os/Binder.java': r'''
+package android.os;
+public class Binder implements IBinder {
+    private IInterface owner;
+    private String descriptor;
+    public void attachInterface(IInterface owner, String descriptor) {
+        this.owner = owner;
+        this.descriptor = descriptor;
+    }
+    public String getInterfaceDescriptor() { return descriptor; }
+    public boolean pingBinder() { return true; }
+    public boolean isBinderAlive() { return true; }
+    public IInterface queryLocalInterface(String descriptor) {
+        return descriptor != null && descriptor.equals(this.descriptor) ? owner : null;
+    }
+    public void dump(java.io.FileDescriptor fd, String[] args) {}
+    public void dumpAsync(java.io.FileDescriptor fd, String[] args) {}
+    public void shellCommand(java.io.FileDescriptor in, java.io.FileDescriptor out,
+                             java.io.FileDescriptor err, String[] args, ShellCallback cb,
+                             ResultReceiver resultReceiver) {}
+    public boolean transact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+        return false;
+    }
+    public void linkToDeath(DeathRecipient recipient, int flags) {}
+    public boolean unlinkToDeath(DeathRecipient recipient, int flags) { return true; }
+}
+''',
+    'android/app/servertransaction/ClientTransaction.java': r'''
+package android.app.servertransaction;
+import android.app.ActivityThread;
+import android.app.IApplicationThread;
+import android.os.Handler;
+import android.os.IBinder;
+import java.util.ArrayList;
+import java.util.List;
+public class ClientTransaction {
+    public final IBinder activityToken;
+    public final List<ClientTransactionItem> callbacks = new ArrayList<ClientTransactionItem>();
+    public ActivityLifecycleItem lifecycleRequest;
+    private ClientTransaction(IBinder token) { this.activityToken = token; }
+    public static ClientTransaction obtain(IApplicationThread client, IBinder token) {
+        return new ClientTransaction(token);
+    }
+    public void addCallback(ClientTransactionItem item) { callbacks.add(item); }
+    public void setLifecycleStateRequest(ActivityLifecycleItem stateRequest) { lifecycleRequest = stateRequest; }
+    public void schedule() throws android.os.RemoteException {
+        final ClientTransaction self = this;
+        new Handler().post(new Runnable() {
+            public void run() { ActivityThread.currentActivityThread().executeTransaction(self); }
+        });
+    }
+}
+''',
+    'android/app/servertransaction/LaunchActivityItem.java': r'''
+package android.app.servertransaction;
+import android.app.ProfilerInfo;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.res.CompatibilityInfo;
+import android.content.res.Configuration;
+import android.os.Bundle;
+import android.os.Parcel;
+import android.os.PersistableBundle;
+import com.android.internal.app.IVoiceInteractor;
+import java.util.List;
+public class LaunchActivityItem extends ClientTransactionItem {
+    public final Intent intent;
+    public final ActivityInfo info;
+    private LaunchActivityItem(Intent intent, ActivityInfo info) {
+        this.intent = intent;
+        this.info = info;
+    }
+    public static LaunchActivityItem obtain(Intent intent, int ident, ActivityInfo info,
+            Configuration curConfig, Configuration overrideConfig, CompatibilityInfo compatInfo,
+            String referrer, IVoiceInteractor voiceInteractor, int procState, Bundle state,
+            PersistableBundle persistentState, List pendingResults, List pendingNewIntents,
+            boolean isForward, ProfilerInfo profilerInfo) {
+        return new LaunchActivityItem(intent, info);
+    }
+    public void execute(android.app.ClientTransactionHandler client, android.os.IBinder token,
+                        PendingTransactionActions pendingActions) {}
+    public void recycle() {}
+    public int describeContents() { return 0; }
+    public void writeToParcel(Parcel dest, int flags) {}
+}
+''',
+    'android/app/servertransaction/ResumeActivityItem.java': r'''
+package android.app.servertransaction;
+import android.os.Parcel;
+public class ResumeActivityItem extends ActivityLifecycleItem {
+    public static ResumeActivityItem obtain(boolean isForward) { return new ResumeActivityItem(); }
+    public int getTargetState() { return ON_RESUME; }
+    public void execute(android.app.ClientTransactionHandler client, android.os.IBinder token,
+                        PendingTransactionActions pendingActions) {}
+    public void recycle() {}
+    public int describeContents() { return 0; }
+    public void writeToParcel(Parcel dest, int flags) {}
+}
+''',
+    'android/app/servertransaction/NewIntentItem.java': r'''
+package android.app.servertransaction;
+import android.os.Parcel;
+import com.android.internal.content.ReferrerIntent;
+import java.util.List;
+public class NewIntentItem extends ClientTransactionItem {
+    public final List<ReferrerIntent> intents;
+    private NewIntentItem(List<ReferrerIntent> intents) { this.intents = intents; }
+    public static NewIntentItem obtain(List<ReferrerIntent> intents, boolean resume) {
+        return new NewIntentItem(intents);
+    }
+    public void execute(android.app.ClientTransactionHandler client, android.os.IBinder token,
+                        PendingTransactionActions pendingActions) {}
+    public void recycle() {}
+    public int describeContents() { return 0; }
+    public void writeToParcel(Parcel dest, int flags) {}
+}
+''',
+    'android/app/Activity.java': r'''
+package android.app;
+public class Activity {
+    public static final int RESULT_CANCELED = 0;
+    public static final int RESULT_OK = -1;
+    boolean mFinished;
+    public boolean isFinishing() { return mFinished; }
+    public boolean hasWindowFocus() { return false; }
+    public ClassLoader getClassLoader() { return Activity.class.getClassLoader(); }
+}
+''',
+    'android/app/ActivityThread.java': r'''
+package android.app;
+import android.app.servertransaction.*;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.res.CompatibilityInfo;
+import android.content.res.Configuration;
+import android.content.res.Resources;
+import android.graphics.Rect;
+import android.graphics.Region;
+import android.os.Binder;
+import android.os.IBinder;
+import android.util.MergedConfiguration;
+import android.view.DisplayCutout;
+import android.view.IWindow;
+import android.view.Surface;
+import android.view.View;
+import android.view.WindowManager;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.*;
+public class ActivityThread {
+    public static final class ClientRecord {
+        public int state = ActivityLifecycleItem.ON_RESUME;
+        public final Activity activity = new Activity();
+        public final ActivityInfo info;
+        public IWindow window;
+        public boolean autoAttachWindow = true;
+        ClientRecord(ActivityInfo info) { this.info = info; }
+        public int getLifecycleState() { return state; }
+    }
+    private static final ActivityThread INSTANCE = new ActivityThread();
+    public static final ArrayList<String> events = new ArrayList<String>();
+    public static final LinkedHashMap<IBinder, ClientRecord> records = new LinkedHashMap<IBinder, ClientRecord>();
+    public static final LinkedHashMap<IWindow, Boolean> windowFocus = new LinkedHashMap<IWindow, Boolean>();
+    public static final HashSet<String> noWindowClasses = new HashSet<String>();
+    private static final Application APP = new Application() {
+        private final ApplicationInfo appInfo = new ApplicationInfo();
+        private final Resources res = new Resources(null, null, new Configuration());
+        { appInfo.packageName = "fixture"; }
+        @Override public ApplicationInfo getApplicationInfo() { return appInfo; }
+        @Override public Resources getResources() { return res; }
+    };
+    public static ActivityThread currentActivityThread() { return INSTANCE; }
+    public static Application currentApplication() { return APP; }
+    public IApplicationThread getApplicationThread() { return null; }
+    public Object getActivityClient(IBinder token) { return records.get(token); }
+    public Activity getActivity(IBinder token) {
+        ClientRecord r = records.get(token);
+        return r == null ? null : r.activity;
+    }
+    public Instrumentation getInstrumentation() {
+        return new Instrumentation() {
+            @Override public void callActivityOnNewIntent(Activity target, Intent intent) {
+                events.add("new-intent");
+            }
+        };
+    }
+    private static String shortName(ActivityInfo info) {
+        int dot = info.name.lastIndexOf('.');
+        return dot >= 0 ? info.name.substring(dot + 1) : info.name;
+    }
+    private static IWindow makeWindow(final String title) {
+        final Binder binder = new Binder();
+        return (IWindow) Proxy.newProxyInstance(IWindow.class.getClassLoader(), new Class<?>[]{IWindow.class},
+                new InvocationHandler() {
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("asBinder".equals(method.getName())) return binder;
+                        if ("windowFocusChanged".equals(method.getName())) {
+                            windowFocus.put((IWindow) proxy, (Boolean) args[0]);
+                            return null;
+                        }
+                        if ("toString".equals(method.getName())) return "Window{" + title + "}";
+                        if ("hashCode".equals(method.getName())) return System.identityHashCode(proxy);
+                        if ("equals".equals(method.getName())) return proxy == args[0];
+                        return null;
+                    }
+                });
+    }
+    public static void relayoutWindow(IBinder token, int visibility) {
+        ClientRecord r = records.get(token);
+        if (r == null || r.window == null) return;
+        try {
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
+            lp.type = WindowManager.LayoutParams.TYPE_BASE_APPLICATION;
+            lp.token = token;
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+            lp.height = WindowManager.LayoutParams.MATCH_PARENT;
+            lp.setTitle(shortName(r.info));
+            Class<?> sessionCls = Class.forName("SdWindowSession");
+            android.view.IWindowSession ws = (android.view.IWindowSession)
+                    sessionCls.getMethod("service").invoke(null);
+            ws.relayout(r.window, 0, lp, 1080, 1920, visibility, 0, -1L,
+                    new Rect(), new Rect(), new Rect(), new Rect(), new Rect(), new Rect(), new Rect(),
+                    new DisplayCutout.ParcelableWrapper(), new MergedConfiguration(), new Surface());
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+    public static void finishDrawWindow(IBinder token) {
+        ClientRecord r = records.get(token);
+        if (r == null || r.window == null) throw new IllegalStateException("No window for " + token);
+        events.add("drawn:" + shortName(r.info));
+        try {
+            Class<?> sessionCls = Class.forName("SdWindowSession");
+            android.view.IWindowSession ws = (android.view.IWindowSession)
+                    sessionCls.getMethod("service").invoke(null);
+            ws.finishDrawing(r.window);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+    public void executeTransaction(ClientTransaction tx) {
+        for (ClientTransactionItem item : tx.callbacks) {
+            if (item instanceof LaunchActivityItem) {
+                LaunchActivityItem launch = (LaunchActivityItem) item;
+                ClientRecord r = new ClientRecord(launch.info);
+                records.put(tx.activityToken, r);
+                events.add("launch:" + shortName(launch.info));
+                events.add("resume:" + shortName(launch.info));
+                if (!noWindowClasses.contains(launch.info.name)) {
+                    try {
+                        r.window = makeWindow(shortName(launch.info));
+                        WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
+                        lp.type = WindowManager.LayoutParams.TYPE_BASE_APPLICATION;
+                        lp.token = tx.activityToken;
+                        lp.width = WindowManager.LayoutParams.MATCH_PARENT;
+                        lp.height = WindowManager.LayoutParams.MATCH_PARENT;
+                        lp.setTitle(shortName(launch.info));
+                        Class<?> sessionCls = Class.forName("SdWindowSession");
+                        android.view.IWindowSession ws = (android.view.IWindowSession)
+                                sessionCls.getMethod("service").invoke(null);
+                        ws.addToDisplayWithoutInputChannel(r.window, 0, lp, View.GONE, 0, new Rect(), new Rect());
+                        relayoutWindow(tx.activityToken, View.VISIBLE);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            }
+        }
+    }
+    public void handlePauseActivity(IBinder token, boolean finished, boolean userLeaving, int configChanges,
+                                    PendingTransactionActions pendingActions, String reason) {
+        ClientRecord r = records.get(token);
+        if (r != null) {
+            r.state = ActivityLifecycleItem.ON_PAUSE;
+            events.add("pause:" + shortName(r.info) + (r.activity.isFinishing() ? "(finishing)" : ""));
+        }
+    }
+    public void handleStopActivity(IBinder token, boolean show, int configChanges,
+                                   PendingTransactionActions pendingActions, boolean finalStateRequest, String reason) {
+        ClientRecord r = records.get(token);
+        if (r != null) {
+            r.state = ActivityLifecycleItem.ON_STOP;
+            relayoutWindow(token, View.GONE);
+            events.add("stop:" + shortName(r.info));
+        }
+    }
+    public void handleResumeActivity(IBinder token, boolean finalStateRequest, boolean isForward, String reason) {
+        ClientRecord r = records.get(token);
+        if (r != null) {
+            r.state = ActivityLifecycleItem.ON_RESUME;
+            relayoutWindow(token, View.VISIBLE);
+            events.add("resume:" + shortName(r.info));
+        }
+    }
+    public void handleDestroyActivity(IBinder token, boolean finishing, int configChanges,
+                                      boolean getNonConfigInstance, String reason) {
+        ClientRecord r = records.remove(token);
+        if (r != null) {
+            if (r.window != null) {
+                try {
+                    Class<?> sessionCls = Class.forName("SdWindowSession");
+                    android.view.IWindowSession ws = (android.view.IWindowSession)
+                            sessionCls.getMethod("service").invoke(null);
+                    ws.remove(r.window);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            events.add("destroy:" + shortName(r.info));
+        }
+    }
+    public void handleSendResult(IBinder token, List<android.app.ResultInfo> results, String reason) {
+        ClientRecord r = records.get(token);
+        if (r != null) events.add("result:" + shortName(r.info));
+    }
+    private void handleConfigurationChanged(Configuration config, CompatibilityInfo compat) {}
+}
+''',
+    'SdTransitionSupportStubs.java': r'''
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.content.Intent;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ResolveInfo;
+import android.graphics.Rect;
+import android.os.IBinder;
+import android.view.Surface;
+import java.lang.reflect.Method;
+import java.util.*;
+
+class SdApkPackage {
+    public static final String NAME = "fixture";
+    public static final String APK = "/tmp/fixture.apk";
+    public static String processName() { return NAME; }
+    public static List<ResolveInfo> resolveActivities(Intent intent, String resolvedType, int flags) {
+        String cls = intent.getComponent() != null ? intent.getComponent().getClassName() : "fixture.LauncherActivity";
+        ResolveInfo ri = new ResolveInfo();
+        ri.activityInfo = new ActivityInfo();
+        ri.activityInfo.packageName = NAME;
+        ri.activityInfo.processName = NAME;
+        ri.activityInfo.name = cls;
+        ri.activityInfo.launchMode = ActivityInfo.LAUNCH_MULTIPLE;
+        return Collections.singletonList(ri);
+    }
+}
+class SdServices {
+    public static ActivityManager.TaskDescription getActivityTaskDescription(IBinder token) {
+        return new ActivityManager.TaskDescription();
+    }
+    public static void registerActivity(IBinder token, ActivityInfo info, Intent intent, int displayId) {}
+}
+class SdDisplayShim {
+    public static final int WIDTH = 1080, HEIGHT = 1920, DENSITY = 480, DISPLAY_ID = 0;
+}
+class SdRuntimeDiagnostics {
+    public static void captureUncaught() {}
+    public static UnsupportedOperationException unsupported(String owner, Method m) {
+        return new UnsupportedOperationException(owner + ":" + m);
+    }
+}
+class SdCoverSnapshot {
+    static final class Frame {}
+}
+class SdWindowHost {
+    public static boolean isStarted() { return true; }
+    public static void cancelCover() {}
+    public static SdCoverSnapshot.Frame captureCover() { return new SdCoverSnapshot.Frame(); }
+    public static void commitCover(SdCoverSnapshot.Frame cover) {}
+    public static void stop() {}
+    public static boolean moveTaskToBack() { return true; }
+}
+class SdRuntime {
+    public static void ensureUiHost() {}
+}
+class SdRemoteActivities {
+    interface Lifecycle {
+        void ready();
+        void finished(int code, Intent value, boolean foreground);
+        void backgrounded();
+        void failed(String type);
+    }
+    public static void start(Intent intent, ActivityInfo info, Lifecycle cb) {}
+    public static void ready(IBinder callback) {}
+    public static void finish(IBinder callback, int code, Intent data, boolean fg) throws android.os.RemoteException {}
+    public static void background(IBinder callback) throws android.os.RemoteException {}
+}
+class SdPermissionController {
+    public static boolean accepts(Intent i) { return false; }
+    public static boolean acceptsSettings(Intent i) { return false; }
+    public static void showSettings(Activity a, IBinder t, String w, int c) {}
+    public static void request(Activity a, IBinder t, Intent i, String w, int c) {}
+    public static void cancel(IBinder t) {}
+}
+class SdInstrumentation {
+    public static boolean requested() { return true; }
+}
+class SdServiceHost {
+    public static void closeAll() {}
+}
+class SdSurfaceStore {
+    private static long nextId = 1;
+    public static final LinkedHashMap<Long, Boolean> visibleMap = new LinkedHashMap<Long, Boolean>();
+    public static long create() {
+        long id = nextId++;
+        visibleMap.put(id, false);
+        return id;
+    }
+    public static void z(long id, int z) {}
+    public static void layout(long id, Rect frame, boolean visible) { visibleMap.put(id, visible); }
+    public static void dim(long id, float amount) {}
+    public static void attach(Surface surface, long id) {}
+    public static void remove(long id) { visibleMap.remove(id); }
+}
+class SdInputMethods {
+    public static void hostFocus(boolean active) {}
+}
+class SdViewDump {
+    public static void dump() {}
+}
+''',
+    'org/saildroid/host/HostApi.java': r'''
+package org.saildroid.host;
+public final class HostApi {
+    public static void activateSelf() {}
+}
+''',
+    'TransitionOrderRunner.java': r'''
+import android.app.Activity;
+import android.app.ActivityThread;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.os.Handler;
+import android.os.IBinder;
+import java.util.*;
+
+public final class TransitionOrderRunner {
+    private static void require(boolean cond, String msg) {
+        if (!cond) throw new AssertionError(msg + " | events=" + ActivityThread.events);
+    }
+
+    private static List<IBinder> tokens() {
+        return new ArrayList<IBinder>(ActivityThread.records.keySet());
+    }
+
+    private static Intent intentFor(String shortClass) {
+        return new Intent().setComponent(new ComponentName("fixture", "fixture." + shortClass));
+    }
+
+    public static void main(String[] args) throws Exception {
+        String scenario = args[0];
+        SdWindowSession.focus(true);
+        Handler.drainReady();
+        ActivityThread.events.clear();
+
+        if ("forward-draw-order".equals(scenario)) {
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokA);
+            Handler.drainReady();
+            ActivityThread.events.clear();
+
+            // Launch B over A: A must pause immediately, B launches & resumes,
+            // and A MUST NOT stop until B calls finishDrawing!
+            SdActivityHost.requestStart(intentFor("ActivityB"));
+            Handler.advanceBy(50);
+            IBinder tokB = tokens().get(1);
+            require(Arrays.asList("pause:ActivityA", "launch:ActivityB", "resume:ActivityB")
+                    .equals(ActivityThread.events),
+                    "Outgoing ActivityA stopped prematurely before ActivityB drew");
+            require(SdSurfaceStore.visibleMap.get(1L) == Boolean.TRUE,
+                    "ActivityA surface was hidden before ActivityB drew");
+
+            ActivityThread.finishDrawWindow(tokB);
+            Handler.drainReady();
+            require(Arrays.asList("pause:ActivityA", "launch:ActivityB", "resume:ActivityB",
+                    "drawn:ActivityB", "stop:ActivityA").equals(ActivityThread.events),
+                    "Unexpected forward transition ordering");
+            require(SdSurfaceStore.visibleMap.get(1L) == Boolean.FALSE,
+                    "ActivityA surface remained visible after ActivityB drew");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("finish-reveal-draw-order".equals(scenario)) {
+            SdActivityHost.requestStart(intentFor("MainActivity"));
+            Handler.advanceBy(30);
+            IBinder tokMain = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokMain);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("LaunchAdActivity"));
+            Handler.advanceBy(30);
+            IBinder tokAd = tokens().get(1);
+            ActivityThread.finishDrawWindow(tokAd);
+            Handler.drainReady();
+            ActivityThread.events.clear();
+
+            // Finish LaunchAdActivity back to MainActivity:
+            // LaunchAdActivity pauses (with isFinishing() == true), MainActivity resumes and gains focus,
+            // while LaunchAdActivity stays alive/visible until MainActivity calls finishDrawing!
+            SdActivityHost.requestFinish(tokAd, Activity.RESULT_OK, null);
+            Handler.advanceBy(50);
+            require(SdActivityHost.isTop(tokMain), "MainActivity must become top of stack immediately");
+            require(Arrays.asList("pause:LaunchAdActivity(finishing)", "resume:MainActivity")
+                    .equals(ActivityThread.events),
+                    "Finishing LaunchAdActivity tore down before MainActivity drew");
+            require(SdSurfaceStore.visibleMap.containsKey(2L),
+                    "LaunchAdActivity surface removed before MainActivity drew");
+            require(ActivityThread.windowFocus.get(ActivityThread.records.get(tokMain).window) == Boolean.TRUE,
+                    "MainActivity did not immediately receive focus");
+            require(ActivityThread.windowFocus.get(ActivityThread.records.get(tokAd).window) == Boolean.FALSE,
+                    "Exiting LaunchAdActivity retained focus");
+
+            ActivityThread.finishDrawWindow(tokMain);
+            Handler.drainReady();
+            require(Arrays.asList("pause:LaunchAdActivity(finishing)", "resume:MainActivity",
+                    "drawn:MainActivity", "stop:LaunchAdActivity", "destroy:LaunchAdActivity")
+                    .equals(ActivityThread.events),
+                    "Unexpected finish transition ordering");
+            require(!SdSurfaceStore.visibleMap.containsKey(2L),
+                    "LaunchAdActivity surface was not removed after MainActivity drew");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("chained-splash-ad-transitions".equals(scenario)) {
+            // LauncherActivity draws splash, then starts MainActivity AND finishes itself;
+            // MainActivity immediately starts LaunchAdActivity before MainActivity draws!
+            SdActivityHost.requestStart(intentFor("LauncherActivity"));
+            Handler.advanceBy(30);
+            IBinder tokLauncher = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokLauncher);
+            Handler.drainReady();
+            ActivityThread.events.clear();
+
+            SdActivityHost.requestStart(intentFor("MainActivity"));
+            SdActivityHost.requestFinish(tokLauncher, Activity.RESULT_CANCELED, null);
+            Handler.advanceBy(30);
+            IBinder tokMain = tokens().get(1);
+            // Before MainActivity draws, it starts LaunchAdActivity:
+            SdActivityHost.requestStart(intentFor("LaunchAdActivity"));
+            Handler.advanceBy(30);
+            IBinder tokAd = tokens().get(2);
+
+            require(!ActivityThread.events.contains("destroy:LauncherActivity"),
+                    "LauncherActivity splash destroyed before LaunchAdActivity drew");
+            require(!ActivityThread.events.contains("stop:MainActivity"),
+                    "MainActivity stopped before LaunchAdActivity drew");
+            require(SdSurfaceStore.visibleMap.containsKey(1L),
+                    "LauncherActivity splash surface disappeared during chained transition");
+
+            ActivityThread.finishDrawWindow(tokAd);
+            Handler.drainReady();
+            require(ActivityThread.events.contains("drawn:LaunchAdActivity"), "LaunchAdActivity draw missing");
+            int drawnIdx = ActivityThread.events.indexOf("drawn:LaunchAdActivity");
+            require(ActivityThread.events.indexOf("stop:MainActivity") > drawnIdx,
+                    "MainActivity stopped before LaunchAdActivity finished drawing");
+            require(ActivityThread.events.indexOf("destroy:LauncherActivity") > drawnIdx,
+                    "LauncherActivity destroyed before LaunchAdActivity finished drawing");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("draw-timeout-fallback".equals(scenario)) {
+            ActivityThread.noWindowClasses.add("fixture.NoDrawActivity");
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokA);
+            Handler.drainReady();
+            ActivityThread.events.clear();
+
+            SdActivityHost.requestStart(intentFor("NoDrawActivity"));
+            Handler.advanceBy(30);
+            // Advance to 1ms before the 450ms safety timeout from launch:
+            Handler.advanceBy(SdActivityHost.TRANSITION_DRAW_TIMEOUT_MS - 31);
+            require(!ActivityThread.events.contains("stop:ActivityA"),
+                    "ActivityA stopped before 450ms safety timeout elapsed");
+            Handler.advanceBy(2);
+            require(Arrays.asList("pause:ActivityA", "launch:NoDrawActivity", "resume:NoDrawActivity",
+                    "stop:ActivityA").equals(ActivityThread.events),
+                    "450ms draw-timeout did not flush pending stop:ActivityA");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("host-background-immediate-flush".equals(scenario)) {
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokA);
+            Handler.drainReady();
+            ActivityThread.events.clear();
+
+            SdActivityHost.requestStart(intentFor("ActivityB"));
+            Handler.advanceBy(30);
+            require(!ActivityThread.events.contains("stop:ActivityA"),
+                    "ActivityA stopped before ActivityB drew");
+
+            // Backgrounding the host must immediately flush pending transitions without waiting 450ms:
+            SdActivityHost.hostVisibility(false);
+            require(ActivityThread.events.contains("stop:ActivityA"),
+                    "hostVisibility(false) did not immediately flush pending stop:ActivityA");
+            require(ActivityThread.events.contains("stop:ActivityB"),
+                    "hostVisibility(false) did not stop top ActivityB");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        throw new IllegalArgumentException("Unknown scenario: " + scenario);
+    }
+}
+''',
+}
+
+
+@unittest.skipUnless(JAVA and JAVAC and find_framework_jar() is not None, 'JDK and API 28 framework jar are required')
+class ActivityTransitionOrderTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workspace = tempfile.TemporaryDirectory(prefix='saildroid-transition-order-')
+        cls.root = Path(cls.workspace.name)
+        cls.framework = find_framework_jar()
+        assert cls.framework is not None
+        files = [
+            str(REPO / 'scripts/device/SdActivityHost.java'),
+            str(REPO / 'scripts/device/SdWindowSession.java'),
+        ]
+        for name, content in TRANSITION_STUBS.items():
+            path = cls.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content.lstrip())
+            files.append(str(path))
+        cls.classes = cls.root / 'classes'
+        cls.classes.mkdir()
+        subprocess.run(
+            [JAVAC, '--release', '8', '-nowarn', '-cp', str(cls.framework), '-d', str(cls.classes), *files],
+            check=True, timeout=45,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.workspace.cleanup()
+
+    def test_transition_draw_ordering(self):
+        scenarios = [
+            'forward-draw-order',
+            'finish-reveal-draw-order',
+            'chained-splash-ad-transitions',
+            'draw-timeout-fallback',
+            'host-background-immediate-flush',
+        ]
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                cp = os.pathsep.join([str(self.classes), str(self.framework)])
+                result = subprocess.run(
+                    [JAVA, '-cp', cp, 'TransitionOrderRunner', scenario],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if result.returncode != 0:
+                    self.fail(f'{scenario} failed (rc={result.returncode}):\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}')
+                self.assertIn('ACTIVITY_TRANSITION=PASS|case=' + scenario, result.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()
