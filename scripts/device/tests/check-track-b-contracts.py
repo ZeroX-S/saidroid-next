@@ -173,7 +173,27 @@ public class TrackBJavaProbe {
                 java.util.Arrays.asList(allowedPlugin.getPath() + "/.", dpLib.getPath()));
         require(okPaths.size() == 2 && okPaths.get(0).equals(allowedPlugin.getCanonicalPath()), "Canonical plugin path mismatch");
 
-        for (String bad : new String[]{"/usr/lib64", outside.getPath(), new File(appData, "escape-link").getPath(), "relative/lib"}) {
+        java.util.List<String> filteredPlatformPaths = SdClassLoaderNamespaces.canonicalizeAllowedPaths(
+                java.util.Arrays.asList(
+                        "/vendor/lib64",
+                        "/odm/lib64",
+                        "/product/lib64",
+                        "/oem/lib64",
+                        "/system/lib64",
+                        "/system/fake-libs64",
+                        "/apex/com.android.runtime/lib64",
+                        "/home/art/current/lib",
+                        "/home/art/lib",
+                        allowedPlugin.getPath()));
+        require(filteredPlatformPaths.equals(java.util.Collections.singletonList(allowedPlugin.getCanonicalPath())),
+                "Platform library paths were not filtered cleanly: " + filteredPlatformPaths);
+
+        for (String bad : new String[]{
+                "/usr/lib64",
+                "/vendor/lib64/../../usr/lib64",
+                outside.getPath(),
+                new File(appData, "escape-link").getPath(),
+                "relative/lib"}) {
             try {
                 SdClassLoaderNamespaces.canonicalizeAllowedPaths(java.util.Collections.singletonList(bad));
                 throw new AssertionError("Accepted escaped native path: " + bad);

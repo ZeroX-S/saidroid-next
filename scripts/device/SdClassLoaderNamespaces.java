@@ -74,6 +74,105 @@ public final class SdClassLoaderNamespaces {
         } catch (java.io.IOException ignored) { }
     }
 
+    private static String normalizeAbsoluteNoDotDot(String raw) {
+        if (raw == null || !raw.startsWith("/") || raw.indexOf("!/") >= 0) return null;
+        String[] parts = raw.split("/");
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            if (part.isEmpty() || ".".equals(part)) continue;
+            if ("..".equals(part)) return null;
+            sb.append('/').append(part);
+        }
+        return sb.length() == 0 ? "/" : sb.toString();
+    }
+
+    private static boolean matchesArchLibDir(String norm, String prefix) {
+        if (!norm.startsWith(prefix)) return false;
+        String rest = norm.substring(prefix.length());
+        return rest.isEmpty()
+                || rest.startsWith("/")
+                || rest.equals("64") || rest.startsWith("64/")
+                || rest.equals("32") || rest.startsWith("32/")
+                || rest.equals("x32") || rest.startsWith("x32/");
+    }
+
+    private static boolean isHostSystemLibRoot(String norm) {
+        return "/".equals(norm)
+                || "/usr".equals(norm) || norm.startsWith("/usr/")
+                || "/lib".equals(norm) || norm.startsWith("/lib/")
+                || "/lib64".equals(norm) || norm.startsWith("/lib64/")
+                || "/tmp".equals(norm) || norm.startsWith("/tmp/")
+                || "/var/tmp".equals(norm) || norm.startsWith("/var/tmp/");
+    }
+
+    private static boolean isSkippedPlatformLibraryPath(String raw) {
+        String norm = normalizeAbsoluteNoDotDot(raw);
+        if (norm == null) return false;
+        if (matchesArchLibDir(norm, "/system/lib")
+                || matchesArchLibDir(norm, "/system/fake-libs")
+                || matchesArchLibDir(norm, "/system/vendor/lib")
+                || matchesArchLibDir(norm, "/system/product/lib")
+                || matchesArchLibDir(norm, "/system/system_ext/lib")
+                || matchesArchLibDir(norm, "/system/odm/lib")
+                || matchesArchLibDir(norm, "/vendor/lib")
+                || matchesArchLibDir(norm, "/odm/lib")
+                || matchesArchLibDir(norm, "/product/lib")
+                || matchesArchLibDir(norm, "/product_services/lib")
+                || matchesArchLibDir(norm, "/system_ext/lib")
+                || matchesArchLibDir(norm, "/oem/lib")
+                || "/apex".equals(norm) || norm.startsWith("/apex/")
+                || "/home/art/current".equals(norm) || norm.startsWith("/home/art/current/")
+                || "/home/art/lib".equals(norm) || norm.startsWith("/home/art/lib/")) {
+            return true;
+        }
+        String androidRoot = normalizeAbsoluteNoDotDot(System.getenv("ANDROID_ROOT"));
+        if (androidRoot != null && !"/".equals(androidRoot)) {
+            if (norm.equals(androidRoot) || norm.startsWith(androidRoot + "/")) return true;
+            try {
+                String canonRoot = new File(androidRoot).getCanonicalPath();
+                if (!"/".equals(canonRoot) && (norm.equals(canonRoot) || norm.startsWith(canonRoot + "/"))) {
+                    return true;
+                }
+            } catch (java.io.IOException ignored) { }
+        }
+        String jlp = System.getProperty("java.library.path");
+        if (jlp != null && !jlp.isEmpty()) {
+            for (String entry : jlp.split(File.pathSeparator)) {
+                String entryNorm = normalizeAbsoluteNoDotDot(entry);
+                if (entryNorm != null && !isHostSystemLibRoot(entryNorm) && norm.equals(entryNorm)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSkippedPlatformArchive(String archiveRaw) {
+        String norm = normalizeAbsoluteNoDotDot(archiveRaw);
+        if (norm == null) return false;
+        if (norm.startsWith("/system/") || norm.startsWith("/vendor/") || norm.startsWith("/odm/")
+                || norm.startsWith("/product/") || norm.startsWith("/system_ext/")
+                || norm.startsWith("/oem/") || norm.startsWith("/apex/")
+                || norm.startsWith("/home/art/current/system/")
+                || norm.startsWith("/home/art/current/framework/")) {
+            return true;
+        }
+        String androidRoot = normalizeAbsoluteNoDotDot(System.getenv("ANDROID_ROOT"));
+        if (androidRoot != null && !"/".equals(androidRoot)) {
+            if (norm.startsWith(androidRoot + "/system/") || norm.startsWith(androidRoot + "/framework/")) {
+                return true;
+            }
+            try {
+                String canonRoot = new File(androidRoot).getCanonicalPath();
+                if (!"/".equals(canonRoot)
+                        && (norm.startsWith(canonRoot + "/system/") || norm.startsWith(canonRoot + "/framework/"))) {
+                    return true;
+                }
+            } catch (java.io.IOException ignored) { }
+        }
+        return false;
+    }
+
     static List<String> canonicalizeAllowedPaths(Collection<String> rawPaths) {
         if (rawPaths == null || rawPaths.isEmpty()) return Collections.emptyList();
         ensureFallbackBounds();
@@ -85,8 +184,11 @@ public final class SdClassLoaderNamespaces {
         }
         ArrayList<String> canonicalized = new ArrayList<String>();
         for (String raw : rawPaths) {
-            if (raw == null || raw.isEmpty()) {
-                throw new SecurityException("Empty native library path");
+            if (raw == null) {
+                throw new SecurityException("Null native library path");
+            }
+            if (raw.isEmpty()) {
+                continue;
             }
             if (!raw.startsWith("/")) {
                 throw new SecurityException("Relative native library path rejected: " + raw);
@@ -103,6 +205,9 @@ public final class SdClassLoaderNamespaces {
                         throw new SecurityException("Unsafe embedded native library entry: " + raw);
                     }
                 }
+                if (isSkippedPlatformArchive(archiveRaw)) {
+                    continue;
+                }
                 String canonicalArchive;
                 try {
                     canonicalArchive = new File(archiveRaw).getCanonicalPath();
@@ -113,6 +218,9 @@ public final class SdClassLoaderNamespaces {
                     throw new SecurityException("Native library archive outside app-private storage: " + raw);
                 }
                 canonicalized.add(canonicalArchive + "!/" + entry);
+                continue;
+            }
+            if (isSkippedPlatformLibraryPath(raw)) {
                 continue;
             }
             String canonical;
@@ -212,8 +320,15 @@ public final class SdClassLoaderNamespaces {
         if(existing!=null){return existing.sdk==sdk&&Objects.equals(existing.libraries,libraries)&&Objects.equals(existing.permitted,permitted)&&existing.shared==shared&&existing.dex.equals(dex)?null:"ClassLoader namespace identity changed";}
         try{
             if(libraries!=null&&!libraries.isEmpty()){
-                for(String path:libraries.split(File.pathSeparator))if(!path.isEmpty()&&!path.startsWith("/"))return "Library paths must be absolute";
-                if(!SdBridge.addBionicLibraryPath(libraries))return "Bionic library path could not be registered";
+                ArrayList<String> filtered=new ArrayList<String>();
+                for(String path:libraries.split(File.pathSeparator)){
+                    if(path.isEmpty())continue;
+                    if(!path.startsWith("/"))return "Library paths must be absolute";
+                    int bang=path.indexOf("!/");
+                    if(bang>=0?isSkippedPlatformArchive(path.substring(0,bang)):isSkippedPlatformLibraryPath(path))continue;
+                    filtered.add(path);
+                }
+                if(!filtered.isEmpty()&&!SdBridge.addBionicLibraryPath(String.join(File.pathSeparator,filtered)))return "Bionic library path could not be registered";
             }
             bindings.put(loader,new Binding(sdk,libraries,permitted,shared,dex));
             System.err.println("SDNAMESPACE=bound|sdk="+sdk+"|shared="+shared+"|scope=application-process");return null;
