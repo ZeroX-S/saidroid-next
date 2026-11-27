@@ -42,6 +42,7 @@ static void logMessage(QtMsgType, const QMessageLogContext &, const QString &mes
 #include "webkit-ime.h"
 
 static constexpr int maxFrameBytes = 2160 * 4096 * 4;
+static constexpr int shmSlotCount = 3;
 static constexpr int maxQueuedBytes = maxFrameBytes + 15 * 1024 * 1024;
 static constexpr int maxCommandBytes = 16 * 1024 * 1024 - 4;
 
@@ -65,6 +66,7 @@ class WebHost : public QObject {
     QElapsedTimer lifetime;
     bool touchActive=false;
     int touchX=0,touchY=0;
+    int writeSlot=0;
     unsigned char *shmBase=nullptr;
     size_t shmSize=0;
 
@@ -99,6 +101,8 @@ class WebHost : public QObject {
         if (op == "quit") { QCoreApplication::quit(); return; }
         if (op == "frame_ack") {
             if (object.value("seq").toDouble() != double(serial)) return;
+            const int nextSlot = object.value("next_slot").toInt(-1);
+            writeSlot = (nextSlot >= 0 && nextSlot < shmSlotCount) ? nextSlot : ((writeSlot + 1) % shmSlotCount);
             awaitingAck = false; watchdog.stop();
             if (active && (renderPending || frameDirty) && !renderTimer.isActive()) renderTimer.start(0);
             return;
@@ -171,12 +175,19 @@ class WebHost : public QObject {
         }
         if (op == "visibility") {
             active=object.value("active").toBool();
+            if (!active) {
+                renderTimer.stop();
+                watchdog.stop();
+            }
             using Visibility = void (*)(void *,bool);
             static Visibility setVisible=reinterpret_cast<Visibility>(QLibrary::resolve("/usr/lib64/libqtwpe.so","_ZN9WPEQtView16setWebKitVisibleEb"));
             QObject *web=root->findChild<QObject *>("web");
             if (!setVisible || !web) {packet(QJsonObject{{"event","error"},{"message","visibility ABI unavailable"}});return;}
             setVisible(web,active);
-            if(active)schedule();else renderTimer.stop();
+            if(active){
+                if(awaitingAck)watchdog.start(15000);
+                schedule();
+            }
             packet(QJsonObject{{"event","visibility"},{"active",active}});return;
         }
         if (op == "touch") {
@@ -271,7 +282,7 @@ class WebHost : public QObject {
             const int frameBytes = width * height * 4;
             ++serial; ++sentFrames; awaitingAck = true; frameDirty = false;
             if (shmBase && size_t(frameBytes) <= size_t(maxFrameBytes)) {
-                const int slot = int(serial & 1u);
+                const int slot = writeSlot;
                 std::memcpy(shmBase + size_t(slot) * size_t(maxFrameBytes), image.constBits(), size_t(frameBytes));
                 packet(QJsonObject{{"event","frame"},{"seq",double(serial)},{"width",width},{"height",height},
                        {"bytes",frameBytes},{"format","shm_rgba8888"},{"slot",slot}});
@@ -290,7 +301,7 @@ public:
         if (const char *shmPath = ::getenv("SAILDROID_WEBVIEW_SHM_PATH")) {
             const int fd = ::open(shmPath, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
             struct stat st{};
-            const size_t expected = size_t(maxFrameBytes) * 2u;
+            const size_t expected = size_t(maxFrameBytes) * size_t(shmSlotCount);
             if (fd >= 0 && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
                 st.st_uid == ::getuid() && (st.st_mode & 077) == 0 && size_t(st.st_size) >= expected) {
                 void *mapped = ::mmap(nullptr, expected, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

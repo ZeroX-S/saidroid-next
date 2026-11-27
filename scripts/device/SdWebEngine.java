@@ -8,10 +8,11 @@ import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
-/** One isolated Qt/WPE host per WebView. The UI thread never waits for IPC. */
+/** One isolated Qt/WPE host per WebView. Triple-slot SHM mailbox decouples WPE rendering from UI draw. */
 public final class SdWebEngine {
     public static final int MAX_HOST_WIDTH=2160,MAX_HOST_HEIGHT=4096;
     public static final int MAX_FRAME_BYTES=MAX_HOST_WIDTH*MAX_HOST_HEIGHT*4;
+    public static final int SHM_SLOT_COUNT=3;
     private static final int MAX_COMMAND_BYTES=16*1024*1024-4;
 
     /** Match the native host's dimensions AND byte budget without distorting pages. */
@@ -36,15 +37,83 @@ public final class SdWebEngine {
     private final Listener listener;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ArrayBlockingQueue<JSONObject> commands = new ArrayBlockingQueue<JSONObject>(128);
+    private final Object slotLock = new Object();
     private volatile boolean closed;
+    private volatile boolean active = true;
     private java.lang.Process process;
     private Bitmap bitmap;
-    private byte[] pixels;
+    private final byte[][] pipeSlots = new byte[SHM_SLOT_COUNT][];
     private File shmFile;
     private RandomAccessFile shmHandle;
-    private java.nio.MappedByteBuffer shmSlot0, shmSlot1;
+    private java.nio.MappedByteBuffer[] shmSlots;
+    private int writeSlot = 0;
+    private int latestReadySlot = -1;
+    private int uiReadingSlot = -1;
+    private int latestWidth, latestHeight, latestBytes;
+    private long latestSeq;
+    private boolean latestIsShm;
+    private boolean uiSwapScheduled;
     private final String helper, profile;
     private final int width, height;
+
+    private final Runnable uiFrameConsumer = new Runnable() {
+        public void run() {
+            if (closed) return;
+            final int slot, w, h, count;
+            final long seq;
+            final ByteBuffer frameSource;
+            synchronized (slotLock) {
+                uiSwapScheduled = false;
+                if (!active || latestReadySlot < 0) return;
+                slot = latestReadySlot;
+                latestReadySlot = -1;
+                uiReadingSlot = slot;
+                w = latestWidth;
+                h = latestHeight;
+                count = latestBytes;
+                seq = latestSeq;
+                if (latestIsShm) {
+                    java.nio.MappedByteBuffer mapped = shmSlots != null && slot < shmSlots.length ? shmSlots[slot] : null;
+                    if (mapped == null) { uiReadingSlot = -1; fail("frame:SharedBufferUnavailable"); return; }
+                    ByteBuffer dup = mapped.duplicate();
+                    dup.position(0);
+                    dup.limit(count);
+                    frameSource = dup.slice();
+                } else {
+                    byte[] buf = pipeSlots[slot];
+                    if (buf == null || buf.length < count) { uiReadingSlot = -1; fail("frame:PipeBufferUnavailable"); return; }
+                    frameSource = ByteBuffer.wrap(buf, 0, count);
+                }
+            }
+            try {
+                if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
+                    if (bitmap != null) bitmap.recycle();
+                    bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                }
+                bitmap.copyPixelsFromBuffer(frameSource);
+                if (System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS") != null && seq <= 20) {
+                    try (java.io.FileOutputStream dump = new java.io.FileOutputStream(profile + "/frame-" + seq + ".png")) {
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, dump);
+                    } catch (IOException diagnostic) {
+                        System.err.println("SDWEBVIEW=frame_dump_failed");
+                    }
+                }
+                listener.frame(bitmap, seq);
+            } catch (Throwable failure) {
+                fail("frame:" + failure.getClass().getSimpleName());
+            } finally {
+                boolean reschedule = false;
+                synchronized (slotLock) {
+                    uiReadingSlot = -1;
+                    if (!closed && active && latestReadySlot >= 0 && !uiSwapScheduled) {
+                        uiSwapScheduled = true;
+                        reschedule = true;
+                    }
+                }
+                if (reschedule) ui.post(this);
+            }
+        }
+    };
 
     public static String helperPath() {
         String override = System.getenv("SAILDROID_WEBVIEW_HELPER");
@@ -59,6 +128,15 @@ public final class SdWebEngine {
         Thread starter = new Thread(new Runnable() { public void run() { start(); } },"sd-webview-reader");
         starter.setDaemon(true);starter.start();
     }
+    private int pickFreeSlotLocked(int currentReadySlot) {
+        for (int offset = 1; offset <= SHM_SLOT_COUNT; offset++) {
+            int candidate = (currentReadySlot + offset) % SHM_SLOT_COUNT;
+            if (candidate != currentReadySlot && candidate != uiReadingSlot) {
+                return candidate;
+            }
+        }
+        return 0;
+    }
     private void initSharedBuffers(File fallbackDir) {
         if (System.getenv("SAILDROID_NO_WEBVIEW_SHM") != null) return;
         File candidate = null;
@@ -72,15 +150,18 @@ public final class SdWebEngine {
                     java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
                             java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
             raf = new RandomAccessFile(candidate, "rw");
-            raf.setLength(2L * MAX_FRAME_BYTES);
+            raf.setLength((long) SHM_SLOT_COUNT * MAX_FRAME_BYTES);
             java.nio.channels.FileChannel channel = raf.getChannel();
-            shmSlot0 = channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0L, MAX_FRAME_BYTES);
-            shmSlot1 = channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, MAX_FRAME_BYTES, MAX_FRAME_BYTES);
+            java.nio.MappedByteBuffer[] mapped = new java.nio.MappedByteBuffer[SHM_SLOT_COUNT];
+            for (int i = 0; i < SHM_SLOT_COUNT; i++) {
+                mapped[i] = channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY,
+                        (long) i * MAX_FRAME_BYTES, MAX_FRAME_BYTES);
+            }
+            shmSlots = mapped;
             shmFile = candidate;
             shmHandle = raf;
         } catch (Throwable unavailable) {
-            shmSlot0 = null;
-            shmSlot1 = null;
+            shmSlots = null;
             if (raf != null) try { raf.close(); } catch (IOException ignored) {}
             if (candidate != null) candidate.delete();
         }
@@ -124,42 +205,67 @@ public final class SdWebEngine {
                         final long seq=event.getLong("seq");
                         final String format=event.getString("format");
                         if(w<1||h<1||w>MAX_HOST_WIDTH||h>MAX_HOST_HEIGHT||(long)w*h*4!=count||count>MAX_FRAME_BYTES)throw new IOException("invalid frame geometry");
-                        final ByteBuffer frameSource;
+                        final boolean isShm;
+                        final int slot;
                         if("shm_rgba8888".equals(format)){
-                            int slot=event.getInt("slot");
-                            java.nio.MappedByteBuffer mapped=slot==0?shmSlot0:(slot==1?shmSlot1:null);
-                            if(mapped==null)throw new IOException("shared frame buffer unavailable");
-                            ByteBuffer dup=mapped.duplicate();
-                            dup.position(0);
-                            dup.limit(count);
-                            frameSource=dup.slice();
+                            slot=event.getInt("slot");
+                            if(shmSlots==null||slot<0||slot>=SHM_SLOT_COUNT||shmSlots[slot]==null)throw new IOException("shared frame buffer unavailable");
+                            isShm=true;
                         }else if("rgba8888".equals(format)){
-                            if(pixels==null||pixels.length!=count)pixels=new byte[count];
-                            input.readFully(pixels);
-                            frameSource=ByteBuffer.wrap(pixels);
+                            isShm=false;
+                            synchronized(slotLock){
+                                slot=(writeSlot>=0&&writeSlot<SHM_SLOT_COUNT&&writeSlot!=latestReadySlot&&writeSlot!=uiReadingSlot)
+                                        ?writeSlot:pickFreeSlotLocked(latestReadySlot>=0?latestReadySlot:0);
+                                if(pipeSlots[slot]==null||pipeSlots[slot].length<count)pipeSlots[slot]=new byte[count];
+                            }
+                            input.readFully(pipeSlots[slot],0,count);
                         }else throw new IOException("invalid frame format: "+format);
-                        ui.post(new Runnable(){public void run(){
-                            if(closed)return;
-                            try{
-                                if(bitmap==null||bitmap.getWidth()!=w||bitmap.getHeight()!=h){
-                                    if(bitmap!=null)bitmap.recycle();bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
-                                }
-                                bitmap.copyPixelsFromBuffer(frameSource);
-                                if(System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS")!=null && seq<=20) {
-                                    try(java.io.FileOutputStream dump=new java.io.FileOutputStream(profile+"/frame-"+seq+".png")){bitmap.compress(Bitmap.CompressFormat.PNG,100,dump);}
-                                    catch(IOException diagnostic){System.err.println("SDWEBVIEW=frame_dump_failed");}
-                                }
-                                listener.frame(bitmap,seq);
-                                send(new JSONObject().put("op","frame_ack").put("seq",seq));
-                            }catch(Throwable failure){fail("frame:"+failure.getClass().getSimpleName());}
-                        }});
+                        final int nextSlot;
+                        boolean postUi=false;
+                        synchronized(slotLock){
+                            latestReadySlot=slot;
+                            latestWidth=w;
+                            latestHeight=h;
+                            latestBytes=count;
+                            latestSeq=seq;
+                            latestIsShm=isShm;
+                            nextSlot=pickFreeSlotLocked(slot);
+                            writeSlot=nextSlot;
+                            if(active&&!uiSwapScheduled){
+                                uiSwapScheduled=true;
+                                postUi=true;
+                            }
+                        }
+                        send(new JSONObject().put("op","frame_ack").put("seq",seq).put("next_slot",nextSlot));
+                        if(postUi)ui.post(uiFrameConsumer);
                     }else ui.post(new Runnable(){public void run(){if(!closed)try{listener.event(event);}catch(Throwable callback){System.err.println("SDWEBVIEW=callback_failed|"+callback.getClass().getSimpleName());}}});
                 }
             }
         }catch(Exception failure){if(!closed)fail("host:"+failure.getClass().getSimpleName()+":"+failure.getMessage());}
     }
+    private void updateActiveState(boolean visible) {
+        boolean postUi = false;
+        synchronized (slotLock) {
+            active = visible;
+            if (visible && !closed && latestReadySlot >= 0 && !uiSwapScheduled) {
+                uiSwapScheduled = true;
+                postUi = true;
+            }
+        }
+        if (postUi) ui.post(uiFrameConsumer);
+    }
+    public boolean setVisibility(boolean visible) {
+        try {
+            return send(new JSONObject().put("op", "visibility").put("active", visible));
+        } catch (org.json.JSONException failure) {
+            return false;
+        }
+    }
     public boolean send(JSONObject command) {
         if(closed)return false;
+        if(command!=null&&"visibility".equals(command.optString("op"))){
+            updateActiveState(command.optBoolean("active",true));
+        }
         if(!commands.offer(command)){fail("command queue overflow");return false;}
         return true;
     }

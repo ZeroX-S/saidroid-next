@@ -21,6 +21,7 @@ public final class SdWebCookies extends CookieManager {
     private long version;
     private boolean accepted=true;
     private static String key(JSONObject c){return c.optString("domain")+"\n"+c.optString("path")+"\n"+c.optString("name");}
+    private static boolean diagnostics(){return System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS")!=null;}
     public SdWebCookies(){
         File directory=new File(System.getProperty("saidroid.data","/home/art/data/shared"),"saidroid-webview");directory.mkdirs();file=new File(directory,"cookie-mirror.json");
         try{if(file.isFile()&&file.length()<2*1024*1024){byte[] bytes=java.nio.file.Files.readAllBytes(file.toPath());JSONArray entries=new JSONArray(new String(bytes,"UTF-8"));for(int i=0;i<entries.length();i++){JSONObject c=entries.getJSONObject(i);if(c.optLong("expires",0)==0||c.optLong("expires")>System.currentTimeMillis()/1000)jar.put(key(c),c);}}}catch(Exception failure){System.err.println("SDWEBVIEW=cookie_store_read_failed|type="+failure.getClass().getSimpleName());}
@@ -82,7 +83,7 @@ public final class SdWebCookies extends CookieManager {
             }
             Collections.sort(found,new Comparator<JSONObject>(){public int compare(JSONObject a,JSONObject b){return b.optString("path").length()-a.optString("path").length();}});
             StringBuilder text=new StringBuilder();for(JSONObject c:found){if(text.length()>0)text.append("; ");text.append(c.optString("name")).append('=').append(c.optString("value"));}
-            System.err.println("SDWEBVIEW=cookie_get|matches="+found.size());return text.length()==0?null:text.toString();
+            if(diagnostics())System.err.println("SDWEBVIEW=cookie_get|matches="+found.size());return text.length()==0?null:text.toString();
         }catch(Exception failure){return null;}
     }
     public String getCookie(String url,boolean privateBrowsing){return getCookie(url);}
@@ -97,7 +98,7 @@ public final class SdWebCookies extends CookieManager {
     public synchronized boolean hasCookies(){return !jar.isEmpty();}
     public boolean hasCookies(boolean privateBrowsing){return hasCookies();}
     public synchronized void removeExpiredCookie(){long now=System.currentTimeMillis()/1000;java.util.Iterator<JSONObject> it=jar.values().iterator();while(it.hasNext()){long expiry=it.next().optLong("expires");if(expiry>0&&expiry<=now)it.remove();}persist();}
-    public synchronized void flush(){persist();System.err.println("SDWEBVIEW=cookie_flush|entries="+jar.size());}
+    public synchronized void flush(){persist();if(diagnostics())System.err.println("SDWEBVIEW=cookie_flush|entries="+jar.size());}
     protected boolean allowFileSchemeCookiesImpl(){return false;}
     protected void setAcceptFileSchemeCookiesImpl(boolean value){}
 }
