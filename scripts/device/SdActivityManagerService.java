@@ -458,8 +458,11 @@ public final class SdActivityManagerService implements InvocationHandler {
             boolean any=false;for(HostedActivity item:activities.values())any|=item.lifecycleResumed;setActivityResumed(any);return null;
         }
         if ("activityIdle".equals(name)) {
-            HostedActivity current=activity((IBinder)args[0]);current.idle=true;
-            if(args[1]!=null)current.configuration=new android.content.res.Configuration((android.content.res.Configuration)args[1]);return null;
+            IBinder token=(IBinder)args[0];
+            HostedActivity current=activity(token);current.idle=true;
+            if(args[1]!=null)current.configuration=new android.content.res.Configuration((android.content.res.Configuration)args[1]);
+            SdActivityHost.onActivityIdle(token);
+            return null;
         }
         if ("activityDestroyed".equals(name)) {activity((IBinder)args[0]);activities.remove((IBinder)args[0]);return null;}
         if ("getActivityDisplayId".equals(name)) return activity((IBinder) args[0]).displayId;

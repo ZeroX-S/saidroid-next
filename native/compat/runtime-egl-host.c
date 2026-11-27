@@ -26,13 +26,21 @@ static _Thread_local GLenum gl_error;
 static pthread_rwlock_t window_mappings=PTHREAD_RWLOCK_INITIALIZER;
 EGLSurface sd_egl_host_create_window(EGLDisplay d,EGLConfig c,void *window,const EGLint *attrs);
 EGLBoolean sd_egl_host_swap(EGLDisplay d,EGLSurface surface);
+EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface);
 
+typedef unsigned (*sd_egl_destroy_cb)(void *,void *);
 static void *(*hwui_display)(void);
 static void *(*hwui_window)(int);
 static int (*hwui_identify)(void *);
 static void (*hwui_presented)(void);
+static void *(*hwui_window_acquire)(int,uint64_t *);
+static void (*hwui_presented_gen)(int,uint64_t);
+static void (*hwui_release)(int,uint64_t,void *,void *,sd_egl_destroy_cb);
 void sd_hwui_register_host(void *(*display)(void),void *(*window)(int),int (*identify)(void *),void (*presented)(void)) {
     hwui_display=display;hwui_window=window;hwui_identify=identify;hwui_presented=presented;
+}
+void sd_hwui_register_lifecycle(void *(*window_acquire)(int,uint64_t *),void (*presented_gen)(int,uint64_t),void (*release)(int,uint64_t,void *,void *,sd_egl_destroy_cb)) {
+    hwui_window_acquire=window_acquire;hwui_presented_gen=presented_gen;hwui_release=release;
 }
 static void initialize(void){egl_library=dlopen("libEGL.so.1",RTLD_NOW|RTLD_LOCAL);gles_library=dlopen("libGLESv2.so.2",RTLD_NOW|RTLD_LOCAL);if(egl_library)get_proc=dlsym(egl_library,"eglGetProcAddress");}
 static void *entry(const char *name){pthread_once(&once,initialize);void *result=egl_library?dlsym(egl_library,name):NULL;if(!result&&gles_library)result=dlsym(gles_library,name);return result?result:get_proc?get_proc(name):NULL;}
@@ -99,17 +107,18 @@ EGLDisplay bionic_eglGetDisplay(void *native) {
 /* Successful submissions to each actual HWUI/Wayland queue. These are
  * submission counters, not display presentation timestamps. */
 struct queue_frames {int id;uint64_t frames;struct queue_frames *next;};
-struct surface_queue {EGLSurface surface;int id;struct surface_queue *next;};
+struct surface_queue {EGLSurface surface;int id;uint64_t gen;struct surface_queue *next;};
 static pthread_mutex_t frames_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct queue_frames *queue_frames;
 static struct surface_queue *surface_queues;
 static struct queue_frames *queue_frame(int id){for(struct queue_frames *q=queue_frames;q;q=q->next)if(q->id==id)return q;struct queue_frames *q=calloc(1,sizeof(*q));if(q){q->id=id;q->next=queue_frames;queue_frames=q;}return q;}
-static int remember_queue(EGLSurface surface, int id) {
+static int remember_queue(EGLSurface surface, int id, uint64_t gen) {
     pthread_mutex_lock(&frames_lock);
     struct surface_queue *queue = malloc(sizeof(*queue));
     if (queue) {
         queue->surface = surface;
         queue->id = id;
+        queue->gen = gen;
         queue->next = surface_queues;
         surface_queues = queue;
         queue_frame(id);
@@ -118,7 +127,22 @@ static int remember_queue(EGLSurface surface, int id) {
     return queue != NULL;
 }
 int64_t sd_hwui_submitted_frames(void *window){int id=hwui_identify?hwui_identify(window):0;if(!id)return -1;pthread_mutex_lock(&frames_lock);struct queue_frames *q=queue_frame(id);int64_t count=q?(int64_t)q->frames:-1;pthread_mutex_unlock(&frames_lock);return count;}
-static void submitted(EGLSurface surface){pthread_mutex_lock(&frames_lock);for(struct surface_queue *s=surface_queues;s;s=s->next)if(s->surface==surface){struct queue_frames *q=queue_frame(s->id);if(q)q->frames++;break;}pthread_mutex_unlock(&frames_lock);}
+static int submitted(EGLSurface surface,int *id_out,uint64_t *gen_out){
+    int found=0;
+    pthread_mutex_lock(&frames_lock);
+    for(struct surface_queue *s=surface_queues;s;s=s->next){
+        if(s->surface==surface){
+            struct queue_frames *q=queue_frame(s->id);
+            if(q)q->frames++;
+            if(id_out)*id_out=s->id;
+            if(gen_out)*gen_out=s->gen;
+            found=1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    return found;
+}
 EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value) {
     EGLBoolean (*query)(EGLDisplay, EGLSurface, EGLint, EGLint *) = entry("eglQuerySurface");
     if (!query) return unsupported(0x3001);
@@ -140,22 +164,59 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
     }
     return result;
 }
-EGLBoolean bionic_eglDestroySurface(EGLDisplay display,EGLSurface surface){EGLBoolean(*fn)(EGLDisplay,EGLSurface)=entry("eglDestroySurface");if(!fn)return unsupported(0x3001);pthread_rwlock_wrlock(&window_mappings);EGLBoolean result=fn(display,surface);pthread_rwlock_unlock(&window_mappings);if(result){pthread_mutex_lock(&frames_lock);struct surface_queue **at=&surface_queues;while(*at){if((*at)->surface==surface){struct surface_queue *old=*at;*at=old->next;free(old);break;}at=&(*at)->next;}pthread_mutex_unlock(&frames_lock);}return result;}
+EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface){
+    EGLBoolean(*fn)(EGLDisplay,EGLSurface)=entry("eglDestroySurface");
+    if(!fn)return unsupported(0x3001);
+    pthread_rwlock_wrlock(&window_mappings);
+    EGLBoolean result=fn(display,surface);
+    pthread_rwlock_unlock(&window_mappings);
+    return result;
+}
+EGLBoolean bionic_eglDestroySurface(EGLDisplay display,EGLSurface surface){
+    int found=0,id=0;
+    uint64_t gen=0;
+    pthread_mutex_lock(&frames_lock);
+    struct surface_queue **at=&surface_queues;
+    while(*at){
+        if((*at)->surface==surface){
+            struct surface_queue *old=*at;
+            *at=old->next;
+            id=old->id;
+            gen=old->gen;
+            found=1;
+            free(old);
+            break;
+        }
+        at=&(*at)->next;
+    }
+    pthread_mutex_unlock(&frames_lock);
+    if(found&&hwui_release){
+        hwui_release(id,gen,display,surface,sd_egl_host_destroy_surface);
+        return 1;
+    }
+    return sd_egl_host_destroy_surface(display,surface);
+}
 EGLSurface bionic_eglCreateWindowSurface(EGLDisplay d,EGLConfig c,void *window,const EGLint *attrs){
     int id=hwui_identify?hwui_identify(window):0;
-    void *native=id&&hwui_window?hwui_window(id):NULL;
+    uint64_t gen=0;
+    void *native=NULL;
+    if(id){
+        if(hwui_window_acquire)native=hwui_window_acquire(id,&gen);
+        else if(hwui_window)native=hwui_window(id);
+    }
     if(!native){
         void*(*texture_create)(void*,void*,void*,const int*)=dlsym(RTLD_DEFAULT,"sd_texture_egl_create_window");
         if(texture_create)return texture_create(d,c,window,attrs);
         unsupported(0x300b);return NULL;
     }
     EGLSurface result=sd_egl_host_create_window(d,c,native,attrs);
-    if (result && !remember_queue(result, id)) {
-        bionic_eglDestroySurface(d, result);
+    if (result && !remember_queue(result, id, gen)) {
+        sd_egl_host_destroy_surface(d, result);
         unsupported(0x3003);
         result = NULL;
     }
-    fprintf(stderr,"SDHWUI=egl_window_surface|id=%d|result=%p|queue=libhybris|cpu_readback=0\n",id,result);
+    fprintf(stderr,"SDHWUI=egl_window_surface|id=%d|gen=%llu|result=%p|queue=libhybris|cpu_readback=0\n",
+            id,(unsigned long long)gen,result);
     return result;
 }
 /* Raw native-window entry for the owned parent backdrop too. Keeping every
@@ -187,7 +248,12 @@ EGL_FORWARD(EGLBoolean,eglDestroyImageKHR,(EGLDisplay d,EGLImage image),(d,image
 EGL_FORWARD(EGLint,eglDupNativeFenceFDANDROID,(EGLDisplay d,EGLSync sync),(d,sync),-1)
 EGL_FORWARD(EGLBoolean,eglSetDamageRegionKHR,(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count),(d,surface,rects,count),0)
 static EGLBoolean hwui_swapped(EGLSurface surface,EGLBoolean result) {
-    if(result){submitted(surface);if(hwui_presented)hwui_presented();}
+    if(result){
+        int id=0;uint64_t gen=0;
+        int tracked=submitted(surface,&id,&gen);
+        if(tracked&&hwui_presented_gen)hwui_presented_gen(id,gen);
+        else if(hwui_presented)hwui_presented();
+    }
     static unsigned count;
     if(hwui_window && (count<3 || !result)) {
         const unsigned char *(*renderer)(GLenum)=entry("glGetString");

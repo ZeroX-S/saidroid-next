@@ -92,6 +92,7 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
         '-o', str(out / 'libsdwindow.so'),
         str(REPO / 'native/window/sdwindow.c'),
         str(REPO / 'native/window/sdclipboard.c'),
+        str(REPO / 'native/window/sdgpu-graveyard.c'),
         str(REPO / 'native/window/native-display-events.c'),
         str(REPO / 'native/hwui/sd-hwui-host.c'),
         str(REPO / 'native/hwui/sd-hwui-background.c'),
@@ -289,6 +290,13 @@ def main() -> None:
             ('app-aot-cache', [sys.executable, 'scripts/perf/test-app-aot-cache-vm.py']),
             ('aarch64-contracts', [sys.executable, 'tools/test-aarch64-contracts.py']),
             ('host-manager-dbus', ['bash', 'native/host/tests/run-vm.sh']),
+            ('gpu-graveyard-unit', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'gcc -O2 -Wall -Wextra -Werror -o "$tmp/gpu-graveyard" '
+                'native/window/sdgpu-graveyard.c native/window/tests/gpu-graveyard.c && '
+                '"$tmp/gpu-graveyard"',
+            ]),
             ('pulseaudio-live', pa_cmd),
             ('wayland-headless', wl_cmd),
             ('audio-output-registration', [sys.executable, 'scripts/api28/tests/check-audio-output-registration.py', '--jni-include', str(jni_include)]),

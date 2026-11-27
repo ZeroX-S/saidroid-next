@@ -73,6 +73,12 @@ public final class SdWindowSession implements InvocationHandler {
         }
         return false;
     }
+    public static boolean hasAnyDrawnWindow(){
+        for(Window w:instance.windows.values()){
+            if(w.visibility==View.VISIBLE&&w.drawn)return true;
+        }
+        return false;
+    }
     public static void markActivityExiting(IBinder activityToken){
         if(activityToken==null)return;
         instance.exitingActivities.add(activityToken);

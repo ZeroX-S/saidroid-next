@@ -925,11 +925,12 @@ public final class TransitionOrderRunner {
             Handler.advanceBy(30);
             IBinder tokA = tokens().get(0);
             ActivityThread.finishDrawWindow(tokA);
+            SdActivityHost.onActivityIdle(tokA);
             Handler.drainReady();
             ActivityThread.events.clear();
 
             // Launch B over A: A must pause immediately, B launches & resumes,
-            // and A MUST NOT stop until B calls finishDrawing!
+            // and A MUST NOT stop until B calls BOTH finishDrawing and activityIdle!
             SdActivityHost.requestStart(intentFor("ActivityB"));
             Handler.advanceBy(50);
             IBinder tokB = tokens().get(1);
@@ -941,11 +942,16 @@ public final class TransitionOrderRunner {
 
             ActivityThread.finishDrawWindow(tokB);
             Handler.drainReady();
+            require(!ActivityThread.events.contains("stop:ActivityA"),
+                    "ActivityA stopped before ActivityB reported activityIdle");
+
+            SdActivityHost.onActivityIdle(tokB);
+            Handler.drainReady();
             require(Arrays.asList("pause:ActivityA", "launch:ActivityB", "resume:ActivityB",
                     "drawn:ActivityB", "stop:ActivityA").equals(ActivityThread.events),
                     "Unexpected forward transition ordering");
             require(SdSurfaceStore.visibleMap.get(1L) == Boolean.FALSE,
-                    "ActivityA surface remained visible after ActivityB drew");
+                    "ActivityA surface remained visible after ActivityB drew and went idle");
             System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
             return;
         }
@@ -955,18 +961,20 @@ public final class TransitionOrderRunner {
             Handler.advanceBy(30);
             IBinder tokMain = tokens().get(0);
             ActivityThread.finishDrawWindow(tokMain);
+            SdActivityHost.onActivityIdle(tokMain);
             Handler.drainReady();
 
             SdActivityHost.requestStart(intentFor("LaunchAdActivity"));
             Handler.advanceBy(30);
             IBinder tokAd = tokens().get(1);
             ActivityThread.finishDrawWindow(tokAd);
+            SdActivityHost.onActivityIdle(tokAd);
             Handler.drainReady();
             ActivityThread.events.clear();
 
             // Finish LaunchAdActivity back to MainActivity:
             // LaunchAdActivity pauses (with isFinishing() == true), MainActivity resumes and gains focus,
-            // while LaunchAdActivity stays alive/visible until MainActivity calls finishDrawing!
+            // while LaunchAdActivity stays alive/visible until MainActivity calls finishDrawing + activityIdle!
             SdActivityHost.requestFinish(tokAd, Activity.RESULT_OK, null);
             Handler.advanceBy(50);
             require(SdActivityHost.isTop(tokMain), "MainActivity must become top of stack immediately");
@@ -981,6 +989,7 @@ public final class TransitionOrderRunner {
                     "Exiting LaunchAdActivity retained focus");
 
             ActivityThread.finishDrawWindow(tokMain);
+            SdActivityHost.onActivityIdle(tokMain);
             Handler.drainReady();
             require(Arrays.asList("pause:LaunchAdActivity(finishing)", "resume:MainActivity",
                     "drawn:MainActivity", "stop:LaunchAdActivity", "destroy:LaunchAdActivity")
@@ -999,6 +1008,7 @@ public final class TransitionOrderRunner {
             Handler.advanceBy(30);
             IBinder tokLauncher = tokens().get(0);
             ActivityThread.finishDrawWindow(tokLauncher);
+            SdActivityHost.onActivityIdle(tokLauncher);
             Handler.drainReady();
             ActivityThread.events.clear();
 
@@ -1019,6 +1029,7 @@ public final class TransitionOrderRunner {
                     "LauncherActivity splash surface disappeared during chained transition");
 
             ActivityThread.finishDrawWindow(tokAd);
+            SdActivityHost.onActivityIdle(tokAd);
             Handler.drainReady();
             require(ActivityThread.events.contains("drawn:LaunchAdActivity"), "LaunchAdActivity draw missing");
             int drawnIdx = ActivityThread.events.indexOf("drawn:LaunchAdActivity");
@@ -1031,24 +1042,52 @@ public final class TransitionOrderRunner {
         }
 
         if ("draw-timeout-fallback".equals(scenario)) {
+            require(SdActivityHost.TRANSITION_DRAW_TIMEOUT_MS == 5000L,
+                    "Expected Android-parity 5000ms draw timeout");
             ActivityThread.noWindowClasses.add("fixture.NoDrawActivity");
             SdActivityHost.requestStart(intentFor("ActivityA"));
             Handler.advanceBy(30);
             IBinder tokA = tokens().get(0);
             ActivityThread.finishDrawWindow(tokA);
+            SdActivityHost.onActivityIdle(tokA);
             Handler.drainReady();
             ActivityThread.events.clear();
 
             SdActivityHost.requestStart(intentFor("NoDrawActivity"));
             Handler.advanceBy(30);
-            // Advance to 1ms before the 450ms safety timeout from launch:
+            // Advance to 1ms before the 5000ms safety timeout from launch:
             Handler.advanceBy(SdActivityHost.TRANSITION_DRAW_TIMEOUT_MS - 31);
             require(!ActivityThread.events.contains("stop:ActivityA"),
-                    "ActivityA stopped before 450ms safety timeout elapsed");
+                    "ActivityA stopped before 5000ms safety timeout elapsed");
             Handler.advanceBy(2);
             require(Arrays.asList("pause:ActivityA", "launch:NoDrawActivity", "resume:NoDrawActivity",
                     "stop:ActivityA").equals(ActivityThread.events),
-                    "450ms draw-timeout did not flush pending stop:ActivityA");
+                    "5000ms draw-timeout did not flush pending stop:ActivityA");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("draw-timeout-preserves-only-drawn-finishing".equals(scenario)) {
+            ActivityThread.noWindowClasses.add("fixture.NoDrawActivity");
+            SdActivityHost.requestStart(intentFor("LauncherActivity"));
+            Handler.advanceBy(30);
+            IBinder tokLauncher = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokLauncher);
+            SdActivityHost.onActivityIdle(tokLauncher);
+            Handler.drainReady();
+            ActivityThread.events.clear();
+
+            SdActivityHost.requestStart(intentFor("NoDrawActivity"));
+            SdActivityHost.requestFinish(tokLauncher, Activity.RESULT_CANCELED, null);
+            Handler.advanceBy(SdActivityHost.TRANSITION_DRAW_TIMEOUT_MS + 50);
+            require(!ActivityThread.events.contains("destroy:LauncherActivity"),
+                    "draw-timeout destroyed the only visible drawn window while successor had not drawn");
+            require(SdSurfaceStore.visibleMap.containsKey(1L),
+                    "Only drawn surface disappeared on draw-timeout");
+            // Host backgrounding must still flush cleanly:
+            SdActivityHost.hostVisibility(false);
+            require(ActivityThread.events.contains("destroy:LauncherActivity"),
+                    "hostVisibility(false) did not destroy retained pendingDestroy");
             System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
             return;
         }
@@ -1117,6 +1156,7 @@ class ActivityTransitionOrderTest(unittest.TestCase):
             'finish-reveal-draw-order',
             'chained-splash-ad-transitions',
             'draw-timeout-fallback',
+            'draw-timeout-preserves-only-drawn-finishing',
             'host-background-immediate-flush',
         ]
         for scenario in scenarios:

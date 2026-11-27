@@ -19,6 +19,7 @@
 #include <stdatomic.h>
 #include "native-display-events.h"
 #include "sdclipboard.h"
+#include "sdgpu-graveyard.h"
 void sd_control_install(JNIEnv *env);
 int sd_activation_start(const char *path,int (*request)(void),int (*close_request)(void),int (*open_request)(const char *),int (*dump_request)(void));
 void sd_activation_stop(void);
@@ -58,6 +59,7 @@ static struct wl_surface *surface;
 static void *gpu_background_window;
 int sd_hwui_background_create(void *native_display,void *native_window);
 void sd_hwui_background_destroy(void);
+void sd_hwui_background_take_surface(void **out_display,void **out_surface,unsigned (**out_destroy)(void*,void*));
 int sd_hwui_background_present(void);
 int sd_hwui_background_startup(const char*,int,int);
 static int gpu_first_frame_pending,gpu_parent_mapped,gpu_startup_mapped;
@@ -83,18 +85,193 @@ struct gpu_layer {
     unsigned stack_order,retire_epoch;int retire_stage;
     struct wl_surface *surface;
     struct wl_subsurface *subsurface;
-    void *window;
+    struct sd_gpu_gen *current;
+    struct sd_gpu_gen *gens;
     struct gpu_layer *next;
 };
 static struct gpu_layer *gpu_layers;
 static unsigned gpu_stack_order;
+static uint64_t gpu_next_gen;
 static int legacy_subsurface_stack;
 static struct wl_subcompositor *subcompositor;
-static struct gpu_layer *gpu_layer(int id) {
+static struct sd_gpu_graveyard gpu_graveyard;
+static int gpu_graveyard_ready;
+static int graveyard_timeout_ms=-1;
+static struct wl_callback *graveyard_frame_cb;
+static struct wl_callback *graveyard_sync_cb;
+static int teardown_requested,teardown_done,wayland_io_broken;
+
+static struct gpu_layer *find_gpu_layer(int id) {
     for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->id==id)return p;
-    struct gpu_layer *p=calloc(1,sizeof(*p));if(!p)return NULL;
+    return NULL;
+}
+static struct gpu_layer *gpu_layer(int id) {
+    struct gpu_layer *p=find_gpu_layer(id);
+    if(p)return p;
+    p=calloc(1,sizeof(*p));if(!p)return NULL;
     p->id=id;p->width=source_w;p->height=source_h;p->visible=1;p->next=gpu_layers;gpu_layers=p;return p;
 }
+static void graveyard_frame_done(void *data,struct wl_callback *cb,uint32_t time) {
+    (void)data;(void)time;
+    wl_callback_destroy(cb);
+    pthread_mutex_lock(&lock);
+    if(graveyard_frame_cb==cb)graveyard_frame_cb=NULL;
+    sd_gpu_graveyard_on_parent_frame(&gpu_graveyard);
+    pthread_mutex_unlock(&lock);
+    wake_host();
+}
+static const struct wl_callback_listener graveyard_frame_listener={graveyard_frame_done};
+static void graveyard_sync_done(void *data,struct wl_callback *cb,uint32_t serial) {
+    (void)data;(void)serial;
+    wl_callback_destroy(cb);
+    pthread_mutex_lock(&lock);
+    if(graveyard_sync_cb==cb)graveyard_sync_cb=NULL;
+    sd_gpu_graveyard_on_sync_done(&gpu_graveyard);
+    pthread_mutex_unlock(&lock);
+    wake_host();
+}
+static const struct wl_callback_listener graveyard_sync_listener={graveyard_sync_done};
+
+static int64_t gy_clock_ns(void *ctx){(void)ctx;return gpu_clock_ns();}
+static int gy_has_unpresented_successor(void *ctx,struct sd_gpu_gen *g){
+    (void)ctx;
+    struct gpu_layer *p=find_gpu_layer(g->id);
+    return p&&p->current&&p->current!=g&&p->current->frames_presented==0;
+}
+static int gy_is_layer_retired(void *ctx,struct sd_gpu_gen *g){
+    (void)ctx;
+    struct gpu_layer *p=find_gpu_layer(g->id);
+    return !p||p->retired;
+}
+static int gy_is_window_invisible(void *ctx){
+    (void)ctx;
+    return (cached_visibility==0||cached_visibility==3)&&cached_focus!=1;
+}
+static void gy_detach_surface(void *ctx,struct sd_gpu_gen *g){
+    (void)ctx;
+    if(g->surface){
+        wl_surface_attach((struct wl_surface*)g->surface,NULL,0,0);
+        wl_surface_commit((struct wl_surface*)g->surface);
+    }
+    if(surface)wl_surface_commit(surface);
+}
+static void gy_request_parent_frame(void *ctx){
+    (void)ctx;
+    if(!surface||graveyard_frame_cb)return;
+    graveyard_frame_cb=wl_surface_frame(surface);
+    wl_callback_add_listener(graveyard_frame_cb,&graveyard_frame_listener,NULL);
+    wl_surface_commit(surface);
+}
+static void gy_request_display_sync(void *ctx){
+    (void)ctx;
+    if(!display||graveyard_sync_cb)return;
+    graveyard_sync_cb=wl_display_sync(display);
+    wl_callback_add_listener(graveyard_sync_cb,&graveyard_sync_listener,NULL);
+}
+static void gy_destroy_egl_surface(void *ctx,struct sd_gpu_gen *g){
+    (void)ctx;
+    sd_egl_destroy_fn fn=g->destroy_egl;
+    void *dpy=g->egl_display;
+    void *esurf=g->egl_surface;
+    if(fn&&dpy&&esurf){
+        pthread_mutex_unlock(&lock);
+        fn(dpy,esurf);
+        pthread_mutex_lock(&lock);
+    }
+}
+static void gy_destroy_egl_window(void *ctx,struct sd_gpu_gen *g){
+    (void)ctx;
+    if(!g->egl_window)return;
+    static void (*destroy_win)(void *);
+    if(!destroy_win){
+        void *lib=dlopen("libwayland-egl.so.1",RTLD_NOW|RTLD_GLOBAL);
+        if(lib)destroy_win=dlsym(lib,"wl_egl_window_destroy");
+    }
+    if(destroy_win)destroy_win(g->egl_window);
+}
+static void gy_destroy_subsurface(void *ctx,struct sd_gpu_gen *g){
+    (void)ctx;
+    if(g->subsurface)wl_subsurface_destroy((struct wl_subsurface*)g->subsurface);
+}
+static void gy_destroy_surface(void *ctx,struct sd_gpu_gen *g){
+    (void)ctx;
+    if(g->surface&&!g->is_parent)wl_surface_destroy((struct wl_surface*)g->surface);
+}
+static void gy_on_reaped(void *ctx,struct sd_gpu_gen *g,int fence_frames,int64_t wait_ms,const char *reason){
+    (void)ctx;
+    if(!g->is_parent){
+        struct gpu_layer *p=find_gpu_layer(g->id);
+        if(p){
+            if(p->current==g)p->current=NULL;
+            struct sd_gpu_gen **pp=&p->gens;
+            while(*pp){
+                if(*pp==g){*pp=g->layer_next;break;}
+                pp=&(*pp)->layer_next;
+            }
+        }
+    }
+    fprintf(stderr,"SDHWUI=surface_reaped|id=%d|gen=%llu|fence_frames=%d|wait_ms=%lld|reason=%s\n",
+            g->id,(unsigned long long)g->gen,fence_frames,(long long)wait_ms,reason?reason:"ok");
+    free(g);
+}
+static void ensure_gpu_graveyard_locked(void){
+    if(gpu_graveyard_ready)return;
+    struct sd_gpu_graveyard_ops ops={
+        .clock_ns=gy_clock_ns,
+        .has_unpresented_successor=gy_has_unpresented_successor,
+        .is_layer_retired=gy_is_layer_retired,
+        .is_window_invisible=gy_is_window_invisible,
+        .detach_surface=gy_detach_surface,
+        .request_parent_frame=gy_request_parent_frame,
+        .request_display_sync=gy_request_display_sync,
+        .destroy_egl_surface=gy_destroy_egl_surface,
+        .destroy_egl_window=gy_destroy_egl_window,
+        .destroy_subsurface=gy_destroy_subsurface,
+        .destroy_surface=gy_destroy_surface,
+        .on_reaped=gy_on_reaped,
+    };
+    sd_gpu_graveyard_init(&gpu_graveyard,&ops,NULL);
+    gpu_graveyard_ready=1;
+}
+static void gpu_enqueue_parent_locked(void){
+    void *dpy=NULL,*esurf=NULL;
+    sd_egl_destroy_fn destroy_fn=NULL;
+    sd_hwui_background_take_surface(&dpy,&esurf,&destroy_fn);
+    void *win=gpu_background_window;
+    gpu_background_window=NULL;
+    if(!esurf&&!win)return;
+    ensure_gpu_graveyard_locked();
+    struct sd_gpu_gen *g=calloc(1,sizeof(*g));
+    if(!g){
+        if(destroy_fn&&dpy&&esurf){pthread_mutex_unlock(&lock);destroy_fn(dpy,esurf);pthread_mutex_lock(&lock);}
+        return;
+    }
+    g->id=0;
+    g->gen=++gpu_next_gen;
+    g->is_parent=1;
+    g->surface=surface;
+    g->egl_window=win;
+    g->egl_display=dpy;
+    g->egl_surface=esurf;
+    g->destroy_egl=destroy_fn;
+    sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
+}
+void sd_window_gpu_release_parent(void *egl_display,void *egl_surface,sd_egl_destroy_fn destroy_fn){
+    pthread_mutex_lock(&lock);
+    void *win=gpu_background_window;
+    gpu_background_window=NULL;
+    ensure_gpu_graveyard_locked();
+    struct sd_gpu_gen *g=calloc(1,sizeof(*g));
+    if(g){
+        g->id=0;g->gen=++gpu_next_gen;g->is_parent=1;
+        g->surface=surface;g->egl_window=win;
+        g->egl_display=egl_display;g->egl_surface=egl_surface;g->destroy_egl=destroy_fn;
+        sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
+    }
+    pthread_mutex_unlock(&lock);
+    wake_host();
+}
+
 /* A service can initialize EGL before it receives its first Activity. Reserve
  * one process-owned Wayland connection at that point, without creating or
  * mapping a toplevel, and reuse it when the first window is started. */
@@ -107,11 +284,55 @@ void *sd_window_gpu_display(void){
 /* Keep a hidden layer's last GPU buffer. Detaching NULL loses its content,
  * and a resumed unchanged HWUI tree need not submit another frame. Moving the
  * subsurface outside the parent preserves that buffer for a correct reveal. */
-void sd_window_gpu_presented(void) {
+void sd_window_gpu_presented_gen(int id,uint64_t gen) {
+    int wake=0;
     pthread_mutex_lock(&lock);
     if(gpu_timing_enabled()&&gpu_present_count<10000)fprintf(stderr,"SDGPU=swap_done|sequence=%llu|time_ns=%lld\n",(unsigned long long)++gpu_present_count,(long long)gpu_clock_ns());
-    if(gpu_parent_mapped||gpu_first_frame_pending){pthread_mutex_unlock(&lock);return;}
-    gpu_first_frame_pending=1;pthread_mutex_unlock(&lock);
+    if(id>0){
+        struct gpu_layer *p=find_gpu_layer(id);
+        if(p){
+            for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+                if(gen==0||g->gen==gen){
+                    g->frames_presented++;
+                    if(g->frames_presented==1&&sd_gpu_graveyard_has_pending(&gpu_graveyard))wake=1;
+                    if(gen!=0)break;
+                }
+            }
+        }
+    }
+    if(!gpu_parent_mapped&&!gpu_first_frame_pending){
+        gpu_first_frame_pending=1;
+        wake=1;
+    }
+    pthread_mutex_unlock(&lock);
+    if(wake)wake_host();
+}
+void sd_window_gpu_presented(void) {
+    sd_window_gpu_presented_gen(0,0);
+}
+void sd_window_gpu_release(int id,uint64_t gen,void *egl_display,void *egl_surface,sd_egl_destroy_fn destroy_fn){
+    pthread_mutex_lock(&lock);
+    ensure_gpu_graveyard_locked();
+    struct gpu_layer *p=find_gpu_layer(id);
+    struct sd_gpu_gen *target=NULL;
+    if(p){
+        for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+            if(g->gen==gen){target=g;break;}
+        }
+        if(!target&&gen==0&&p->current)target=p->current;
+        if(target&&p->current==target)p->current=NULL;
+    }
+    if(!target){
+        target=calloc(1,sizeof(*target));
+        if(target){target->id=id;target->gen=gen?gen:++gpu_next_gen;}
+    }
+    if(target){
+        target->egl_display=egl_display;
+        target->egl_surface=egl_surface;
+        target->destroy_egl=destroy_fn;
+        sd_gpu_graveyard_enqueue(&gpu_graveyard,target);
+    }
+    pthread_mutex_unlock(&lock);
     wake_host();
 }
 void sd_window_gpu_z(int id,int z){
@@ -136,7 +357,7 @@ static void color_buffer_drop(struct gpu_layer *p){struct color_buffer *b=p->col
 int sd_window_color(int id,float red,float green,float blue){
  if(id<=0)return -1;
  pthread_mutex_lock(&lock);struct gpu_layer *p=gpu_layer(id);
- if(!p||p->retired||p->window){pthread_mutex_unlock(&lock);return -1;}
+ if(!p||p->retired||p->gens){pthread_mutex_unlock(&lock);return -1;}
  p->color_layer=1;p->color=0xff000000u|((uint32_t)(red*255.f+.5f)<<16)|((uint32_t)(green*255.f+.5f)<<8)|(uint32_t)(blue*255.f+.5f);p->color_pending=1;p->pending=1;
  pthread_mutex_unlock(&lock);wake_host();return 0;
 }
@@ -155,85 +376,173 @@ static int color_present(struct gpu_layer *p){
  wl_surface_attach(p->surface,b->buffer,0,0);wl_surface_damage(p->surface,0,0,b->width,b->height);wl_surface_commit(p->surface);p->color_pending=0;p->color_frames++;
  fprintf(stderr,"SDSURFACEVIEW=color_shm|id=%d|frame=%u|size=%dx%d|egl_queue=false\n",p->id,p->color_frames,b->width,b->height);return 0;
 }
-/* Keep retired child roles outside the parent until connection teardown.
- * A frame callback is a pacing event, not a GPU texture lifetime fence. Legacy
- * Qt/Adreno may still reference imported textures after that callback. */
+struct stack_item {
+    int z,id,x,y,visible;
+    uint64_t gen;
+    unsigned *stack_order_ptr;
+    struct wl_surface *surface;
+    struct wl_subsurface **subsurface_ptr;
+};
+static int stack_item_less(const struct stack_item *a,const struct stack_item *b){
+    if(a->z!=b->z)return a->z<b->z;
+    if(a->id!=b->id)return a->id<b->id;
+    return a->gen<b->gen;
+}
+/* Keep retired child roles outside the parent until fenced graveyard reap.
+ * A frame callback alone is a pacing event; the graveyard detaches NULL and
+ * waits 3 parent frames before calling real eglDestroySurface. */
 static void gpu_apply_layout(void) {
-    if(!hardware_mode())return;
+    if(!hardware_mode()&&!sd_gpu_graveyard_has_pending(&gpu_graveyard))return;
+    ensure_gpu_graveyard_locked();
     int changed=0;
-    for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->color_layer&&!p->retired&&p->color_pending){if(color_present(p)!=0){fprintf(stderr,"SDSURFACEVIEW=color_shm_failed|id=%d\n",p->id);_exit(125);}p->pending=1;}
-    for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->pending&&p->surface){
-        if(p->retired){
-            if(p->subsurface)wl_subsurface_set_position(p->subsurface,-4*source_w,-4*source_h);
-            if(p->retire_stage==0){
-                p->retire_stage=3;
-                fprintf(stderr,"SDHWUI=layer_retired|id=%d|producer_queue=retained|compositor_role=offscreen-until-disconnect\n",p->id);
+    if(hardware_mode()){
+        for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->color_layer&&!p->retired&&p->color_pending){if(color_present(p)!=0){fprintf(stderr,"SDSURFACEVIEW=color_shm_failed|id=%d\n",p->id);_exit(125);}p->pending=1;}
+        void (*resize)(void*,int,int,int,int)=NULL;
+        for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+            if(p->pending&&p->color_layer&&p->surface){
+                if(p->retired){
+                    if(p->subsurface)wl_subsurface_set_position(p->subsurface,-4*source_w,-4*source_h);
+                    if(p->retire_stage==0){
+                        p->retire_stage=3;
+                        fprintf(stderr,"SDHWUI=layer_retired|id=%d|producer_queue=retained|compositor_role=offscreen-until-disconnect\n",p->id);
+                    }
+                    p->pending=0;changed=1;continue;
+                }
+                if(p->subsurface)wl_subsurface_set_position(p->subsurface,p->visible?p->x:-4*source_w,p->visible?p->y:-4*source_h);
+                changed=1;p->pending=0;
+                continue;
             }
-            p->pending=0;changed=1;continue;
+            int layer_pending=p->pending;
+            for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+                if(g->state>=SD_GPU_GEN_R1_DETACH)continue;
+                if(!layer_pending&&!g->pending)continue;
+                g->x=p->x;g->y=p->y;g->width=p->width;g->height=p->height;g->z=p->z;
+                g->visible=p->retired?0:p->visible;
+                if(p->retired){
+                    if(g->subsurface)wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,-4*source_w,-4*source_h);
+                    if(p->retire_stage==0){
+                        p->retire_stage=3;
+                        fprintf(stderr,"SDHWUI=layer_retired|id=%d|producer_queue=retained|compositor_role=offscreen-until-reap\n",p->id);
+                    }
+                }else{
+                    if(g->subsurface)wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,g->visible?g->x:-4*source_w,g->visible?g->y:-4*source_h);
+                    if(g->egl_window&&g->state==SD_GPU_GEN_LIVE){
+                        if(!resize)resize=dlsym(RTLD_DEFAULT,"wl_egl_window_resize");
+                        if(resize)resize(g->egl_window,g->width,g->height,0,0);
+                    }
+                }
+                g->pending=0;
+                changed=1;
+            }
+            if(layer_pending)p->pending=0;
         }
-        if(p->subsurface)wl_subsurface_set_position(p->subsurface,p->visible?p->x:-4*source_w,p->visible?p->y:-4*source_h);
-        if(p->window){
-            void (*resize)(void*,int,int,int,int)=dlsym(RTLD_DEFAULT,"wl_egl_window_resize");
-            if(resize)resize(p->window,p->width,p->height,0,0);
+        if(gpu_first_frame_pending&&!gpu_parent_mapped){
+            gpu_first_frame_pending=0;
+            if(gpu_startup_mapped||sd_hwui_background_present()==0){if(gpu_startup_mapped)wl_surface_commit(surface);gpu_parent_mapped=1;host_window_event("first-frame",1);fprintf(stderr,"SDHWUI=first_app_frame_presented|parent_mapped=true\n");}
         }
-        changed=1;p->pending=0;
-    }
-    if(gpu_first_frame_pending&&!gpu_parent_mapped){
-        gpu_first_frame_pending=0;
-        /* Native hosts keep their startup buffer beneath Android layers. During
-         * an Activity replacement Android can hide its old surface before the
-         * next surface has a buffer; retaining this parent prevents a blank
-         * interval without covering or reading back the real application. */
-        if(gpu_startup_mapped||sd_hwui_background_present()==0){if(gpu_startup_mapped)wl_surface_commit(surface);gpu_parent_mapped=1;host_window_event("first-frame",1);fprintf(stderr,"SDHWUI=first_app_frame_presented|parent_mapped=true\n");}
-    }
-    if(changed){
-        /* Android may render an alert before its base Activity. Wayland's
-         * creation order must not determine which of them is visible. */
-        size_t count=0;for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->subsurface)count++;
-        struct gpu_layer **ordered=calloc(count?count:1,sizeof(*ordered));
-        if(!ordered){fprintf(stderr,"SDHWUI=layer_stack_failed|reason=allocation\n");return;}
-        struct gpu_layer *previous=NULL;size_t used=0;int reorder=0;
-        for(;;){struct gpu_layer *next=NULL;
+        if(changed){
+            size_t count=0;
             for(struct gpu_layer *p=gpu_layers;p;p=p->next){
-                if(!p->subsurface||p->retired)continue;
-                if(previous&&(p->z<previous->z||(p->z==previous->z&&p->id<=previous->id)))continue;
-                if(!next||p->z<next->z||(p->z==next->z&&p->id<next->id))next=p;
+                if(p->retired)continue;
+                if(p->color_layer&&p->subsurface)count++;
+                for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+                    if(g->subsurface&&g->state<=SD_GPU_GEN_R0_KEEP)count++;
+                }
             }
-            if(!next)break;
-            if(previous&&previous->stack_order>next->stack_order)reorder=1;
-            ordered[used++]=next;previous=next;
-        }
-        /* Sailfish's Qt compositor advertises wl_subcompositor but its legacy
-         * implementation ignores place_above/place_below. Recreate only the
-         * subsurface roles when the required order changes. The wl_surface,
-         * EGL window and GPU buffer queue remain the same. Qt creates its child
-         * views in role creation order, with no compositor or renderer restart. */
-        if(legacy_subsurface_stack&&reorder){
-            /* Keep the longest desired prefix already in creation order.
-             * Removing/re-appending only its suffix yields the required order,
-             * and preserves live SurfaceView roles/queues in the prefix while
-             * their render threads are submitting buffers. Recreating every
-             * role needlessly tears down those active compositor views. */
-            size_t keep=used?1:0;
-            while(keep<used&&ordered[keep-1]->stack_order<ordered[keep]->stack_order)keep++;
-            for(size_t i=keep;i<used;i++){wl_subsurface_destroy(ordered[i]->subsurface);ordered[i]->subsurface=NULL;}
-            for(size_t i=keep;i<used;i++){
-                struct gpu_layer *p=ordered[i];
-                p->subsurface=wl_subcompositor_get_subsurface(subcompositor,p->surface,surface);
-                p->stack_order=++gpu_stack_order;
-                wl_subsurface_set_desync(p->subsurface);
-                wl_subsurface_set_position(p->subsurface,p->visible?p->x:-4*source_w,p->visible?p->y:-4*source_h);
-                wl_surface_commit(p->surface);
-                fprintf(stderr,"SDHWUI=layer_restack|id=%d|z=%d|mode=qt-role-order|retained_prefix=%zu\n",p->id,p->z,keep);
+            struct stack_item *items=calloc(count?count:1,sizeof(*items));
+            if(!items){fprintf(stderr,"SDHWUI=layer_stack_failed|reason=allocation\n");}
+            else{
+                size_t used=0;
+                for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+                    if(p->retired)continue;
+                    if(p->color_layer&&p->subsurface){
+                        items[used++]=(struct stack_item){p->z,p->id,p->x,p->y,p->visible,0,&p->stack_order,p->surface,&p->subsurface};
+                    }
+                    for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+                        if(g->subsurface&&g->state<=SD_GPU_GEN_R0_KEEP){
+                            items[used++]=(struct stack_item){p->z,p->id,p->x,p->y,p->visible,g->gen,&g->stack_order,(struct wl_surface*)g->surface,(struct wl_subsurface**)&g->subsurface};
+                        }
+                    }
+                }
+                for(size_t i=1;i<used;i++){
+                    struct stack_item key=items[i];size_t j=i;
+                    while(j>0&&stack_item_less(&key,&items[j-1])){items[j]=items[j-1];j--;}
+                    items[j]=key;
+                }
+                int reorder=0;
+                for(size_t i=1;i<used;i++){
+                    if(*items[i-1].stack_order_ptr>*items[i].stack_order_ptr){reorder=1;break;}
+                }
+                if(legacy_subsurface_stack&&reorder){
+                    size_t keep=used?1:0;
+                    while(keep<used&&*items[keep-1].stack_order_ptr<*items[keep].stack_order_ptr)keep++;
+                    for(size_t i=keep;i<used;i++){wl_subsurface_destroy(*items[i].subsurface_ptr);*items[i].subsurface_ptr=NULL;}
+                    for(size_t i=keep;i<used;i++){
+                        *items[i].subsurface_ptr=wl_subcompositor_get_subsurface(subcompositor,items[i].surface,surface);
+                        *items[i].stack_order_ptr=++gpu_stack_order;
+                        wl_subsurface_set_desync(*items[i].subsurface_ptr);
+                        wl_subsurface_set_position(*items[i].subsurface_ptr,items[i].visible?items[i].x:-4*source_w,items[i].visible?items[i].y:-4*source_h);
+                        wl_surface_commit(items[i].surface);
+                        fprintf(stderr,"SDHWUI=layer_restack|id=%d|gen=%llu|z=%d|mode=qt-role-order|retained_prefix=%zu\n",items[i].id,(unsigned long long)items[i].gen,items[i].z,keep);
+                    }
+                }else if(!legacy_subsurface_stack){
+                    for(size_t i=0;i<used;i++)wl_subsurface_place_above(*items[i].subsurface_ptr,i?items[i-1].surface:surface);
+                }
+                free(items);
             }
-        }else if(!legacy_subsurface_stack){
-            for(size_t i=0;i<used;i++)wl_subsurface_place_above(ordered[i]->subsurface,i?ordered[i-1]->surface:surface);
         }
-        free(ordered);
+        if(changed&&surface)wl_surface_commit(surface);
     }
-    // Subsurface positions become current with the parent's commit, including
-    // a reveal with no new Android draw or Choreographer request.
-    if(changed)wl_surface_commit(surface);
+    graveyard_timeout_ms=sd_gpu_graveyard_step(&gpu_graveyard,0);
+}
+static void gpu_safe_teardown(void){
+    pthread_mutex_lock(&lock);
+    ensure_gpu_graveyard_locked();
+    gpu_enqueue_parent_locked();
+    for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+        if(p->color_layer&&p->surface){
+            wl_surface_attach(p->surface,NULL,0,0);
+            wl_surface_commit(p->surface);
+            color_buffer_drop(p);
+        }
+        for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+            if(g->state==SD_GPU_GEN_LIVE){
+                sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
+            }
+        }
+        p->current=NULL;
+    }
+    if(surface)wl_surface_commit(surface);
+    int64_t deadline=gpu_clock_ns()+450LL*1000000LL;
+    while(sd_gpu_graveyard_has_pending(&gpu_graveyard)&&display&&!wayland_io_broken){
+        int wait_ms=sd_gpu_graveyard_step(&gpu_graveyard,1);
+        if(!sd_gpu_graveyard_has_pending(&gpu_graveyard))break;
+        int64_t left_ns=deadline-gpu_clock_ns();
+        if(left_ns<=0)break;
+        int left_ms=(int)((left_ns+999999LL)/1000000LL);
+        if(wait_ms<0||wait_ms>left_ms)wait_ms=left_ms;
+        pthread_mutex_unlock(&lock);
+        while(wl_display_prepare_read(display)!=0){
+            if(wl_display_dispatch_pending(display)<0){wayland_io_broken=1;break;}
+        }
+        if(!wayland_io_broken){
+            wl_display_flush(display);
+            struct pollfd pfd={wl_display_get_fd(display),POLLIN,0};
+            int n=poll(&pfd,1,wait_ms);
+            if(n>0&&(pfd.revents&POLLIN)){
+                if(wl_display_read_events(display)<0)wayland_io_broken=1;
+                else if(wl_display_dispatch_pending(display)<0)wayland_io_broken=1;
+            }else{
+                wl_display_cancel_read(display);
+                if(n<0&&errno!=EINTR)wayland_io_broken=1;
+            }
+        }
+        pthread_mutex_lock(&lock);
+    }
+    sd_gpu_graveyard_force_reap_all(&gpu_graveyard,"teardown-force");
+    if(graveyard_frame_cb){wl_callback_destroy(graveyard_frame_cb);graveyard_frame_cb=NULL;}
+    if(graveyard_sync_cb){wl_callback_destroy(graveyard_sync_cb);graveyard_sync_cb=NULL;}
+    pthread_mutex_unlock(&lock);
 }
 void sd_window_gpu_layout(int id,int x,int y,int w,int h,int visible) {
     pthread_mutex_lock(&lock);struct gpu_layer *p=gpu_layer(id);
@@ -241,26 +550,58 @@ void sd_window_gpu_layout(int id,int x,int y,int w,int h,int visible) {
     pthread_mutex_unlock(&lock);
     wake_host();
 }
-void *sd_window_gpu_window(int id){
+void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
+    if(gen_out)*gen_out=0;
     if(!hardware_mode()||id<1||!surface)return NULL;
-    pthread_mutex_lock(&lock);struct gpu_layer *p=gpu_layer(id);
-    if(p&&p->color_layer){pthread_mutex_unlock(&lock);return NULL;}
-    if(p&&!p->window){
-        void *library=dlopen("libwayland-egl.so.1",RTLD_NOW|RTLD_GLOBAL);
-        void *(*create)(struct wl_surface*,int,int)=library?dlsym(library,"wl_egl_window_create"):NULL;
-        if(subcompositor){
-            p->surface=wl_compositor_create_surface(compositor);
-            if(!p->retired){
-                p->subsurface=wl_subcompositor_get_subsurface(subcompositor,p->surface,surface);p->stack_order=++gpu_stack_order;p->pending=1;
-                wl_subsurface_set_desync(p->subsurface);
-                wl_subsurface_set_position(p->subsurface,p->x,p->y);
-            }
-            wl_surface_commit(surface);
-        }
-        if(create&&p->surface)p->window=create(p->surface,p->width,p->height);
-        fprintf(stderr,"SDHWUI=wayland_egl_window|id=%d|size=%dx%d|window=%p\n",id,p->width,p->height,p->window);
+    pthread_mutex_lock(&lock);
+    ensure_gpu_graveyard_locked();
+    struct gpu_layer *p=gpu_layer(id);
+    if(!p||p->color_layer){pthread_mutex_unlock(&lock);return NULL;}
+    if(p->current&&!p->current->bound_egl&&p->current->state==SD_GPU_GEN_LIVE&&p->current->egl_window){
+        p->current->bound_egl=1;
+        if(gen_out)*gen_out=p->current->gen;
+        void *res=p->current->egl_window;
+        pthread_mutex_unlock(&lock);
+        return res;
     }
-    void *result=p?p->window:NULL;pthread_mutex_unlock(&lock);return result;
+    struct sd_gpu_gen *g=calloc(1,sizeof(*g));
+    if(!g){pthread_mutex_unlock(&lock);return NULL;}
+    g->id=id;
+    g->gen=++gpu_next_gen;
+    g->bound_egl=1;
+    g->state=SD_GPU_GEN_LIVE;
+    g->x=p->x;g->y=p->y;g->width=p->width;g->height=p->height;g->z=p->z;
+    g->visible=p->retired?0:p->visible;
+    void *library=dlopen("libwayland-egl.so.1",RTLD_NOW|RTLD_GLOBAL);
+    void *(*create)(struct wl_surface*,int,int)=library?dlsym(library,"wl_egl_window_create"):NULL;
+    if(subcompositor){
+        g->surface=wl_compositor_create_surface(compositor);
+        if(g->surface&&!p->retired){
+            g->subsurface=wl_subcompositor_get_subsurface(subcompositor,(struct wl_surface*)g->surface,surface);
+            g->stack_order=++gpu_stack_order;
+            g->pending=1;
+            wl_subsurface_set_desync((struct wl_subsurface*)g->subsurface);
+            wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,g->visible?g->x:-4*source_w,g->visible?g->y:-4*source_h);
+        }
+        wl_surface_commit(surface);
+        wl_display_flush(display);
+    }
+    if(create&&g->surface)g->egl_window=create((struct wl_surface*)g->surface,g->width,g->height);
+    g->layer_next=p->gens;
+    p->gens=g;
+    p->current=g;
+    p->pending=1;
+    if(gen_out)*gen_out=g->gen;
+    void *result=g->egl_window;
+    fprintf(stderr,"SDHWUI=wayland_egl_window|id=%d|gen=%llu|size=%dx%d|window=%p\n",
+            id,(unsigned long long)g->gen,g->width,g->height,result);
+    pthread_mutex_unlock(&lock);
+    wake_host();
+    return result;
+}
+void *sd_window_gpu_window(int id){
+    uint64_t unused=0;
+    return sd_window_gpu_window_acquire(id,&unused);
 }
 static struct xdg_wm_base *shell;
 static struct xdg_surface *xdg_surface;
@@ -841,7 +1182,7 @@ static void publish(void){
  sd_clipboard_pump(callbacks_available()?thread_env:NULL);
  pthread_mutex_lock(&lock);
  if(early_gpu&&!hardware_mode()){
-  sd_hwui_background_destroy();early_gpu=0;
+  gpu_enqueue_parent_locked();early_gpu=0;
   for(int i=0;i<buffer_count;i++)if(allocate_buffer(&buffers[i])){pthread_mutex_unlock(&lock);_exit(125);}
   pthread_cond_broadcast(&ready_condition);
   fprintf(stderr,"SDHOST=backend_handoff|target=software|same_surface=true\n");
@@ -984,7 +1325,7 @@ static void *run_window(void *unused) {
     while (running) {
         publish();
         while (wl_display_prepare_read(display) != 0) {
-            if (wl_display_dispatch_pending(display) < 0) goto done;
+            if (wl_display_dispatch_pending(display) < 0) { wayland_io_broken = 1; goto done; }
         }
         wl_display_flush(display);
         struct pollfd fds[] = {{wl_display_get_fd(display), POLLIN, 0}, {wake_fd, POLLIN, 0}};
@@ -994,6 +1335,9 @@ static void *run_window(void *unused) {
             int64_t left = bootstrap_next_ns - monotonic_ns();
             wait_ms = left > 0 ? (int)((left + 999999) / 1000000) : 0;
         }
+        if (graveyard_timeout_ms >= 0 && graveyard_timeout_ms < wait_ms) {
+            wait_ms = graveyard_timeout_ms;
+        }
         pthread_mutex_unlock(&lock);
         int n = poll(fds, 2, wait_ms);
         if (n < 0 && errno == EINTR) {
@@ -1002,10 +1346,11 @@ static void *run_window(void *unused) {
         }
         if (n < 0) {
             wl_display_cancel_read(display);
+            wayland_io_broken = 1;
             break;
         }
         if (fds[0].revents & POLLIN) {
-            if (wl_display_read_events(display) < 0) break;
+            if (wl_display_read_events(display) < 0) { wayland_io_broken = 1; break; }
         } else {
             wl_display_cancel_read(display);
         }
@@ -1013,19 +1358,14 @@ static void *run_window(void *unused) {
             uint64_t value;
             while (read(wake_fd, &value, sizeof(value)) > 0) {}
         }
-        if (wl_display_dispatch_pending(display) < 0) break;
+        if (wl_display_dispatch_pending(display) < 0) { wayland_io_broken = 1; break; }
     }
 done:
     perf_dump();
     sd_activation_stop();
-    if (hardware_mode() && callbacks_available()) {
-        /* RenderThread owns EGL queues on this connection. Keep their Wayland
-         * objects alive while the main thread destroys Activities and exits. */
-        request_close();
-        (*vm)->DetachCurrentThread(vm);
-        return NULL;
+    if (hardware_mode() || sd_gpu_graveyard_has_pending(&gpu_graveyard)) {
+        gpu_safe_teardown();
     }
-    if (hardware_mode()) sd_hwui_background_destroy();
     if (extended_surface) {
         qt_extended_surface_destroy(extended_surface);
         extended_surface = NULL;
@@ -1034,14 +1374,25 @@ done:
         wl_shell_surface_destroy(native_shell_surface);
         native_shell_surface = NULL;
     }
-    if (toplevel) xdg_toplevel_destroy(toplevel);
-    if (xdg_surface) xdg_surface_destroy(xdg_surface);
-    if (surface) wl_surface_destroy(surface);
+    if (toplevel) { xdg_toplevel_destroy(toplevel); toplevel = NULL; }
+    if (xdg_surface) { xdg_surface_destroy(xdg_surface); xdg_surface = NULL; }
+    if (surface) { wl_surface_destroy(surface); surface = NULL; }
     sd_clipboard_shutdown();
     if (display) {
         wl_display_flush(display);
         wl_display_disconnect(display);
         display = NULL;
+    }
+    int requested = 0;
+    pthread_mutex_lock(&lock);
+    requested = teardown_requested;
+    teardown_done = 1;
+    running = 0;
+    pthread_cond_broadcast(&ready_condition);
+    pthread_mutex_unlock(&lock);
+    if (requested) {
+        if (thread_env) (*vm)->DetachCurrentThread(vm);
+        return NULL;
     }
     if (callbacks_available()) {
         (*thread_env)->CallStaticVoidMethod(thread_env, host_class, closed_event);
@@ -1096,6 +1447,9 @@ static int start_window(const char *ts, const char *as, int w, int h) {
         pthread_mutex_unlock(&lock);
         return JNI_FALSE;
     }
+    teardown_requested = 0;
+    teardown_done = 0;
+    wayland_io_broken = 0;
     running = 1;
     pthread_create(&thread, NULL, run_window, NULL);
     struct timespec deadline;
@@ -1221,7 +1575,125 @@ JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeDirectCommit(JNIEnv*e,jclass 
     wake_host();
     return JNI_TRUE;
 }
-JNIEXPORT void JNICALL Java_SdWindowHost_nativeStop(JNIEnv*e,jclass c){(void)e;(void)c;if(hardware_mode())return;running=0;wake_host();}
+static void stop_window_sync(int wait_ms) {
+    pthread_mutex_lock(&lock);
+    if (!running && teardown_done) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    teardown_requested = 1;
+    running = 0;
+    pthread_mutex_unlock(&lock);
+    wake_host();
+    if (wait_ms <= 0) return;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += (long)(wait_ms % 1000) * 1000000L;
+    deadline.tv_sec += wait_ms / 1000 + deadline.tv_nsec / 1000000000L;
+    deadline.tv_nsec %= 1000000000L;
+    pthread_mutex_lock(&lock);
+    while (!teardown_done) {
+        if (pthread_cond_timedwait(&ready_condition, &lock, &deadline) == ETIMEDOUT) break;
+    }
+    pthread_mutex_unlock(&lock);
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeStop(JNIEnv*e,jclass c){
+    (void)e;(void)c;
+    stop_window_sync(500);
+}
+/* Headless Wayland protocol test hook (S16): exercises the production graveyard
+ * state machine with real wl_shm buffers on subsurfaces so WAYLAND_DEBUG=client
+ * can assert wl_surface.attach(nil)+commit + >=3 parent frame callbacks before
+ * every wl_buffer.destroy. */
+static unsigned test_destroy_shm_buf(void *dpy, void *buf) {
+    (void)dpy;
+    if (buf) wl_buffer_destroy((struct wl_buffer *)buf);
+    return 1;
+}
+static struct wl_buffer *test_alloc_shm_buf(int w, int h, uint32_t color) {
+    size_t sz = (size_t)w * (size_t)h * 4;
+    int fd = memfd_create("sd-graveyard-test", MFD_CLOEXEC);
+    if (fd < 0) return NULL;
+    if (ftruncate(fd, (off_t)sz) < 0) { close(fd); return NULL; }
+    uint32_t *px = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return NULL; }
+    for (size_t i = 0; i < sz / 4; i++) px[i] = color;
+    munmap(px, sz);
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int)sz);
+    close(fd);
+    if (!pool) return NULL;
+    struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    return b;
+}
+int sd_window_test_run_graveyard_shm_cycle(void) {
+    if (!start_window("GraveyardProbe", "org.saildroid.graveyard", 160, 240)) return -1;
+    pthread_mutex_lock(&lock);
+    ensure_gpu_graveyard_locked();
+    if (!subcompositor || !shm || !surface) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -2;
+    }
+    struct gpu_layer *p = gpu_layer(1);
+    p->width = 160; p->height = 240; p->visible = 1;
+    /* Generation 1 with real wl_shm buffer standing in for libhybris wl_buffer */
+    struct sd_gpu_gen *g1 = calloc(1, sizeof(*g1));
+    g1->id = 1; g1->gen = ++gpu_next_gen; g1->bound_egl = 1; g1->state = SD_GPU_GEN_LIVE;
+    g1->surface = wl_compositor_create_surface(compositor);
+    g1->subsurface = wl_subcompositor_get_subsurface(subcompositor, (struct wl_surface *)g1->surface, surface);
+    g1->stack_order = ++gpu_stack_order;
+    wl_subsurface_set_desync((struct wl_subsurface *)g1->subsurface);
+    wl_subsurface_set_position((struct wl_subsurface *)g1->subsurface, 0, 0);
+    struct wl_buffer *b1 = test_alloc_shm_buf(160, 240, 0xff224466u);
+    wl_surface_attach((struct wl_surface *)g1->surface, b1, 0, 0);
+    wl_surface_damage((struct wl_surface *)g1->surface, 0, 0, 160, 240);
+    wl_surface_commit((struct wl_surface *)g1->surface);
+    wl_surface_commit(surface);
+    g1->frames_presented = 1;
+    g1->layer_next = p->gens; p->gens = g1; p->current = g1;
+
+    /* Generation 2 (successor on same layer id=1) */
+    struct sd_gpu_gen *g2 = calloc(1, sizeof(*g2));
+    g2->id = 1; g2->gen = ++gpu_next_gen; g2->bound_egl = 1; g2->state = SD_GPU_GEN_LIVE;
+    g2->surface = wl_compositor_create_surface(compositor);
+    g2->subsurface = wl_subcompositor_get_subsurface(subcompositor, (struct wl_surface *)g2->surface, surface);
+    g2->stack_order = ++gpu_stack_order;
+    wl_subsurface_set_desync((struct wl_subsurface *)g2->subsurface);
+    wl_subsurface_set_position((struct wl_subsurface *)g2->subsurface, 0, 0);
+    struct wl_buffer *b2 = test_alloc_shm_buf(160, 240, 0xff336699u);
+    g2->layer_next = p->gens; p->gens = g2; p->current = g2;
+    wl_display_flush(display);
+    pthread_mutex_unlock(&lock);
+
+    /* Release gen1 while gen2 has frames_presented == 0 (R0 keep). */
+    sd_window_gpu_release(1, g1->gen, (void *)0x1, b1, test_destroy_shm_buf);
+    usleep(40000);
+
+    /* Now gen2 presents -> gen1 advances R0 -> R1 detach -> R2 3 frames -> R3 reap! */
+    pthread_mutex_lock(&lock);
+    wl_surface_attach((struct wl_surface *)g2->surface, b2, 0, 0);
+    wl_surface_damage((struct wl_surface *)g2->surface, 0, 0, 160, 240);
+    wl_surface_commit((struct wl_surface *)g2->surface);
+    wl_surface_commit(surface);
+    wl_display_flush(display);
+    pthread_mutex_unlock(&lock);
+    sd_window_gpu_presented_gen(1, g2->gen);
+
+    /* Wait up to 2s for gen1 to be reaped via 3 parent frame callbacks. */
+    for (int i = 0; i < 100; i++) {
+        pthread_mutex_lock(&lock);
+        uint64_t reaped = gpu_graveyard.reaped_count;
+        pthread_mutex_unlock(&lock);
+        if (reaped >= 1) break;
+        usleep(20000);
+    }
+
+    /* Release gen2 and test safe teardown via stop_window_sync. */
+    sd_window_gpu_release(1, g2->gen, (void *)0x1, b2, test_destroy_shm_buf);
+    stop_window_sync(500);
+    return gpu_graveyard.reaped_count >= 2 ? 0 : -3;
+}
 JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeMoveTaskToBack(JNIEnv*e,jclass c){
  (void)e;(void)c;
  pthread_mutex_lock(&lock);

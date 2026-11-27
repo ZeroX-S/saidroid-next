@@ -46,9 +46,23 @@ int sd_hwui_background_present(void) {
     fprintf(stderr,"SDHWUI=host_background|success=%d|cpu_readback=0\n",success);
     return success?0:-1;
 }
-void sd_hwui_background_destroy(void) {
-    if(egl&&surface){unsigned(*destroy)(Display,Surface)=dlsym(RTLD_DEFAULT,"bionic_eglDestroySurface");if(destroy)destroy(display,surface);surface=NULL;}
+extern void sd_window_gpu_release_parent(void *egl_display,void *egl_surface,unsigned (*destroy_fn)(void*,void*));
+void sd_hwui_background_take_surface(void **out_display,void **out_surface,unsigned (**out_destroy)(void*,void*)) {
+    if(out_display)*out_display=display;
+    if(out_surface)*out_surface=surface;
+    if(out_destroy){
+        unsigned(*destroy)(void*,void*)=dlsym(RTLD_DEFAULT,"sd_egl_host_destroy_surface");
+        if(!destroy&&egl)destroy=dlsym(egl,"eglDestroySurface");
+        *out_destroy=destroy;
+    }
+    surface=NULL;
     if(egl&&context){unsigned(*destroy)(Display,Context)=dlsym(egl,"eglDestroyContext");if(destroy)destroy(display,context);context=NULL;}
+}
+void sd_hwui_background_destroy(void) {
+    void *dpy=NULL,*surf=NULL;
+    unsigned(*destroy)(void*,void*)=NULL;
+    sd_hwui_background_take_surface(&dpy,&surf,&destroy);
+    if(dpy&&surf&&destroy)sd_window_gpu_release_parent(dpy,surf,destroy);
 }
 
 /* Honest native startup surface: application's installed icon, before ART. */

@@ -3,6 +3,7 @@
 from pathlib import Path
 import argparse
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -1167,6 +1168,7 @@ def build_window_so(out_dir: Path, jni_include: Path) -> Path:
         '-o', str(target),
         str(REPO / 'native/window/sdwindow.c'),
         str(REPO / 'native/window/sdclipboard.c'),
+        str(REPO / 'native/window/sdgpu-graveyard.c'),
         str(REPO / 'native/window/native-display-events.c'),
         str(REPO / 'native/hwui/sd-hwui-host.c'),
         str(REPO / 'native/hwui/sd-hwui-background.c'),
@@ -1406,6 +1408,157 @@ def run_wayland_clipboard_suite(
                     p.wait(timeout=2)
 
 
+def run_wayland_graveyard_protocol_suite(work: Path, runtime_dir: Path, weston: str, window_so: Path) -> None:
+    """S16 headless Weston WAYLAND_DEBUG=client protocol verification for GPU graveyard."""
+    runner_c = work / 'graveyard_runner.c'
+    runner_bin = work / 'graveyard_runner'
+    runner_c.write_text(
+        '#include <dlfcn.h>\n'
+        '#include <stdio.h>\n'
+        'int main(int argc, char **argv) {\n'
+        '  if (argc != 2) return 2;\n'
+        '  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n'
+        '  if (!h) { fprintf(stderr, "dlopen: %s\\n", dlerror()); return 3; }\n'
+        '  int (*fn)(void) = dlsym(h, "sd_window_test_run_graveyard_shm_cycle");\n'
+        '  if (!fn) { fprintf(stderr, "dlsym missing\\n"); return 4; }\n'
+        '  int rc = fn();\n'
+        '  printf("GRAVEYARD_WIRE_RC=%d\\n", rc);\n'
+        '  return rc == 0 ? 0 : 5;\n'
+        '}\n',
+        encoding='utf-8',
+    )
+    subprocess.run(['gcc', '-O2', '-Wall', '-Wextra', '-o', str(runner_bin), str(runner_c), '-ldl'], check=True)
+
+    socket_name = 'wayland-sdgraveyard'
+    env = dict(
+        os.environ,
+        XDG_RUNTIME_DIR=str(runtime_dir),
+        WAYLAND_DISPLAY=socket_name,
+        WAYLAND_DEBUG='client',
+    )
+    env.pop('SAILDROID_HWUI', None)
+    compositor = subprocess.Popen(
+        [
+            weston,
+            '--backend=headless',
+            '--renderer=pixman',
+            f'--socket={socket_name}',
+            '--idle-time=0',
+            '--no-config',
+            '--width=160',
+            '--height=240',
+        ],
+        env={k: v for k, v in env.items() if k != 'WAYLAND_DEBUG'},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        socket_path = runtime_dir / socket_name
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if compositor.poll() is not None:
+                err = compositor.stderr.read() if compositor.stderr else ''
+                raise RuntimeError(f'weston exited early ({compositor.returncode}): {err}')
+            if socket_path.exists():
+                break
+            time.sleep(0.05)
+        else:
+            raise TimeoutError('Timed out waiting for graveyard headless Weston socket')
+
+        res = subprocess.run(
+            [str(runner_bin), str(window_so)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f'graveyard_runner failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}')
+
+        subsurface_surfaces: dict[int, int] = {}
+        buf_to_surf: dict[int, int] = {}
+        surf_last_attach: dict[int, int | None] = {}
+        surf_detached_at_line: dict[int, int] = {}
+        parent_frame_cbs: dict[int, int] = {}
+        parent_frame_done_lines: list[int] = []
+        verified_destroys = 0
+
+        re_sub = re.compile(r'wl_subcompositor@\d+\.get_subsurface\(new id wl_subsurface@\d+, wl_surface@(\d+), wl_surface@(\d+)\)')
+        re_attach = re.compile(r'-> wl_surface@(\d+)\.attach\((nil|wl_buffer@(\d+)),')
+        re_commit = re.compile(r'-> wl_surface@(\d+)\.commit\(\)')
+        re_frame = re.compile(r'-> wl_surface@(\d+)\.frame\(new id wl_callback@(\d+)\)')
+        re_cb_done = re.compile(r'wl_callback@(\d+)\.done\(')
+        re_buf_destroy = re.compile(r'-> wl_buffer@(\d+)\.destroy\(\)')
+
+        lines = res.stderr.splitlines()
+        parent_surf: int | None = None
+        for idx, line in enumerate(lines):
+            m = re_sub.search(line)
+            if m:
+                child_s, par_s = int(m.group(1)), int(m.group(2))
+                subsurface_surfaces[child_s] = par_s
+                parent_surf = par_s
+                continue
+            m = re_attach.search(line)
+            if m:
+                sid = int(m.group(1))
+                if m.group(2) == 'nil':
+                    surf_last_attach[sid] = None
+                else:
+                    bid = int(m.group(3))
+                    surf_last_attach[sid] = bid
+                    if sid in subsurface_surfaces:
+                        buf_to_surf[bid] = sid
+                continue
+            m = re_commit.search(line)
+            if m:
+                sid = int(m.group(1))
+                if sid in subsurface_surfaces and surf_last_attach.get(sid) is None:
+                    surf_detached_at_line.setdefault(sid, idx)
+                continue
+            m = re_frame.search(line)
+            if m:
+                sid, cbid = int(m.group(1)), int(m.group(2))
+                if parent_surf is not None and sid == parent_surf:
+                    parent_frame_cbs[cbid] = idx
+                continue
+            m = re_cb_done.search(line)
+            if m:
+                cbid = int(m.group(1))
+                if cbid in parent_frame_cbs:
+                    parent_frame_done_lines.append(idx)
+                continue
+            m = re_buf_destroy.search(line)
+            if m:
+                bid = int(m.group(1))
+                if bid in buf_to_surf:
+                    sid = buf_to_surf[bid]
+                    detach_line = surf_detached_at_line.get(sid)
+                    assert detach_line is not None and detach_line < idx, (
+                        f'wl_buffer@{bid}.destroy() at line {idx} occurred before wl_surface@{sid} attach(nil)+commit!'
+                    )
+                    frames_after_detach = sum(1 for ln in parent_frame_done_lines if detach_line < ln < idx)
+                    assert frames_after_detach >= 3, (
+                        f'wl_buffer@{bid}.destroy() at line {idx} had only {frames_after_detach} parent frame callbacks '
+                        f'after detach line {detach_line} (need >= 3)!'
+                    )
+                    verified_destroys += 1
+
+        assert verified_destroys >= 2, f'Expected >=2 graveyard wl_buffer destroys verified, got {verified_destroys}:\n{res.stderr}'
+        assert 'SDHWUI=surface_reaped|id=1|' in res.stderr and 'fence_frames=3|' in res.stderr, (
+            f'Missing SDHWUI=surface_reaped log:\n{res.stderr}'
+        )
+    finally:
+        if compositor.poll() is None:
+            compositor.terminate()
+            try:
+                compositor.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                compositor.kill()
+                compositor.wait(timeout=2)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--framework', type=Path, required=True)
@@ -1532,8 +1685,9 @@ def main() -> None:
                     compositor.wait(timeout=2)
 
         run_wayland_clipboard_suite(work, runtime_dir, java, full_cp, window_so)
+        run_wayland_graveyard_protocol_suite(work, runtime_dir, weston, window_so)
         detail = run.stdout.strip().split('|', 1)[1]
-        print(f'WAYLAND_HEADLESS=PASS|{detail}|clipboard=utf8,html,uri,self_offer,900k_bidir,epipe,prefocus')
+        print(f'WAYLAND_HEADLESS=PASS|{detail}|clipboard=utf8,html,uri,self_offer,900k_bidir,epipe,prefocus|graveyard_wire=ok')
 
 
 if __name__ == '__main__':

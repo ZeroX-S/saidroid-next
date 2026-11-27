@@ -14,13 +14,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class SdActivityHost {
     // Process-local endpoint for PackageManager.buildRequestPermissionsIntent.
     static final String PERMISSION_CONTROLLER_PACKAGE="org.saildroid.permissioncontroller";
-    static final long TRANSITION_DRAW_TIMEOUT_MS=450L;
+    static final long TRANSITION_DRAW_TIMEOUT_MS=5000L;
     private static final ArrayList<Entry> stack=new ArrayList<Entry>();
     private static final ArrayList<Entry> pendingStops=new ArrayList<Entry>();
     private static final ArrayList<Entry> pendingDestroys=new ArrayList<Entry>();
     private static Handler transitionHandler;
     private static final Runnable transitionTimeoutRunnable=new Runnable(){
-        public void run(){flushPendingTransitions("draw-timeout");}
+        public void run(){flushPendingTransitions("draw-timeout",false);}
     };
     private static boolean hostVisible=true;
     private static volatile boolean excludeFromRecents;
@@ -125,7 +125,7 @@ public final class SdActivityHost {
         }
     }
     private static final class Entry {
-        Binder token;Object record;ActivityInfo info;Intent intent;Activity activity;boolean resumed,stopped;
+        Binder token;Object record;ActivityInfo info;Intent intent;Activity activity;boolean resumed,stopped,idle;
         IBinder resultTo;String resultWho;int requestCode=-1;
         IBinder remoteResult;
         final ArrayList<IBinder> remoteObservers=new ArrayList<IBinder>();
@@ -204,6 +204,7 @@ public final class SdActivityHost {
         pendingStops.remove(e);
         cancelTransitionTimeoutIfIdle();
         if(e.resumed)return;
+        e.idle=false;
         ActivityThread.currentActivityThread().handleResumeActivity(e.token,true,false,"SailDroid host foreground");
         e.resumed=true;e.stopped=false;
     }
@@ -236,6 +237,9 @@ public final class SdActivityHost {
         SdWindowHost.stop();System.exit(0);
     }
     static void flushPendingTransitions(String reason){
+        flushPendingTransitions(reason,true);
+    }
+    static void flushPendingTransitions(String reason,boolean allowDestroyWhenUndrawn){
         if(transitionHandler!=null)transitionHandler.removeCallbacks(transitionTimeoutRunnable);
         if(pendingStops.isEmpty()&&pendingDestroys.isEmpty())return;
         ArrayList<Entry> stops=new ArrayList<Entry>(pendingStops);
@@ -246,26 +250,45 @@ public final class SdActivityHost {
             pause(s);
             stop(s);
         }
-        ArrayList<Entry> destroys=new ArrayList<Entry>(pendingDestroys);
-        Entry lastFinished=destroys.isEmpty()?null:destroys.get(destroys.size()-1);
-        for(Entry d:destroys){
-            try{
-                destroyNow(d,"SailDroid Activity finish ("+reason+")");
-            }finally{
-                pendingDestroys.remove(d);
+        boolean topDrawn=!stack.isEmpty()&&SdWindowSession.hasDrawnWindow(stack.get(stack.size()-1).token);
+        boolean canDestroy=allowDestroyWhenUndrawn||topDrawn||!SdWindowSession.hasAnyDrawnWindow();
+        int destroyedCount=0;
+        Entry lastFinished=null;
+        if(canDestroy&&!pendingDestroys.isEmpty()){
+            ArrayList<Entry> destroys=new ArrayList<Entry>(pendingDestroys);
+            lastFinished=destroys.get(destroys.size()-1);
+            for(Entry d:destroys){
+                try{
+                    destroyNow(d,"SailDroid Activity finish ("+reason+")");
+                }finally{
+                    pendingDestroys.remove(d);
+                }
+                destroyedCount++;
             }
         }
-        System.err.println("SDACTIVITY=transitions_flushed|reason="+reason+"|stopped="+stops.size()+"|destroyed="+destroys.size());
+        System.err.println("SDACTIVITY=transitions_flushed|reason="+reason+"|stopped="+stops.size()+"|destroyed="+destroyedCount+"|retained_destroys="+pendingDestroys.size());
         if(stack.isEmpty()&&lastFinished!=null)checkEmptyStackExit(lastFinished);
+    }
+    private static void maybeFlushForTop(IBinder activityToken){
+        if(pendingStops.isEmpty()&&pendingDestroys.isEmpty())return;
+        if(stack.isEmpty())return;
+        Entry top=stack.get(stack.size()-1);
+        if(top.token!=activityToken||pendingStarts.get()>0)return;
+        if(top.idle&&SdWindowSession.hasDrawnWindow(activityToken)){
+            flushPendingTransitions("window-drawn-and-idle",true);
+        }
     }
     public static void onWindowDrawn(final IBinder activityToken){
         if(activityToken==null)return;
+        Runnable action=new Runnable(){public void run(){maybeFlushForTop(activityToken);}};
+        if(Looper.myLooper()==Looper.getMainLooper())action.run();
+        else post(action);
+    }
+    public static void onActivityIdle(final IBinder activityToken){
+        if(activityToken==null)return;
         Runnable action=new Runnable(){public void run(){
-            if(pendingStops.isEmpty()&&pendingDestroys.isEmpty())return;
-            if(stack.isEmpty())return;
-            Entry top=stack.get(stack.size()-1);
-            if(top.token!=activityToken||pendingStarts.get()>0)return;
-            flushPendingTransitions("window-drawn");
+            for(Entry entry:stack)if(entry.token==activityToken)entry.idle=true;
+            maybeFlushForTop(activityToken);
         }};
         if(Looper.myLooper()==Looper.getMainLooper())action.run();
         else post(action);
@@ -417,8 +440,8 @@ public final class SdActivityHost {
                 if(old!=null&&stack.contains(old)){pause(old);stop(old);}
             }else{
                 if(old!=null&&stack.contains(old))deferStop(old);
-                if((!pendingStops.isEmpty()||!pendingDestroys.isEmpty())&&isTop(e.token)&&pendingStarts.get()==0&&SdWindowSession.hasDrawnWindow(e.token)){
-                    flushPendingTransitions("window-already-drawn");
+                if((!pendingStops.isEmpty()||!pendingDestroys.isEmpty())&&isTop(e.token)&&e.idle&&pendingStarts.get()==0&&SdWindowSession.hasDrawnWindow(e.token)){
+                    flushPendingTransitions("window-already-drawn",true);
                 }
             }
             refreshTask();
@@ -520,10 +543,12 @@ public final class SdActivityHost {
         finally{
             if(pendingStarts.decrementAndGet()==0){
                 if(stack.isEmpty()&&!pendingDestroys.isEmpty()&&!remoteLaunchPending()){
-                    flushPendingTransitions("no-local-successor");
-                }else if(!stack.isEmpty()&&(!pendingStops.isEmpty()||!pendingDestroys.isEmpty())
-                        &&SdWindowSession.hasDrawnWindow(stack.get(stack.size()-1).token)){
-                    flushPendingTransitions("window-already-drawn");
+                    flushPendingTransitions("no-local-successor",true);
+                }else if(!stack.isEmpty()&&(!pendingStops.isEmpty()||!pendingDestroys.isEmpty())){
+                    Entry top=stack.get(stack.size()-1);
+                    if(top.idle&&SdWindowSession.hasDrawnWindow(top.token)){
+                        flushPendingTransitions("window-already-drawn",true);
+                    }
                 }
             }
         }}});
@@ -639,7 +664,9 @@ public final class SdActivityHost {
             if(revealed!=null&&hostVisible&&revealed.activity!=null)resume(revealed);
             refreshTask();
             boolean hasLocalSuccessor=!stack.isEmpty()||pendingStarts.get()>0;
-            boolean topAlreadyDrawn=pendingStarts.get()==0&&!stack.isEmpty()&&SdWindowSession.hasDrawnWindow(stack.get(stack.size()-1).token);
+            boolean topAlreadyDrawn=pendingStarts.get()==0&&!stack.isEmpty()
+                    &&stack.get(stack.size()-1).idle
+                    &&SdWindowSession.hasDrawnWindow(stack.get(stack.size()-1).token);
             if(hostVisible&&hasLocalSuccessor&&e.activity!=null&&!topAlreadyDrawn){
                 SdWindowSession.markActivityExiting(token);
                 if(!pendingDestroys.contains(e))pendingDestroys.add(e);
@@ -649,7 +676,7 @@ public final class SdActivityHost {
             }
             destroyNow(e,"SailDroid Activity finish");
             if(topAlreadyDrawn&&(!pendingStops.isEmpty()||!pendingDestroys.isEmpty())){
-                flushPendingTransitions("window-already-drawn");
+                flushPendingTransitions("window-already-drawn",true);
             }
             if(stack.isEmpty())checkEmptyStackExit(e);
         }});return true;
@@ -657,7 +684,7 @@ public final class SdActivityHost {
     public static void closeTask(){
         ActivityThread thread=ActivityThread.currentActivityThread();
         for(Entry entry:stack)if(entry.activity==null){closeWhenReady=true;return;}
-        flushPendingTransitions("task-close");
+        flushPendingTransitions("task-close",true);
         while(!stack.isEmpty()){
             Entry e=stack.get(stack.size()-1);SdPermissionController.cancel(e.token);pause(e);
             for(IBinder callback:remoteCallbacks(e))try{SdRemoteActivities.finish(callback,Activity.RESULT_CANCELED,null,false);}catch(RemoteException ignored){}
@@ -665,6 +692,7 @@ public final class SdActivityHost {
         }
         refreshTask();
         try{SdServiceHost.closeAll();}catch(Exception failure){throw new IllegalStateException("Service cleanup failed",failure);}
+        SdWindowHost.stop();
         System.exit(0);
     }
     public static boolean requestMoveTaskToBack(IBinder token,boolean nonRoot){
