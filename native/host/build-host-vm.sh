@@ -4,6 +4,7 @@ out=${1:?output directory required}
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 mkdir -p "$out"
 gcc -O2 -Wall -Wextra -o "$out/saildroid-app" "$repo/native/host/host-bootstrap.c"
+gcc -std=c11 -O2 -Wall -Wextra -Werror -o "$out/saildroid-binder-broker" "$repo/native/binder/saildroid-binder-broker.c"
 includes=(-I"$repo/third_party/art-standalone/libnativehelper/include/nativehelper" -I"$repo/third_party/art-standalone/libnativehelper/include")
 read -ra pulse_flags <<< "$(pkg-config --cflags --libs libpulse)"
 read -ra gio_flags <<< "$(pkg-config --cflags --libs gio-2.0)"

@@ -72,12 +72,46 @@ public final class SdRemoteServices {
         Parcel reply=transact(endpoint,SdServiceEndpoint.TASKS,new Writer(){public void write(Parcel data){data.writeInt(maximum);}});
         try{return reply.createTypedArrayList(android.app.ActivityManager.RunningTaskInfo.CREATOR);}finally{reply.recycle();}
     }
+    private static final int LIST_BY_PREFIX_TRANSACTION = 0x5f534450;
+    private static ArrayList<IBinder> listProcessEndpoints(String prefix,String self)throws RemoteException{
+        IServiceManager registry=SdKernelServices.registry();
+        IBinder remote=registry.asBinder();
+        if(remote!=null){
+            Parcel data=Parcel.obtain(),reply=Parcel.obtain();
+            try{
+                data.writeInterfaceToken("android.os.IServiceManager");
+                data.writeString(prefix);
+                data.writeString(self);
+                if(remote.transact(LIST_BY_PREFIX_TRANSACTION,data,reply,0)){
+                    int count=reply.readInt();
+                    if(count>=0&&count<=1024){
+                        ArrayList<IBinder> targets=new ArrayList<IBinder>(count);
+                        for(int i=0;i<count;i++){
+                            IBinder endpoint=reply.readStrongBinder();
+                            if(endpoint!=null)targets.add(endpoint);
+                        }
+                        return targets;
+                    }
+                }
+            }catch(RuntimeException unsupported){
+                /* Legacy broker without LIST_BY_PREFIX_TRANSACTION; fall back below. */
+            }finally{
+                reply.recycle();
+                data.recycle();
+            }
+        }
+        ArrayList<IBinder> targets=new ArrayList<IBinder>();
+        for(String name:registry.listServices(15)){
+            if(!name.startsWith(prefix)||name.equals(self))continue;
+            IBinder endpoint=registry.checkService(name);
+            if(endpoint!=null)targets.add(endpoint);
+        }
+        return targets;
+    }
     public static void broadcast(Intent intent,String type,int result,String resultData,Bundle extras,String[] permissions,int user)throws RemoteException{
         check(SdApkPackage.NAME,user);
         String prefix="saidroid.process."+SdApkPackage.NAME+'.';String self=SdKernelServices.processName(SdApkPackage.NAME,SdApkPackage.processName());
-        for(String name:SdKernelServices.registry().listServices(15)){
-            if(!name.startsWith(prefix)||name.equals(self))continue;
-            IBinder endpoint=SdKernelServices.registry().checkService(name);if(endpoint==null)continue;
+        for(IBinder endpoint:listProcessEndpoints(prefix,self)){
             Parcel data=Parcel.obtain();try{
                 data.writeInterfaceToken(SdServiceEndpoint.DESCRIPTOR);intent.writeToParcel(data,0);data.writeString(type);data.writeInt(result);data.writeString(resultData);data.writeBundle(extras);data.writeStringArray(permissions);data.writeInt(user);
                 if(!endpoint.transact(SdServiceEndpoint.BROADCAST,data,null,IBinder.FLAG_ONEWAY))throw new RemoteException("Remote broadcast endpoint unavailable");

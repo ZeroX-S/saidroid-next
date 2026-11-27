@@ -59,9 +59,12 @@ inline bool alive(const Json &r) {
     if (uid != getuid())
       return false;
     if (r.contains("component")) {
-      fs::path expected = fs::path(r.at("component").get<std::string>()) /
-                          "libexec/saildroid-host";
-      if (fs::canonical("/proc/" + std::to_string(pid) + "/exe") != expected)
+      fs::path comp(r.at("component").get<std::string>());
+      fs::path actual = fs::canonical("/proc/" + std::to_string(pid) + "/exe");
+      bool match = (actual == comp / "libexec/saildroid-host");
+      if (!match && r.value("role", "") == "broker")
+        match = (actual == comp / "libexec/saildroid-binder-broker");
+      if (!match)
         return false;
     }
     auto at = s.find("State:");
