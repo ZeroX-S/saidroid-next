@@ -1,0 +1,12 @@
+[Unit]
+Description=SailDroid native permission prompts
+After=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.saildroid.Permissions
+ExecStart=/home/art/current/libexec/saildroid-permission-broker
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

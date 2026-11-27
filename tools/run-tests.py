@@ -121,6 +121,16 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
         str(REPO / 'native/host/host-bootstrap.c'),
     ], check=True)
     subprocess.run([
+        'gcc', '-O2', '-Wall', '-Wextra', '-Werror',
+        '-o', str(out / 'saildroid-launch'),
+        str(REPO / 'native/launcher/saildroid-launch.c'),
+    ], check=True)
+    subprocess.run([
+        'gcc', '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror',
+        *jni_flags, str(REPO / 'native/permissions/client.c'),
+        '-o', str(out / 'libsdpermissions.so'), *gio_flags,
+    ], check=True)
+    subprocess.run([
         'g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-fPIC', '-shared',
         '-o', str(out / 'libsdhostapi.so'),
         str(REPO / 'native/host/host-api.cpp'),
@@ -182,6 +192,24 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
             '-Wl,--allow-shlib-undefined', *qt_libs,
             '-o', str(out / 'sdwebviewd'),
         ], check=True)
+        if subprocess.call(['pkg-config', '--exists', 'Qt5DBus']) == 0:
+            perm_cflags = subprocess.check_output(
+                ['pkg-config', '--cflags', 'Qt5Quick', 'Qt5Qml', 'Qt5Gui', 'Qt5DBus', 'Qt5Core'],
+                text=True,
+            ).split()
+            perm_libs = subprocess.check_output(
+                ['pkg-config', '--libs', 'Qt5Quick', 'Qt5Qml', 'Qt5Gui', 'Qt5DBus', 'Qt5Core'],
+                text=True,
+            ).split()
+            subprocess.run([str(moc), str(REPO / 'native/permissions/decision.h'), '-o', str(out / 'moc-decision.cpp')], check=True)
+            subprocess.run([
+                'g++', '-std=c++14', '-O2', '-fPIC', '-Wall', '-Wextra', '-Werror',
+                '-Wno-deprecated-copy', '-Wno-deprecated-declarations', '-Wno-stringop-overread', '-DQT_NO_KEYWORDS',
+                *perm_cflags,
+                str(REPO / 'native/permissions/broker.cpp'), str(out / 'moc-decision.cpp'),
+                '-Wl,--allow-shlib-undefined', *perm_libs,
+                '-o', str(out / 'saildroid-permission-broker'),
+            ], check=True)
     return out
 
 
