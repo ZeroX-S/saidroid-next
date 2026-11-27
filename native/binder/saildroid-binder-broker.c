@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/android/binder.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -73,6 +74,11 @@ _Static_assert(sizeof(struct binder_fd_object) == 24,
 
 #define STATUS_ERROR                (-1)
 #define STATUS_UNKNOWN_TRANSACTION  (-EBADMSG)
+
+/* Java Parcel exception codes (android.os.Parcel). */
+#define EX_SECURITY                 (-1)
+#define EX_NULL_POINTER             (-4)
+#define EX_ILLEGAL_STATE            (-5)
 
 struct service_entry {
     char name[MAX_SERVICE_NAME_LEN];
@@ -361,6 +367,11 @@ static bool pout_write_string16_utf8(struct parcel_out *out, const char *s) {
     return true;
 }
 
+static bool pout_write_exception(struct parcel_out *out, int32_t code,
+                                 const char *msg) {
+    return pout_write_i32(out, code) && pout_write_string16_utf8(out, msg);
+}
+
 static bool pout_write_null_binder(struct parcel_out *out) {
     struct flat_binder_object obj;
     memset(&obj, 0, sizeof(obj));
@@ -521,6 +532,15 @@ static bool is_private_name(const char *name) {
 static struct service_entry *find_service(const char *name) {
     for (size_t i = 0; i < g_service_count; i++) {
         if (strcmp(g_services[i].name, name) == 0) {
+            return &g_services[i];
+        }
+    }
+    return NULL;
+}
+
+static struct service_entry *find_service_by_handle(uint32_t handle) {
+    for (size_t i = 0; i < g_service_count; i++) {
+        if (g_services[i].handle == handle) {
             return &g_services[i];
         }
     }
@@ -718,9 +738,13 @@ static void handle_service_manager(const struct binder_transaction_data *txn,
 
     if (txn->code == ADD_SERVICE_TRANSACTION) {
         char name[MAX_SERVICE_NAME_LEN];
+        name[0] = '\0';
         bool is_null = true;
         if (!pin_read_string16_utf8(in, name, sizeof(name), &is_null) ||
             is_null || !is_private_name(name)) {
+            fprintf(stderr,
+                    "SDBINDER=add_service_rejected|reason=invalid_name|name=%s|pid=%d\n",
+                    is_null ? "<null>" : name, (int)txn->sender_pid);
             *reply_status = STATUS_ERROR;
             return;
         }
@@ -728,6 +752,9 @@ static void handle_service_manager(const struct binder_transaction_data *txn,
         bool has_offset = false;
         if (!pin_read_binder(in, &obj, &has_offset) || !has_offset ||
             obj.hdr.type != BINDER_TYPE_HANDLE || obj.handle == 0U) {
+            fprintf(stderr,
+                    "SDBINDER=add_service_rejected|reason=invalid_binder|name=%s|pid=%d\n",
+                    name, (int)txn->sender_pid);
             *reply_status = STATUS_ERROR;
             return;
         }
@@ -739,7 +766,17 @@ static void handle_service_manager(const struct binder_transaction_data *txn,
         struct service_entry *existing = find_service(name);
         if (existing) {
             if (existing->handle != obj.handle) {
-                *reply_status = STATUS_ERROR;
+                fprintf(stderr,
+                        "SDBINDER=add_service_duplicate|name=%s|existing_handle=%u|new_handle=%u|pid=%d\n",
+                        existing->name, existing->handle, obj.handle,
+                        (int)txn->sender_pid);
+                if (pout_write_exception(
+                        reply, EX_ILLEGAL_STATE,
+                        "Private process endpoint already registered")) {
+                    *send_parcel = true;
+                } else {
+                    *reply_status = STATUS_ERROR;
+                }
                 return;
             }
             existing->pid = txn->sender_pid;
@@ -749,15 +786,26 @@ static void handle_service_manager(const struct binder_transaction_data *txn,
             return;
         }
 
+        /* Check for an already-registered service sharing this IBinder handle
+         * (e.g. multi-authority ContentProvider) BEFORE adding a new slot. */
+        struct service_entry *shared = find_service_by_handle(obj.handle);
+        bool has_shared = (shared != NULL);
+        binder_uintptr_t death_cookie = has_shared ? shared->death_cookie : 0U;
+
         struct service_entry *entry = add_service_slot();
         if (!entry) {
+            fprintf(stderr,
+                    "SDBINDER=add_service_rejected|reason=oom|name=%s|pid=%d\n",
+                    name, (int)txn->sender_pid);
             *reply_status = STATUS_ERROR;
             return;
         }
-        binder_uintptr_t death_cookie = g_next_death_cookie++;
-        if (death_cookie < DEATH_COOKIE_BASE) {
-            death_cookie = DEATH_COOKIE_BASE;
-            g_next_death_cookie = death_cookie + 1U;
+        if (!has_shared) {
+            death_cookie = g_next_death_cookie++;
+            if (death_cookie < DEATH_COOKIE_BASE) {
+                death_cookie = DEATH_COOKIE_BASE;
+                g_next_death_cookie = death_cookie + 1U;
+            }
         }
         snprintf(entry->name, sizeof(entry->name), "%s", name);
         entry->handle = obj.handle;
@@ -765,15 +813,18 @@ static void handle_service_manager(const struct binder_transaction_data *txn,
         entry->death_cookie = death_cookie;
         entry->is_process = (strncmp(name, "saidroid.process.", 17U) == 0);
 
-        /* Retain handle & link to death BEFORE BC_FREE_BUFFER is emitted. */
-        uint32_t handle = obj.handle;
-        struct binder_handle_cookie hc = {
-            .handle = handle,
-            .cookie = death_cookie,
-        };
-        (void)bc_append_cmd(bc, BC_INCREFS, &handle, sizeof(handle));
-        (void)bc_append_cmd(bc, BC_ACQUIRE, &handle, sizeof(handle));
-        (void)bc_append_cmd(bc, BC_REQUEST_DEATH_NOTIFICATION, &hc, sizeof(hc));
+        if (!has_shared) {
+            /* Retain handle & link to death BEFORE BC_FREE_BUFFER is emitted. */
+            uint32_t handle = obj.handle;
+            struct binder_handle_cookie hc = {
+                .handle = handle,
+                .cookie = death_cookie,
+            };
+            (void)bc_append_cmd(bc, BC_INCREFS, &handle, sizeof(handle));
+            (void)bc_append_cmd(bc, BC_ACQUIRE, &handle, sizeof(handle));
+            (void)bc_append_cmd(bc, BC_REQUEST_DEATH_NOTIFICATION, &hc,
+                                sizeof(hc));
+        }
 
         fprintf(stderr, "SDBINDER=endpoint_registered|name=%s|pid=%d\n",
                 entry->name, (int)txn->sender_pid);
@@ -1077,25 +1128,42 @@ static void handle_dead_binder(binder_uintptr_t cookie) {
 
     bool found = false;
     uint32_t handle = 0;
-    pid_t dead_pid = 0;
-    bool was_process = false;
+    pid_t dead_pids[64];
+    size_t dead_pid_count = 0;
 
-    for (size_t i = 0; i < g_service_count; i++) {
+    size_t i = g_service_count;
+    while (i > 0U) {
+        i--;
         if (g_services[i].death_cookie == cookie) {
             handle = g_services[i].handle;
-            dead_pid = g_services[i].pid;
-            was_process = g_services[i].is_process;
+            if (g_services[i].is_process) {
+                pid_t pid = g_services[i].pid;
+                bool seen = false;
+                for (size_t j = 0; j < dead_pid_count; j++) {
+                    if (dead_pids[j] == pid) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen &&
+                    dead_pid_count < (sizeof(dead_pids) / sizeof(dead_pids[0]))) {
+                    dead_pids[dead_pid_count++] = pid;
+                }
+            }
             if (i + 1U < g_service_count) {
                 g_services[i] = g_services[g_service_count - 1U];
             }
             g_service_count--;
             found = true;
-            break;
         }
     }
 
-    if (found && was_process && !pid_has_process_endpoint(dead_pid)) {
-        close_sensor_conns_for_pid(dead_pid);
+    if (found) {
+        for (size_t j = 0; j < dead_pid_count; j++) {
+            if (!pid_has_process_endpoint(dead_pids[j])) {
+                close_sensor_conns_for_pid(dead_pids[j]);
+            }
+        }
     }
 
     (void)bc_append_cmd(&bc, BC_DEAD_BINDER_DONE, &cookie, sizeof(cookie));
@@ -1110,6 +1178,19 @@ static void process_binder_events(void) {
     uint8_t readbuf[MAX_BR_BUF_BYTES];
 
     for (;;) {
+        struct pollfd pfd = {
+            .fd = g_binder_fd,
+            .events = POLLIN,
+            .revents = 0,
+        };
+        int pr = poll(&pfd, 1, 0);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        if (pr <= 0) {
+            return;
+        }
+
         struct binder_write_read bwr;
         memset(&bwr, 0, sizeof(bwr));
         bwr.read_size = sizeof(readbuf);

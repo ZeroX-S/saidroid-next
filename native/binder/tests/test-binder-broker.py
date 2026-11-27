@@ -79,12 +79,20 @@ struct active_buf {
     bool in_use;
 };
 
+#define MAX_DEATH_NOTIFS 64
+struct death_notif {
+    uint32_t handle;
+    binder_uintptr_t cookie;
+    bool active;
+};
+
 static int g_fake_fd = -1;
 static uint8_t *g_mmap_base = NULL;
 static size_t g_mmap_size = 0;
 static size_t g_mmap_cursor = 0;
 static struct active_buf g_bufs[MAX_ACTIVE_BUFS];
 static int g_active_count = 0;
+static struct death_notif g_death_notifs[MAX_DEATH_NOTIFS];
 
 static const char *binder_path(void) {
     const char *p = getenv("SAILDROID_BINDER_DEVICE");
@@ -320,7 +328,7 @@ int close(int fd) {
     return real_close(fd);
 }
 
-static void handle_bc_stream(const uint8_t *buf, size_t len) {
+static int handle_bc_stream(const uint8_t *buf, size_t len) {
     size_t pos = 0;
     while (pos + 4 <= len) {
         uint32_t cmd = 0;
@@ -358,11 +366,45 @@ static void handle_bc_stream(const uint8_t *buf, size_t len) {
             send_evt(&h, NULL, 0, NULL, 0, NULL, 0);
             break;
         }
-        case BC_REQUEST_DEATH_NOTIFICATION:
+        case BC_REQUEST_DEATH_NOTIFICATION: {
+            struct binder_handle_cookie hc;
+            memcpy(&hc, buf + pos, sizeof(hc));
+            pos += sizeof(hc);
+            for (int i = 0; i < MAX_DEATH_NOTIFS; i++) {
+                if (g_death_notifs[i].active && g_death_notifs[i].handle == hc.handle) {
+                    errno = EINVAL;
+                    return -1;
+                }
+            }
+            int slot = -1;
+            for (int i = 0; i < MAX_DEATH_NOTIFS; i++) {
+                if (!g_death_notifs[i].active) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                errno = ENOMEM;
+                return -1;
+            }
+            g_death_notifs[slot].handle = hc.handle;
+            g_death_notifs[slot].cookie = hc.cookie;
+            g_death_notifs[slot].active = true;
+            h.a = hc.handle;
+            h.b = hc.cookie;
+            send_evt(&h, NULL, 0, NULL, 0, NULL, 0);
+            break;
+        }
         case BC_CLEAR_DEATH_NOTIFICATION: {
             struct binder_handle_cookie hc;
             memcpy(&hc, buf + pos, sizeof(hc));
             pos += sizeof(hc);
+            for (int i = 0; i < MAX_DEATH_NOTIFS; i++) {
+                if (g_death_notifs[i].active && g_death_notifs[i].handle == hc.handle &&
+                    g_death_notifs[i].cookie == hc.cookie) {
+                    g_death_notifs[i].active = false;
+                }
+            }
             h.a = hc.handle;
             h.b = hc.cookie;
             send_evt(&h, NULL, 0, NULL, 0, NULL, 0);
@@ -372,6 +414,11 @@ static void handle_bc_stream(const uint8_t *buf, size_t len) {
             binder_uintptr_t cookie = 0;
             memcpy(&cookie, buf + pos, sizeof(cookie));
             pos += sizeof(cookie);
+            for (int i = 0; i < MAX_DEATH_NOTIFS; i++) {
+                if (g_death_notifs[i].active && g_death_notifs[i].cookie == cookie) {
+                    g_death_notifs[i].active = false;
+                }
+            }
             h.a = cookie;
             send_evt(&h, NULL, 0, NULL, 0, NULL, 0);
             break;
@@ -416,9 +463,10 @@ static void handle_bc_stream(const uint8_t *buf, size_t len) {
             break;
         }
         default:
-            return;
+            return 0;
         }
     }
+    return 0;
 }
 
 int ioctl(int fd, unsigned long req, ...) {
@@ -444,8 +492,10 @@ int ioctl(int fd, unsigned long req, ...) {
         if (req == (unsigned long)BINDER_WRITE_READ) {
             struct binder_write_read *bwr = (struct binder_write_read *)arg;
             if (bwr->write_size > 0) {
-                handle_bc_stream((const uint8_t *)(uintptr_t)bwr->write_buffer,
-                                 (size_t)bwr->write_size);
+                if (handle_bc_stream((const uint8_t *)(uintptr_t)bwr->write_buffer,
+                                     (size_t)bwr->write_size) < 0) {
+                    return -1;
+                }
                 bwr->write_consumed = bwr->write_size;
             }
             if (bwr->read_size > 0) {
@@ -911,14 +961,17 @@ def main() -> None:
                 assert death_cmd['a'] == handle and death_cmd['b'] != 0
                 death_cookies[name] = death_cmd['b']
 
-            # Duplicate live service with different handle rejected
+            # Duplicate live service with different handle returns Java Parcel EX_ILLEGAL_STATE (-5)
             p_head = pack_interface_token('android.os.IServiceManager') + pack_string16('saidroid.process.com.demo.proc1')
             rep, _ = sess.send_txn(
                 0, ADD_SERVICE_TRANSACTION,
                 p_head + pack_flat_handle(99) + struct.pack('<ii', 0, 0),
                 offsets=[len(p_head)], sender_pid=1009,
             )
-            assert rep['flags'] == TF_STATUS_CODE and struct.unpack('<i', rep['data'])[0] == -1
+            assert rep['flags'] == 0 and rep['offs'] == b'', rep
+            (ex_code,) = struct.unpack_from('<i', rep['data'], 0)
+            ex_msg, _ = unpack_string16(rep['data'], 4)
+            assert ex_code == -5 and ex_msg == 'Private process endpoint already registered', (ex_code, ex_msg)
 
             # GET_SERVICE returns handle 10 with offset 0
             req = pack_interface_token('android.os.IServiceManager') + pack_string16('saidroid.process.com.demo.proc1')
@@ -1095,6 +1148,60 @@ def main() -> None:
             evts = poller.poll(500)
             assert evts and (evts[0][1] & select.POLLHUP), f'sensor conn did not HUP after BR_DEAD_BINDER: {evts}'
 
+            # 12b. Multi-authority registration sharing one IBinder handle + single BR_DEAD_BINDER eviction
+            p_head = pack_interface_token('android.os.IServiceManager') + pack_string16('saidroid.provider.com.demo.multi1')
+            rep, cmds1 = sess.send_txn(
+                0, ADD_SERVICE_TRANSACTION,
+                p_head + pack_flat_handle(45) + struct.pack('<ii', 0, 0),
+                offsets=[len(p_head)], sender_pid=1001,
+            )
+            assert rep['flags'] == 0 and rep['data'] == b'' and rep['offs'] == b''
+            cmd_ids1 = [c['cmd'] for c in cmds1]
+            assert BC_INCREFS in cmd_ids1 and BC_ACQUIRE in cmd_ids1 and BC_REQUEST_DEATH_NOTIFICATION in cmd_ids1
+            assert cmd_ids1.index(BC_ACQUIRE) < cmd_ids1.index(BC_FREE_BUFFER)
+            multi_cookie = [c for c in cmds1 if c['cmd'] == BC_REQUEST_DEATH_NOTIFICATION][0]['b']
+            assert multi_cookie != 0
+
+            p_head = pack_interface_token('android.os.IServiceManager') + pack_string16('saidroid.provider.com.demo.multi2')
+            rep, cmds2 = sess.send_txn(
+                0, ADD_SERVICE_TRANSACTION,
+                p_head + pack_flat_handle(45) + struct.pack('<ii', 0, 0),
+                offsets=[len(p_head)], sender_pid=1001,
+            )
+            assert rep['flags'] == 0 and rep['data'] == b'' and rep['offs'] == b''
+            cmd_ids2 = [c['cmd'] for c in cmds2]
+            assert cmd_ids2 == [BC_FREE_BUFFER], f'expected zero extra refcount/death cmds on shared handle, got {cmd_ids2}'
+
+            for mname in ('saidroid.provider.com.demo.multi1', 'saidroid.provider.com.demo.multi2'):
+                req = pack_interface_token('android.os.IServiceManager') + pack_string16(mname)
+                rep, _ = sess.send_txn(0, GET_SERVICE_TRANSACTION, req)
+                assert rep['flags'] == 0 and unpack_offsets(rep['offs']) == [0]
+                t, _, h, _ = unpack_flat_obj(rep['data'])
+                assert t == BINDER_TYPE_HANDLE and h == 45, (mname, t, h)
+
+            req = (pack_interface_token('android.os.IServiceManager')
+                   + pack_string16('saidroid.provider.com.demo.multi')
+                   + pack_string16(None))
+            rep, _ = sess.send_txn(0, LIST_BY_PREFIX_TRANSACTION, req)
+            (cnt,) = struct.unpack_from('<i', rep['data'], 0)
+            assert cnt == 2 and unpack_offsets(rep['offs']) == [4, 28], (cnt, rep['offs'])
+            assert unpack_flat_obj(rep['data'], 4)[2] == 45 and unpack_flat_obj(rep['data'], 28)[2] == 45
+
+            # Single BR_DEAD_BINDER for handle 45 evicts BOTH multi1 and multi2 once
+            sess.send_dead_binder(multi_cookie)
+            ev1 = sess.recv_evt()
+            ev2 = sess.recv_evt()
+            ev3 = sess.recv_evt()
+            assert (ev1['cmd'], ev1['a']) == (BC_DEAD_BINDER_DONE, multi_cookie), ev1
+            assert (ev2['cmd'], ev2['a']) == (BC_RELEASE, 45), ev2
+            assert (ev3['cmd'], ev3['a']) == (BC_DECREFS, 45), ev3
+
+            for mname in ('saidroid.provider.com.demo.multi1', 'saidroid.provider.com.demo.multi2'):
+                req = pack_interface_token('android.os.IServiceManager') + pack_string16(mname)
+                rep, _ = sess.send_txn(0, CHECK_SERVICE_TRANSACTION, req)
+                assert rep['flags'] == 0 and len(rep['offs']) == 0
+                assert unpack_flat_obj(rep['data']) == (BINDER_TYPE_BINDER, 0, 0, 0), mname
+
             # 13. Clean shutdown via control socket close\n
             assert ctrl_request(ctrl_sock, b'close\n') == b'closing\n'
             rc = proc.wait(timeout=5)
@@ -1116,11 +1223,12 @@ def main() -> None:
                 f'SDBINDER=context_manager|pid={proc.pid}',
                 f'SDBINDER=registry_ready|pid={proc.pid}',
                 'SDBINDER=endpoint_registered|name=saidroid.process.com.demo.proc1|pid=1001',
+                'SDBINDER=add_service_duplicate|name=saidroid.process.com.demo.proc1|existing_handle=10|new_handle=99|pid=1009',
                 'SDBINDER=dump|services=0|sensor_conns=0',
             ]:
                 assert expected_marker in logs, f'missing log {expected_marker!r} in:\n{logs}'
 
-            print('BINDER_BROKER=PASS|cases=elf-libc-only,negative-startup,control-socket,ism-wire,list-by-prefix,sensor-server,sensor-fd-pass,sensor-destroy,sensor-32-cap,refcounts,dead-binder-eviction,clean-close')
+            print('BINDER_BROKER=PASS|cases=elf-libc-only,negative-startup,control-socket,ism-wire,list-by-prefix,sensor-server,sensor-fd-pass,sensor-destroy,sensor-32-cap,refcounts,dead-binder-eviction,multi-authority,clean-close')
         finally:
             for fd in received_fds:
                 try:

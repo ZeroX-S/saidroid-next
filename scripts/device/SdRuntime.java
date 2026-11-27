@@ -73,8 +73,12 @@ public final class SdRuntime {
                 }
                 if (previous != null) {
                     previous.uncaughtException(thread, failure);
-                } else {
-                    failure.printStackTrace();
+                    return;
+                }
+                System.err.print("Exception in thread \"" + (thread != null ? thread.getName() : "unknown") + "\" ");
+                if (failure != null) failure.printStackTrace(System.err);
+                if ((Looper.getMainLooper() != null && thread == Looper.getMainLooper().getThread())
+                        || (thread != null && "FinalizerWatchdogDaemon".equals(thread.getName()))) {
                     Runtime.getRuntime().halt(10);
                 }
             }

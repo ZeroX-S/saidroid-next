@@ -165,6 +165,38 @@ int main() {
     expect_mask(tf.fg_mask, {2, 3, 4, 5}, "freq-fg");
     expect_mask(tf.aot_mask, {0, 1}, "freq-aot");
 
+    // Offline big/little cores at boot: present=0-7, online=0-2
+    fs::path sys_offline = root / "sys_offline";
+    write_file(sys_offline / "present", "0-7\n");
+    write_file(sys_offline / "online", "0-2\n");
+    for (int i = 0; i < 6; ++i)
+      write_file(sys_offline / ("cpu" + std::to_string(i)) / "cpu_capacity",
+                 "517\n");
+    for (int i = 6; i < 8; ++i)
+      write_file(sys_offline / ("cpu" + std::to_string(i)) / "cpu_capacity",
+                 "1024\n");
+    auto toff = sd_sched_detect_topology_from(sys_offline.string(), nullptr, "",
+                                              false);
+    assert(toff.capacity_source == "cpu_capacity");
+    assert(!toff.uniform && toff.online_count == 8);
+    expect_mask(toff.little, {0, 1, 2, 3, 4, 5}, "offline-present-little");
+    expect_mask(toff.big, {6, 7}, "offline-present-big");
+    expect_mask(toff.fg_mask, {0, 1, 2, 3, 4, 5, 6, 7}, "offline-present-fg");
+    expect_mask(toff.bg_mask, {0, 1, 2, 3, 4, 5}, "offline-present-bg");
+    expect_mask(toff.aot_mask, {0, 1, 2, 3, 4, 5}, "offline-present-aot");
+
+    cpu_set_t online_boot = sd_sched_read_online_mask(sys_offline.string());
+    expect_mask(sd_sched_resolve_effective_mask(toff.bg_mask, online_boot,
+                                                toff.all_online),
+                {0, 1, 2}, "offline-boot-bg-resolved");
+    cpu_set_t online_full = mask_of({0, 1, 2, 3, 4, 5, 6, 7});
+    expect_mask(sd_sched_resolve_effective_mask(toff.bg_mask, online_full,
+                                                toff.all_online),
+                {0, 1, 2, 3, 4, 5}, "online-full-bg-resolved");
+    expect_mask(sd_sched_resolve_effective_mask(toff.fg_mask, online_full,
+                                                toff.all_online),
+                {0, 1, 2, 3, 4, 5, 6, 7}, "online-full-fg-resolved");
+
     fs::remove_all(root);
   }
 

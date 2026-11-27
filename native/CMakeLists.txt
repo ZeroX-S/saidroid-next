@@ -356,7 +356,7 @@ set_target_properties(saildroid-host PROPERTIES
   CXX_STANDARD_REQUIRED ON
   CXX_EXTENSIONS OFF
   BUILD_WITH_INSTALL_RPATH TRUE
-  INSTALL_RPATH "/home/art/lib"
+  INSTALL_RPATH "$ORIGIN/../lib:/home/art/lib"
   INSTALL_RPATH_USE_LINK_PATH FALSE
 )
 set_source_files_properties(

@@ -260,6 +260,41 @@ inline cpu_set_t sd_sched_read_online_mask(
   return online;
 }
 
+inline cpu_set_t sd_sched_read_present_mask(
+    const std::string &sys_cpu_root = "/sys/devices/system/cpu") {
+  cpu_set_t present{};
+  CPU_ZERO(&present);
+  std::string text;
+  if (sd_sched_detail::read_small_file(sys_cpu_root + "/present", text) &&
+      sd_sched_parse_cpu_list(text, &present) && CPU_COUNT(&present) > 0) {
+    return present;
+  }
+  return sd_sched_read_online_mask(sys_cpu_root);
+}
+
+namespace sd_sched_detail {
+
+inline bool read_self_cpus_allowed(cpu_set_t *out) {
+  if (!out)
+    return false;
+  CPU_ZERO(out);
+  std::ifstream f("/proc/self/status");
+  if (!f)
+    return false;
+  constexpr const char kPrefix[] = "Cpus_allowed_list:";
+  constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.compare(0, kPrefixLen, kPrefix) == 0) {
+      return sd_sched_parse_cpu_list(line.substr(kPrefixLen), out) &&
+             CPU_COUNT(out) > 0;
+    }
+  }
+  return false;
+}
+
+} // namespace sd_sched_detail
+
 inline cpu_set_t sd_sched_resolve_effective_mask(const cpu_set_t &target,
                                                  const cpu_set_t &current_online,
                                                  const cpu_set_t &fallback) {
@@ -456,38 +491,52 @@ inline bool sd_sched_write_topology_cache(const SdCpuTopology &topo,
 inline SdCpuTopology sd_sched_detect_topology_from(
     const std::string &sys_cpu_root, const cpu_set_t *inherited_allowed = nullptr,
     const std::string &cache_path = "", bool allow_microbench = true) {
-  cpu_set_t allowed{};
-  CPU_ZERO(&allowed);
-  if (inherited_allowed) {
-    allowed = *inherited_allowed;
-  } else if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
-    CPU_ZERO(&allowed);
-  }
-
+  cpu_set_t present = sd_sched_read_present_mask(sys_cpu_root);
   cpu_set_t online = sd_sched_read_online_mask(sys_cpu_root);
-  cpu_set_t effective{};
-  CPU_ZERO(&effective);
-  if (CPU_COUNT(&allowed) > 0) {
-    CPU_AND(&effective, &online, &allowed);
-    if (CPU_COUNT(&effective) == 0)
-      effective = allowed;
+  cpu_set_t discover{};
+  CPU_ZERO(&discover);
+  if (inherited_allowed != nullptr && CPU_COUNT(inherited_allowed) > 0) {
+    CPU_AND(&discover, &present, inherited_allowed);
+    if (CPU_COUNT(&discover) == 0)
+      discover = *inherited_allowed;
+  } else if (sys_cpu_root == "/sys/devices/system/cpu") {
+    cpu_set_t allowed{};
+    CPU_ZERO(&allowed);
+    if (sd_sched_detail::read_self_cpus_allowed(&allowed) &&
+        CPU_COUNT(&allowed) > 0) {
+      CPU_AND(&discover, &present, &allowed);
+      if (CPU_COUNT(&discover) == 0)
+        discover = present;
+    } else {
+      discover = present;
+    }
   } else {
-    effective = online;
+    discover = present;
   }
 
-  std::vector<int> cpu_ids;
-  for (int c = 0; c < CPU_SETSIZE; ++c) {
-    if (CPU_ISSET(c, &effective))
-      cpu_ids.push_back(c);
-  }
+  auto mask_to_ids = [](const cpu_set_t &mask) {
+    std::vector<int> ids;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+      if (CPU_ISSET(c, &mask))
+        ids.push_back(c);
+    }
+    return ids;
+  };
+
+  std::vector<int> cpu_ids = mask_to_ids(discover);
   if (cpu_ids.empty())
     cpu_ids.push_back(0);
+
+  cpu_set_t discover_online{};
+  CPU_ZERO(&discover_online);
+  CPU_AND(&discover_online, &discover, &online);
+  std::vector<int> online_ids = mask_to_ids(discover_online);
 
   std::vector<SdCpuInfo> infos;
   infos.reserve(cpu_ids.size());
   std::string source = "uniform";
 
-  // 1. cpu<N>/cpu_capacity
+  // 1. cpu<N>/cpu_capacity across discover
   bool ok = true;
   for (int c : cpu_ids) {
     double cap = 0.0;
@@ -501,27 +550,33 @@ inline SdCpuTopology sd_sched_detect_topology_from(
   if (ok) {
     source = "cpu_capacity";
   } else {
-    // 2. cpu<N>/cpufreq/cpuinfo_max_freq
-    infos.clear();
-    ok = true;
-    for (int c : cpu_ids) {
-      double freq = 0.0;
-      if (!sd_sched_detail::read_positive_double(
-              sys_cpu_root + "/cpu" + std::to_string(c) +
-                  "/cpufreq/cpuinfo_max_freq",
-              freq)) {
-        ok = false;
-        break;
+    // 2. cpu<N>/cpufreq/cpuinfo_max_freq across discover, retrying discover & online
+    auto probe_max_freq = [&](const std::vector<int> &ids) {
+      infos.clear();
+      for (int c : ids) {
+        double freq = 0.0;
+        if (!sd_sched_detail::read_positive_double(
+                sys_cpu_root + "/cpu" + std::to_string(c) +
+                    "/cpufreq/cpuinfo_max_freq",
+                freq)) {
+          return false;
+        }
+        infos.push_back({c, freq});
       }
-      infos.push_back({c, freq});
+      return !infos.empty();
+    };
+    ok = probe_max_freq(cpu_ids);
+    if (!ok && !online_ids.empty() && online_ids.size() < cpu_ids.size()) {
+      ok = probe_max_freq(online_ids);
     }
     if (ok) {
       source = "cpuinfo_max_freq";
-    } else if (allow_microbench && cpu_ids.size() > 1 && cpu_ids.size() <= 32 &&
+    } else if (allow_microbench && online_ids.size() > 1 &&
+               online_ids.size() <= 32 &&
                sys_cpu_root == "/sys/devices/system/cpu") {
-      // 3. Fallback 250k xorshift64* ALU microbenchmark
+      // 3. Fallback 250k xorshift64* ALU microbenchmark (online CPUs only)
       infos.clear();
-      for (int c : cpu_ids) {
+      for (int c : online_ids) {
         infos.push_back({c, sd_sched_detail::microbench_cpu_score(c)});
       }
       source = "microbench";
