@@ -6,7 +6,8 @@ import android.os.Bundle;
 
 public final class LifecycleApplication extends Application implements Application.ActivityLifecycleCallbacks {
     static int started,resumed,violations;
-    static boolean transition,childSeen;
+    static boolean transition,childSeen,standardStackChecked,singleTopChecked;
+    static int baseStackDepth=1;
     static int returns;
     @Override public void onCreate(){super.onCreate();registerActivityLifecycleCallbacks(this);}
     static void require(boolean condition,String reason){if(!condition){violations++;System.err.println("LIFECYCLE=violation|reason="+reason);}}

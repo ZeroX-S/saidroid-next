@@ -147,8 +147,13 @@ public final class SdActivityManagerService implements InvocationHandler {
             }
             record.filters.add(new ReceiverFilter(filter, (String) args[4]));
         }
-        // No host sticky-event source is connected yet. There is no previously
-        // received sticky Intent to return; do not invent battery/network state.
+        if (filter.hasAction(Intent.ACTION_BATTERY_CHANGED)) {
+            Intent sticky = SdBattery.stickyIntent();
+            if (sticky != null && filter.match(sticky.getAction(), null, sticky.getScheme(),
+                    sticky.getData(), sticky.getCategories(), "SailDroidStickyBattery") >= 0) {
+                return sticky;
+            }
+        }
         return null;
     }
 
@@ -516,6 +521,21 @@ public final class SdActivityManagerService implements InvocationHandler {
             ActivityManager.RunningAppProcessInfo current = snapshot();
             return current != null && current.pkgList[0].equals(args[0])
                     ? current.processState : ActivityManager.PROCESS_STATE_NONEXISTENT;
+        }
+        if ("isUserAMonkey".equals(name)) return false;
+        if ("getProcessesInErrorState".equals(name)) return null;
+        if ("getConfiguration".equals(name)) return SdActivityHost.displayConfiguration();
+        if ("isBackgroundRestricted".equals(name)) {
+            if (!SdApkPackage.NAME.equals(args[0])) throw new SecurityException("Background restriction package differs");
+            return false;
+        }
+        if ("unstableProviderDied".equals(name) || "noteWakeupAlarm".equals(name)
+                || "noteAlarmStart".equals(name) || "noteAlarmFinish".equals(name)) {
+            return null;
+        }
+        if ("handleApplicationWtf".equals(name)) {
+            System.err.println("SDDIAGNOSTICS=application_wtf|tag=" + args[1]);
+            return false;
         }
         if ("testIsSystemReady".equals(name)) return snapshot() != null;
         throw SdRuntimeDiagnostics.unsupported("SaiDroid ActivityManager",method);

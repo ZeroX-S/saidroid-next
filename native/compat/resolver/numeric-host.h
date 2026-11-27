@@ -26,13 +26,20 @@ static int sd_numeric_ipv4_decimal(const char *host, char normalized[16]) {
     return 1;
 }
 
+static int sd_numeric_host_netid_known(unsigned netid) {
+    if (netid == 0) return 1;
+    if (netid > 65535u) return 0;
+    int (*known)(unsigned) = (int (*)(unsigned))dlsym(RTLD_DEFAULT, "sd_network_id_known");
+    return known ? known(netid) : 0;
+}
+
 struct bionic_addrinfo;
 int bionic_android_getaddrinfofornet(const char *host, const char *service,
         const struct bionic_addrinfo *hints, unsigned netid, unsigned mark,
         struct bionic_addrinfo **result) {
     if (!result) { errno = EINVAL; return EAI_SYSTEM; }
     *result = NULL;
-    if (netid || mark) { errno = ENONET; return EAI_SYSTEM; }
+    if (mark || !sd_numeric_host_netid_known(netid)) { errno = ENONET; return EAI_SYSTEM; }
     int flags = 0;
     /* ai_flags is the first int in both existing translator and Android ABI. */
     if (hints) memcpy(&flags, hints, sizeof(flags));

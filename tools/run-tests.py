@@ -301,11 +301,13 @@ def main() -> None:
             'check-activity-task-id.py',
             'check-audio-speakerphone.py',
             'check-connectivity-callbacks.py',
+            'check-connectivity-snapshot.py',
             'check-cover-snapshot.py',
             'check-foreign-broadcast.py',
             'check-input-method-finish.py',
             'check-package-safe-mode.py',
             'check-text-services.py',
+            'check-track-b-contracts.py',
             'check-wake-locks.py',
         }
         device_tests_framework_only = {

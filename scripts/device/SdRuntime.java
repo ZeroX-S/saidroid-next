@@ -34,6 +34,7 @@ public final class SdRuntime {
         if(driver!=null&&!SdBridge.configurePrivateBinder(driver))throw new IllegalStateException("Private Binder setup failed");
         if(SdBridge.registerFrameworkNatives()<1)throw new IllegalStateException("Android native registration failed");
         SdTls.install();
+        SdConnectivity.installResolver();
         if(application){
         if(!SdBridge.installClassLoaderNamespaces())throw new IllegalStateException("Application native namespace backend unavailable");
         SdClassLoaderNamespaces.installNativePathListener();
@@ -126,8 +127,9 @@ public final class SdRuntime {
             set(data,"buildSerial",android.os.Build.UNKNOWN);
             ArrayList<ProviderInfo> providers=new ArrayList<ProviderInfo>();
             for(android.content.pm.PackageParser.Provider provider:SdApkPackage.parsed().providers){
+                if(!SdComponentState.enabled(new android.content.ComponentName(SdApkPackage.NAME,provider.info.name),provider.info.enabled))continue;
                 String process=SdApkPackage.providerProcess(provider.info);if(!process.equals(SdApkPackage.processName()))continue;
-                ProviderInfo info=new ProviderInfo(provider.info);info.processName=process;info.applicationInfo=app;info.metaData=provider.metaData;providers.add(info);
+                ProviderInfo info=new ProviderInfo(provider.info);info.enabled=true;info.processName=process;info.applicationInfo=app;info.metaData=provider.metaData;providers.add(info);
             }
             set(data,"providers",providers);
             if(SdInstrumentation.requested())SdInstrumentation.bind(data);

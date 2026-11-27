@@ -42,6 +42,7 @@ public final class SdNotificationPolicy implements InvocationHandler {
         if(name.equals("areNotificationsEnabled")||name.equals("getPackageImportance")){own(args[0]);return name.equals("areNotificationsEnabled")?Boolean.FALSE:Integer.valueOf(NotificationManager.IMPORTANCE_NONE);}
         if(name.equals("areNotificationsEnabledForPackage")){own(args[0]);uid(args[1]);return false;}
         if(name.equals("getPrivateNotificationsAllowed"))return false; // No Android notification content can be displayed by this backend.
+        if(name.equals("getZenMode"))return android.provider.Settings.Global.ZEN_MODE_OFF;
         if(name.equals("getActiveNotifications")){own(args[0]);return new StatusBarNotification[0];}
         if(name.equals("getAppActiveNotifications")){own(args[0]);user(args[1]);return new ParceledListSlice<StatusBarNotification>(Collections.<StatusBarNotification>emptyList());}
         if(name.equals("cancelNotificationWithTag")||name.equals("cancelAllNotifications")){own(args[0]);return null;/* No posted notifications exist. */}

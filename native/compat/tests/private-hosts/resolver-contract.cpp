@@ -31,7 +31,14 @@ int main(int argc,char **argv){
         require(lookup("localhost",AF_INET,0,nullptr).count("127.0.0.1"),"Private IPv4loopback config");
         require(lookup("001.002.003.004",AF_INET,AI_NUMERICHOST,nullptr)==std::set<std::string>({"1.2.3.4"}),"Existing decimalnumeric semantics retained");
         hints.ai_flags=AI_NUMERICHOST;int rc=sd_libcore_component_getaddrinfofornet("private.invalid",nullptr,&hints,0,0,&result);require(rc==EAI_NONAME&&!result,"Numeric-only lookup cannotresolvealiases");
-        hints.ai_flags=0;errno=0;rc=sd_libcore_component_getaddrinfofornet("private.invalid",nullptr,&hints,1,0,&result);require(rc==EAI_SYSTEM&&errno==ENONET&&!result,"Nondefault network still rejected");
+        hints.ai_flags=0;errno=0;rc=sd_libcore_component_getaddrinfofornet("private.invalid",nullptr,&hints,100,0,&result);require(rc==EAI_SYSTEM&&errno==ENONET&&!result,"Unpublished network rejected");
+        const int live_ids[2]={100,101};sd_libcore_publish_network_ids(live_ids,2);
+        rc=sd_libcore_component_getaddrinfofornet("private.invalid",nullptr,&hints,100,0,&result);require(rc==0&&result,"Published primary netId resolves");freeaddrinfo(result);result=nullptr;
+        rc=sd_libcore_component_getaddrinfofornet("001.002.003.004",nullptr,&hints,101,0,&result);require(rc==0&&result,"Published secondary netId resolves");freeaddrinfo(result);result=nullptr;
+        errno=0;rc=sd_libcore_component_getaddrinfofornet("private.invalid",nullptr,&hints,999,0,&result);require(rc==EAI_SYSTEM&&errno==ENONET&&!result,"Unknown netId still rejected");
+        errno=0;rc=sd_libcore_component_getaddrinfofornet("private.invalid",nullptr,&hints,100,1,&result);require(rc==EAI_SYSTEM&&errno==ENONET&&!result,"Fwmark on published netId still rejected");
+        sd_libcore_publish_network_ids(nullptr,0);
+        errno=0;rc=sd_libcore_component_getaddrinfofornet("private.invalid",nullptr,&hints,1,0,&result);require(rc==EAI_SYSTEM&&errno==ENONET&&!result,"Nondefault network still rejected");
         rc=sd_libcore_component_getaddrinfofornet("private.invalid",nullptr,&hints,0,1,&result);require(rc==EAI_SYSTEM&&errno==ENONET&&!result,"Unsupported fwmark still rejected");
         rc=sd_libcore_component_getaddrinfofornet("private.invalid","no-such-test-service",&hints,0,0,&result);require(rc==EAI_SERVICE&&!result,"Real service error retained");
         hints.ai_family=AF_INET6;hints.ai_flags=AI_V4MAPPED;auto mapped=lookup("v4only.invalid",AF_INET6,AI_V4MAPPED,nullptr);require(mapped==std::set<std::string>({"::ffff:192.0.2.3"}),"Actual libcV4mapped flags retained");

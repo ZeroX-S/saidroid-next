@@ -20,16 +20,30 @@ final class SdConnectivitySnapshot {
         }
     }
     static final class Identities {
+        private static final int MIN_NET_ID=100,MAX_NET_ID=65535;
         private Map<String,Integer> current=new HashMap<String,Integer>();
-        private Set<Integer> used=new HashSet<Integer>();private int next=1000000;
+        private Set<Integer> used=new HashSet<Integer>();private int next=MIN_NET_ID;
         synchronized Map<String,Integer> assign(Map<String,Integer> requested)throws IOException{
             Map<String,Integer> result=new HashMap<String,Integer>();Set<Integer> nextUsed=new HashSet<Integer>(used);int candidate=next;
             for(String key:new TreeSet<String>(requested.keySet())){
-                Integer old=current.get(key);if(old!=null){result.put(key,old);continue;}
-                int id=requested.get(key);
-                if(id<=0||nextUsed.contains(id)){
-                    while(candidate>0&&nextUsed.contains(candidate))candidate++;
-                    if(candidate<=0||candidate==Integer.MAX_VALUE)throw new IOException("Network identity exhausted");id=candidate++;
+                Integer old=current.get(key);
+                if(old!=null&&old>=MIN_NET_ID&&old<=MAX_NET_ID&&!result.containsValue(old)){result.put(key,old);nextUsed.add(old);continue;}
+                int rawReq=requested.get(key);
+                int id=(rawReq>=MIN_NET_ID&&rawReq<=MAX_NET_ID)?rawReq:(rawReq>=0&&MIN_NET_ID+rawReq<=MAX_NET_ID?MIN_NET_ID+rawReq:-1);
+                if(id<MIN_NET_ID||id>MAX_NET_ID||nextUsed.contains(id)||result.containsValue(id)){
+                    int chosen=-1;
+                    for(int i=0;i<=MAX_NET_ID-MIN_NET_ID;i++){
+                        int probe=MIN_NET_ID+((candidate-MIN_NET_ID+i)%(MAX_NET_ID-MIN_NET_ID+1));
+                        if(!nextUsed.contains(probe)&&!result.containsValue(probe)){chosen=probe;candidate=probe==MAX_NET_ID?MIN_NET_ID:probe+1;break;}
+                    }
+                    if(chosen<0){
+                        for(int i=0;i<=MAX_NET_ID-MIN_NET_ID;i++){
+                            int probe=MIN_NET_ID+((candidate-MIN_NET_ID+i)%(MAX_NET_ID-MIN_NET_ID+1));
+                            if(!result.containsValue(probe)){chosen=probe;candidate=probe==MAX_NET_ID?MIN_NET_ID:probe+1;break;}
+                        }
+                    }
+                    if(chosen<0)throw new IOException("Network identity exhausted");
+                    id=chosen;
                 }
                 nextUsed.add(id);result.put(key,id);
             }
@@ -95,8 +109,10 @@ final class SdConnectivitySnapshot {
                 }
                 if(matches!=1)service=null;
                 String type=service==null?"":service.getString("type");
-                d.type=raw.getBoolean("tunnel")?ConnectivityManager.TYPE_NONE:type.equals("wifi")||raw.getBoolean("wireless")?ConnectivityManager.TYPE_WIFI:type.equals("cellular")?ConnectivityManager.TYPE_MOBILE:
-                    (type.equals("ethernet")||(raw.getInt("type")==1&&raw.getBoolean("physical")))?ConnectivityManager.TYPE_ETHERNET:ConnectivityManager.TYPE_NONE;
+                int arpType=raw.getInt("type");
+                boolean rawIp=arpType==519||arpType==530;
+                d.type=raw.getBoolean("tunnel")?ConnectivityManager.TYPE_NONE:type.equals("wifi")||raw.getBoolean("wireless")?ConnectivityManager.TYPE_WIFI:(type.equals("cellular")||rawIp)?ConnectivityManager.TYPE_MOBILE:
+                    (type.equals("ethernet")||(arpType==1&&raw.getBoolean("physical")))?ConnectivityManager.TYPE_ETHERNET:ConnectivityManager.TYPE_NONE;
                 d.caps.clearAll();
                 if(d.type==ConnectivityManager.TYPE_WIFI)d.caps.addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
                 if(d.type==ConnectivityManager.TYPE_MOBILE)d.caps.addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR);
@@ -109,7 +125,8 @@ final class SdConnectivitySnapshot {
                     d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
                     d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_FOREGROUND);
                 }
-                if(raw.getInt("operstate")==6&&raw.getInt("carrier")==1)d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED);
+                boolean linkUp=(operstate==6&&carrier==1)||(operstate==0&&(flags&1)!=0&&((flags&0x10000)!=0||(flags&0x40)!=0));
+                if(linkUp)d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED);
                 if(service!=null){
                     d.known=service.getBoolean("meteredKnown");d.metered=service.getBoolean("metered");
                     if(d.known&&!d.metered)d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
@@ -121,10 +138,12 @@ final class SdConnectivitySnapshot {
                 drafts.put(index,d);
             }
             Map<Integer,Integer>defaultIndex=new HashMap<Integer,Integer>(),bestMetric=new HashMap<Integer,Integer>(),bestTable=new HashMap<Integer,Integer>();
+            Set<Integer>anyDefaultInterfaces=new HashSet<Integer>();
             List<JSONObject>orderedRoutes=new ArrayList<JSONObject>();for(int i=0;i<ra.length();i++)orderedRoutes.add(ra.getJSONObject(i));
             Collections.sort(orderedRoutes,new Comparator<JSONObject>(){public int compare(JSONObject a,JSONObject b){return a.toString().compareTo(b.toString());}});
             for(JSONObject r:orderedRoutes){
                 int family=r.getInt("family"),table=r.getInt("table");if(family!=2&&family!=10)continue;
+                if(table!=255&&r.getInt("prefix")==0&&r.getInt("type")==1)anyDefaultInterfaces.add(r.getInt("oif"));
                 if(table!=254&&table!=253)continue;
                 if(r.getBoolean("multipath")||r.getInt("sourcePrefix")!=0||r.getInt("tos")!=0)throw new IOException("Unsupported host route selection");
                 int kind=r.getInt("type"),index=r.getInt("oif"),prefix=r.getInt("prefix");Draft d=drafts.get(index);
@@ -145,9 +164,14 @@ final class SdConnectivitySnapshot {
             if(defaults.size()>1)throw new IOException("Split-family host defaults unsupported");
             Integer selected=defaults.isEmpty()?null:defaults.iterator().next();
             if(selected!=null){Draft d=drafts.get(selected);if(d.type==ConnectivityManager.TYPE_NONE)throw new IOException("Unsupported default link transport");d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);}
-            Map<String,Integer>wanted=new HashMap<String,Integer>();for(Draft d:drafts.values())wanted.put(d.key,d.index);
+            Map<Integer,Draft>exposedDrafts=new LinkedHashMap<Integer,Draft>();
+            for(Draft d:drafts.values()){
+                boolean isSelected=selected!=null&&selected==d.index;
+                if(isSelected||(anyDefaultInterfaces.contains(d.index)&&d.type!=ConnectivityManager.TYPE_NONE))exposedDrafts.put(d.index,d);
+            }
+            Map<String,Integer>wanted=new HashMap<String,Integer>();for(Draft d:exposedDrafts.values())wanted.put(d.key,d.index);
             Map<String,Integer>ids=identities.assign(wanted);Map<Integer,Link>result=new LinkedHashMap<Integer,Link>();Integer active=null;
-            for(Draft d:drafts.values()){d.id=ids.get(d.key);result.put(d.id,new Link(d.id,d.index,d.name,d.type,d.lp,d.caps,d.known,d.metered));if(selected!=null&&selected==d.index)active=d.id;}
+            for(Draft d:exposedDrafts.values()){d.id=ids.get(d.key);result.put(d.id,new Link(d.id,d.index,d.name,d.type,d.lp,d.caps,d.known,d.metered));if(selected!=null&&selected==d.index)active=d.id;}
             return new SdConnectivitySnapshot(result,active,namespace,root.getJSONObject("resolver").getString("status"));
         }catch(IOException e){throw e;}catch(Exception e){throw new IOException("Invalid host network snapshot",e);}
     }

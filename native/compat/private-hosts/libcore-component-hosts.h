@@ -7,7 +7,7 @@ static inline int sd_libcore_component_getaddrinfofornet(const char *host,const 
         const struct addrinfo *hints,unsigned netid,unsigned mark,struct addrinfo **result){
     if(!result){errno=EINVAL;return EAI_SYSTEM;}
     *result=NULL;
-    if(netid||mark){errno=ENONET;return EAI_SYSTEM;}
+    if(mark||!sd_libcore_netid_known(netid)){errno=ENONET;return EAI_SYSTEM;}
     if(host&&(!hints||!(hints->ai_flags&AI_NUMERICHOST))){
         struct sd_host_addresses addresses;
         int matched=sd_component_hosts_addresses(host,&addresses);

@@ -1,6 +1,10 @@
 import android.net.INetworkStatsService;
+import android.net.INetworkStatsSession;
+import android.net.NetworkStats;
+import android.net.NetworkStatsHistory;
 import android.os.Binder;
 import android.os.IBinder;
+import android.os.SystemClock;
 import java.io.*;
 import java.lang.reflect.*;
 import java.util.*;
@@ -11,6 +15,36 @@ public final class SdNetworkStats implements InvocationHandler {
     private final File counters, links;
     private final Binder binder = new Binder();
     private final INetworkStatsService service;
+    private static INetworkStatsSession emptySession() {
+        final Binder sessionBinder = new Binder();
+        InvocationHandler handler = new InvocationHandler() {
+            public Object invoke(Object proxy, Method method, Object[] args) {
+                String n = method.getName();
+                if ("asBinder".equals(n)) return sessionBinder;
+                if ("toString".equals(n)) return "SailDroid empty NetworkStatsSession";
+                if ("hashCode".equals(n)) return System.identityHashCode(proxy);
+                if ("equals".equals(n)) return proxy == args[0];
+                if ("close".equals(n)) return null;
+                if ("getRelevantUids".equals(n)) return new int[0];
+                if ("getDeviceSummaryForNetwork".equals(n)
+                        || "getSummaryForNetwork".equals(n)
+                        || "getSummaryForAllUid".equals(n)) {
+                    return new NetworkStats(SystemClock.elapsedRealtime(), 0);
+                }
+                if ("getHistoryForNetwork".equals(n)
+                        || "getHistoryForUid".equals(n)
+                        || "getHistoryIntervalForUid".equals(n)) {
+                    return new NetworkStatsHistory(3600000L, 0);
+                }
+                throw SdRuntimeDiagnostics.unsupported("Network stats session", method);
+            }
+        };
+        INetworkStatsSession session = (INetworkStatsSession) Proxy.newProxyInstance(
+                INetworkStatsSession.class.getClassLoader(),
+                new Class<?>[]{INetworkStatsSession.class}, handler);
+        sessionBinder.attachInterface(session, "android.net.INetworkStatsSession");
+        return session;
+    }
     SdNetworkStats(File counters, File links) {
         this.counters = counters; this.links = links;
         service = (INetworkStatsService) Proxy.newProxyInstance(INetworkStatsService.class.getClassLoader(), new Class<?>[]{INetworkStatsService.class}, this);
@@ -60,6 +94,11 @@ public final class SdNetworkStats implements InvocationHandler {
         if(name.equals("toString"))return "Sailfish Linux interface statistics";
         if(name.equals("hashCode"))return System.identityHashCode(proxy);
         if(name.equals("equals"))return proxy==args[0];
+        if(name.equals("openSession"))return emptySession();
+        if(name.equals("openSessionForUsageStats")){
+            if(args[1]!=null&&!SdApkPackage.NAME.equals(args[1]))throw new SecurityException("NetworkStats caller package differs: "+args[1]);
+            return emptySession();
+        }
         if(name.equals("getUidStats"))return -1L; // Shared host UID cannot identify an Android application's traffic.
         if(name.equals("getMobileIfaces"))return mobile(snapshot());
         if(name.equals("getIfaceStats"))return counter(snapshot().get((String)args[0]),(Integer)args[1]);

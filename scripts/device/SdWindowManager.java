@@ -38,6 +38,7 @@ public final class SdWindowManager implements InvocationHandler {
         if(name.equals("hasNavigationBar"))return false; // Host gestures are outside the Android client area.
         if(name.equals("isSafeModeEnabled"))return false;
         if(name.equals("isKeyguardLocked")||name.equals("inKeyguardRestrictedInputMode"))return SdKeyguard.locked();
+        if(name.equals("isKeyguardSecure"))return SdKeyguard.secure();
         if(name.equals("getRotation"))return android.view.Surface.ROTATION_0;
         throw SdRuntimeDiagnostics.unsupported("Local WindowManager",m);
     }

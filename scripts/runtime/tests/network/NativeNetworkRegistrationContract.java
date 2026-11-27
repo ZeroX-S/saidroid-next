@@ -8,6 +8,7 @@ import java.lang.reflect.Method;
 /** Actual platform JNI registration and kernel Unix sockets, VM diagnostic only. */
 public final class NativeNetworkRegistrationContract {
     private static native int registerActual(long address);
+    private static native int verifyHostNetworkContract();
     public static void bootstrap(boolean register,String helper) throws Exception {
         System.load(System.getProperty("saidroid.bridge.library"));
         Class<?> bridge=Class.forName("SdBridge");
@@ -50,6 +51,10 @@ public final class NativeNetworkRegistrationContract {
         Method bind=Class.forName("android.net.NetworkUtils").getDeclaredMethod("bindSocketToNetwork",int.class,int.class);
         bind.setAccessible(true);int result=(Integer)bind.invoke(null,-1,0);
         if(result>=0)throw new AssertionError("Invalid socket did not return a real negative error: "+result);
+        if(Boolean.parseBoolean(args[0])){
+            int hostContract=verifyHostNetworkContract();
+            if(hostContract!=0)throw new AssertionError("Host network native contract failed: "+hostContract);
+        }
         System.out.println("NATIVE_NETWORK_REGISTRATION_CONTRACT=PASS|unix_roundtrip=true|kernel_peer=true|shutdown=true|invalid_fd_error="+result);
     }
 }

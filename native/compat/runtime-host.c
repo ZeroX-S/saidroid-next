@@ -11,6 +11,7 @@
 #include <stdatomic.h>
 #include <unistd.h>
 #include <netdb.h>
+#include <sys/socket.h>
 #include <jni.h>
 #include <pthread.h>
 
@@ -95,16 +96,95 @@ void bionic_android_dlwarning(void *cookie,void (*callback)(void *,const char *)
     (void)cookie;(void)callback;
 }
 
-/* Use the host resolver for the default network. Explicit Android netIds and
- * fwmarks have no host routing equivalent and must fail rather than leak onto
- * another network. The existing translator owns the addrinfo ABI conversion. */
+/* Host network snapshot published by SdConnectivity. Index 0 holds the active
+ * default netId (or 0 when no default network is active); all positive entries
+ * are live Android netIds in [100, 65535] that resolve through the single host
+ * routing domain. Explicit fwmarks and unknown netIds fail with ENONET. */
+struct sd_network_snapshot {
+    int default_id;
+    unsigned count;
+    int ids[256];
+};
+static struct sd_network_snapshot g_network_slots[4];
+static _Atomic unsigned g_network_active = 0;
+static pthread_mutex_t g_network_write_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+void sd_network_publish_ids(const int *ids, size_t count) {
+    pthread_mutex_lock(&g_network_write_mutex);
+    unsigned cur = atomic_load_explicit(&g_network_active, memory_order_relaxed);
+    unsigned next = (cur + 1u) & 3u;
+    struct sd_network_snapshot *slot = &g_network_slots[next];
+    slot->default_id = (ids && count > 0 && ids[0] > 0) ? ids[0] : 0;
+    unsigned n = 0;
+    if (ids) {
+        for (size_t i = 0; i < count && n < 256; ++i) {
+            if (ids[i] > 0) slot->ids[n++] = ids[i];
+        }
+    }
+    slot->count = n;
+    atomic_store_explicit(&g_network_active, next, memory_order_release);
+    pthread_mutex_unlock(&g_network_write_mutex);
+}
+
+int sd_network_id_known(unsigned netid) {
+    if (netid == 0) return 1;
+    if (netid > 65535u) return 0;
+    const struct sd_network_snapshot *slot =
+        &g_network_slots[atomic_load_explicit(&g_network_active, memory_order_acquire)];
+    unsigned n = slot->count;
+    for (unsigned i = 0; i < n && i < 256; ++i) {
+        if ((unsigned)slot->ids[i] == netid) return 1;
+    }
+    return 0;
+}
+
+int sd_network_default_id(void) {
+    const struct sd_network_snapshot *slot =
+        &g_network_slots[atomic_load_explicit(&g_network_active, memory_order_acquire)];
+    return slot->default_id;
+}
+
+int bionic_setNetworkForSocket(unsigned netid, int socket_fd) {
+    int sock_type = 0;
+    socklen_t opt_len = sizeof(sock_type);
+    if (getsockopt(socket_fd, SOL_SOCKET, SO_TYPE, &sock_type, &opt_len) < 0) {
+        return -errno;
+    }
+    if (netid == 0) return 0;
+    int def = sd_network_default_id();
+    if (def > 0 && netid == (unsigned)def) return 0;
+    return -ENONET;
+}
+
+int bionic_android_setsocknetwork(uint64_t network_handle, int fd) {
+    unsigned netid = 0;
+    if (network_handle != 0) {
+        if ((network_handle & 0xffffffffULL) != 0xcafed00dULL) {
+            errno = EINVAL;
+            return -1;
+        }
+        uint64_t upper = network_handle >> 32;
+        if (upper == 0 || upper > 65535ULL) {
+            errno = EINVAL;
+            return -1;
+        }
+        netid = (unsigned)upper;
+    }
+    int rc = bionic_setNetworkForSocket(netid, fd);
+    if (rc < 0) {
+        errno = -rc;
+        return -1;
+    }
+    return 0;
+}
+
 struct bionic_addrinfo;
 int bionic_android_getaddrinfofornet(const char *host,const char *service,
         const struct bionic_addrinfo *hints,unsigned netid,unsigned mark,
         struct bionic_addrinfo **result) {
     if(!result){errno=EINVAL;return EAI_SYSTEM;}
     *result=NULL;
-    if(netid||mark){errno=ENONET;return EAI_SYSTEM;}
+    if(mark||!sd_network_id_known(netid)){errno=ENONET;return EAI_SYSTEM;}
     int (*resolve)(const char *,const char *,const struct bionic_addrinfo *,
             struct bionic_addrinfo **)=dlsym(RTLD_DEFAULT,"bionic_getaddrinfo");
     if(!resolve){errno=ENOSYS;return EAI_SYSTEM;}

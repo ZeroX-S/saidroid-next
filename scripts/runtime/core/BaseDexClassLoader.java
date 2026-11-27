@@ -57,6 +57,17 @@ public class BaseDexClassLoader extends ClassLoader {
         pathList.addNativePath(copy);
     }
 
+    private void notifyInitialNativePaths(String librarySearchPath) {
+        if (librarySearchPath == null || librarySearchPath.isEmpty()) return;
+        NativeLibraryPathListener listener = nativeLibraryPathListener;
+        if (listener == null) return;
+        ArrayList<String> initialPaths = new ArrayList<String>();
+        for (String entry : librarySearchPath.split(File.pathSeparator)) {
+            if (!entry.isEmpty()) initialPaths.add(entry);
+        }
+        if (!initialPaths.isEmpty()) listener.pathsAdded(this, initialPaths);
+    }
+
     /**
      * Constructs an instance.
      * Note that all the *.jar and *.apk files from {@code dexPath} might be
@@ -77,21 +88,23 @@ public class BaseDexClassLoader extends ClassLoader {
         this(dexPath, librarySearchPath, parent, null);
     }
 
-    /** API29 signature; the real ART native gate permits per-DEX trust only in debug VMs. */
+    /** API 28+ trusted DEX signature; the real ART native gate permits per-DEX trust only in debug VMs. */
     public BaseDexClassLoader(String dexPath, File optimizedDirectory,
             String librarySearchPath, ClassLoader parent, boolean isTrusted) {
         super(parent);
         sharedLibraryLoaders=null;
+        notifyInitialNativePaths(librarySearchPath);
         pathList=new DexPathList(this,dexPath,librarySearchPath,optimizedDirectory);
         if(isTrusted)pathList.markTrusted();
         if(reporter!=null)reportClassLoaderChain();
     }
 
-    /** API 29 shared-library lookup order, backed by the real loader array. */
+    /** Shared-library lookup order, backed by the real loader array. */
     public BaseDexClassLoader(String dexPath, String librarySearchPath,
             ClassLoader parent, ClassLoader[] sharedLibraries) {
         super(parent);
         sharedLibraryLoaders=sharedLibraries==null?null:sharedLibraries.clone();
+        notifyInitialNativePaths(librarySearchPath);
         this.pathList=new DexPathList(this,dexPath,librarySearchPath,null);
         if(reporter!=null)reportClassLoaderChain();
     }

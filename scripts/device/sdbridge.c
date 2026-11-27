@@ -724,3 +724,26 @@ JNIEXPORT void JNICALL Java_SdBridge_installExitDiagnostics(JNIEnv *e,jclass cls
         (*e)->RegisterNatives(e,(*e)->FindClass(e,"java/lang/Runtime"),&load,1);
     }
 }
+
+JNIEXPORT void JNICALL Java_SdBridge_publishNetworkIds(JNIEnv *env, jclass cls, jintArray jids) {
+    (void)cls;
+    void (*publish)(const int *, size_t) =
+        (void (*)(const int *, size_t))dlsym(RTLD_DEFAULT, "sd_network_publish_ids");
+    if (!publish) return;
+    if (!jids) {
+        publish(NULL, 0);
+        return;
+    }
+    jsize len = (*env)->GetArrayLength(env, jids);
+    if (len <= 0) {
+        publish(NULL, 0);
+        return;
+    }
+    if (len > 256) len = 256;
+    jint buf[256];
+    (*env)->GetIntArrayRegion(env, jids, 0, len, buf);
+    if ((*env)->ExceptionCheck(env)) return;
+    int ids[256];
+    for (jsize i = 0; i < len; ++i) ids[i] = (int)buf[i];
+    publish(ids, (size_t)len);
+}
