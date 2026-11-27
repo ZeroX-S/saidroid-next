@@ -419,8 +419,75 @@ for pkg in packages:
             "SD_BUILD_PROP": str(release / "build.prop"),
         }
 
+        def apply_aot_idle_tier():
+            # Device-agnostic TIER_AOT_IDLE: pin to little cluster (or lower half
+            # on uniform SMP >= 4 cores), SCHED_IDLE (fallback SCHED_BATCH),
+            # nice +19, IOPRIO_CLASS_IDLE — all non-fatal.
+            try:
+                allowed = sorted(os.sched_getaffinity(0))
+            except OSError:
+                allowed = []
+            if allowed:
+                caps = []
+                for c in allowed:
+                    p = Path(f"/sys/devices/system/cpu/cpu{c}/cpu_capacity")
+                    if p.is_file():
+                        try:
+                            v = float(p.read_text().strip())
+                            if v > 0:
+                                caps.append((c, v))
+                        except ValueError:
+                            pass
+                if len(caps) != len(allowed):
+                    caps = []
+                    for c in allowed:
+                        p = Path(f"/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")
+                        if p.is_file():
+                            try:
+                                v = float(p.read_text().strip())
+                                if v > 0:
+                                    caps.append((c, v))
+                            except ValueError:
+                                pass
+                aot_cpus = list(allowed)
+                if len(caps) == len(allowed) and len(allowed) > 2:
+                    min_c = min(v for _, v in caps)
+                    max_c = max(v for _, v in caps)
+                    if max_c > 0 and (max_c - min_c) >= 0.08 * max_c:
+                        thresh = min_c + 0.35 * (max_c - min_c)
+                        little = [c for c, v in caps if v < thresh]
+                        if little:
+                            aot_cpus = little
+                    elif len(allowed) >= 4:
+                        aot_cpus = allowed[: len(allowed) // 2]
+                elif len(allowed) >= 4:
+                    aot_cpus = allowed[: len(allowed) // 2]
+                try:
+                    os.sched_setaffinity(0, aot_cpus)
+                except OSError:
+                    pass
+            for pol in (getattr(os, "SCHED_IDLE", 5), getattr(os, "SCHED_BATCH", 3)):
+                try:
+                    os.sched_setscheduler(0, pol, os.sched_param(0))
+                    break
+                except OSError:
+                    pass
+            try:
+                os.nice(19)
+            except OSError:
+                pass
+            try:
+                import ctypes, platform
+                libc = ctypes.CDLL(None, use_errno=True)
+                arch = platform.machine()
+                nr = {"aarch64": 30, "x86_64": 251, "armv7l": 314, "riscv64": 30}.get(arch)
+                if nr is not None:
+                    libc.syscall(nr, 1, 0, 3 << 13)  # IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE
+            except Exception:
+                pass
+
         with log_tmp.open("wb") as lf:
-            proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=900)
+            proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=900, preexec_fn=apply_aot_idle_tier)
         if proc.returncode != 0:
             tail = "\n".join(log_tmp.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
             raise SystemExit(f"ERROR: dex2oat failed for {pkg} (rc={proc.returncode}):\n{tail}")

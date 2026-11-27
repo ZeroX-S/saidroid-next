@@ -747,3 +747,10 @@ JNIEXPORT void JNICALL Java_SdBridge_publishNetworkIds(JNIEnv *env, jclass cls, 
     for (jsize i = 0; i < len; ++i) ids[i] = (int)buf[i];
     publish(ids, (size_t)len);
 }
+
+JNIEXPORT jlong JNICALL Java_SdBridge_lastThawMonoMs(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    int64_t (*fn)(void) = (int64_t (*)(void))dlsym(RTLD_DEFAULT, "sd_last_thaw_mono_ms");
+    return fn ? (jlong)fn() : 0;
+}

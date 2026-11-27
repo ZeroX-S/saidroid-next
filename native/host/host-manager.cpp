@@ -1,9 +1,23 @@
 #include "host-common.hpp"
+#include "sched-policy.hpp"
 #include <deque>
+#include <gio/gunixfdlist.h>
+#include <glib-unix.h>
 #include <map>
+#include <poll.h>
+#include <sys/syscall.h>
 #include <unordered_map>
+
+#ifndef __NR_pidfd_open
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__arm__) || defined(__riscv)
+#define __NR_pidfd_open 434
+#endif
+#endif
+
 static fs::path component;
 static GDBusConnection *connection;
+static SdCpuTopology host_topology;
+static int pidfd_probe_state = -1; // -1 unknown, 0 unsupported, 1 supported
 struct PeerCredentials {
   unsigned uid;
   pid_t pid;
@@ -15,6 +29,18 @@ struct Entry {
   bool heavy = false;
   int lease = -1;
   bool cleaned = false;
+  int pidfd = -1;
+  guint pidfd_watch = 0;
+  int wayland_fd = -1;
+  guint wayland_watch = 0;
+  bool cover_ready = false;
+  bool gpu_busy = false;
+  bool wake_lock_held = false;
+  bool audio_active = false;
+  bool foreground_service = false;
+  bool frozen = false;
+  gint64 background_since_us = 0;
+  gint64 temp_thaw_until_us = 0;
 };
 static std::map<std::string, Entry> entries;
 static std::deque<std::string> heavy_queue;
@@ -28,6 +54,199 @@ struct SessionClipboard {
   std::string text;
   std::string html;
 } static session_clipboard;
+
+static std::map<std::string, guint> freeze_timers;
+static guint retiring_timer_id = 0;
+static guint orphan_timer_id = 0;
+static guint exit_recheck_timer_id = 0;
+struct PendingExitCheck {
+  std::string key;
+  std::string launch_id;
+  int attempts = 0;
+};
+static std::vector<PendingExitCheck> pending_exit_checks;
+
+struct WatchToken {
+  std::string key;
+  std::string launch_id;
+};
+static void delete_watch_token(gpointer p) { delete static_cast<WatchToken *>(p); }
+
+static gint64 env_ms(const char *name, gint64 fallback_ms) {
+  const char *v = getenv(name);
+  if (!v || !*v)
+    return fallback_ms;
+  char *end = nullptr;
+  long long parsed = strtoll(v, &end, 10);
+  if (!end || *end != '\0' || parsed < 0 || parsed > 600000)
+    return fallback_ms;
+  return static_cast<gint64>(parsed);
+}
+static gint64 freeze_cooldown_us() {
+  return env_ms("SAILDROID_FREEZE_COOLDOWN_MS", 4000) * 1000;
+}
+static gint64 freeze_cover_fallback_us() {
+  return env_ms("SAILDROID_FREEZE_COVER_FALLBACK_MS", 8000) * 1000;
+}
+static gint64 thaw_cooldown_us() {
+  return env_ms("SAILDROID_THAW_COOLDOWN_MS", 2000) * 1000;
+}
+static bool is_unfreezable_package(const std::string &package) {
+  return package.empty() || package == "org.saildroid.binder" ||
+         package == "org.saildroid.manager";
+}
+static bool is_entry_backgrounded(const Entry &e) {
+  if (e.record.value("focused", false))
+    return false;
+  if (e.record.value("task_background", false))
+    return true;
+  if (e.record.contains("visibility") && e.record.at("visibility").is_number_integer()) {
+    int vis = e.record.at("visibility").get<int>();
+    if (vis == 0 || vis == 3)
+      return true;
+  }
+  return false;
+}
+
+static void retire_entry(const std::string &key);
+static void evaluate_freeze(const std::string &package);
+static void thaw_family(const std::string &package, const char *reason,
+                        bool foreground_transition = false);
+static void ensure_retiring_timer();
+static void ensure_orphan_timer();
+
+static void cancel_freeze_timer(const std::string &package) {
+  auto it = freeze_timers.find(package);
+  if (it != freeze_timers.end()) {
+    if (it->second)
+      g_source_remove(it->second);
+    freeze_timers.erase(it);
+  }
+}
+static gboolean on_freeze_timer(gpointer data) {
+  std::unique_ptr<std::string> pkg(static_cast<std::string *>(data));
+  freeze_timers.erase(*pkg);
+  evaluate_freeze(*pkg);
+  return G_SOURCE_REMOVE;
+}
+static void schedule_freeze_eval(const std::string &package, guint delay_ms) {
+  cancel_freeze_timer(package);
+  if (is_unfreezable_package(package))
+    return;
+  freeze_timers[package] =
+      g_timeout_add(delay_ms, on_freeze_timer, new std::string(package));
+}
+static void defer_evaluate_freeze(const std::string &package) {
+  // Always let the caller's D-Bus reply return before any SIGSTOP can fire.
+  schedule_freeze_eval(package, 25);
+}
+static void apply_family_tier(const std::string &package, SdSchedTier tier) {
+  if (is_unfreezable_package(package))
+    return;
+  for (auto &[k, e] : entries) {
+    if (e.cleaned || e.record.value("package", "") != package || !alive(e.record))
+      continue;
+    sd_sched_apply_tier_with_topology(e.record.at("pid").get<pid_t>(), tier,
+                                      true, host_topology);
+  }
+}
+static void detach_entry_watches(Entry &e) {
+  if (e.pidfd_watch) {
+    g_source_remove(e.pidfd_watch);
+    e.pidfd_watch = 0;
+  }
+  if (e.pidfd >= 0) {
+    close(e.pidfd);
+    e.pidfd = -1;
+  }
+  if (e.wayland_watch) {
+    g_source_remove(e.wayland_watch);
+    e.wayland_watch = 0;
+  }
+  if (e.wayland_fd >= 0) {
+    close(e.wayland_fd);
+    e.wayland_fd = -1;
+  }
+}
+static int open_pidfd(pid_t pid) {
+  if (pidfd_probe_state == 0)
+    return -1;
+#ifdef __NR_pidfd_open
+  if (pidfd_probe_state < 0) {
+    const char *disable = getenv("SAILDROID_DISABLE_PIDFD");
+    if (disable && !strcmp(disable, "1")) {
+      pidfd_probe_state = 0;
+      return -1;
+    }
+  }
+  long fd = syscall(__NR_pidfd_open, pid, 0U);
+  if (fd < 0) {
+    if (errno == ENOSYS)
+      pidfd_probe_state = 0;
+    return -1;
+  }
+  pidfd_probe_state = 1;
+  int flags = fcntl(static_cast<int>(fd), F_GETFD);
+  if (flags >= 0)
+    fcntl(static_cast<int>(fd), F_SETFD, flags | FD_CLOEXEC);
+  return static_cast<int>(fd);
+#else
+  (void)pid;
+  pidfd_probe_state = 0;
+  return -1;
+#endif
+}
+static gboolean on_pidfd_exit(gint, GIOCondition, gpointer data) {
+  auto *tok = static_cast<WatchToken *>(data);
+  auto it = entries.find(tok->key);
+  if (it != entries.end() && !it->second.cleaned &&
+      it->second.record.value("launch_id", "") == tok->launch_id) {
+    it->second.pidfd_watch = 0;
+    retire_entry(tok->key);
+  }
+  return G_SOURCE_REMOVE;
+}
+static bool attach_pidfd(const std::string &key) {
+  auto it = entries.find(key);
+  if (it == entries.end() || it->second.cleaned)
+    return false;
+  auto &e = it->second;
+  if (e.pidfd >= 0)
+    return true;
+  int fd = open_pidfd(e.record.at("pid").get<pid_t>());
+  if (fd < 0)
+    return false;
+  if (!alive(e.record)) {
+    close(fd);
+    retire_entry(key);
+    return false;
+  }
+  e.pidfd = fd;
+  e.pidfd_watch = g_unix_fd_add_full(
+      G_PRIORITY_DEFAULT, fd,
+      static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
+      on_pidfd_exit,
+      new WatchToken{key, e.record.value("launch_id", "")},
+      delete_watch_token);
+  return true;
+}
+static gboolean on_wayland_wake(gint, GIOCondition condition, gpointer data) {
+  // NEVER read() from wayland_fd: the compositor socket belongs to the client!
+  auto *tok = static_cast<WatchToken *>(data);
+  auto it = entries.find(tok->key);
+  if (it != entries.end() && !it->second.cleaned &&
+      it->second.record.value("launch_id", "") == tok->launch_id) {
+    auto &e = it->second;
+    e.wayland_watch = 0;
+    if ((condition & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) && e.wayland_fd >= 0) {
+      close(e.wayland_fd);
+      e.wayland_fd = -1;
+    }
+    thaw_family(e.record.value("package", ""), "wayland-event", false);
+  }
+  return G_SOURCE_REMOVE;
+}
+
 static int acquire_lease(const std::string &key) {
   int fd = open((runtime_dir() / (key + ".lock")).c_str(),
                 O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -46,6 +265,9 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='RegisterHost'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='b' direction='out'/><arg type='s' direction='out'/></method>
  <method name='GetState'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>
  <method name='WindowEvent'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='i' direction='in'/></method>
+ <method name='WatchWaylandFd'><arg type='s' direction='in'/><arg type='h' direction='in'/></method>
+ <method name='SetProcessFlag'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='b' direction='in'/></method>
+ <method name='Thaw'><arg type='s' direction='in'/></method>
  <method name='SetState'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='TryAcquireHeavy'><arg type='s' direction='in'/><arg type='b' direction='out'/></method>
  <method name='ReleaseHeavy'><arg type='s' direction='in'/></method>
@@ -154,11 +376,12 @@ static void reap_helpers() {
           if (!alive(child) || getpgid(pid) != group)
             continue;
           members = true;
-          // Signal only a freshly verified member of this exact retired
-          // session.
-          if (alive(child) && getpgid(pid) == group)
+          // Pre-thaw stopped helpers so SIGTERM is delivered immediately.
+          if (alive(child) && getpgid(pid) == group) {
+            kill(pid, SIGCONT);
             kill(pid,
                  g_get_monotonic_time() < it->deadline ? SIGTERM : SIGKILL);
+          }
         } catch (...) {
         }
       }
@@ -168,49 +391,291 @@ static void reap_helpers() {
       ++it;
   }
 }
-static gboolean monitor(gpointer) {
+static gboolean retiring_monitor(gpointer) {
   try {
-    for (auto &[key, value] : entries) {
-      auto &r = value.record;
-      if (alive(r) || value.cleaned)
-        continue;
-      value.cleaned = true;
-      value.heavy = false;
-      if (value.lease >= 0) {
-        close(value.lease);
-        value.lease = -1;
-      }
-      heavy_queue.erase(
-          std::remove(heavy_queue.begin(), heavy_queue.end(), key),
-          heavy_queue.end());
-      r["state"] = "exited";
-      r["exit_reason"] = "process-ended";
-      r["exit_code"] = nullptr;
-      publish(key);
-      retiring.push_back({r, g_get_monotonic_time() + 3000000});
-      for (auto field : {"socket", "ready_file"})
-        if (r.contains(field) && r.at(field).is_string()) {
-          fs::path path = r.at(field).get<std::string>();
-          struct stat info;
-          if (path.parent_path() == runtime_dir() &&
-              !lstat(path.c_str(), &info) && info.st_uid == getuid() &&
-              ((std::string(field) == "socket" && S_ISSOCK(info.st_mode)) ||
-               (std::string(field) == "ready_file" && S_ISREG(info.st_mode))))
-            unlink(path.c_str());
-        }
-      if (r.value("role", "") == "activity")
-        for (auto &[child, service] : entries)
-          if (service.record.value("role", "") == "service" &&
-              service.record.value("owner_launch_id", "") ==
-                  r.value("launch_id", ""))
-            signal_owned(service.record, SIGTERM);
-    }
     reap_helpers();
   } catch (const std::exception &e) {
     std::cerr << "SDHOST_MANAGER=monitor_error|" << e.what() << '\n';
   }
+  if (retiring.empty()) {
+    retiring_timer_id = 0;
+    return G_SOURCE_REMOVE;
+  }
   return G_SOURCE_CONTINUE;
 }
+static void ensure_retiring_timer() {
+  if (!retiring.empty() && !retiring_timer_id)
+    retiring_timer_id = g_timeout_add(250, retiring_monitor, nullptr);
+}
+static gboolean orphan_monitor(gpointer) {
+  bool any_orphans = false;
+  try {
+    std::vector<std::string> dead;
+    for (auto &[key, value] : entries) {
+      if (value.cleaned)
+        continue;
+      if (value.pidfd >= 0 || !value.sender.empty())
+        continue;
+      if (!alive(value.record))
+        dead.push_back(key);
+      else
+        any_orphans = true;
+    }
+    for (const auto &k : dead)
+      retire_entry(k);
+  } catch (const std::exception &e) {
+    std::cerr << "SDHOST_MANAGER=orphan_error|" << e.what() << '\n';
+  }
+  if (!any_orphans) {
+    orphan_timer_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+static void ensure_orphan_timer() {
+  if (orphan_timer_id)
+    return;
+  for (const auto &[key, value] : entries) {
+    if (!value.cleaned && value.pidfd < 0 && value.sender.empty()) {
+      orphan_timer_id = g_timeout_add(1000, orphan_monitor, nullptr);
+      return;
+    }
+  }
+}
+static gboolean exit_recheck_monitor(gpointer) {
+  for (auto it = pending_exit_checks.begin(); it != pending_exit_checks.end();) {
+    auto found = entries.find(it->key);
+    if (found == entries.end() || found->second.cleaned ||
+        found->second.record.value("launch_id", "") != it->launch_id) {
+      it = pending_exit_checks.erase(it);
+      continue;
+    }
+    if (!alive(found->second.record)) {
+      std::string k = it->key;
+      it = pending_exit_checks.erase(it);
+      retire_entry(k);
+      continue;
+    }
+    if (++it->attempts >= 20) {
+      // Peer closed D-Bus but kept running; fall back to orphan check if needed.
+      found->second.sender.clear();
+      ensure_orphan_timer();
+      it = pending_exit_checks.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (pending_exit_checks.empty()) {
+    exit_recheck_timer_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void retire_entry(const std::string &key) {
+  auto it = entries.find(key);
+  if (it == entries.end() || it->second.cleaned)
+    return;
+  auto &value = it->second;
+  auto &r = value.record;
+  std::string package = r.value("package", "");
+  value.cleaned = true;
+  value.heavy = false;
+  value.frozen = false;
+  detach_entry_watches(value);
+  if (value.lease >= 0) {
+    close(value.lease);
+    value.lease = -1;
+  }
+  heavy_queue.erase(
+      std::remove(heavy_queue.begin(), heavy_queue.end(), key),
+      heavy_queue.end());
+  r["state"] = "exited";
+  r["exit_reason"] = "process-ended";
+  r["exit_code"] = nullptr;
+  r["frozen"] = false;
+  publish(key);
+  retiring.push_back({r, g_get_monotonic_time() + 3000000});
+  reap_helpers();
+  ensure_retiring_timer();
+  for (auto field : {"socket", "ready_file"})
+    if (r.contains(field) && r.at(field).is_string()) {
+      fs::path path = r.at(field).get<std::string>();
+      struct stat info;
+      if (path.parent_path() == runtime_dir() &&
+          !lstat(path.c_str(), &info) && info.st_uid == getuid() &&
+          ((std::string(field) == "socket" && S_ISSOCK(info.st_mode)) ||
+           (std::string(field) == "ready_file" && S_ISREG(info.st_mode))))
+        unlink(path.c_str());
+    }
+  if (r.value("role", "") == "activity")
+    for (auto &[child, service] : entries)
+      if (!service.cleaned && service.record.value("role", "") == "service" &&
+          service.record.value("owner_launch_id", "") ==
+              r.value("launch_id", "")) {
+        if (service.frozen) {
+          service.frozen = false;
+          service.record["frozen"] = false;
+        }
+        signal_owned(service.record, SIGCONT);
+        signal_owned(service.record, SIGTERM);
+      }
+  if (!package.empty()) {
+    bool any_live = false;
+    for (const auto &[k, e] : entries)
+      if (!e.cleaned && e.record.value("package", "") == package && alive(e.record))
+        any_live = true;
+    if (!any_live)
+      cancel_freeze_timer(package);
+    else
+      evaluate_freeze(package);
+  }
+}
+
+static void thaw_family(const std::string &package, const char *reason,
+                        bool foreground_transition) {
+  if (package.empty())
+    return;
+  bool had_timer = freeze_timers.count(package) > 0;
+  cancel_freeze_timer(package);
+  gint64 now = g_get_monotonic_time();
+  gint64 cooldown = thaw_cooldown_us();
+  bool any_thawed = false;
+  for (auto &[key, e] : entries) {
+    if (e.cleaned || e.record.value("package", "") != package)
+      continue;
+    if (e.wayland_watch) {
+      g_source_remove(e.wayland_watch);
+      e.wayland_watch = 0;
+    }
+    if (!alive(e.record))
+      continue;
+    if (e.frozen) {
+      signal_owned(e.record, SIGCONT);
+      e.frozen = false;
+      e.record["frozen"] = false;
+      e.temp_thaw_until_us = now + cooldown;
+      publish(key);
+      any_thawed = true;
+    } else if (had_timer || !strcmp(reason, "wayland-event")) {
+      e.temp_thaw_until_us = std::max(e.temp_thaw_until_us, now + cooldown);
+    }
+  }
+  if (any_thawed) {
+    std::cerr << "SDHOST_MANAGER=family_thawed|package=" << package
+              << "|reason=" << reason << '\n';
+  }
+  if (foreground_transition) {
+    apply_family_tier(package, TIER_FOREGROUND_UI);
+  }
+  if (any_thawed || had_timer || !strcmp(reason, "wayland-event")) {
+    evaluate_freeze(package);
+  }
+}
+
+static void evaluate_freeze(const std::string &package) {
+  if (is_unfreezable_package(package))
+    return;
+  gint64 now = g_get_monotonic_time();
+  gint64 cooldown = freeze_cooldown_us();
+  gint64 cover_fallback = freeze_cover_fallback_us();
+
+  std::vector<std::string> family_keys;
+  bool has_window = false;
+  bool all_already_frozen = true;
+  gint64 wait_until_us = 0;
+
+  for (auto &[key, e] : entries) {
+    if (e.cleaned || e.record.value("package", "") != package)
+      continue;
+    if (!alive(e.record))
+      continue;
+    family_keys.push_back(key);
+    if (!e.frozen)
+      all_already_frozen = false;
+    std::string role = e.record.value("role", "");
+    if (role == "broker")
+      return;
+    if (e.record.value("state", "") != "art-running")
+      return;
+    if (e.heavy || e.record.value("close_requested", false))
+      return;
+    if (e.gpu_busy || e.wake_lock_held || e.audio_active || e.foreground_service)
+      return;
+    if (e.temp_thaw_until_us > now)
+      wait_until_us = std::max(wait_until_us, e.temp_thaw_until_us);
+    bool is_window = (role == "activity" || e.record.value("window_mapped", false));
+    if (is_window) {
+      has_window = true;
+      if (!is_entry_backgrounded(e) || e.background_since_us <= 0)
+        return;
+      if (e.record.value("window_mapped", false) && e.wayland_fd < 0)
+        return;
+      gint64 required = e.cover_ready ? cooldown : std::max(cooldown, cover_fallback);
+      gint64 ready_at = e.background_since_us + required;
+      if (ready_at > now)
+        wait_until_us = std::max(wait_until_us, ready_at);
+    }
+  }
+
+  if (family_keys.empty() || !has_window || all_already_frozen)
+    return;
+
+  if (wait_until_us > now) {
+    guint delay_ms = static_cast<guint>((wait_until_us - now + 999) / 1000);
+    if (delay_ms < 1)
+      delay_ms = 1;
+    schedule_freeze_eval(package, delay_ms);
+    return;
+  }
+
+  // Pre-freeze Wayland socket check: abort if any compositor event is queued.
+  for (const auto &key : family_keys) {
+    auto &e = entries.at(key);
+    if (e.wayland_fd >= 0) {
+      struct pollfd pfd {
+        e.wayland_fd, POLLIN, 0
+      };
+      int pr = poll(&pfd, 1, 0);
+      if (pr != 0) {
+        if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+          close(e.wayland_fd);
+          e.wayland_fd = -1;
+          return;
+        }
+        e.temp_thaw_until_us = now + thaw_cooldown_us();
+        schedule_freeze_eval(package, static_cast<guint>((thaw_cooldown_us() + 999) / 1000));
+        return;
+      }
+    }
+  }
+
+  cancel_freeze_timer(package);
+  size_t frozen_count = 0;
+  for (const auto &key : family_keys) {
+    auto &e = entries.at(key);
+    if (e.cleaned || !alive(e.record))
+      continue;
+    signal_owned(e.record, SIGSTOP);
+    e.frozen = true;
+    e.record["frozen"] = true;
+    if (e.wayland_fd >= 0 && !e.wayland_watch) {
+      e.wayland_watch = g_unix_fd_add_full(
+          G_PRIORITY_DEFAULT, e.wayland_fd,
+          static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
+          on_wayland_wake,
+          new WatchToken{key, e.record.value("launch_id", "")},
+          delete_watch_token);
+    }
+    publish(key);
+    ++frozen_count;
+  }
+  if (frozen_count > 0) {
+    std::cerr << "SDHOST_MANAGER=family_frozen|package=" << package
+              << "|entries=" << frozen_count << '\n';
+  }
+}
+
 static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
                      const gchar *, const gchar *method, GVariant *params,
                      GDBusMethodInvocation *reply, gpointer) {
@@ -266,11 +731,11 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (fs::canonical("/proc/" + std::to_string(pid) + "/exe") !=
           component / "libexec/saildroid-host")
         throw std::runtime_error("Host executable differs");
-      // A new launch can beat the 250ms monitor after its predecessor exits.
+      // A new launch can beat exit retirement after its predecessor exits.
       // Retire that generation, including its services, before overwriting the
       // per-package entry with the new lease.
       if (entries.count(key) && !alive(entries[key].record))
-        monitor(nullptr);
+        retire_entry(key);
       if (entries.count(key) && alive(entries[key].record)) {
         if (entries[key].record.at("pid") == pid) {
           entries[key].sender = sender;
@@ -280,6 +745,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           return;
         }
         if (role == "activity") {
+          thaw_family(package, "register-dup", true);
           latest_activation = key;
           entries[key].record["activation_serial"] = ++activation_serial;
           publish(key);
@@ -297,6 +763,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           throw std::runtime_error("Service owner ended");
         if (r.at("component") != entries[owner].record.at("component"))
           throw std::runtime_error("Service component differs");
+        thaw_family(package, "service-register", false);
       }
       r["pid"] = pid;
       r["start_ticks"] = start_ticks(pid);
@@ -305,9 +772,13 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       r["state"] = "starting";
       r["supervisor_pid"] = nullptr;
       r["process_group"] = pid;
-      if (entries.count(key) && entries[key].lease >= 0) {
-        close(entries[key].lease);
-        entries[key].lease = -1;
+      r["frozen"] = false;
+      if (entries.count(key)) {
+        detach_entry_watches(entries[key]);
+        if (entries[key].lease >= 0) {
+          close(entries[key].lease);
+          entries[key].lease = -1;
+        }
       }
       int lease = acquire_lease(key);
       if (r.contains("app_record_sha256")) {
@@ -326,9 +797,16 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         latest_activation = key;
         r["activation_serial"] = ++activation_serial;
       }
-      entries[key] = {r, sender, false, lease, false};
+      Entry entry;
+      entry.record = r;
+      entry.sender = sender;
+      entry.lease = lease;
+      entries[key] = std::move(entry);
+      attach_pidfd(key);
+      if (role == "activity")
+        apply_family_tier(package, TIER_FOREGROUND_UI);
       publish(key);
-      std::string result = r.dump();
+      std::string result = entries.at(key).record.dump();
       g_dbus_method_invocation_return_value(
           reply, g_variant_new("(bs)", true, result.c_str()));
       return;
@@ -345,6 +823,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       g_variant_get(params, "(&s)", &a);
       if (!valid_package(a) || std::string(a).rfind("org.saildroid.", 0) == 0)
         throw std::runtime_error("Invalid application");
+      thaw_family(a, "open-app", true);
       launch({"--package", a});
     } else if (m == "StartService" || m == "StartActivityProcess" || m == "StartProviderProcess" || m == "StartReceiverProcess") {
       g_variant_get(params, "(&s&s&s)", &a, &b, &c);
@@ -364,13 +843,20 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (!caller_owned)
         throw std::runtime_error(
             "Service caller differs from application family");
+      thaw_family(a, "start-child", false);
       launch({"--package", a, m == "StartService" ? "--service" : m == "StartActivityProcess" ? "--activity-process" : m == "StartReceiverProcess" ? "--receiver-process" : "--provider-process", b, "--process", c, "--owner-launch",
               it->second.record.at("launch_id"), "--component",
               it->second.record.at("component")});
     } else {
       int number = 0;
+      gint32 fd_index = -1;
+      gboolean flag_active = FALSE;
       if (m == "WindowEvent")
         g_variant_get(params, "(&s&si)", &a, &b, &number);
+      else if (m == "WatchWaylandFd")
+        g_variant_get(params, "(&sh)", &a, &fd_index);
+      else if (m == "SetProcessFlag")
+        g_variant_get(params, "(&s&sb)", &a, &b, &flag_active);
       else if (m == "SetState" || m == "Close" || m == "Activate" || m == "ActivateApplication")
         g_variant_get(params, "(&s&s)", &a, &b);
       else
@@ -387,10 +873,16 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (it == entries.end() || !alive(it->second.record))
         throw std::runtime_error("Host no longer exists");
       auto &host = it->second;
+      if (m == "Thaw") {
+        thaw_family(host.record.value("package", ""), "explicit-thaw", false);
+        g_dbus_method_invocation_return_value(reply, nullptr);
+        return;
+      }
       if ((m == "Close" || m == "Activate" || m == "ActivateApplication") &&
           host.record.value("launch_id", "") != b)
         throw std::runtime_error("Host generation differs");
       if (m == "ActivateApplication") {
+        thaw_family(host.record.value("package", ""), "activate-app", true);
         auto selected=it;
         uint64_t serial=0;
         for(auto child=entries.begin();child!=entries.end();++child){
@@ -407,17 +899,20 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         selected->second.record["activation_serial"]=++activation_serial;
         publish(selected->first);control(selected->second.record,"activate");
       } else if (m == "Activate") {
+        thaw_family(host.record.value("package", ""), "activate", true);
         latest_activation = a;
         host.record["activation_serial"] = ++activation_serial;
         publish(a);
         control(host.record, "activate");
       } else if (m == "Close") {
+        thaw_family(host.record.value("package", ""), "close", false);
         host.record["close_requested"] = true;
         host.record["state"] = "closing";
         publish(a);
         try {
           control(host.record, "close");
         } catch (...) {
+          signal_owned(host.record, SIGCONT);
           signal_owned(host.record, SIGTERM);
         }
       } else {
@@ -426,8 +921,54 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           throw std::runtime_error("Host lease differs");
         if (host.sender.empty())
           host.sender = sender;
-        if (m == "WindowEvent") {
+        std::string pkg = host.record.value("package", "");
+        if (m == "WatchWaylandFd") {
+          GDBusMessage *msg = g_dbus_method_invocation_get_message(reply);
+          GUnixFDList *fd_list = msg ? g_dbus_message_get_unix_fd_list(msg) : nullptr;
+          if (!fd_list)
+            throw std::runtime_error("Missing Wayland FD list");
+          GError *fd_err = nullptr;
+          int new_fd = g_unix_fd_list_get(fd_list, fd_index, &fd_err);
+          if (new_fd < 0) {
+            std::string reason = fd_err ? fd_err->message : "Invalid Wayland FD";
+            g_clear_error(&fd_err);
+            throw std::runtime_error(reason);
+          }
+          int fl = fcntl(new_fd, F_GETFD);
+          if (fl >= 0)
+            fcntl(new_fd, F_SETFD, fl | FD_CLOEXEC);
+          if (host.wayland_watch) {
+            g_source_remove(host.wayland_watch);
+            host.wayland_watch = 0;
+          }
+          if (host.wayland_fd >= 0)
+            close(host.wayland_fd);
+          host.wayland_fd = new_fd;
+          host.record["wayland_watched"] = true;
+          defer_evaluate_freeze(pkg);
+        } else if (m == "SetProcessFlag") {
+          std::string flag = b;
+          bool active = flag_active != FALSE;
+          if (flag == "wake-lock") {
+            host.wake_lock_held = active;
+            host.record["wake_lock_held"] = active;
+          } else if (flag == "audio-active") {
+            host.audio_active = active;
+            host.record["audio_active"] = active;
+          } else if (flag == "foreground-service") {
+            host.foreground_service = active;
+            host.record["foreground_service"] = active;
+          } else {
+            throw std::runtime_error("Invalid process flag");
+          }
+          publish(a);
+          if (active)
+            thaw_family(pkg, flag.c_str(), false);
+          else
+            defer_evaluate_freeze(pkg);
+        } else if (m == "WindowEvent") {
           std::string event = b;
+          bool was_bg = is_entry_backgrounded(host);
           if (event == "focus")
             host.record["focused"] = number != 0;
           else if (event == "visibility")
@@ -436,7 +977,13 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             host.record["first_frame_seen"] = true;
           else if (event == "task-background")
             host.record["task_background"] = number != 0;
-          else if (event == "mapped") {
+          else if (event == "cover-ready") {
+            host.cover_ready = number != 0;
+            host.record["cover_ready"] = host.cover_ready;
+          } else if (event == "gpu-busy") {
+            host.gpu_busy = number != 0;
+            host.record["gpu_busy"] = host.gpu_busy;
+          } else if (event == "mapped") {
             bool newly_mapped = !host.record.value("window_mapped", false);
             host.record["window_mapped"] = true;
             auto selected = entries.find(latest_activation);
@@ -454,12 +1001,27 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             if (newly_mapped && latest_activation != a && entries.count(latest_activation) &&
                 alive(entries[latest_activation].record))
               try {
+                thaw_family(entries[latest_activation].record.value("package", ""),
+                            "activate", true);
                 control(entries[latest_activation].record, "activate");
               } catch (...) {
               }
           } else
             throw std::runtime_error("Invalid window event");
+          bool now_bg = is_entry_backgrounded(host);
+          if (now_bg && !was_bg) {
+            host.background_since_us = g_get_monotonic_time();
+            apply_family_tier(pkg, TIER_BACKGROUND);
+          } else if (!now_bg && was_bg) {
+            host.background_since_us = 0;
+            thaw_family(pkg, "foreground", true);
+          } else if (!now_bg && (event == "focus" && number != 0)) {
+            host.background_since_us = 0;
+            thaw_family(pkg, "focus", true);
+          }
           publish(a);
+          if (now_bg)
+            defer_evaluate_freeze(pkg);
         } else if (m == "SetState") {
           std::string s = b;
           if (s != "window-ready" && s != "art-starting" &&
@@ -467,6 +1029,10 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             throw std::runtime_error("Invalid lifecycle state");
           host.record["state"] = s;
           publish(a);
+          if (s == "art-running")
+            defer_evaluate_freeze(pkg);
+          else if (s == "closing")
+            thaw_family(pkg, "closing", false);
         } else if (m == "TryAcquireHeavy") {
           std::string key = a;
           if (std::find(heavy_queue.begin(), heavy_queue.end(), key) ==
@@ -490,6 +1056,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         } else if (m == "ReleaseHeavy") {
           host.heavy = false;
           notify_state_changed(a);
+          defer_evaluate_freeze(pkg);
         } else
           throw std::runtime_error("Unknown method");
       }
@@ -505,11 +1072,30 @@ static void on_name_owner_changed(GDBusConnection *, const gchar *,
                                   GVariant *parameters, gpointer) {
   const char *name = "", *old_owner = "", *new_owner = "";
   g_variant_get(parameters, "(&s&s&s)", &name, &old_owner, &new_owner);
-  if (name && name[0] == ':' && (!new_owner || !*new_owner))
+  if (name && name[0] == ':' && (!new_owner || !*new_owner)) {
     peer_credentials.erase(name);
+    std::vector<std::string> retire_now;
+    for (auto &[key, entry] : entries) {
+      if (entry.cleaned || entry.sender != name)
+        continue;
+      if (entry.pidfd >= 0)
+        continue;
+      if (!alive(entry.record)) {
+        retire_now.push_back(key);
+      } else {
+        pending_exit_checks.push_back(
+            {key, entry.record.value("launch_id", ""), 0});
+        if (!exit_recheck_timer_id)
+          exit_recheck_timer_id = g_timeout_add(25, exit_recheck_monitor, nullptr);
+      }
+    }
+    for (const auto &k : retire_now)
+      retire_entry(k);
+  }
 }
 int sd_manager_main(const fs::path &root) {
   component = root;
+  host_topology = sd_sched_detect_topology();
   GError *e = nullptr;
   connection = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &e);
   if (!connection)
@@ -551,12 +1137,21 @@ int sd_manager_main(const fs::path &root) {
         if (r.value("schema", 0) == 3 &&
             r.value("component", "") == component && alive(r)) {
           auto key = p.path().stem().string();
-          entries[key] = {r, "", false, acquire_lease(key), false};
+          Entry entry;
+          entry.record = r;
+          entry.lease = acquire_lease(key);
+          entry.frozen = r.value("frozen", false);
+          entries[key] = std::move(entry);
+          attach_pidfd(key);
         }
       } catch (...) {
       }
-  g_timeout_add(250, monitor, nullptr);
-  std::cerr << "SDHOST_MANAGER=ready|pid=" << getpid() << '\n';
+  ensure_orphan_timer();
+  std::cerr << "SDHOST_MANAGER=ready|pid=" << getpid()
+            << "|cpu_source=" << host_topology.capacity_source
+            << "|cpus=" << host_topology.online_count
+            << "|uniform=" << (host_topology.uniform ? "true" : "false")
+            << '\n';
   g_main_loop_run(g_main_loop_new(nullptr, false));
   return 0;
 }

@@ -1,0 +1,202 @@
+#include "../sched-policy.hpp"
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sys/stat.h>
+
+namespace fs = std::filesystem;
+
+static void write_file(const fs::path &p, const std::string &content) {
+  fs::create_directories(p.parent_path());
+  std::ofstream f(p);
+  assert(f.good());
+  f << content;
+}
+
+static cpu_set_t mask_of(std::initializer_list<int> cpus) {
+  cpu_set_t set{};
+  CPU_ZERO(&set);
+  for (int c : cpus)
+    CPU_SET(c, &set);
+  return set;
+}
+
+static void expect_mask(const cpu_set_t &actual,
+                        std::initializer_list<int> expected,
+                        const char *label) {
+  cpu_set_t exp = mask_of(expected);
+  if (!CPU_EQUAL(&actual, &exp)) {
+    std::cerr << "FAIL [" << label << "]: got "
+              << sd_sched_format_cpu_list(actual) << " expected "
+              << sd_sched_format_cpu_list(exp) << '\n';
+    std::exit(1);
+  }
+}
+
+int main() {
+  // 1. 1-core SMP
+  {
+    auto t = sd_sched_cluster_topology({{0, 1024}}, "cpu_capacity");
+    assert(t.uniform && t.online_count == 1);
+    expect_mask(t.all_online, {0}, "1core-all");
+    expect_mask(t.fg_mask, {0}, "1core-fg");
+    expect_mask(t.audio_mask, {0}, "1core-audio");
+    expect_mask(t.bg_mask, {0}, "1core-bg");
+    expect_mask(t.aot_mask, {0}, "1core-aot");
+  }
+
+  // 2. 4-core uniform SMP
+  {
+    auto t = sd_sched_cluster_topology(
+        {{0, 1000}, {1, 1000}, {2, 1000}, {3, 1000}}, "cpu_capacity");
+    assert(t.uniform && t.online_count == 4);
+    expect_mask(t.fg_mask, {0, 1, 2, 3}, "4smp-fg");
+    expect_mask(t.audio_mask, {0, 1, 2, 3}, "4smp-audio");
+    expect_mask(t.bg_mask, {0, 1, 2, 3}, "4smp-bg");
+    expect_mask(t.aot_mask, {0, 1}, "4smp-aot");
+  }
+
+  // 2b. Near-uniform (<8% spread) treated as SMP
+  {
+    auto t = sd_sched_cluster_topology(
+        {{0, 1000}, {1, 1020}, {2, 1040}, {3, 1070}}, "microbench");
+    assert(t.uniform);
+    expect_mask(t.fg_mask, {0, 1, 2, 3}, "near-smp-fg");
+    expect_mask(t.aot_mask, {0, 1}, "near-smp-aot");
+  }
+
+  // 3. 4+4 big.LITTLE
+  {
+    auto t = sd_sched_cluster_topology(
+        {{0, 400}, {1, 400}, {2, 400}, {3, 400},
+         {4, 1024}, {5, 1024}, {6, 1024}, {7, 1024}},
+        "cpu_capacity");
+    assert(!t.uniform && t.online_count == 8);
+    expect_mask(t.little, {0, 1, 2, 3}, "4+4-little");
+    expect_mask(t.mid, {}, "4+4-mid");
+    expect_mask(t.big, {4, 5, 6, 7}, "4+4-big");
+    expect_mask(t.fg_mask, {4, 5, 6, 7}, "4+4-fg");
+    expect_mask(t.audio_mask, {4, 5, 6, 7}, "4+4-audio");
+    expect_mask(t.bg_mask, {0, 1, 2, 3}, "4+4-bg");
+    expect_mask(t.aot_mask, {0, 1, 2, 3}, "4+4-aot");
+  }
+
+  // 4. 6+2 big.LITTLE (starvation-free fg/audio fallback to all_online)
+  {
+    auto t = sd_sched_cluster_topology(
+        {{0, 500}, {1, 500}, {2, 500}, {3, 500}, {4, 500}, {5, 500},
+         {6, 1000}, {7, 1000}},
+        "cpu_capacity");
+    assert(!t.uniform && t.online_count == 8);
+    expect_mask(t.little, {0, 1, 2, 3, 4, 5}, "6+2-little");
+    expect_mask(t.mid, {}, "6+2-mid");
+    expect_mask(t.big, {6, 7}, "6+2-big");
+    expect_mask(t.fg_mask, {0, 1, 2, 3, 4, 5, 6, 7}, "6+2-fg-starvation-free");
+    expect_mask(t.audio_mask, {0, 1, 2, 3, 4, 5, 6, 7}, "6+2-audio-starvation-free");
+    expect_mask(t.bg_mask, {0, 1, 2, 3, 4, 5}, "6+2-bg");
+    expect_mask(t.aot_mask, {0, 1, 2, 3, 4, 5}, "6+2-aot");
+  }
+
+  // 5. 4+3+1 tri-cluster
+  {
+    auto t = sd_sched_cluster_topology(
+        {{0, 350}, {1, 350}, {2, 350}, {3, 350},
+         {4, 750}, {5, 750}, {6, 750},
+         {7, 1024}},
+        "cpu_capacity");
+    assert(!t.uniform && t.online_count == 8);
+    expect_mask(t.little, {0, 1, 2, 3}, "4+3+1-little");
+    expect_mask(t.mid, {4, 5, 6}, "4+3+1-mid");
+    expect_mask(t.big, {7}, "4+3+1-big");
+    expect_mask(t.fg_mask, {4, 5, 6, 7}, "4+3+1-fg");
+    expect_mask(t.audio_mask, {4, 5, 6, 7}, "4+3+1-audio");
+    expect_mask(t.bg_mask, {0, 1, 2, 3, 4, 5, 6}, "4+3+1-bg");
+    expect_mask(t.aot_mask, {0, 1, 2, 3}, "4+3+1-aot");
+  }
+
+  // 6. Fake sysfs cascade (cpu_capacity -> cpuinfo_max_freq), cpuset clamping, JSON cache 0600
+  {
+    char tmpl[] = "/tmp/sd-sched-test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != nullptr);
+    fs::path root(dir);
+    fs::path sys_cap = root / "sys_cap";
+    write_file(sys_cap / "online", "0-7\n");
+    for (int i = 0; i < 4; ++i)
+      write_file(sys_cap / ("cpu" + std::to_string(i)) / "cpu_capacity", "420\n");
+    for (int i = 4; i < 8; ++i)
+      write_file(sys_cap / ("cpu" + std::to_string(i)) / "cpu_capacity", "1024\n");
+
+    cpu_set_t allowed = mask_of({0, 1, 4, 5});
+    fs::path cache_file = root / "cpu-topology.json";
+    auto t = sd_sched_detect_topology_from(sys_cap.string(), &allowed,
+                                           cache_file.string(), false);
+    assert(t.capacity_source == "cpu_capacity");
+    assert(!t.uniform && t.online_count == 4);
+    expect_mask(t.all_online, {0, 1, 4, 5}, "cpuset-all");
+    expect_mask(t.little, {0, 1}, "cpuset-little");
+    expect_mask(t.big, {4, 5}, "cpuset-big");
+    expect_mask(t.fg_mask, {0, 1, 4, 5}, "cpuset-fg");
+    expect_mask(t.bg_mask, {0, 1}, "cpuset-bg");
+    expect_mask(t.aot_mask, {0, 1}, "cpuset-aot");
+
+    struct stat st {};
+    assert(lstat(cache_file.c_str(), &st) == 0);
+    assert((st.st_mode & 0777) == 0600);
+
+    // Fallback to cpuinfo_max_freq when cpu_capacity absent
+    fs::path sys_freq = root / "sys_freq";
+    write_file(sys_freq / "online", "0-5\n");
+    for (int i = 0; i < 2; ++i)
+      write_file(sys_freq / ("cpu" + std::to_string(i)) / "cpufreq/cpuinfo_max_freq",
+                 "1600000\n");
+    for (int i = 2; i < 6; ++i)
+      write_file(sys_freq / ("cpu" + std::to_string(i)) / "cpufreq/cpuinfo_max_freq",
+                 "2400000\n");
+    cpu_set_t all6 = mask_of({0, 1, 2, 3, 4, 5});
+    auto tf = sd_sched_detect_topology_from(sys_freq.string(), &all6, "", false);
+    assert(tf.capacity_source == "cpuinfo_max_freq");
+    assert(!tf.uniform);
+    expect_mask(tf.little, {0, 1}, "freq-little");
+    expect_mask(tf.big, {2, 3, 4, 5}, "freq-big");
+    expect_mask(tf.fg_mask, {2, 3, 4, 5}, "freq-fg");
+    expect_mask(tf.aot_mask, {0, 1}, "freq-aot");
+
+    fs::remove_all(root);
+  }
+
+  // 7. Hotplug offline fallback
+  {
+    cpu_set_t target = mask_of({6, 7});
+    cpu_set_t online_now = mask_of({0, 1, 2, 3, 4, 5});
+    cpu_set_t fallback = mask_of({0, 1, 2, 3, 4, 5, 6, 7});
+    auto resolved = sd_sched_resolve_effective_mask(target, online_now, fallback);
+    expect_mask(resolved, {0, 1, 2, 3, 4, 5}, "hotplug-empty-fallback");
+
+    cpu_set_t partial_target = mask_of({4, 5, 6, 7});
+    auto partial = sd_sched_resolve_effective_mask(partial_target, online_now, fallback);
+    expect_mask(partial, {4, 5}, "hotplug-partial-intersect");
+  }
+
+  // 8. Real host smoke test (all 4 tiers non-fatal, restore affinity afterward)
+  {
+    cpu_set_t saved{};
+    CPU_ZERO(&saved);
+    bool have_saved = (sched_getaffinity(0, sizeof(saved), &saved) == 0);
+    auto real_topo = sd_sched_detect_topology();
+    assert(real_topo.online_count >= 1);
+    assert(sd_sched_apply_tier(0, TIER_FOREGROUND_UI, false) == 0);
+    assert(sd_sched_apply_tier(0, TIER_AUDIO_RT, false) == 0);
+    assert(sd_sched_apply_tier(0, TIER_BACKGROUND, false) == 0);
+    assert(sd_sched_apply_tier(0, TIER_AOT_IDLE, false) == 0);
+    if (have_saved)
+      (void)sched_setaffinity(0, sizeof(saved), &saved);
+    (void)setpriority(PRIO_PROCESS, 0, 0);
+  }
+
+  std::cout << "SCHED_POLICY=PASS|cases=1core,4smp,near-smp,4+4,6+2,4+3+1,cpuset-clamp,freq-fallback,cache-0600,hotplug-fallback,live-tiers\n";
+  return 0;
+}

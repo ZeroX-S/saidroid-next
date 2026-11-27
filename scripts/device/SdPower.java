@@ -38,6 +38,10 @@ public final class SdPower implements InvocationHandler {
         return level == PowerManager.PARTIAL_WAKE_LOCK || level == PowerManager.SCREEN_BRIGHT_WAKE_LOCK
                 || level == PowerManager.FULL_WAKE_LOCK;
     }
+    private static void notifyWakeLockFlag(boolean active) {
+        try { org.saildroid.host.HostApi.setProcessFlag("wake-lock", active); }
+        catch (LinkageError | RuntimeException ignored) {}
+    }
     private void acquire(IBinder token, int flags, String tag, String owner, WorkSource source) throws Exception {
         requireWakeLockPermission();
         if (token == null || tag == null) throw new IllegalArgumentException("Wake lock token and tag required");
@@ -55,7 +59,9 @@ public final class SdPower implements InvocationHandler {
         }
         WakeLock lock = new WakeLock("saildroid-" + android.os.Process.myPid() + "-" + (++serial), screen);
         int period = org.saildroid.host.HostApi.acquireWakeLock(lock.session, screen, false);
+        boolean wasEmpty = wakeLocks.isEmpty();
         wakeLocks.put(token, lock);
+        if (wasEmpty) notifyWakeLockFlag(true);
         renewalMillis = Math.min(renewalMillis, period * 500L);
         if (renewalThread == null) {
             renewalThread = new Thread(new Runnable() {
@@ -91,7 +97,10 @@ public final class SdPower implements InvocationHandler {
         for (WakeLock other : wakeLocks.values()) if (other != lock && other.screen) cancelScreen = false;
         org.saildroid.host.HostApi.releaseWakeLock(lock.session, cancelScreen);
         wakeLocks.remove(token);
-        if (wakeLocks.isEmpty()) renewalMillis = 5000;
+        if (wakeLocks.isEmpty()) {
+            renewalMillis = 5000;
+            notifyWakeLockFlag(false);
+        }
         notifyAll();
         System.err.println("SDPOWER=wake_lock_released|owners=" + wakeLocks.size() + "|backend=mce");
     }

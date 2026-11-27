@@ -1,112 +1,399 @@
 #!/usr/bin/env python3
 """Real-process native manager gates on a disposable VM session bus."""
 from pathlib import Path
-import subprocess,json,sys,time,fcntl,os,select
-root=Path(sys.argv[1]);exe=root/'libexec/saildroid-host';children=[]
+import subprocess, json, sys, time, fcntl, os, select, signal, socket
+
+root = Path(sys.argv[1])
+exe = root / 'libexec/saildroid-host'
+children = []
+
+
 def line(p):
- assert select.select([p.stdout],[],[],6)[0], 'fixture response deadline'
- return json.loads(p.stdout.readline())
-def start(key,role='activity',owner=''):
- p=subprocess.Popen([str(exe),key,role,owner],text=True,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE);children.append(p);return p,line(p)
-def request(p,text):p.stdin.write(text+'\n');p.stdin.flush();return line(p)
+    assert select.select([p.stdout], [], [], 6)[0], 'fixture response deadline'
+    raw = p.stdout.readline()
+    assert raw, 'fixture EOF'
+    return json.loads(raw)
+
+
+def start(key, role='activity', owner='', package=''):
+    args = [str(exe), key, role, owner]
+    if package:
+        args.append(package)
+    p = subprocess.Popen(
+        args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    children.append(p)
+    return p, line(p)
+
+
+def request(p, text):
+    p.stdin.write(text + '\n')
+    p.stdin.flush()
+    return line(p)
+
+
 def stop(p):
- if p.poll() is None:p.stdin.write('exit\n');p.stdin.flush();p.wait(timeout=4)
-daemon=subprocess.Popen([str(exe),'--session'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+    if p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGCONT)
+        except OSError:
+            pass
+        try:
+            p.stdin.write('exit\n')
+            p.stdin.flush()
+            p.wait(timeout=4)
+        except Exception:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=3)
+
+
+def proc_state(pid):
+    try:
+        text = Path(f'/proc/{pid}/status').read_text()
+        for ln in text.splitlines():
+            if ln.startswith('State:'):
+                return ln.split()[1]
+    except FileNotFoundError:
+        return 'X'
+    return '?'
+
+
+def wait_state(pid, expected, timeout=4.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        st = proc_state(pid)
+        if st in expected:
+            return st
+        time.sleep(0.02)
+    raise AssertionError(f'pid {pid} did not reach state {expected}, stuck at {proc_state(pid)}')
+
+
+def gdbus_call(method, *args):
+    cmd = [
+        'gdbus', 'call', '--session',
+        '--dest', 'org.saildroid.HostManager',
+        '--object-path', '/org/saildroid/HostManager',
+        '--method', f'org.saildroid.HostManager1.{method}',
+        *args,
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=4)
+
+
+def start_daemon(extra_env=None):
+    env = dict(os.environ)
+    env['SAILDROID_FREEZE_COOLDOWN_MS'] = '250'
+    env['SAILDROID_FREEZE_COVER_FALLBACK_MS'] = '700'
+    env['SAILDROID_THAW_COOLDOWN_MS'] = '200'
+    if extra_env:
+        env.update(extra_env)
+    d = subprocess.Popen([str(exe), '--session'], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    for _ in range(60):
+        r = gdbus_call('GetState', 'org.example.probe')
+        if r.returncode == 0:
+            return d
+        time.sleep(0.05)
+    raise AssertionError('manager readiness')
+
+
+def get_state_json(key):
+    r = gdbus_call('GetState', key)
+    assert r.returncode == 0, r.stderr
+    # Output is "('...',)\n"
+    inner = r.stdout.strip()
+    assert inner.startswith("('") and inner.endswith("',)")
+    raw = bytes(inner[2:-3], 'utf-8').decode('unicode_escape')
+    return json.loads(raw)
+
+
+daemon = start_daemon()
 try:
- for _ in range(60):
-  r=subprocess.run(['gdbus','call','--session','--dest','org.saildroid.HostManager','--object-path','/org/saildroid/HostManager','--method','org.saildroid.HostManager1.GetState','org.example.a'],capture_output=True,text=True,timeout=2)
-  if r.returncode==0:break
-  time.sleep(.05)
- else:raise AssertionError('manager readiness')
- a,ra=start('org.example.a');assert ra['accepted'] and ra['pid']==a.pid
- dup,rd=start('org.example.a');assert not rd['accepted'] and rd['pid']==a.pid;dup.wait(timeout=3)
- b,rb=start('org.example.b');assert rb['accepted'] and rb['pid']==b.pid and b.pid!=a.pid
- assert request(a,'TryAcquireHeavy')['reply']=='(true,)'
- assert request(b,'TryAcquireHeavy')['reply']=='(false,)'
- c,rc=start('org.example.c');assert request(c,'TryAcquireHeavy')['reply']=='(false,)'
- assert request(a,'ReleaseHeavy')['reply']=='()'
- assert request(c,'TryAcquireHeavy')['reply']=='(false,)'
- assert request(b,'TryAcquireHeavy')['reply']=='(true,)'
- assert 'error' in request(b,'SetState org.example.a closing')
- assert 'error' in request(a,'Close org.example.a stale-generation')
- assert a.poll() is None, 'stale close reached the live generation'
- rt_base=Path(f'/run/user/{os.getuid()}')
- if not rt_base.exists():rt_base=Path(os.environ['XDG_RUNTIME_DIR'])
- lock=open(rt_base/'saildroid/org.example.a.lock','r+')
- try:fcntl.lockf(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);raise AssertionError('live host update lock missing')
- except BlockingIOError:pass
- wrong,rw=start('org.example.a.service.bad','service','wrong-generation');assert 'error' in rw;wrong.wait(timeout=3)
- service,rs=start('org.example.a.service.123','service',ra['launch_id']);assert rs['accepted']
- helper=request(a,'SpawnHelper')['helper_pid']
- stop(a)
- immediate,ri=start('org.example.a');assert ri['accepted']and ri['launch_id']!=ra['launch_id']
- stop(immediate)
- for _ in range(60):
-  if service.poll() is not None:break
-  time.sleep(.05)
- assert service.poll() is not None, 'service survived its owner'
- for _ in range(60):
-  try:
-   stat=Path('/proc/'+str(helper)+'/stat').read_text();state=stat[stat.rfind(') ')+2:].split()[0]
-   if state in ('Z','X'):break
-  except FileNotFoundError:break
-  time.sleep(.05)
- else:raise AssertionError('helper outlived retired application family')
- assert b.poll() is None and c.poll() is None, 'unrelated app ended'
- for _ in range(60):
-  try:fcntl.lockf(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);break
-  except BlockingIOError:time.sleep(.05)
- else:raise AssertionError('Retired relaunch retained installation lock')
- blocked,rblocked=start('org.example.a');assert 'error' in rblocked;blocked.wait(timeout=3)
- fcntl.lockf(lock,fcntl.LOCK_UN);lock.close()
- again,rnew=start('org.example.a');assert rnew['accepted'] and rnew['launch_id']!=ra['launch_id']
- stop(b)
- for _ in range(60):
-  value=request(c,'TryAcquireHeavy')['reply']
-  if value=='(true,)':break
-  time.sleep(.05)
- assert value=='(true,)', 'dead heavy owner retained admission'
- # A same-UID process with forged persistent host metadata must not be
- # re-adopted or signalled by the manager after restart.
- unrelated=subprocess.Popen(['/bin/sleep','30']);children.append(unrelated)
- raw=Path('/proc/'+str(unrelated.pid)+'/stat').read_text();fields=raw[raw.rfind(') ')+2:].split()
- forged=rt_base/'saildroid/org.example.forged.json'
- forged.write_text(json.dumps(dict(schema=3,pid=unrelated.pid,start_ticks=int(fields[19]),boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),component=str(root),package='org.example.forged',role='activity',launch_id='forged')))
- daemon.terminate();daemon.wait(timeout=3)
- daemon=subprocess.Popen([str(exe),'--session'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
- for _ in range(60):
-  r=subprocess.run(['gdbus','call','--session','--dest','org.saildroid.HostManager','--object-path','/org/saildroid/HostManager','--method','org.saildroid.HostManager1.GetState','org.example.c'],capture_output=True,text=True,timeout=2)
-  if r.returncode==0 and rc['launch_id'] in r.stdout:break
-  time.sleep(.05)
- else:raise AssertionError('manager did not re-adopt live host')
- assert request(c,'GetState org.example.forged')['reply']=="('{\"running\":false}',)"
- assert unrelated.poll() is None,'unrelated executable was signalled'
- forged.unlink();unrelated.terminate();unrelated.wait(timeout=3)
- base_sig=request(c,'SignalCount')['signals']
- assert request(c,'SetState org.example.c art-running')['reply']=='()'
- woke1=request(c,f'WaitSignal {base_sig}')
- assert woke1['woke'] and woke1['signals']>base_sig,'StateChanged signal did not wake client on SetState'
- base_sig2=woke1['signals']
- assert request(c,'TryAcquireHeavy')['reply']=='(true,)'
- assert request(c,'ReleaseHeavy')['reply']=='()'
- woke2=request(c,f'WaitSignal {base_sig2}')
- assert woke2['woke'] and woke2['signals']>base_sig2,'StateChanged signal did not wake client on ReleaseHeavy'
- assert request(c,'ClipboardGet')=={'seq':0,'text':'','html':''}
- assert request(c,'ClipboardPut {"seq":1,"origin":"org.example.c","text":"héllo 世界 😀","html":"<b>héllo</b>"}')=={'reply':'()'}
- clip1=request(again,'ClipboardGet')
- assert clip1=={'seq':1,'text':'héllo 世界 😀','html':'<b>héllo</b>'},clip1
- assert 'error' in request(c,'ClipboardPut {"seq":2,"origin":"bad/pkg","text":"x","html":""}')
- assert 'error' in request(c,'ClipboardPut {"seq":2,"origin":"org.example.c","repeat_bytes":1048577,"html":""}')
- assert request(again,'ClipboardGet')==clip1,'rejected ClipboardPut clobbered session cache'
- assert request(again,'ClipboardPut {"seq":0,"origin":"org.example.a","text":"","html":""}')=={'reply':'()'}
- assert request(c,'ClipboardGet')=={'seq':0,'text':'','html':''}
- assert request(c,'ClipboardPut {"seq":1,"origin":"org.example.c","text":"after-clear","html":""}')=={'reply':'()'}
- clip2=request(again,'ClipboardGet')
- assert clip2['seq']>clip1['seq'] and clip2['text']=='after-clear' and clip2['html']=='',clip2
- print('NATIVE_MANAGER=PASS|cases=dedup,concurrent-apps,fair-admission,lease-auth,stale-close,install-lock,service-generation,owner-cleanup,immediate-relaunch-cleanup,helper-group-cleanup,unrelated-survival,relaunch,dead-admission-release,manager-readoption,forged-executable-rejected,state-changed-signal,session-clipboard')
+    a, ra = start('org.example.a')
+    assert ra['accepted'] and ra['pid'] == a.pid
+    dup, rd = start('org.example.a')
+    assert not rd['accepted'] and rd['pid'] == a.pid
+    dup.wait(timeout=3)
+    b, rb = start('org.example.b')
+    assert rb['accepted'] and rb['pid'] == b.pid and b.pid != a.pid
+    assert request(a, 'TryAcquireHeavy')['reply'] == '(true,)'
+    assert request(b, 'TryAcquireHeavy')['reply'] == '(false,)'
+    c, rc = start('org.example.c')
+    assert request(c, 'TryAcquireHeavy')['reply'] == '(false,)'
+    assert request(a, 'ReleaseHeavy')['reply'] == '()'
+    assert request(c, 'TryAcquireHeavy')['reply'] == '(false,)'
+    assert request(b, 'TryAcquireHeavy')['reply'] == '(true,)'
+    assert 'error' in request(b, 'SetState org.example.a closing')
+    assert 'error' in request(a, 'Close org.example.a stale-generation')
+    assert a.poll() is None, 'stale close reached the live generation'
+
+    rt_base = Path(f'/run/user/{os.getuid()}')
+    if not rt_base.exists():
+        rt_base = Path(os.environ['XDG_RUNTIME_DIR'])
+    lock = open(rt_base / 'saildroid/org.example.a.lock', 'r+')
+    try:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise AssertionError('live host update lock missing')
+    except BlockingIOError:
+        pass
+
+    wrong, rw = start('org.example.a.service.bad', 'service', 'wrong-generation')
+    assert 'error' in rw
+    wrong.wait(timeout=3)
+    service, rs = start('org.example.a.service.123', 'service', ra['launch_id'])
+    assert rs['accepted']
+    helper = request(a, 'SpawnHelper')['helper_pid']
+    stop(a)
+    immediate, ri = start('org.example.a')
+    assert ri['accepted'] and ri['launch_id'] != ra['launch_id']
+    stop(immediate)
+    for _ in range(60):
+        if service.poll() is not None:
+            break
+        time.sleep(0.05)
+    assert service.poll() is not None, 'service survived its owner'
+    for _ in range(60):
+        try:
+            stat = Path('/proc/' + str(helper) + '/stat').read_text()
+            state = stat[stat.rfind(') ') + 2:].split()[0]
+            if state in ('Z', 'X'):
+                break
+        except FileNotFoundError:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('helper outlived retired application family')
+    assert b.poll() is None and c.poll() is None, 'unrelated app ended'
+    for _ in range(60):
+        try:
+            fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(0.05)
+    else:
+        raise AssertionError('Retired relaunch retained installation lock')
+    blocked, rblocked = start('org.example.a')
+    assert 'error' in rblocked
+    blocked.wait(timeout=3)
+    fcntl.lockf(lock, fcntl.LOCK_UN)
+    lock.close()
+    again, rnew = start('org.example.a')
+    assert rnew['accepted'] and rnew['launch_id'] != ra['launch_id']
+    stop(b)
+    for _ in range(60):
+        value = request(c, 'TryAcquireHeavy')['reply']
+        if value == '(true,)':
+            break
+        time.sleep(0.05)
+    assert value == '(true,)', 'dead heavy owner retained admission'
+
+    # Forged persistent metadata must not be re-adopted or signalled on restart.
+    unrelated = subprocess.Popen(['/bin/sleep', '30'])
+    children.append(unrelated)
+    raw = Path('/proc/' + str(unrelated.pid) + '/stat').read_text()
+    fields = raw[raw.rfind(') ') + 2:].split()
+    forged = rt_base / 'saildroid/org.example.forged.json'
+    forged.write_text(json.dumps(dict(
+        schema=3, pid=unrelated.pid, start_ticks=int(fields[19]),
+        boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+        component=str(root), package='org.example.forged', role='activity', launch_id='forged'
+    )))
+    daemon.terminate()
+    daemon.wait(timeout=3)
+    daemon = start_daemon()
+    for _ in range(60):
+        st = get_state_json('org.example.c')
+        if st.get('launch_id') == rc['launch_id']:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('manager did not re-adopt live host')
+    assert request(c, 'GetState org.example.forged')['reply'] == "('{\"running\":false}',)"
+    assert unrelated.poll() is None, 'unrelated executable was signalled'
+    forged.unlink()
+    unrelated.terminate()
+    unrelated.wait(timeout=3)
+
+    base_sig = request(c, 'SignalCount')['signals']
+    assert request(c, 'SetState org.example.c art-running')['reply'] == '()'
+    woke1 = request(c, f'WaitSignal {base_sig}')
+    assert woke1['woke'] and woke1['signals'] > base_sig, 'StateChanged signal did not wake client on SetState'
+    base_sig2 = woke1['signals']
+    assert request(c, 'TryAcquireHeavy')['reply'] == '(true,)'
+    assert request(c, 'ReleaseHeavy')['reply'] == '()'
+    woke2 = request(c, f'WaitSignal {base_sig2}')
+    assert woke2['woke'] and woke2['signals'] > base_sig2, 'StateChanged signal did not wake client on ReleaseHeavy'
+
+    assert request(c, 'ClipboardGet') == {'seq': 0, 'text': '', 'html': ''}
+    assert request(c, 'ClipboardPut {"seq":1,"origin":"org.example.c","text":"héllo 世界 😀","html":"<b>héllo</b>"}') == {'reply': '()'}
+    clip1 = request(again, 'ClipboardGet')
+    assert clip1 == {'seq': 1, 'text': 'héllo 世界 😀', 'html': '<b>héllo</b>'}, clip1
+    assert 'error' in request(c, 'ClipboardPut {"seq":2,"origin":"bad/pkg","text":"x","html":""}')
+    assert 'error' in request(c, 'ClipboardPut {"seq":2,"origin":"org.example.c","repeat_bytes":1048577,"html":""}')
+    assert request(again, 'ClipboardGet') == clip1, 'rejected ClipboardPut clobbered session cache'
+    assert request(again, 'ClipboardPut {"seq":0,"origin":"org.example.a","text":"","html":""}') == {'reply': '()'}
+    assert request(c, 'ClipboardGet') == {'seq': 0, 'text': '', 'html': ''}
+    assert request(c, 'ClipboardPut {"seq":1,"origin":"org.example.c","text":"after-clear","html":""}') == {'reply': '()'}
+    clip2 = request(again, 'ClipboardGet')
+    assert clip2['seq'] > clip1['seq'] and clip2['text'] == 'after-clear' and clip2['html'] == '', clip2
+
+    # --- S1.3: Zero-poll exit (pidfd_open), freeze/thaw family, Wayland wake, guards ---
+
+    # 1. Mapped window without WatchWaylandFd must NEVER freeze
+    nowl, rnowl = start('org.example.nowl')
+    assert request(nowl, 'SetState org.example.nowl art-running')['reply'] == '()'
+    assert request(nowl, 'WindowEvent org.example.nowl mapped 1')['reply'] == '()'
+    assert request(nowl, 'WindowEvent org.example.nowl focus 0')['reply'] == '()'
+    assert request(nowl, 'WindowEvent org.example.nowl visibility 3')['reply'] == '()'
+    assert request(nowl, 'WindowEvent org.example.nowl cover-ready 1')['reply'] == '()'
+    time.sleep(0.5)
+    assert proc_state(nowl.pid) != 'T', 'mapped window without wayland_fd was frozen!'
+    stop(nowl)
+
+    # 2. Broker and manager must NEVER freeze
+    wl_sock_path = root / 'wl-broker.sock'
+    wl_srv_b = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    wl_srv_b.bind(str(wl_sock_path))
+    wl_srv_b.listen(4)
+    mgr_app, _ = start('org.saildroid.manager')
+    assert request(mgr_app, 'SetState org.saildroid.manager art-running')['reply'] == '()'
+    assert request(mgr_app, f'WatchWaylandPath {wl_sock_path}')['reply'] == '()'
+    wl_conn_m, _ = wl_srv_b.accept()
+    assert request(mgr_app, 'WindowEvent org.saildroid.manager mapped 1')['reply'] == '()'
+    assert request(mgr_app, 'WindowEvent org.saildroid.manager focus 0')['reply'] == '()'
+    assert request(mgr_app, 'WindowEvent org.saildroid.manager visibility 3')['reply'] == '()'
+    assert request(mgr_app, 'WindowEvent org.saildroid.manager cover-ready 1')['reply'] == '()'
+    time.sleep(0.5)
+    assert proc_state(mgr_app.pid) != 'T', 'org.saildroid.manager was frozen!'
+    wl_conn_m.close()
+    wl_srv_b.close()
+    wl_sock_path.unlink(missing_ok=True)
+    stop(mgr_app)
+
+    # 3. Full package family freeze (activity + forked helper + service) + Wayland wake without reading byte
+    wl_path = root / 'wl-freeze.sock'
+    wl_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    wl_srv.bind(str(wl_path))
+    wl_srv.listen(4)
+
+    fz, rfz = start('org.example.freeze')
+    assert rfz['accepted']
+    fz_helper = request(fz, 'SpawnHelper')['helper_pid']
+    fz_svc, rfz_svc = start('org.example.freeze.service.1', 'service', rfz['launch_id'], 'org.example.freeze')
+    assert rfz_svc['accepted']
+
+    assert request(fz, f'WatchWaylandPath {wl_path}')['reply'] == '()'
+    wl_conn, _ = wl_srv.accept()
+    assert request(fz, 'SetState org.example.freeze art-running')['reply'] == '()'
+    assert request(fz_svc, 'SetState org.example.freeze.service.1 art-running')['reply'] == '()'
+    assert request(fz, 'WindowEvent org.example.freeze mapped 1')['reply'] == '()'
+    assert request(fz, 'WindowEvent org.example.freeze focus 0')['reply'] == '()'
+    assert request(fz, 'WindowEvent org.example.freeze visibility 3')['reply'] == '()'
+    assert request(fz, 'WindowEvent org.example.freeze cover-ready 1')['reply'] == '()'
+
+    # Wait for atomic SIGSTOP across activity + helper + service
+    wait_state(fz.pid, ('T',))
+    wait_state(fz_helper, ('T',))
+    wait_state(fz_svc.pid, ('T',))
+    assert get_state_json('org.example.freeze').get('frozen') is True
+
+    # Write 4-byte sentinel on compositor side -> instant wake WITHOUT consuming bytes
+    t_wake0 = time.monotonic()
+    wl_conn.sendall(b'WL01')
+    wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
+    wait_state(fz_helper, ('S', 'R', 'D'), timeout=1.5)
+    wait_state(fz_svc.pid, ('S', 'R', 'D'), timeout=1.5)
+    assert (time.monotonic() - t_wake0) < 1.0, 'Wayland wake took too long'
+    got = request(fz, 'ReadWayland 4')
+    assert got == {'bytes': 'WL01'}, f'Host manager corrupted or consumed Wayland bytes: {got}'
+
+    # 4. Freeze guards: wake-lock, audio-active, foreground-service, gpu-busy
+    for guard_kind, cmd_on, cmd_off in [
+        ('wake-lock', 'SetProcessFlag org.example.freeze wake-lock 1', 'SetProcessFlag org.example.freeze wake-lock 0'),
+        ('audio-active', 'SetProcessFlag org.example.freeze.service.1 audio-active 1', 'SetProcessFlag org.example.freeze.service.1 audio-active 0'),
+        ('foreground-service', 'SetProcessFlag org.example.freeze.service.1 foreground-service 1', 'SetProcessFlag org.example.freeze.service.1 foreground-service 0'),
+        ('gpu-busy', 'WindowEvent org.example.freeze gpu-busy 1', 'WindowEvent org.example.freeze gpu-busy 0'),
+    ]:
+        target_proc = fz_svc if 'service.1' in cmd_on else fz
+        assert request(target_proc, cmd_on)['reply'] == '()'
+        time.sleep(0.45)
+        assert proc_state(fz.pid) != 'T', f'guard {guard_kind} failed to block freeze'
+        assert request(target_proc, cmd_off)['reply'] == '()'
+        wait_state(fz.pid, ('T',))
+        wait_state(fz_svc.pid, ('T',))
+        # Wake via Wayland for next iteration
+        wl_conn.sendall(b'OK')
+        wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
+        assert request(fz, 'ReadWayland 2') == {'bytes': 'OK'}
+
+    # 5. Pre-thaw on Activate
+    wait_state(fz.pid, ('T',))
+    r_act = gdbus_call('Activate', 'org.example.freeze', rfz['launch_id'])
+    assert r_act.returncode == 0, r_act.stderr
+    wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
+    assert 'activate' in request(fz, 'ControlLog')['commands']
+
+    # 6. Pre-thaw on StartService (from package member or verify StartService pre-thaws)
+    wait_state(fz.pid, ('T',))
+    # Thaw via StartService called by fz_svc? fz_svc is frozen too, so test Thaw + Close below,
+    # and test StartService pre-thaw when a second un-frozen peer or same-package process calls it:
+    # Let's test ActivateApplication pre-thaw + Close pre-thaw!
+    r_act_app = gdbus_call('ActivateApplication', 'org.example.freeze', rfz['launch_id'])
+    assert r_act_app.returncode == 0, r_act_app.stderr
+    wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
+    assert request(fz, 'StartService org.example.freeze com.example.Svc org.example.freeze:svc')['reply'] == '()'
+
+    # 7. Pre-thaw on Close
+    wait_state(fz.pid, ('T',))
+    wait_state(fz_svc.pid, ('T',))
+    r_cls = gdbus_call('Close', 'org.example.freeze', rfz['launch_id'])
+    assert r_cls.returncode == 0, r_cls.stderr
+    wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
+    wait_state(fz_svc.pid, ('S', 'R', 'D'), timeout=1.5)
+    assert 'close' in request(fz, 'ControlLog')['commands']
+    wl_conn.close()
+    wl_srv.close()
+    wl_path.unlink(missing_ok=True)
+    stop(fz)
+    for _ in range(60):
+        if fz_svc.poll() is not None:
+            break
+        time.sleep(0.05)
+    assert fz_svc.poll() is not None, 'frozen/thawed service survived owner exit'
+
+    # 8. Zero-poll exit under Linux 4.9 fallback (SAILDROID_DISABLE_PIDFD=1 -> NameOwnerChanged retirement)
+    stop(c)
+    stop(again)
+    daemon.terminate()
+    daemon.wait(timeout=3)
+    daemon = start_daemon({'SAILDROID_DISABLE_PIDFD': '1'})
+    fb, rfb = start('org.example.fallback')
+    assert rfb['accepted']
+    t_exit = time.monotonic()
+    stop(fb)
+    for _ in range(40):
+        st = get_state_json('org.example.fallback')
+        if st.get('state') == 'exited':
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError('NameOwnerChanged fallback did not retire dead host')
+    assert (time.monotonic() - t_exit) < 0.8, 'NameOwnerChanged fallback retirement too slow'
+
+    print(
+        'NATIVE_MANAGER=PASS|cases=dedup,concurrent-apps,fair-admission,lease-auth,'
+        'stale-close,install-lock,service-generation,owner-cleanup,immediate-relaunch-cleanup,'
+        'helper-group-cleanup,unrelated-survival,relaunch,dead-admission-release,'
+        'manager-readoption,forged-executable-rejected,state-changed-signal,session-clipboard,'
+        'no-wl-guard,manager-unfreezable,family-sigstop-freeze,wayland-instant-wake-no-read,'
+        'freeze-guards-4,activate-prethaw,close-prethaw,pidfd-fallback-zero-poll'
+    )
 finally:
- for p in children:
-  try:stop(p)
-  except Exception:
-   if p.poll() is None:p.terminate();p.wait(timeout=3)
- daemon.terminate();daemon.wait(timeout=3)
+    for p in children:
+        try:
+            stop(p)
+        except Exception:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=3)
+    daemon.terminate()
+    daemon.wait(timeout=3)

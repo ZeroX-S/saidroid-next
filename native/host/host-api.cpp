@@ -263,6 +263,20 @@ Java_org_saildroid_host_HostApi_mceBoolean(JNIEnv *e, jclass, jstring method) {
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_setProcessFlag(JNIEnv *e, jclass,
+                                               jstring flag, jboolean active) {
+  try {
+    auto name = text(e, flag);
+    auto fn = reinterpret_cast<void (*)(const char *, int)>(
+        dlsym(RTLD_DEFAULT, "sd_host_set_process_flag"));
+    if (fn)
+      fn(name.c_str(), active ? 1 : 0);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_org_saildroid_host_HostApi_ready(JNIEnv *e, jclass) {
   try {
     auto ready = (void (*)(void))dlsym(RTLD_DEFAULT, "sd_host_java_ready");

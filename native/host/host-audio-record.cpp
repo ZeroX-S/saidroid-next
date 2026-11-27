@@ -1,3 +1,5 @@
+#include "sched-policy.hpp"
+#include <dlfcn.h>
 #include <jni.h>
 #include <pulse/pulseaudio.h>
 #include <algorithm>
@@ -12,6 +14,11 @@
 #include <vector>
 
 namespace {
+void notify_record_audio_active_delta(int delta) {
+    static auto fn = reinterpret_cast<void (*)(int)>(
+        dlsym(RTLD_DEFAULT, "sd_host_audio_active_delta"));
+    if (fn) fn(delta);
+}
 constexpr jint bad_value = -2;
 constexpr jint invalid_operation = -3;
 constexpr jint dead_object = -6;
@@ -54,12 +61,20 @@ struct Recorder {
     const jint buffer_bytes;
     std::atomic<bool> recording{false};
     std::atomic<bool> released{false};
+    bool flag_reported = false;
     std::mutex mutex;
+
+    void set_flag_locked(bool active) {
+        if (active == flag_reported) return;
+        flag_reported = active;
+        notify_record_audio_active_delta(active ? 1 : -1);
+    }
 
     Recorder(pa_sample_spec spec, std::string name, jint format, jint bytes)
         : specification(spec), source(std::move(name)), encoding(format), buffer_bytes(bytes) {}
 
     ~Recorder() {
+        set_flag_locked(false);
         disconnect();
     }
 
@@ -121,6 +136,8 @@ struct Recorder {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         recording = true;
+        set_flag_locked(true);
+        sd_sched_apply_tier(0, TIER_AUDIO_RT, false);
         return 0;
     }
 
@@ -129,6 +146,7 @@ struct Recorder {
         recording = false;
         std::lock_guard<std::mutex> lock(mutex);
         recording = false;
+        set_flag_locked(false);
         disconnect_stream();
     }
 

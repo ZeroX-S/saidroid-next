@@ -13,4 +13,5 @@ public class SdBridge {
     public static native boolean installGraphicsEnvironment();
     public static native void installExitDiagnostics();
     public static native void publishNetworkIds(int[] networkIds);
+    public static native long lastThawMonoMs();
 }
