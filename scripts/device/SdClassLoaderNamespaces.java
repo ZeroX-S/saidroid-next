@@ -6,16 +6,141 @@ import java.util.*;
  * library's real defining ClassLoader. This does not create kernel namespaces.
  */
 public final class SdClassLoaderNamespaces {
+    private static final Object BOUNDS_LOCK = new Object();
+    private static volatile List<String> allowedDataRoots = Collections.emptyList();
+    private static volatile List<String> allowedNativeRoots = Collections.emptyList();
+    private static volatile List<String> allowedArchives = Collections.emptyList();
+
+    private static String optionalStringField(Object obj, String name) {
+        if (obj == null) return null;
+        try {
+            java.lang.reflect.Field f = obj.getClass().getField(name);
+            Object v = f.get(obj);
+            return v instanceof String ? (String) v : null;
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    private static String[] optionalStringArrayField(Object obj, String name) {
+        if (obj == null) return null;
+        try {
+            java.lang.reflect.Field f = obj.getClass().getField(name);
+            Object v = f.get(obj);
+            return v instanceof String[] ? (String[]) v : null;
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    public static void allowApplicationPaths(String dataDir, String deviceProtectedDir,
+            String nativeLibraryDir, String sourceDir, String[] splitSourceDirs) throws java.io.IOException {
+        synchronized (BOUNDS_LOCK) {
+            LinkedHashSet<String> dataSet = new LinkedHashSet<String>(allowedDataRoots);
+            LinkedHashSet<String> nativeSet = new LinkedHashSet<String>(allowedNativeRoots);
+            LinkedHashSet<String> archiveSet = new LinkedHashSet<String>(allowedArchives);
+            if (dataDir != null && !dataDir.isEmpty()) dataSet.add(new File(dataDir).getCanonicalPath());
+            if (deviceProtectedDir != null && !deviceProtectedDir.isEmpty())
+                dataSet.add(new File(deviceProtectedDir).getCanonicalPath());
+            if (nativeLibraryDir != null && !nativeLibraryDir.isEmpty())
+                nativeSet.add(new File(nativeLibraryDir).getCanonicalPath());
+            if (sourceDir != null && !sourceDir.isEmpty())
+                archiveSet.add(new File(sourceDir).getCanonicalPath());
+            if (splitSourceDirs != null) {
+                for (String split : splitSourceDirs) {
+                    if (split != null && !split.isEmpty()) archiveSet.add(new File(split).getCanonicalPath());
+                }
+            }
+            allowedDataRoots = Collections.unmodifiableList(new ArrayList<String>(dataSet));
+            allowedNativeRoots = Collections.unmodifiableList(new ArrayList<String>(nativeSet));
+            allowedArchives = Collections.unmodifiableList(new ArrayList<String>(archiveSet));
+        }
+    }
+
+    private static boolean underAnyRoot(String canonicalPath, List<String> roots) {
+        for (String root : roots) {
+            if (canonicalPath.equals(root) || canonicalPath.startsWith(root + File.separator)) return true;
+        }
+        return false;
+    }
+
+    private static void ensureFallbackBounds() {
+        if (!allowedDataRoots.isEmpty()) return;
+        String propData = System.getProperty("saidroid.data");
+        if (propData == null || propData.isEmpty()) return;
+        try {
+            allowApplicationPaths(propData, propData + "/device-protected",
+                    System.getProperty("saidroid.native"), System.getProperty("saidroid.apk"), null);
+        } catch (java.io.IOException ignored) { }
+    }
+
+    static List<String> canonicalizeAllowedPaths(Collection<String> rawPaths) {
+        if (rawPaths == null || rawPaths.isEmpty()) return Collections.emptyList();
+        ensureFallbackBounds();
+        List<String> dataRoots = allowedDataRoots;
+        List<String> nativeRoots = allowedNativeRoots;
+        List<String> archives = allowedArchives;
+        if (dataRoots.isEmpty()) {
+            throw new SecurityException("Application private data directory is not configured");
+        }
+        ArrayList<String> canonicalized = new ArrayList<String>();
+        for (String raw : rawPaths) {
+            if (raw == null || raw.isEmpty()) {
+                throw new SecurityException("Empty native library path");
+            }
+            if (!raw.startsWith("/")) {
+                throw new SecurityException("Relative native library path rejected: " + raw);
+            }
+            int bang = raw.indexOf("!/");
+            if (bang >= 0) {
+                String archiveRaw = raw.substring(0, bang);
+                String entry = raw.substring(bang + 2);
+                if (archiveRaw.isEmpty() || entry.isEmpty() || entry.startsWith("/") || entry.indexOf('!') >= 0) {
+                    throw new SecurityException("Invalid embedded native library path: " + raw);
+                }
+                for (String seg : entry.split("/")) {
+                    if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+                        throw new SecurityException("Unsafe embedded native library entry: " + raw);
+                    }
+                }
+                String canonicalArchive;
+                try {
+                    canonicalArchive = new File(archiveRaw).getCanonicalPath();
+                } catch (java.io.IOException failure) {
+                    throw new SecurityException("Cannot canonicalize native library archive: " + raw, failure);
+                }
+                if (!underAnyRoot(canonicalArchive, dataRoots) && !archives.contains(canonicalArchive)) {
+                    throw new SecurityException("Native library archive outside app-private storage: " + raw);
+                }
+                canonicalized.add(canonicalArchive + "!/" + entry);
+                continue;
+            }
+            String canonical;
+            try {
+                canonical = new File(raw).getCanonicalPath();
+            } catch (java.io.IOException failure) {
+                throw new SecurityException("Cannot canonicalize native library path: " + raw, failure);
+            }
+            if (!underAnyRoot(canonical, dataRoots) && !underAnyRoot(canonical, nativeRoots)) {
+                throw new SecurityException("Native library path outside app-private storage: " + raw);
+            }
+            canonicalized.add(canonical);
+        }
+        return canonicalized;
+    }
+
     /** Android permits generated native code in this application's code cache.
      * Register only canonical cache roots; the linker canonicalizes each loaded
      * file's parent, so symlinks outside the root do not match its wildcard. */
     public static void registerApplicationCodeCache(android.content.pm.ApplicationInfo app)throws java.io.IOException {
         File data=new File(app.dataDir).getCanonicalFile();
         ArrayList<File> roots=new ArrayList<File>();roots.add(data);
+        String canonicalDevice=null;
         if(app.deviceProtectedDataDir!=null){
             File device=new File(app.deviceProtectedDataDir).getCanonicalFile();
             if(!device.equals(new File(data,"device-protected")))throw new SecurityException("Device code cache escaped private application data");
             roots.add(device);
+            canonicalDevice=device.getPath();
         }
         ArrayList<String> paths=new ArrayList<String>();
         for(File root:roots)for(String kind:new String[]{"code_cache","cache"}){
@@ -28,6 +153,15 @@ public final class SdClassLoaderNamespaces {
         // Native RS C++ callers legitimately use Context.getCacheDir(), while
         // Java RS uses code_cache. Both remain within this installed app.
         if(!SdBridge.addBionicLibraryPath(String.join(File.pathSeparator,paths)))throw new IllegalStateException("Application native cache path registration failed");
+        synchronized (BOUNDS_LOCK) {
+            allowedDataRoots = Collections.emptyList();
+            allowedNativeRoots = Collections.emptyList();
+            allowedArchives = Collections.emptyList();
+        }
+        allowApplicationPaths(data.getPath(), canonicalDevice,
+                optionalStringField(app, "nativeLibraryDir"),
+                optionalStringField(app, "sourceDir"),
+                optionalStringArrayField(app, "splitSourceDirs"));
         System.err.println("SDNAMESPACE=code_cache_bound|package="+app.packageName+"|roots="+roots.size()+"|cacheDirectories="+(paths.size()/2)+"|scope=private-application-native-cache");
     }
     private static final WeakHashMap<ClassLoader,Binding> bindings=new WeakHashMap<ClassLoader,Binding>();
@@ -56,7 +190,9 @@ public final class SdClassLoaderNamespaces {
         Object callback=java.lang.reflect.Proxy.newProxyInstance(listener.getClassLoader(),new Class<?>[]{listener},new java.lang.reflect.InvocationHandler(){
             public Object invoke(Object proxy,java.lang.reflect.Method method,Object[] args){
                 if(method.getName().equals("pathsAdded")){
-                    Collection<String> paths=(Collection<String>)args[1];String joined=String.join(File.pathSeparator,paths);
+                    Collection<String> paths=(Collection<String>)args[1];
+                    List<String> validated=canonicalizeAllowedPaths(paths);
+                    String joined=String.join(File.pathSeparator,validated);
                     if(!joined.isEmpty()&&!SdBridge.addBionicLibraryPath(joined))throw new IllegalStateException("Native library search update failed");
                     return null;
                 }

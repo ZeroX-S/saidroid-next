@@ -55,6 +55,12 @@ public final class SdServices {
         register("deviceidle", SdDeviceIdle.binder());
         register("batterystats", SdBattery.stats());
         register("batteryproperties", SdBattery.properties());
+        register("alarm", SdAlarmManager.binder());
+        register("jobscheduler", SdJobScheduler.binder());
+        register("location", SdLocationManager.binder());
+        register("account", SdAccounts.binder());
+        register("telephony.registry", SdTelephonyRegistry.binder());
+        register("shortcut", SdShortcuts.binder());
 
         StringBuilder sb = new StringBuilder("服务表: ");
         sb.append("activity/package/window/display/mount");

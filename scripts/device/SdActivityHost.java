@@ -4,6 +4,8 @@ import android.content.*;
 import android.content.pm.*;
 import android.content.res.*;
 import android.os.*;
+import android.os.Process;
+import com.android.internal.content.ReferrerIntent;
 import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -14,11 +16,38 @@ public final class SdActivityHost {
     static final String PERMISSION_CONTROLLER_PACKAGE="org.saildroid.permissioncontroller";
     private static final ArrayList<Entry> stack=new ArrayList<Entry>();
     private static boolean hostVisible=true;
+    private static volatile boolean excludeFromRecents;
     private static int ident;
     private static boolean closeWhenReady;
     private static final AtomicInteger pendingStarts=new AtomicInteger();
     private static android.net.Uri pendingInstallerUri;
     private static final ArrayList<Remote> remoteActivities=new ArrayList<Remote>();
+    private static final IBinder appTask=new IAppTask.Stub(){
+        @Override public void finishAndRemoveTask(){
+            if(Looper.myLooper()==Looper.getMainLooper())closeTask();
+            else post(new Runnable(){public void run(){closeTask();}});
+        }
+        @Override public ActivityManager.RecentTaskInfo getTaskInfo(){
+            return recentTaskInfo();
+        }
+        @Override public void moveToFront(){
+            post(new Runnable(){public void run(){
+                hostVisibility(true);
+                org.saildroid.host.HostApi.activateSelf();
+            }});
+        }
+        @Override public int startActivity(IBinder whoThread,String callingPackage,Intent intent,String resolvedType,Bundle bOptions){
+            if(!SdApkPackage.NAME.equals(callingPackage))throw new SecurityException("AppTask caller package differs");
+            if(intent==null)throw new IllegalArgumentException("Activity Intent required");
+            Intent copy=new Intent(intent);
+            if(resolvedType!=null)copy.setDataAndType(copy.getData(),resolvedType);
+            requestStart(copy,null,null,-1);
+            return ActivityManager.START_SUCCESS;
+        }
+        @Override public void setExcludeFromRecents(boolean exclude){
+            excludeFromRecents=exclude;
+        }
+    };
     private static final class Remote {
         Entry caller;ActivityInfo info;String who;int requestCode;boolean awaiting=true,ready,backgrounded;
     }
@@ -34,6 +63,46 @@ public final class SdActivityHost {
         for(Remote remote:remoteActivities)if(remote.ready&&!remote.backgrounded){task.topActivity=new ComponentName(remote.info.packageName,remote.info.name);task.numActivities++;}
         task.lastActiveTime=android.os.SystemClock.elapsedRealtime();task.configuration.setTo(displayConfiguration());
         taskSnapshot=Collections.singletonList(task);
+    }
+    public static IBinder appTaskBinder(){return appTask;}
+    private static ActivityManager.RecentTaskInfo recentTaskInfo(){
+        ActivityManager.RecentTaskInfo info=new ActivityManager.RecentTaskInfo();
+        info.userId=Process.myUid()/100000;
+        info.configuration.setTo(displayConfiguration());
+        if(stack.isEmpty()){
+            info.id=-1;
+            info.persistentId=-1;
+            info.numActivities=0;
+            return info;
+        }
+        Entry base=stack.get(0),top=stack.get(stack.size()-1);
+        info.id=1;
+        info.persistentId=1;
+        info.baseIntent=base.intent!=null?new Intent(base.intent):new Intent().setComponent(new ComponentName(base.info.packageName,base.info.name));
+        info.baseActivity=new ComponentName(base.info.packageName,base.info.name);
+        info.realActivity=info.baseActivity;
+        info.topActivity=new ComponentName(top.info.packageName,top.info.name);
+        info.numActivities=stack.size();
+        for(Remote remote:remoteActivities)if(remote.ready&&!remote.backgrounded){
+            info.topActivity=new ComponentName(remote.info.packageName,remote.info.name);
+            info.numActivities++;
+        }
+        info.lastActiveTime=SystemClock.elapsedRealtime();
+        try{info.taskDescription=SdServices.getActivityTaskDescription(top.token);}
+        catch(RuntimeException unregistered){info.taskDescription=new ActivityManager.TaskDescription();}
+        return info;
+    }
+    public static List<ActivityManager.RecentTaskInfo> recentTasks(int maximum,int flags){
+        if(maximum<=0||stack.isEmpty())return new ArrayList<ActivityManager.RecentTaskInfo>();
+        if(excludeFromRecents&&(flags&ActivityManager.RECENT_WITH_EXCLUDED)==0)return new ArrayList<ActivityManager.RecentTaskInfo>();
+        ArrayList<ActivityManager.RecentTaskInfo> result=new ArrayList<ActivityManager.RecentTaskInfo>();
+        Parcel parcel=Parcel.obtain();
+        try{
+            recentTaskInfo().writeToParcel(parcel,0);
+            parcel.setDataPosition(0);
+            result.add(ActivityManager.RecentTaskInfo.CREATOR.createFromParcel(parcel));
+        }finally{parcel.recycle();}
+        return result;
     }
     public static List<ActivityManager.RunningTaskInfo> runningTasks(int maximum){
         if(maximum<=0)return new ArrayList<ActivityManager.RunningTaskInfo>();
@@ -64,6 +133,16 @@ public final class SdActivityHost {
     public static void requireActivity(IBinder token){find(token);}
     public static boolean isTop(IBinder token){return !stack.isEmpty()&&stack.get(stack.size()-1).token==token;}
     public static ComponentName component(IBinder token){Entry e=find(token);return new ComponentName(e.info.packageName,e.info.name);}
+    public static ComponentName callingActivity(IBinder token){
+        Entry e=find(token);
+        if(e.requestCode<0||e.resultTo==null)return null;
+        for(Entry caller:stack)if(caller.token==e.resultTo)return new ComponentName(caller.info.packageName,caller.info.name);
+        return null;
+    }
+    public static String callingPackage(IBinder token){
+        ComponentName caller=callingActivity(token);
+        return caller==null?null:caller.getPackageName();
+    }
     public static int requestedOrientation(IBinder token){return find(token).info.screenOrientation;}
     public static void requestOrientation(IBinder token,int requested){
         Entry e=find(token);
@@ -118,17 +197,19 @@ public final class SdActivityHost {
             if(remoteResult!=null)throw new SecurityException("Remote Activity reached the wrong process");
             startRemote(request,info,resultTo,resultWho,requestCode);return;
         }
-        if(reuseClearTop(request,info,requestCode,remoteResult))return;
+        if(reuseClearTop(request,info,requestCode,remoteResult,referrer))return;
         Entry previous=stack.isEmpty()?null:stack.get(stack.size()-1);
-        // QQ can re-submit LoginActivity while its login page is settling.
-        // Keep one Activity/window and deliver the new Intent instead of
-        // creating a second identical surface.
-        boolean reuseRemote=remoteResult!=null&&!hostVisible&&info.launchMode!=ActivityInfo.LAUNCH_MULTIPLE;
-        if((remoteResult==null&&requestCode<0||reuseRemote)&&previous!=null&&previous.activity!=null&&!previous.activity.isFinishing()&&previous.info.packageName.equals(info.packageName)&&previous.info.name.equals(info.name)){
-            // Match ActivityThread launch handling for Binder-delivered app extras.
-            request.setExtrasClassLoader(previous.activity.getClassLoader());
-            ActivityThread.currentActivityThread().getInstrumentation().callActivityOnNewIntent(previous.activity,request);
-            if(remoteResult!=null){previous.remoteObservers.add(remoteResult);SdRemoteActivities.ready(remoteResult);}
+        boolean singleTop=info.launchMode==ActivityInfo.LAUNCH_SINGLE_TOP||(request.getFlags()&Intent.FLAG_ACTIVITY_SINGLE_TOP)!=0;
+        boolean reuseTop=singleTop||info.launchMode==ActivityInfo.LAUNCH_SINGLE_TASK||info.launchMode==ActivityInfo.LAUNCH_SINGLE_INSTANCE;
+        boolean reuseRemote=remoteResult!=null&&!hostVisible&&(info.launchMode!=ActivityInfo.LAUNCH_MULTIPLE||(request.getFlags()&Intent.FLAG_ACTIVITY_SINGLE_TOP)!=0);
+        if(((remoteResult==null&&requestCode<0&&reuseTop)||reuseRemote)&&previous!=null&&(previous.activity==null||!previous.activity.isFinishing())&&previous.info.packageName.equals(info.packageName)&&previous.info.name.equals(info.name)){
+            Intent delivered=new Intent(request).setComponent(new ComponentName(info.packageName,info.name));
+            deliverNewIntent(previous,delivered,referrer);
+            previous.intent=delivered;
+            if(remoteResult!=null){
+                previous.remoteObservers.add(remoteResult);
+                if(previous.activity!=null)SdRemoteActivities.ready(remoteResult);
+            }
             refreshTask();
             System.err.println("SDACTIVITY=reused|class="+info.name+"|reason=same-top-component");
             return;
@@ -154,16 +235,35 @@ public final class SdActivityHost {
         System.err.println("SDACTIVITY=transaction_scheduled|class="+info.name+"|stack="+stack.size()+"|referrer="+referrer);
         verifyLaunch(thread,e,old,0);
     }
+    private static void deliverNewIntent(Entry target,Intent intent,String referrer){
+        ActivityThread thread=ActivityThread.currentActivityThread();
+        if(target.activity==null||thread.getActivityClient(target.token)!=null){
+            try{
+                ClientTransaction t=ClientTransaction.obtain(thread.getApplicationThread(),target.token);
+                t.addCallback(NewIntentItem.obtain(Collections.singletonList(new ReferrerIntent(intent,referrer)),false));
+                t.schedule();
+            }catch(android.os.RemoteException failure){
+                throw new IllegalStateException("Cannot schedule activity new intent",failure);
+            }
+            return;
+        }
+        intent.setExtrasClassLoader(target.activity.getClassLoader());
+        thread.getInstrumentation().callActivityOnNewIntent(target.activity,intent);
+    }
     private static boolean reuseClearTop(Intent request,ActivityInfo info,int requestCode,IBinder remoteResult){
+        return reuseClearTop(request,info,requestCode,remoteResult,SdApkPackage.NAME);
+    }
+    private static boolean reuseClearTop(Intent request,ActivityInfo info,int requestCode,IBinder remoteResult,String referrer){
         int flags=request.getFlags();
-        if(remoteResult!=null||requestCode>=0||(flags&Intent.FLAG_ACTIVITY_CLEAR_TOP)==0)return false;
+        boolean implicitClearTop=info.launchMode==ActivityInfo.LAUNCH_SINGLE_TASK||info.launchMode==ActivityInfo.LAUNCH_SINGLE_INSTANCE;
+        if(remoteResult!=null||requestCode>=0||((flags&Intent.FLAG_ACTIVITY_CLEAR_TOP)==0&&!implicitClearTop))return false;
         if(info.launchMode==ActivityInfo.LAUNCH_MULTIPLE&&(flags&Intent.FLAG_ACTIVITY_SINGLE_TOP)==0)return false;
         for(int index=stack.size()-2;index>=0;index--){
             Entry target=stack.get(index);
             if(!target.info.packageName.equals(info.packageName)||!target.info.name.equals(info.name))continue;
-            if(target.activity==null)return false;
+            if(target.activity==null&&ActivityThread.currentActivityThread().getActivityClient(target.token)==null)return false;
             Intent delivered=new Intent(request).setComponent(new ComponentName(info.packageName,info.name));
-            ActivityThread.currentActivityThread().getInstrumentation().callActivityOnNewIntent(target.activity,delivered);
+            deliverNewIntent(target,delivered,referrer);
             target.intent=delivered;
             int children=stack.size()-index-1;
             for(int child=stack.size()-1;child>index;child--)requestFinish(stack.get(child).token,Activity.RESULT_CANCELED,null);
@@ -197,6 +297,7 @@ public final class SdActivityHost {
             System.err.println("SDACTIVITY=launched|class="+e.info.name+"|resumed="+e.resumed+"|stack="+stack.size()+"|dispatch=client-transaction");
             System.err.println("SDRUNTIME=activity_ready|package="+e.info.packageName);
             if(e.remoteResult!=null)SdRemoteActivities.ready(e.remoteResult);
+            for(IBinder observer:e.remoteObservers)SdRemoteActivities.ready(observer);
             SdRuntimeDiagnostics.captureUncaught();
             if(pendingInstallerUri!=null){android.net.Uri uri=pendingInstallerUri;pendingInstallerUri=null;openInstallerFile(uri);}
             if(closeWhenReady)closeTask();

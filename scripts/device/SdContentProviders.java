@@ -39,7 +39,7 @@ public final class SdContentProviders {
         if(!"settings".equals(authority)){
             synchronized(SdContentProviders.class){ContentProviderHolder current=providers.get(authority);if(current!=null)return current;}
             for(android.content.pm.PackageParser.Provider declared:SdApkPackage.parsed().providers){
-                if(declared.info.authority==null||!declared.info.enabled)continue;
+                if(declared.info.authority==null||!SdComponentState.enabled(new android.content.ComponentName(SdApkPackage.NAME,declared.info.name),declared.info.enabled))continue;
                 for(String name:declared.info.authority.split(";"))if(name.equals(authority)){
                     ProviderInfo info=new ProviderInfo(declared.info);info.processName=SdApkPackage.providerProcess(info);info.applicationInfo=SdApkPackage.applicationInfo();info.metaData=declared.metaData;
                     ContentProviderHolder holder=new ContentProviderHolder(info);holder.noReleaseNeeded=true;

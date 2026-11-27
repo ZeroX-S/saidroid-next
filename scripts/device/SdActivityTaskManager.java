@@ -11,7 +11,10 @@ public final class SdActivityTaskManager implements InvocationHandler {
         "getDeviceConfigurationInfo", "isTopOfTask", "setRequestedOrientation",
         "getRequestedOrientation", "overridePendingTransition", "isInMultiWindowMode",
         "isInPictureInPictureMode", "getLaunchedFromUid", "getLaunchedFromPackage",
-        "getActivityClassForToken"));
+        "getActivityClassForToken", "getCallingActivity", "getCallingPackage",
+        "convertFromTranslucent", "convertToTranslucent", "getAppTasks", "getRecentTasks",
+        "getLockTaskModeState", "isInLockTaskMode", "setTurnScreenOn", "setShowWhenLocked",
+        "releaseSomeActivities"));
     static boolean handles(String name) { return operations.contains(name); }
     static Object dispatch(Object proxy, Method method, Object[] args) throws Throwable {
         return instance.invoke(proxy, method, args);
@@ -47,6 +50,21 @@ public final class SdActivityTaskManager implements InvocationHandler {
         if(n.equals("getLaunchedFromUid")){SdActivityHost.requireActivity((IBinder)args[0]);return android.os.Process.myUid();}
         if(n.equals("getLaunchedFromPackage")){SdActivityHost.requireActivity((IBinder)args[0]);return SdApkPackage.NAME;}
         if(n.equals("getActivityClassForToken"))return SdActivityHost.component((IBinder)args[0]);
+        if(n.equals("getCallingActivity"))return SdActivityHost.callingActivity((IBinder)args[0]);
+        if(n.equals("getCallingPackage"))return SdActivityHost.callingPackage((IBinder)args[0]);
+        if(n.equals("convertFromTranslucent")||n.equals("convertToTranslucent")){SdActivityHost.requireActivity((IBinder)args[0]);return false;}
+        if(n.equals("getAppTasks")){
+            if(!SdApkPackage.NAME.equals(args[0]))throw new SecurityException("AppTasks package differs: "+args[0]);
+            return java.util.Collections.<IBinder>singletonList(SdActivityHost.appTaskBinder());
+        }
+        if(n.equals("getRecentTasks")){
+            if((Integer)args[2]!=android.os.Process.myUid()/100000)throw new SecurityException("Cross-user recent tasks unavailable");
+            return new android.content.pm.ParceledListSlice<android.app.ActivityManager.RecentTaskInfo>(SdActivityHost.recentTasks((Integer)args[0],(Integer)args[1]));
+        }
+        if(n.equals("getLockTaskModeState"))return android.app.ActivityManager.LOCK_TASK_MODE_NONE;
+        if(n.equals("isInLockTaskMode"))return false;
+        if(n.equals("setTurnScreenOn")||n.equals("setShowWhenLocked")){SdActivityHost.requireActivity((IBinder)args[0]);return null;}
+        if(n.equals("releaseSomeActivities"))return null;
         throw SdRuntimeDiagnostics.unsupported("Activity tasks", method);
     }
 }

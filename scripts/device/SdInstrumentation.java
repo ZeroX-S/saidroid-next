@@ -120,6 +120,7 @@ public final class SdInstrumentation {
             // that loader, so extend the same loader before binding Application.
             // AJUR discovers test classes through the target/context loader.
             ClassLoader shared=target.getClassLoader();
+            SdClassLoaderNamespaces.allowApplicationPaths(runnerApplication.dataDir,runnerApplication.deviceProtectedDataDir,runnerApplication.nativeLibraryDir,runnerApplication.sourceDir,runnerApplication.splitSourceDirs);
             dalvik.system.BaseDexClassLoader.class.getMethod("addDexPath",String.class).invoke(shared,runnerApplication.sourceDir);
             dalvik.system.BaseDexClassLoader.class.getMethod("addNativePath",java.util.Collection.class).invoke(shared,java.util.Collections.singletonList(runnerApplication.nativeLibraryDir));
             SdBridge.addBionicLibraryPath(runnerApplication.nativeLibraryDir);

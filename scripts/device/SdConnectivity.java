@@ -12,6 +12,9 @@ public final class SdConnectivity implements InvocationHandler {
     private static final SdConnectivity INSTANCE = new SdConnectivity();
     private static final long POLL_MS = 1000;
     private static final int MAX_REGISTRATIONS = 100;
+    private static final Object PUBLISH_LOCK = new Object();
+    private static volatile int[] publishedIds = new int[0];
+    private static boolean resolverInstalled;
     private final Binder binder = new Binder();
     private final IConnectivityManager service;
     private final HostProvider provider;
@@ -33,11 +36,12 @@ public final class SdConnectivity implements InvocationHandler {
                     throw new IOException("Host interface changed during observation");
                 link.type = observed.type;
                 link.defaultRoute = snapshot.active != null && snapshot.active == observed.id;
-                link.networkId = link.defaultRoute ? 0 : observed.id;
+                link.networkId = observed.id;
                 link.observedProperties = observed.properties;
                 link.observedCapabilities = observed.capabilities;
                 links.add(link);
             }
+            publishNativeNetworks(links);
             return links;
         }
     }
@@ -68,6 +72,105 @@ public final class SdConnectivity implements InvocationHandler {
     }
 
     public static IBinder binder() { return INSTANCE.binder; }
+
+    public static Network activeNetwork() {
+        try {
+            Link selected = active(INSTANCE.provider.read());
+            return selected == null ? null : selected.network();
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    public static NetworkCapabilities activeCapabilities() {
+        try {
+            Link selected = active(INSTANCE.provider.read());
+            return selected == null ? null : selected.capabilities();
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static void publishNativeNetworks(List<Link> links) {
+        Link selected = active(links);
+        int defaultId = selected != null && selected.networkId > 0 ? selected.networkId : 0;
+        TreeSet<Integer> others = new TreeSet<Integer>();
+        if (links != null) {
+            for (Link link : links) {
+                if (link.networkId > 0 && link.networkId != defaultId) others.add(link.networkId);
+            }
+        }
+        int[] next;
+        if (defaultId == 0 && others.isEmpty()) {
+            next = new int[0];
+        } else {
+            next = new int[1 + others.size()];
+            next[0] = defaultId;
+            int idx = 1;
+            for (Integer id : others) next[idx++] = id;
+        }
+        synchronized (PUBLISH_LOCK) {
+            if (Arrays.equals(publishedIds, next)) return;
+            publishedIds = next;
+            try {
+                Class<?> bridge = Class.forName("SdBridge");
+                bridge.getMethod("publishNetworkIds", int[].class).invoke(null, (Object) next.clone());
+            } catch (Throwable ignored) {
+                // Isolated unit tests without SdBridge native library retain Java-side tracking.
+            }
+        }
+    }
+
+    static boolean isKnownNetworkId(int netId) {
+        if (netId == 0) return true;
+        if (netId < 0 || netId > 65535) return false;
+        int[] current = publishedIds;
+        for (int id : current) {
+            if (id > 0 && id == netId) return true;
+        }
+        try {
+            INSTANCE.provider.read();
+            current = publishedIds;
+            for (int id : current) {
+                if (id > 0 && id == netId) return true;
+            }
+        } catch (IOException ignored) { }
+        return false;
+    }
+
+    public static void installResolver() {
+        synchronized (PUBLISH_LOCK) {
+            if (resolverInstalled) return;
+            try {
+                Class<?> libcoreClass = Class.forName("libcore.io.Libcore");
+                Field osField = libcoreClass.getDeclaredField("os");
+                osField.setAccessible(true);
+                final Object delegate = osField.get(null);
+                Class<?> osInterface = osField.getType();
+                if (delegate != null && osInterface.isInterface()) {
+                    Object wrapped = java.lang.reflect.Proxy.newProxyInstance(osInterface.getClassLoader(), new Class<?>[]{osInterface},
+                            new InvocationHandler() {
+                                public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                                    if ("android_getaddrinfo".equals(method.getName())
+                                            && args != null && args.length == 3 && args[2] instanceof Integer) {
+                                        int netId = (Integer) args[2];
+                                        if (netId != 0 && isKnownNetworkId(netId)) {
+                                            args = new Object[]{args[0], args[1], Integer.valueOf(0)};
+                                        }
+                                    }
+                                    try {
+                                        return method.invoke(delegate, args);
+                                    } catch (InvocationTargetException failure) {
+                                        throw failure.getTargetException();
+                                    }
+                                }
+                            });
+                    osField.set(null, wrapped);
+                    resolverInstalled = true;
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
 
     private static final class Link {
         java.net.NetworkInterface iface;
@@ -132,23 +235,20 @@ public final class SdConnectivity implements InvocationHandler {
         Enumeration<java.net.NetworkInterface> all = java.net.NetworkInterface.getNetworkInterfaces();
         if (all != null) while (all.hasMoreElements()) {
             java.net.NetworkInterface iface = all.nextElement();
-            if (!iface.isUp() || iface.isLoopback() || !iface.getInetAddresses().hasMoreElements()) continue;
+            String name = iface.getName();
+            if (!iface.isUp() || iface.isLoopback() || !iface.getInetAddresses().hasMoreElements() || !defaults.contains(name)) continue;
             Link link = new Link();
             link.iface = iface;
-            link.networkId = iface.getIndex();
-            String name = iface.getName();
+            link.networkId = Math.min(65535, Math.max(100, 100 + Math.max(0, iface.getIndex())));
             link.type = name.startsWith("wlan") || name.startsWith("wl") ? ConnectivityManager.TYPE_WIFI
                     : name.startsWith("rmnet") || name.startsWith("wwan") ? ConnectivityManager.TYPE_MOBILE : ConnectivityManager.TYPE_ETHERNET;
-            link.defaultRoute = defaults.contains(name);
+            link.defaultRoute = true;
             link.observedProperties = link.properties();
             link.observedCapabilities = link.capabilities();
             if (name.equals(preferred)) result.add(0, link);
             else result.add(link);
         }
-        // Network zero uses the host's selected default route and resolver.
-        // Other links retain their identities and explicit-network DNS restrictions.
-        Link selected = active(result);
-        if (selected != null) selected.networkId = 0;
+        publishNativeNetworks(result);
         return result;
     }
 
@@ -280,7 +380,7 @@ public final class SdConnectivity implements InvocationHandler {
             nextPoll = null;
         }
         List<Link> observed = null;
-        try { observed = provider.read(); }
+        try { observed = provider.read(); publishNativeNetworks(observed); }
         catch (IOException failure) { System.err.println("SDCONNECTIVITY=sample_failed|error=" + failure); }
         synchronized (state) {
             if (worker != owner) return;
@@ -359,6 +459,7 @@ public final class SdConnectivity implements InvocationHandler {
             return type == ConnectivityManager.TYPE_WIFI || type == ConnectivityManager.TYPE_MOBILE || type == ConnectivityManager.TYPE_ETHERNET;
         }
         List<Link> links = provider.read();
+        publishNativeNetworks(links);
         Link selected = active(links);
         if (name.equals("getNetworkInfoForUid")) {
             if ((Integer) args[1] != android.os.Process.myUid()) throw new SecurityException("Cross-user network query unavailable");

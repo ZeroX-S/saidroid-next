@@ -1,23 +1,27 @@
 #!/bin/sh
 # Build and install the API 28 ART boot image (boot.art / boot.oat / boot.vdex)
-# on-device for a candidate API 28 SailDroid release, after repacking
-# framework28-classes*.jar (and lib/runtime.jar) with 4-byte aligned ZIP_STORED
-# classes.dex entries, update runtime.json with boot_image / native_startup /
-# art_heap_policy metadata, and verify with dalvikvm that ART loads boot.art
-# without falling back to imageless mode.
+# on-device for an API 28 SailDroid release, after optionally installing a
+# rebuilt core-libart.jar (S13), aligning boot_jars for
+# framework-atb-backward-compatibility.jar when present (S12), repacking DEX
+# jars with 4-byte aligned ZIP_STORED entries, updating runtime.json, and
+# verifying with dalvikvm that ART loads boot.art without imageless fallback.
 #
 # Usage (run as root on the Sailfish OS device AFTER deploying runtime.jar):
-#   sh prepare_api28_boot_image.sh [/opt/saildroid/releases/api28-pr7-20261125]
+#   sh scripts/api28/prepare_api28_boot_image.sh [/opt/saildroid/releases/<release>]
 #
 # Optional environment overrides:
-#   SD_BOOT_COMPILER_FILTER=speed   (default: speed)
-#   SD_BOOT_JOBS=2                  (default: 2)
-#   SD_BOOT_XMX=1024m               (default: 1024m)
-#   SD_BOOT_REPACK_JARS=1           (default: 1; set 0 to skip ZIP_STORED repack)
-#   SD_BOOT_CORE_ONLY=0             (default: 0 = full boot_jars; auto-falls back to core prefix if needed)
+#   SD_STABLE_ROOT=/home/art/current        (default: /home/art/current)
+#   SD_PATCHED_CORE_LIBART=/path/to/jar     (optional S13 rebuilt core-libart.jar)
+#   SD_BOOT_COMPILER_FILTER=speed           (default: speed)
+#   SD_BOOT_JOBS=2                          (default: 2)
+#   SD_BOOT_XMX=1024m                       (default: 1024m)
+#   SD_BOOT_REPACK_JARS=1                   (default: 1; set 0 to skip ZIP_STORED repack)
+#   SD_BOOT_CORE_ONLY=0                     (default: 0 = full boot_jars; falls back to core prefix if needed)
 set -eu
 
 RELEASE="${1:-/opt/saildroid/releases/api28-pr7-20261125}"
+STABLE_ROOT="${SD_STABLE_ROOT:-/home/art/current}"
+PATCHED_CORE_LIBART="${SD_PATCHED_CORE_LIBART:-}"
 COMPILER_FILTER="${SD_BOOT_COMPILER_FILTER:-speed}"
 JOBS="${SD_BOOT_JOBS:-2}"
 XMX="${SD_BOOT_XMX:-1024m}"
@@ -36,6 +40,22 @@ if [ ! -f "$RELEASE/runtime.json" ] || [ ! -x "$RELEASE/compiler/bin/dex2oat" ] 
   exit 1
 fi
 
+if [ -n "$PATCHED_CORE_LIBART" ]; then
+  if [ ! -f "$PATCHED_CORE_LIBART" ]; then
+    echo "ERROR: SD_PATCHED_CORE_LIBART does not exist: $PATCHED_CORE_LIBART" >&2
+    exit 1
+  fi
+  CORE_DST="$RELEASE/java/dex/art/core-libart.jar"
+  if [ ! -f "$CORE_DST" ] && [ -f "$RELEASE/java/dex/art/core-libart-hostdex.jar" ]; then
+    CORE_DST="$RELEASE/java/dex/art/core-libart-hostdex.jar"
+  fi
+  cp "$PATCHED_CORE_LIBART" "${CORE_DST}.tmp"
+  chown 0:0 "${CORE_DST}.tmp"
+  chmod 0644 "${CORE_DST}.tmp"
+  mv "${CORE_DST}.tmp" "$CORE_DST"
+  echo "Installed patched BaseDexClassLoader core jar -> $CORE_DST"
+fi
+
 STAGE="$(mktemp -d /tmp/saildroid-api28-boot.XXXXXX)"
 cleanup() {
   rm -rf "$STAGE"
@@ -45,7 +65,7 @@ trap cleanup EXIT INT TERM
 mkdir -p "$STAGE/arm64" "$STAGE/data"
 : > "$STAGE/image-classes.txt"
 
-echo "=== [1/5] Validating API 28 release and repacking JARs (ZIP_STORED, 4-byte aligned) ==="
+echo "=== [1/5] Validating API 28 release, checking ATB updater jar, and repacking JARs (ZIP_STORED, 4-byte aligned) ==="
 python3 - "$RELEASE" "$REPACK_JARS" "$STAGE/boot-jars-full.txt" "$STAGE/boot-jars-core.txt" <<'PY'
 import json, os, struct, sys, zipfile
 from pathlib import Path
@@ -64,16 +84,60 @@ boot_jars = list(runtime["boot_jars"])
 if not boot_jars:
     raise SystemExit("ERROR: runtime.json boot_jars is empty")
 
-# Match host-entry.cpp exactly: lib/runtime.jar is appended to -Xbootclasspath
+def jar_defines_atb_updater(jar_path: Path) -> bool:
+    if not jar_path.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(jar_path, "r") as zf:
+            names = set(zf.namelist())
+            if "android/content/pm/AndroidTestBaseUpdater.class" in names:
+                return True
+            for name in names:
+                if name.endswith(".dex") and b"Landroid/content/pm/AndroidTestBaseUpdater;" in zf.read(name):
+                    return True
+    except Exception:
+        return False
+    return False
+
+# S12: If system/framework/framework-atb-backward-compatibility.jar exists and
+# defines AndroidTestBaseUpdater, ensure it is in runtime.json boot_jars next to
+# framework-oahl-backward-compatibility.jar (or before framework28-classes*.jar).
+atb_rel = "system/framework/framework-atb-backward-compatibility.jar"
+oahl_rel = "system/framework/framework-oahl-backward-compatibility.jar"
+atb_path = release / atb_rel
+boot_jars_updated = False
+if jar_defines_atb_updater(atb_path) and atb_rel not in boot_jars:
+    if oahl_rel in boot_jars:
+        insert_at = boot_jars.index(oahl_rel) + 1
+    else:
+        fw_indices = [i for i, j in enumerate(boot_jars) if "framework28-" in j]
+        insert_at = fw_indices[-1] + 1 if fw_indices else len(boot_jars)
+    boot_jars.insert(insert_at, atb_rel)
+    runtime["boot_jars"] = list(boot_jars)
+    rt_tmp = release / "runtime.json.bootjars.tmp"
+    rt_tmp.write_text(json.dumps(runtime, indent=2) + "\n", encoding="utf-8")
+    os.chmod(rt_tmp, 0o644)
+    os.chown(rt_tmp, 0, 0)
+    os.replace(rt_tmp, runtime_path)
+    boot_jars_updated = True
+    print(f"  [boot_jars] Added {atb_rel} at index {insert_at}")
+
+# Match host-entry.cpp: lib/runtime.jar is appended to -Xbootclasspath
 # ONLY when hidden_api.platform_runtime_boot is enabled.
 hidden_api = runtime.get("hidden_api") or {}
 include_runtime_in_boot = bool(hidden_api and hidden_api.get("platform_runtime_boot"))
-if include_runtime_in_boot:
-    boot_jars.append("lib/runtime.jar")
+effective_boot_jars = list(boot_jars)
+if include_runtime_in_boot and "lib/runtime.jar" not in effective_boot_jars:
+    effective_boot_jars.append("lib/runtime.jar")
 
-core_jars = [j for j in boot_jars if "/framework28-" not in j and j != "lib/runtime.jar"]
-if boot_jars[:len(core_jars)] != core_jars:
-    core_jars = list(boot_jars)
+core_jars = [
+    j for j in effective_boot_jars
+    if "/framework28-" not in j
+    and j != "lib/runtime.jar"
+    and not j.startswith("system/framework/framework-")
+]
+if effective_boot_jars[:len(core_jars)] != core_jars:
+    core_jars = list(effective_boot_jars)
 
 def verify_dex_alignment(jar_path: Path):
     with open(jar_path, "rb") as f:
@@ -126,7 +190,7 @@ def repack_jar_stored_aligned(jar_path: Path):
     print(f"  [repacked] {jar_path.relative_to(release)} -> ZIP_STORED 4-byte aligned ({jar_path.stat().st_size} bytes)")
 
 if repack:
-    targets = [release / j for j in boot_jars if "framework28-classes" in j]
+    targets = [release / j for j in effective_boot_jars]
     rt_jar = release / "lib/runtime.jar"
     if rt_jar.is_file() and rt_jar not in targets:
         targets.append(rt_jar)
@@ -135,7 +199,7 @@ if repack:
             raise SystemExit(f"ERROR: Missing expected jar: {t}")
         repack_jar_stored_aligned(t)
 
-for rel in boot_jars:
+for rel in effective_boot_jars:
     full = (release / rel).resolve()
     if not full.is_file():
         raise SystemExit(f"ERROR: Missing boot jar: {full}")
@@ -144,9 +208,9 @@ for rel in boot_jars:
     except ValueError:
         raise SystemExit(f"ERROR: Boot jar escaped release: {full}")
 
-full_out.write_text("\n".join(boot_jars) + "\n", encoding="utf-8")
+full_out.write_text("\n".join(effective_boot_jars) + "\n", encoding="utf-8")
 core_out.write_text("\n".join(core_jars) + "\n", encoding="utf-8")
-print(f"Boot classpath count: full={len(boot_jars)} core={len(core_jars)} (include_runtime_in_boot={include_runtime_in_boot})")
+print(f"Boot classpath count: full={len(effective_boot_jars)} core={len(core_jars)} (include_runtime_in_boot={include_runtime_in_boot}, atb_updated={boot_jars_updated})")
 PY
 
 run_dex2oat_for_list() {
@@ -159,7 +223,7 @@ run_dex2oat_for_list() {
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
     abs="$RELEASE/$rel"
-    loc="/home/art/current/$rel"
+    loc="$STABLE_ROOT/$rel"
     if [ -n "$BOOT_CP" ]; then
       BOOT_CP="${BOOT_CP}:${abs}"
       BOOT_LOCS="${BOOT_LOCS}:${loc}"
@@ -184,7 +248,7 @@ run_dex2oat_for_list() {
 
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
-    set -- "$@" "--dex-file=${RELEASE}/${rel}" "--dex-location=/home/art/current/${rel}"
+    set -- "$@" "--dex-file=${RELEASE}/${rel}" "--dex-location=${STABLE_ROOT}/${rel}"
   done < "$list_file"
 
   ANDROID_ROOT="$RELEASE" \
@@ -193,7 +257,7 @@ run_dex2oat_for_list() {
     "$RELEASE/compiler/bin/dex2oat" "$@" >"$STAGE/dex2oat.log" 2>&1
 }
 
-echo "=== [2/5] Compiling API 28 boot image with dex2oat (filter=${COMPILER_FILTER}, -j${JOBS}, -Xmx${XMX}) ==="
+echo "=== [2/5] Compiling API 28 boot image with dex2oat (filter=${COMPILER_FILTER}, -j${JOBS}, -Xmx${XMX}, locations=${STABLE_ROOT}) ==="
 T0="$(date +%s)"
 ACTIVE_LIST="$STAGE/boot-jars-full.txt"
 if [ "$CORE_ONLY" = "1" ]; then
@@ -253,9 +317,6 @@ for p in generated:
 manifest_bytes = (json.dumps(manifest_map, indent=2, sort_keys=True) + "\n").encode("utf-8")
 manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
 
-# Note: $RELEASE/framework -> system/framework, so $RELEASE/framework/arm64 is
-# $RELEASE/system/framework/arm64 — the exact path ART resolves from default
-# image location $ANDROID_ROOT/framework/boot.art on arm64 (canonical arm64 image layout).
 fw_dir = (release / "framework").resolve()
 target_arm64 = fw_dir / "arm64"
 new_arm64 = fw_dir / "arm64.new"
@@ -323,15 +384,13 @@ while IFS= read -r rel; do
   [ -n "$rel" ] || continue
   if [ -n "$FULL_CP" ]; then
     FULL_CP="${FULL_CP}:${RELEASE}/${rel}"
-    FULL_LOCS="${FULL_LOCS}:/home/art/current/${rel}"
+    FULL_LOCS="${FULL_LOCS}:${STABLE_ROOT}/${rel}"
   else
     FULL_CP="${RELEASE}/${rel}"
-    FULL_LOCS="/home/art/current/${rel}"
+    FULL_LOCS="${STABLE_ROOT}/${rel}"
   fi
 done < "$STAGE/boot-jars-full.txt"
 
-# Run dalvikvm-real with host-entry.cpp's exact bootclasspath flags; invoking a
-# nonexistent main class initializes the ART VM + ImageSpace and exits fast.
 PROBE_OUT="$(ANDROID_ROOT="$RELEASE" ANDROID_DATA="$STAGE/data" LD_LIBRARY_PATH="$RELEASE/lib:/home/art/lib" \
   "$RELEASE/libexec/dalvikvm-real" \
   -Xnoimage-dex2oat \

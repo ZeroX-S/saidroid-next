@@ -26,10 +26,26 @@ public class Intent {
     public int flags;
     public Object album;
     public ComponentName component;
+    public ClassLoader extrasClassLoader;
     public Intent() {}
-    public Intent(Intent original) { flags=original.flags; album=original.album; component=original.component; }
+    public Intent(Intent original) {
+        flags=original.flags; album=original.album; component=original.component;
+        extrasClassLoader=original.extrasClassLoader;
+    }
     public int getFlags() { return flags; }
     public Intent setComponent(ComponentName value) { component=value; return this; }
+    public void setExtrasClassLoader(ClassLoader loader) { extrasClassLoader=loader; }
+}
+''',
+    'com/android/internal/content/ReferrerIntent.java': '''
+package com.android.internal.content;
+import android.content.Intent;
+public class ReferrerIntent extends Intent {
+    public final String mReferrer;
+    public ReferrerIntent(Intent baseIntent, String referrer) {
+        super(baseIntent);
+        mReferrer = referrer;
+    }
 }
 ''',
     'android/content/pm/ActivityInfo.java': '''
@@ -44,19 +60,77 @@ public class ActivityInfo {
 package android.os;
 public interface IBinder {}
 ''',
+    'android/os/RemoteException.java': '''
+package android.os;
+public class RemoteException extends Exception {}
+''',
+    'android/app/IApplicationThread.java': '''
+package android.app;
+public interface IApplicationThread {}
+''',
     'android/app/Activity.java': '''
 package android.app;
 public class Activity {
     public static final int RESULT_CANCELED=0;
     public android.content.Intent delivered;
+    public boolean finishing;
+    public boolean isFinishing() { return finishing; }
+    public ClassLoader getClassLoader() { return Activity.class.getClassLoader(); }
+}
+''',
+    'android/app/servertransaction/ClientTransactionItem.java': '''
+package android.app.servertransaction;
+public abstract class ClientTransactionItem {}
+''',
+    'android/app/servertransaction/NewIntentItem.java': '''
+package android.app.servertransaction;
+import com.android.internal.content.ReferrerIntent;
+import java.util.List;
+public class NewIntentItem extends ClientTransactionItem {
+    public final List<ReferrerIntent> intents;
+    public final boolean resume;
+    private NewIntentItem(List<ReferrerIntent> intents, boolean resume) {
+        this.intents = intents;
+        this.resume = resume;
+    }
+    public static NewIntentItem obtain(List<ReferrerIntent> intents, boolean resume) {
+        return new NewIntentItem(intents, resume);
+    }
+}
+''',
+    'android/app/servertransaction/ClientTransaction.java': '''
+package android.app.servertransaction;
+import android.app.ActivityThread;
+import android.app.IApplicationThread;
+import android.os.IBinder;
+import java.util.ArrayList;
+import java.util.List;
+public class ClientTransaction {
+    public final IBinder activityToken;
+    public final List<ClientTransactionItem> callbacks = new ArrayList<ClientTransactionItem>();
+    private ClientTransaction(IBinder token) { this.activityToken = token; }
+    public static ClientTransaction obtain(IApplicationThread client, IBinder token) {
+        return new ClientTransaction(token);
+    }
+    public void addCallback(ClientTransactionItem item) { callbacks.add(item); }
+    public void schedule() throws android.os.RemoteException { ActivityThread.scheduled.add(this); }
 }
 ''',
     'android/app/ActivityThread.java': '''
 package android.app;
+import android.app.servertransaction.ClientTransaction;
+import android.os.IBinder;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 public class ActivityThread {
     public static final ActivityThread INSTANCE=new ActivityThread();
-    public static final java.util.ArrayList<String> events=new java.util.ArrayList<String>();
+    public static final ArrayList<String> events=new ArrayList<String>();
+    public static final ArrayList<ClientTransaction> scheduled=new ArrayList<ClientTransaction>();
+    public static final Map<IBinder, Object> clients=new HashMap<IBinder, Object>();
     public static ActivityThread currentActivityThread() { return INSTANCE; }
+    public IApplicationThread getApplicationThread() { return new IApplicationThread(){}; }
+    public Object getActivityClient(IBinder token) { return clients.get(token); }
     public Instrumentation getInstrumentation() { return new Instrumentation(); }
     public static class Instrumentation {
         public void callActivityOnNewIntent(Activity activity, android.content.Intent intent) {
@@ -66,21 +140,36 @@ public class ActivityThread {
     }
 }
 ''',
+    'SdApkPackage.java': '''
+public class SdApkPackage {
+    public static final String NAME = "fixture";
+}
+''',
+    'SdRemoteActivities.java': '''
+import android.os.IBinder;
+public class SdRemoteActivities {
+    public static void ready(IBinder callback) {}
+}
+''',
 }
 HARNESS = '''
 import android.app.*;
+import android.app.servertransaction.*;
 import android.content.*;
 import android.content.pm.*;
 import android.os.*;
+import com.android.internal.content.ReferrerIntent;
 import java.util.*;
 public class SdActivityHost {
     static final ArrayList<Entry> stack=new ArrayList<Entry>();
     static final ArrayList<Runnable> queue=new ArrayList<Runnable>();
+    static boolean hostVisible=true;
     static final class Entry {
         ActivityInfo info=new ActivityInfo();
         Activity activity=new Activity();
         IBinder token=new IBinder(){};
         Intent intent;
+        final ArrayList<IBinder> remoteObservers=new ArrayList<IBinder>();
         Entry(String name) { info.name=name; }
     }
     static void refreshTask() {}
@@ -96,10 +185,48 @@ public class SdActivityHost {
         });
         return true;
     }
-    METHOD
+    METHODS
+    static boolean simulateTopLaunch(Intent request, ActivityInfo info, int requestCode, IBinder remoteResult, String referrer) {
+        TOP_REUSE
+        Entry created = new Entry(info.name);
+        created.info = info;
+        created.activity = null;
+        created.intent = new Intent(request).setComponent(new ComponentName(info.packageName, info.name));
+        stack.add(created);
+        return false;
+    }
     static void require(boolean value,String message) { if(!value)throw new AssertionError(message); }
     public static void main(String[] arguments) {
         String scenario=arguments[0];
+        if(scenario.equals("two-standard-starts")) {
+            ActivityInfo info = new ActivityInfo();
+            info.name = "MobileInputUI";
+            info.launchMode = ActivityInfo.LAUNCH_MULTIPLE;
+            Intent first = new Intent(), second = new Intent();
+            require(!simulateTopLaunch(first, info, -1, null, "fixture"), "first standard launch");
+            stack.get(0).activity = new Activity();
+            require(!simulateTopLaunch(second, info, -1, null, "fixture"), "second standard launch must not reuse");
+            require(stack.size() == 2, "two standard starts must produce stack +2");
+            require(ActivityThread.scheduled.isEmpty(), "standard launch must not schedule NewIntentItem");
+            System.out.println("ACTIVITY_CLEAR_TOP=PASS|case="+scenario);
+            return;
+        }
+        if(scenario.equals("pending-single-top-starts")) {
+            ActivityInfo info = new ActivityInfo();
+            info.name = "WelcomeActivity";
+            info.launchMode = ActivityInfo.LAUNCH_MULTIPLE;
+            Intent first = new Intent(); first.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP;
+            Intent second = new Intent(); second.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP; second.album = new Object();
+            require(!simulateTopLaunch(first, info, -1, null, "fixture"), "first single-top launch creates pending entry");
+            require(stack.get(0).activity == null, "entry remains pending before ClientTransaction executes");
+            require(simulateTopLaunch(second, info, -1, null, "fixture"), "second single-top launch must reuse pending top");
+            require(stack.size() == 1, "pending single-top must keep 1 instance");
+            require(ActivityThread.scheduled.size() == 1, "exactly one NewIntentItem transaction scheduled");
+            NewIntentItem item = (NewIntentItem) ActivityThread.scheduled.get(0).callbacks.get(0);
+            require(item.intents.size() == 1 && item.intents.get(0).album == second.album, "scheduled NewIntentItem payload preserved");
+            System.out.println("ACTIVITY_CLEAR_TOP=PASS|case="+scenario);
+            return;
+        }
         Entry root=new Entry("Chat"), child=new Entry("Album");
         stack.add(root);stack.add(child);
         Intent request=new Intent();request.flags=0x24000000;request.album=new Object();
@@ -109,6 +236,8 @@ public class SdActivityHost {
         boolean expected=true;
         if(scenario.equals("single-top-mode")) { request.flags=0x04000000;info.launchMode=1; }
         if(scenario.equals("single-task-mode")) { request.flags=0x04000000;info.launchMode=2; }
+        if(scenario.equals("implicit-single-task")) { request.flags=0;info.launchMode=2; }
+        if(scenario.equals("implicit-single-instance")) { request.flags=0;info.launchMode=3; }
         if(scenario.equals("standard-clear-only")) { request.flags=0x04000000;expected=false; }
         if(scenario.equals("no-clear")) { request.flags=0x20000000;expected=false; }
         if(scenario.equals("for-result")) { requestCode=42;expected=false; }
@@ -146,13 +275,21 @@ class ActivityClearTopTest(unittest.TestCase):
         cls.workspace = tempfile.TemporaryDirectory(prefix='saildroid-clear-top-')
         cls.root = Path(cls.workspace.name)
         source = (REPO / 'scripts/device/SdActivityHost.java').read_text()
-        if 'if(reuseClearTop(request,info,requestCode,remoteResult))return;' not in source:
+        if 'if(reuseClearTop(request,info,requestCode,remoteResult,referrer))return;' not in source:
             raise AssertionError('Clear-top handling is not wired into Activity launch')
-        method = re.search(r'    private static boolean reuseClearTop\([^\n]*\{\n.*?^    \}', source, re.S | re.M)
-        if method is None:
-            raise AssertionError('Clear-top reuse method is missing')
+        methods_match = re.search(
+            r'    private static void deliverNewIntent\(.*?\n    private static boolean reuseClearTop\(Intent request,ActivityInfo info,int requestCode,IBinder remoteResult,String referrer\)\{\n.*?^    \}',
+            source, re.S | re.M)
+        top_match = re.search(
+            r'        Entry previous=stack\.isEmpty\(\)\?null:stack\.get\(stack\.size\(\)-1\);\n.*?return;\n        \}',
+            source, re.S | re.M)
+        if methods_match is None or top_match is None:
+            raise AssertionError('Clear-top or top-reuse block is missing')
+        top_code = top_match.group(0).replace('return;', 'return true;')
         sources = dict(STUBS)
-        sources['SdActivityHost.java'] = HARNESS.replace('    METHOD', method.group(0))
+        sources['SdActivityHost.java'] = (HARNESS
+                                          .replace('    METHODS', methods_match.group(0))
+                                          .replace('        TOP_REUSE', top_code))
         files = []
         for name, content in sources.items():
             path = cls.root / name
@@ -169,9 +306,11 @@ class ActivityClearTopTest(unittest.TestCase):
         cls.workspace.cleanup()
 
     def test_clear_top_delivery(self):
-        scenarios = ['combined-flags', 'single-top-mode', 'single-task-mode', 'standard-clear-only',
-                     'no-clear', 'for-result', 'remote', 'absent', 'unready', 'same-top',
-                     'nested', 'already-finishing']
+        scenarios = ['combined-flags', 'single-top-mode', 'single-task-mode',
+                     'implicit-single-task', 'implicit-single-instance',
+                     'standard-clear-only', 'no-clear', 'for-result', 'remote',
+                     'absent', 'unready', 'same-top', 'nested', 'already-finishing',
+                     'two-standard-starts', 'pending-single-top-starts']
         for scenario in scenarios:
             with self.subTest(scenario=scenario):
                 result = subprocess.run([JAVA, '-cp', str(self.classes), 'SdActivityHost', scenario],

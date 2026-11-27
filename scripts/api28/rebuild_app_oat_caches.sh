@@ -2,19 +2,16 @@
 # Compile and atomically install API 28 per-app OAT/VDEX caches
 # (oat/arm64/{base.odex,base.vdex,saidroid-cache-manifest.json}) on-device
 # against the active API 28 release's boot.art so ART skips runtime DEX
-# extraction and DexFileVerifier (~26.8s -> ~30ms for com.tencent.mobileqq).
+# extraction and DexFileVerifier, matching runtime ClassLoaderContext (S12).
 #
 # Usage (run as root via devel-su AFTER prepare_api28_boot_image.sh):
-#   sh rebuild_app_oat_caches.sh [/opt/saildroid/releases/api28-pr7-20261125] [pkg1 pkg2 ...]
-#
-# If no package names are given, compiles all installed apps under /home/art/apps/
-# (ordered with benchmark & common apps first: math, notes, webviewprobe, mobileqq,
-# xhs, zhihu, mm).
+#   sh scripts/api28/rebuild_app_oat_caches.sh [/opt/saildroid/releases/<release>] [pkg1 pkg2 ...]
 #
 # Optional environment overrides:
-#   SD_AOT_FILTER=quicken   (default: quicken, standard quicken app AOT filter)
-#   SD_AOT_JOBS=3           (default: 3)
-#   SD_AOT_XMX=1280m        (default: 1280m)
+#   SD_STABLE_ROOT=/home/art/current   (default: /home/art/current)
+#   SD_AOT_FILTER=quicken              (default: quicken)
+#   SD_AOT_JOBS=3                      (default: 3)
+#   SD_AOT_XMX=1280m                   (default: 1280m)
 set -eu
 
 RELEASE="${1:-/opt/saildroid/releases/api28-pr7-20261125}"
@@ -28,6 +25,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 RELEASE="$(cd -- "$RELEASE" && pwd -P)"
+
 if [ ! -f "$RELEASE/framework/arm64/boot.art" ] || [ ! -s "$RELEASE/framework/arm64/boot.art" ]; then
   echo "ERROR: Missing $RELEASE/framework/arm64/boot.art — run prepare_api28_boot_image.sh first!" >&2
   exit 1
@@ -74,6 +72,7 @@ from pathlib import Path
 release = Path(sys.argv[1]).resolve()
 requested_pkgs = sys.argv[2:]
 
+stable_root = os.environ.get("SD_STABLE_ROOT", "/home/art/current").rstrip("/")
 aot_filter = os.environ.get("SD_AOT_FILTER", "quicken")
 aot_jobs = os.environ.get("SD_AOT_JOBS", "3")
 aot_xmx = os.environ.get("SD_AOT_XMX", "1280m")
@@ -85,14 +84,13 @@ runtime = json.loads((release / "runtime.json").read_text(encoding="utf-8"))
 if runtime.get("api") != 28:
     raise SystemExit(f"ERROR: Expected API 28 release, got api={runtime.get('api')!r}")
 
-# Exact bootclasspath matching host-entry.cpp
 boot_jars = list(runtime["boot_jars"])
 hidden_api = runtime.get("hidden_api") or {}
-if hidden_api and hidden_api.get("platform_runtime_boot"):
+if hidden_api and hidden_api.get("platform_runtime_boot") and "lib/runtime.jar" not in boot_jars:
     boot_jars.append("lib/runtime.jar")
 
 boot_cp = ":".join(str((release / j).resolve()) for j in boot_jars)
-boot_locs = ":".join(f"/home/art/current/{j}" for j in boot_jars)
+boot_locs = ":".join(f"{stable_root}/{j}" for j in boot_jars)
 boot_image = str(release / "framework/boot.art")
 compiler = release / "compiler/bin/dex2oat"
 compiler_libexec = release / "compiler/libexec/dex2oat"
@@ -104,7 +102,26 @@ def sha256_file(path: Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-# 1. Load built-in platform shared library registry (exact mirror of SdSharedLibraries.java)
+def boot_defines_atb_updater(root: Path, jars: list[str]) -> bool:
+    for rel in jars:
+        jar_path = root / rel
+        if not jar_path.is_file():
+            continue
+        try:
+            with zipfile.ZipFile(jar_path, "r") as zf:
+                names = set(zf.namelist())
+                if "android/content/pm/AndroidTestBaseUpdater.class" in names:
+                    return True
+                for name in names:
+                    if name.endswith(".dex") and b"Landroid/content/pm/AndroidTestBaseUpdater;" in zf.read(name):
+                        return True
+        except Exception:
+            continue
+    return False
+
+has_atb_updater = boot_defines_atb_updater(release, boot_jars)
+print(f"Bootclasspath AndroidTestBaseUpdater present: {has_atb_updater}")
+
 def load_shared_lib_registry(root: Path):
     reg = {}
     perm_dir = root / "system/etc/permissions"
@@ -129,20 +146,59 @@ def load_shared_lib_registry(root: Path):
 
 lib_registry = load_shared_lib_registry(release)
 
-# 2. Parse binary AndroidManifest.xml (AXML) from APK to extract targetSdkVersion,
-# minSdkVersion, uses-library (required=true/false) — matching PackageParser + SdSharedLibraries.apply.
+def resolve_manifest_shared_libraries(target_sdk: int, uses_libs: list[str], uses_opt_libs: list[str],
+                                      registry: dict, atb_updater_present: bool):
+    # Exact mirror of AOSP PackageBackwardCompatibility + SdSharedLibraries.apply().
+    # When AndroidTestBaseUpdater is absent from boot_jars, AOSP's
+    # RemoveUnnecessaryAndroidTestBaseLibrary strips explicit android.test.base
+    # from usesLibraries/usesOptionalLibraries; targetSdk <= 28 or android.test.runner
+    # still retains android.test.base.
+    runner = ("android.test.runner" in uses_libs) or ("android.test.runner" in uses_opt_libs)
+    req_libs = list(uses_libs)
+    opt_libs = list(uses_opt_libs)
+    if not atb_updater_present:
+        req_libs = [x for x in req_libs if x != "android.test.base"]
+        opt_libs = [x for x in opt_libs if x != "android.test.base"]
+
+    resolved = []
+    seen = set()
+    def resolve_lib(name, active):
+        if name not in registry:
+            return
+        if name in active:
+            raise RuntimeError(f"Cyclic shared library {name}")
+        active.add(name)
+        abs_p, rel_p, deps = registry[name]
+        for d in deps:
+            resolve_lib(d, active)
+        if (abs_p, rel_p) not in seen:
+            seen.add((abs_p, rel_p))
+            resolved.append((abs_p, rel_p))
+        active.remove(name)
+
+    if target_sdk <= 28 or runner:
+        resolve_lib("android.test.base", set())
+    if runner:
+        resolve_lib("android.test.mock", set())
+    if target_sdk < 28:
+        resolve_lib("org.apache.http.legacy", set())
+    for n in req_libs:
+        resolve_lib(n, set())
+    for n in opt_libs:
+        resolve_lib(n, set())
+    return resolved
+
 def parse_apk_manifest_libs(apk_path: Path):
     with zipfile.ZipFile(apk_path, "r") as zf:
         data = zf.read("AndroidManifest.xml")
 
-    magic, total_size = struct.unpack_from("<II", data, 0)
+    magic, _ = struct.unpack_from("<II", data, 0)
     if magic != 0x00080003:
         raise ValueError(f"Unexpected AXML magic {magic:#x} in {apk_path}")
 
     strings = []
     pos = 8
     ANDROID_NS = "http://schemas.android.com/apk/res/android"
-    # Resource IDs in framework-res for AndroidManifest attributes:
     RES_NAME = 0x01010003
     RES_REQUIRED = 0x0101028E
     RES_MIN_SDK = 0x0101020C
@@ -158,7 +214,7 @@ def parse_apk_manifest_libs(apk_path: Path):
         ctype, hdr_size, csize = struct.unpack_from("<HHI", data, pos)
         if csize < 8 or pos + csize > len(data):
             break
-        if ctype == 0x0001:  # RES_STRING_POOL_TYPE
+        if ctype == 0x0001:
             scount, _, flags, sstart, _ = struct.unpack_from("<IIIII", data, pos + 8)
             is_utf8 = (flags & (1 << 8)) != 0
             offsets = [struct.unpack_from("<I", data, pos + 28 + 4 * i)[0] for i in range(scount)]
@@ -166,7 +222,6 @@ def parse_apk_manifest_libs(apk_path: Path):
             for off in offsets:
                 p = base + off
                 if is_utf8:
-                    # skip utf16 char len varint (1 or 2 bytes), then utf8 byte len varint
                     if data[p] & 0x80:
                         p += 2
                     else:
@@ -186,17 +241,17 @@ def parse_apk_manifest_libs(apk_path: Path):
                     else:
                         p += 2
                     strings.append(data[p:p + 2 * ulen].decode("utf-16le", errors="replace"))
-        elif ctype == 0x0180:  # RES_XML_RESOURCE_MAP_TYPE
+        elif ctype == 0x0180:
             count = (csize - hdr_size) // 4
             attr_res_ids = list(struct.unpack_from(f"<{count}I", data, pos + hdr_size))
-        elif ctype == 0x0102:  # RES_XML_START_ELEMENT_TYPE
+        elif ctype == 0x0102:
             _, name_idx, attr_start, attr_size, attr_count = struct.unpack_from("<iiHHH", data, pos + 16)
             tag = strings[name_idx] if 0 <= name_idx < len(strings) else ""
             attrs = {}
             abase = pos + 16 + attr_start
             for i in range(attr_count):
                 ap = abase + i * attr_size
-                ns_idx, aname_idx, raw_idx, typed_size, _, dtype, dval = struct.unpack_from("<iiiHBBI", data, ap)
+                ns_idx, aname_idx, raw_idx, _, _, dtype, dval = struct.unpack_from("<iiiHBBI", data, ap)
                 res_id = attr_res_ids[aname_idx] if 0 <= aname_idx < len(attr_res_ids) else 0
                 aname = strings[aname_idx] if 0 <= aname_idx < len(strings) else ""
                 ns = strings[ns_idx] if 0 <= ns_idx < len(strings) else ""
@@ -204,7 +259,7 @@ def parse_apk_manifest_libs(apk_path: Path):
                     val = strings[dval]
                 elif 0 <= raw_idx < len(strings) and dtype == 0x03:
                     val = strings[raw_idx]
-                elif dtype == 0x12:  # TYPE_INT_BOOLEAN
+                elif dtype == 0x12:
                     val = (dval != 0)
                 else:
                     val = dval
@@ -243,35 +298,9 @@ def parse_apk_manifest_libs(apk_path: Path):
     if target_sdk is None:
         target_sdk = min_sdk
 
-    # Exact SdSharedLibraries.apply() resolution order
-    resolved = []
-    seen = set()
-    def resolve_lib(name, active):
-        if name not in lib_registry:
-            return
-        if name in active:
-            raise RuntimeError(f"Cyclic shared library {name}")
-        active.add(name)
-        abs_p, rel_p, deps = lib_registry[name]
-        for d in deps:
-            resolve_lib(d, active)
-        if (abs_p, rel_p) not in seen:
-            seen.add((abs_p, rel_p))
-            resolved.append((abs_p, rel_p))
-        active.remove(name)
-
-    runner = ("android.test.runner" in uses_libs) or ("android.test.runner" in uses_opt_libs)
-    if target_sdk <= 28 or runner:
-        resolve_lib("android.test.base", set())
-    if runner:
-        resolve_lib("android.test.mock", set())
-    if target_sdk < 28:
-        resolve_lib("org.apache.http.legacy", set())
-    for n in uses_libs:
-        resolve_lib(n, set())
-    for n in uses_opt_libs:
-        resolve_lib(n, set())
-
+    resolved = resolve_manifest_shared_libraries(
+        target_sdk, uses_libs, uses_opt_libs, lib_registry, has_atb_updater
+    )
     return target_sdk, resolved
 
 def verify_stored_context(oat_path: Path, expected_clc: str, shared_libs):
@@ -293,23 +322,11 @@ def verify_stored_context(oat_path: Path, expected_clc: str, shared_libs):
     return val
 
 apps_root = Path("/home/art/apps")
-priority_order = [
-    "org.fossify.math",
-    "org.secuso.privacyfriendlynotes",
-    "org.example.saildroid.webviewprobe",
-    "com.tencent.mobileqq",
-    "com.xingin.xhs",
-    "com.zhihu.android",
-    "com.tencent.mm",
-]
-
 if requested_pkgs:
     packages = requested_pkgs
 else:
-    discovered = sorted([p.parent.name for p in apps_root.glob("*/record.json")])
-    packages = [p for p in priority_order if p in discovered] + [p for p in discovered if p not in priority_order]
+    packages = sorted([p.parent.name for p in apps_root.glob("*/record.json")])
 
-# Pre-compute runtime input hashes once for manifest metadata
 runtime_input_hashes = {j: sha256_file(release / j) for j in boot_jars}
 runtime_jar_sha = sha256_file(release / "lib/runtime.jar")
 runtime_input_hashes["lib/runtime.jar"] = runtime_jar_sha
@@ -476,24 +493,17 @@ for pkg in packages:
         chown_recursive_defaultuser(pending)
 
         target_arm64 = oat_dir / "arm64"
-        saved_prev = oat_dir / "arm64.saved-previous"
         temp_old = oat_dir / "arm64.old-api28"
         if temp_old.exists():
             shutil.rmtree(temp_old)
 
         if target_arm64.exists():
-            if not saved_prev.exists():
-                # Preserve previous cache once for safe rollback; replace subsequent API 28 rebuilds cleanly
-                target_arm64.rename(saved_prev)
-            else:
-                target_arm64.rename(temp_old)
+            target_arm64.rename(temp_old)
 
         pending.rename(target_arm64)
         if temp_old.exists():
             shutil.rmtree(temp_old)
 
-        # Also remove stale raw DEX extraction caches (shared-dex-v1 / shared-dex-v2)
-        # once AOT ODEX/VDEX is installed so ~400MB of duplicate uncompressed DEXs are freed!
         data_dir = Path(rec.get("data", f"/home/art/apps/{pkg}/data"))
         for legacy_dex_dir in ("shared-dex-v1", "shared-dex-v2"):
             ld = data_dir / "code_cache" / legacy_dex_dir

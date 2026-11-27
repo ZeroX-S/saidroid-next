@@ -26,6 +26,14 @@ public final class SdCameraPolicy implements InvocationHandler {
             System.err.println("SDCAMERA=admin_policy|disabled=false|admins=0|scope=hosted-user|permission_granted=unchanged");
             return false;
         }
+        if(name.equals("getActiveAdmins")){
+            if((Integer)args[0]!=android.os.Process.myUid()/100000)throw new SecurityException("Device policy is local to the hosted user");
+            return null;
+        }
+        if(name.equals("isAdminActive")||name.equals("packageHasActiveAdmins")){
+            if((Integer)args[1]!=android.os.Process.myUid()/100000)throw new SecurityException("Device policy is local to the hosted user");
+            return false;
+        }
         throw SdRuntimeDiagnostics.unsupported("Hosted device policy",method);
     }
 }

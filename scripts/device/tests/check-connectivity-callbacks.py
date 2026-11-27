@@ -70,7 +70,10 @@ public class ConnectivityCallbacksProbe {
         Field serviceField = SdConnectivity.class.getDeclaredField("service"); serviceField.setAccessible(true);
         IConnectivityManager service = (IConnectivityManager) serviceField.get(backend);
         NetworkCapabilities caps = new NetworkCapabilities(); caps.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
-        source.value = Arrays.asList(link(iface, 0, true, false, 24), link(iface, 2, true, false, 24));
+        source.value = Arrays.asList(link(iface, 100, true, false, 24), link(iface, 102, true, false, 24));
+        if (service.getActiveNetwork().netId != 100
+                || !Network.fromNetworkHandle(service.getActiveNetwork().getNetworkHandle()).equals(service.getActiveNetwork()))
+            throw new AssertionError("Active network handle/netId parity failed");
         Messenger requestEvents = new Messenger(), listenEvents = new Messenger(), defaultEvents = new Messenger();
         Token requestToken = new Token(), listenToken = new Token(), defaultToken = new Token();
         NetworkRequest request = service.requestNetwork(caps, requestEvents, 5000, requestToken, ConnectivityManager.TYPE_NONE);
@@ -83,12 +86,12 @@ public class ConnectivityCallbacksProbe {
         event(defaultEvents, ConnectivityManager.CALLBACK_AVAILABLE);
         event(listenEvents, ConnectivityManager.CALLBACK_AVAILABLE); event(listenEvents, ConnectivityManager.CALLBACK_AVAILABLE);
         quiet(requestEvents);
-        source.value = Arrays.asList(link(iface, 0, true, true, 25), link(iface, 2, true, false, 24));
+        source.value = Arrays.asList(link(iface, 100, true, true, 25), link(iface, 102, true, false, 24));
         event(requestEvents, ConnectivityManager.CALLBACK_CAP_CHANGED); event(requestEvents, ConnectivityManager.CALLBACK_IP_CHANGED);
         defaultEvents.messages.clear(); listenEvents.messages.clear();
         source.failing = true; quiet(requestEvents); source.failing = false;
         source.value = Collections.emptyList(); event(requestEvents, ConnectivityManager.CALLBACK_LOST);
-        source.value = Arrays.asList(link(iface, 0, true, false, 24)); event(requestEvents, ConnectivityManager.CALLBACK_AVAILABLE);
+        source.value = Arrays.asList(link(iface, 100, true, false, 24)); event(requestEvents, ConnectivityManager.CALLBACK_AVAILABLE);
         service.releaseNetworkRequest(request); service.releaseNetworkRequest(request); quiet(requestEvents);
         listenToken.die(); defaultToken.die();
         Messenger timeoutEvents = new Messenger(); NetworkCapabilities impossible = new NetworkCapabilities();

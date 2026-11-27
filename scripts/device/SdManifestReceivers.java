@@ -42,7 +42,8 @@ public final class SdManifestReceivers {
                 (intent.getPackage() != null && !SdApkPackage.NAME.equals(intent.getPackage())))
             throw new SecurityException("Manifest receiver is outside the hosted APK");
         ActivityInfo info = SdApkPackage.receiverInfo(component, 0);
-        if (info == null || !info.applicationInfo.enabled) return null;
+        if (info == null || !info.enabled || !info.applicationInfo.enabled
+                || !SdComponentState.enabled(component, info.enabled)) return null;
         return info;
     }
 

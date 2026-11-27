@@ -32,6 +32,15 @@ for component in base:
  source=(a.core if component in ['core-oj','core-libart']else Path('/home/art/java/dex/art'))/(component+'-hostdex.jar')
  target='java/dex/art/'+source.name;copy(source,target);boot.append(target)
 for source in sorted(a.framework.glob('framework28-*.jar')):target='java/dex/art/'+source.name;copy(source,target);boot.append(target)
+for compat_name in ['framework-oahl-backward-compatibility.jar','framework-atb-backward-compatibility.jar']:
+ compat_src=a.native/'framework'/compat_name
+ if compat_src.is_file():
+  if compat_name=='framework-atb-backward-compatibility.jar':
+   with zipfile.ZipFile(compat_src)as cz:
+    cnames=set(cz.namelist())
+    has_atb='android/content/pm/AndroidTestBaseUpdater.class'in cnames or any(n.endswith('.dex')and b'Landroid/content/pm/AndroidTestBaseUpdater;'in cz.read(n)for n in cnames)
+   if not has_atb:continue
+  target='system/framework/'+compat_name;copy(compat_src,target);boot.append(target)
 # Resolve the dependency closure from matching API28 system libraries.
 locations=[a.native/'lib64',a.native/'vendor/lib64']
 libraries={}

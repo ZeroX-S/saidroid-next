@@ -197,7 +197,8 @@ public final class RuntimeContracts {
             Object current = entry(loader);
             Class<?> payload = Class.forName(PACKAGE + ".Payload", true, loader);
             Parcelable value = (Parcelable) payload.getConstructor(String.class).newInstance("app-owned-value");
-            Intent original = new Intent().setComponent(new ComponentName(PACKAGE, PACKAGE + ".ProbeActivity"));
+            Intent original = new Intent().setComponent(new ComponentName(PACKAGE, PACKAGE + ".ProbeActivity"))
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
             original.putExtra("payload", value);
             try { parcel(original).getParcelableExtra("payload"); throw new AssertionError("Wrong-loader failure absent"); }
             catch (BadParcelableException expected) {}

@@ -120,7 +120,25 @@ public final class SdAudio implements InvocationHandler {
     }
     private static final int APPLIED_ANDROID_MODE=AudioManager.MODE_NORMAL;
     private static final Map<IBinder, IBinder.DeathRecipient> communicationOwners = new IdentityHashMap<IBinder, IBinder.DeathRecipient>();
+    private static final Map<IBinder, IBinder.DeathRecipient> playbackCallbacks = new IdentityHashMap<IBinder, IBinder.DeathRecipient>();
+    private static final Map<IBinder, IBinder.DeathRecipient> recordingCallbacks = new IdentityHashMap<IBinder, IBinder.DeathRecipient>();
     private static SdAppPermissions modePermissions;
+    private static synchronized void registerCallbackBinder(final Map<IBinder, IBinder.DeathRecipient> map, IInterface dispatcher) throws RemoteException {
+        if (dispatcher == null) throw new IllegalArgumentException("Audio configuration dispatcher is required");
+        final IBinder token = dispatcher.asBinder();
+        if (map.containsKey(token)) return;
+        IBinder.DeathRecipient death = new IBinder.DeathRecipient() {
+            public void binderDied() { synchronized (SdAudio.class) { map.remove(token); } }
+        };
+        token.linkToDeath(death, 0);
+        map.put(token, death);
+    }
+    private static synchronized void unregisterCallbackBinder(Map<IBinder, IBinder.DeathRecipient> map, IInterface dispatcher) {
+        if (dispatcher == null) return;
+        IBinder token = dispatcher.asBinder();
+        IBinder.DeathRecipient death = map.remove(token);
+        if (death != null) token.unlinkToDeath(death, 0);
+    }
     private static synchronized int appliedMode() {
         return communicationOwners.isEmpty() ? APPLIED_ANDROID_MODE : AudioManager.MODE_IN_COMMUNICATION;
     }
@@ -190,6 +208,12 @@ public final class SdAudio implements InvocationHandler {
             System.err.println("SDAUDIO=focus_abandon|owners=0|host_focus=unchanged|result=1");
             return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
         }
+        if(name.equals("registerPlaybackCallback")){registerCallbackBinder(playbackCallbacks,(IPlaybackConfigDispatcher)args[0]);return null;}
+        if(name.equals("unregisterPlaybackCallback")){unregisterCallbackBinder(playbackCallbacks,(IPlaybackConfigDispatcher)args[0]);return null;}
+        if(name.equals("registerRecordingCallback")){registerCallbackBinder(recordingCallbacks,(IRecordingConfigDispatcher)args[0]);return null;}
+        if(name.equals("unregisterRecordingCallback")){unregisterCallbackBinder(recordingCallbacks,(IRecordingConfigDispatcher)args[0]);return null;}
+        if(name.equals("getActiveRecordingConfigurations"))return Collections.<AudioRecordingConfiguration>emptyList();
+        if(name.equals("getRingtonePlayer"))return null;
         if(name.equals("trackPlayer")||name.equals("playerAttributes")||name.equals("playerEvent")||name.equals("releasePlayer")||name.equals("getActivePlaybackConfigurations"))return SdMediaPlayerAudio.invoke(name,args);
         throw SdRuntimeDiagnostics.unsupported("Host audio service",method);
     }

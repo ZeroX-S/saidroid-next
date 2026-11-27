@@ -28,7 +28,22 @@ public final class SdPackageManagerService implements InvocationHandler {
         if(runner==null)return PackageManager.PERMISSION_DENIED;
         return new SdAppPermissions(runner.sourceDir,owner).holds(name)?PackageManager.PERMISSION_GRANTED:PackageManager.PERMISSION_DENIED;
     }
-    private static ProviderInfo provider(String authority){if(SdDocumentsProvider.AUTHORITY.equals(authority))return SdDocumentsProvider.info();for(PackageParser.Provider p:SdApkPackage.parsed().providers)if(p.info.authority!=null&&Arrays.asList(p.info.authority.split(";")).contains(authority)){ProviderInfo result=new ProviderInfo(p.info);result.applicationInfo=SdApkPackage.applicationInfo();result.metaData=p.metaData;return result;}return null;}
+    private static ProviderInfo provider(String authority,int flags){
+        if(SdDocumentsProvider.AUTHORITY.equals(authority))return SdDocumentsProvider.info();
+        boolean disabled=(flags&(PackageManager.GET_DISABLED_COMPONENTS|PackageManager.MATCH_DISABLED_COMPONENTS))!=0;
+        for(PackageParser.Provider p:SdApkPackage.parsed().providers){
+            if(p.info.authority==null||!Arrays.asList(p.info.authority.split(";")).contains(authority))continue;
+            ComponentName cn=new ComponentName(SdApkPackage.NAME,p.info.name);
+            boolean enabled=SdComponentState.enabled(cn,p.info.enabled);
+            if(!enabled&&!disabled)return null;
+            ProviderInfo result=new ProviderInfo(p.info);
+            result.enabled=enabled;
+            result.applicationInfo=SdApkPackage.applicationInfo();
+            result.metaData=p.metaData;
+            return result;
+        }
+        return null;
+    }
     private static PackageParser.Package platform;
     private static synchronized PermissionInfo permissionInfo(String name,int flags)throws Exception{
         if(name==null)throw new IllegalArgumentException("Permission name required");
@@ -80,10 +95,26 @@ public final class SdPackageManagerService implements InvocationHandler {
         if(n.equals("queryIntentServices"))return new ParceledListSlice<ResolveInfo>(SdApkPackage.resolveServices((Intent)a[0],(String)a[1],(Integer)a[2]));
         if(n.equals("resolveService")){List<ResolveInfo> results=SdApkPackage.resolveServices((Intent)a[0],(String)a[1],(Integer)a[2]);return results.isEmpty()?null:results.get(0);}
         if(n.equals("getReceiverInfo"))return SdApkPackage.receiverInfo((ComponentName)a[0],(Integer)a[1]);
+        if(n.equals("queryIntentReceivers")){
+            if((Integer)a[3]!=Process.myUid()/100000)throw new SecurityException("Cross-user receiver query unavailable");
+            return new ParceledListSlice<ResolveInfo>(SdApkPackage.resolveReceivers((Intent)a[0],(String)a[1],(Integer)a[2]));
+        }
         if(n.equals("getProviderInfo"))return SdApkPackage.providerInfo((ComponentName)a[0],(Integer)a[1]);
+        if(n.equals("queryIntentContentProviders")){
+            if((Integer)a[3]!=Process.myUid()/100000)throw new SecurityException("Cross-user provider query unavailable");
+            return new ParceledListSlice<ResolveInfo>(SdApkPackage.resolveProviders((Intent)a[0],(String)a[1],(Integer)a[2]));
+        }
+        if(n.equals("queryContentProviders")){
+            String proc=(String)a[0];int uid=(Integer)a[1];int flags=(Integer)a[2];
+            if(proc!=null&&uid!=Process.myUid())return new ParceledListSlice<ProviderInfo>(Collections.<ProviderInfo>emptyList());
+            PackageInfo pkg=SdApkPackage.packageInfo(PackageManager.GET_PROVIDERS|flags);
+            ArrayList<ProviderInfo> list=new ArrayList<ProviderInfo>();
+            if(pkg.providers!=null)for(ProviderInfo p:pkg.providers)if(proc==null||proc.equals(SdApkPackage.providerProcess(p)))list.add(p);
+            return new ParceledListSlice<ProviderInfo>(list);
+        }
         if(n.equals("queryIntentActivities"))return new ParceledListSlice<ResolveInfo>(SdApkPackage.resolveActivities((Intent)a[0],(String)a[1],(Integer)a[2]));
         if(n.equals("resolveIntent")){List<ResolveInfo> results=SdApkPackage.resolveActivities((Intent)a[0],(String)a[1],(Integer)a[2]);return results.isEmpty()?null:results.get(0);}
-        if(n.equals("resolveContentProvider"))return provider((String)a[0]);
+        if(n.equals("resolveContentProvider"))return provider((String)a[0],a.length>1?(Integer)a[1]:0);
         if(n.equals("getInstalledPackages"))return new ParceledListSlice<PackageInfo>(Arrays.asList(info(SdApkPackage.NAME,(Integer)a[0]),info("android",(Integer)a[0])));
         if(n.equals("getPackagesHoldingPermissions")){
             if((Integer)a[2]!=Process.myUid()/100000)throw new SecurityException("Cross-user permission inventory unavailable");
@@ -94,14 +125,16 @@ public final class SdPackageManagerService implements InvocationHandler {
         if(n.equals("getInstalledApplications"))return new ParceledListSlice<ApplicationInfo>(Arrays.asList(app(SdApkPackage.NAME),app("android")));
         if(n.equals("getApplicationEnabledSetting")){ApplicationInfo app=app((String)a[0]);if(app==null)throw new IllegalArgumentException("Unknown package");return app.enabled?PackageManager.COMPONENT_ENABLED_STATE_DEFAULT:PackageManager.COMPONENT_ENABLED_STATE_DISABLED;}
         if(n.equals("getComponentEnabledSetting")){
-            ComponentName component=(ComponentName)a[0];int user=(Integer)a[1];
-            if(user!=Process.myUid()/100000)throw new SecurityException("Cross-user component state unavailable");
-            int flags=PackageManager.MATCH_DISABLED_COMPONENTS;
-            if(SdApkPackage.activityInfo(component,flags)==null&&SdApkPackage.serviceInfo(component,flags)==null&&SdApkPackage.receiverInfo(component,flags)==null&&SdApkPackage.providerInfo(component,flags)==null)throw new IllegalArgumentException("Unknown declared component");
-            // This package store currently has no per-component overrides.
-            // DEFAULT asks Android to use the actual manifest enabled flag.
-            System.err.println("SDPACKAGE=component_state|class="+component.getClassName()+"|state=default");
-            return PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
+            return SdComponentState.get((ComponentName)a[0],(Integer)a[1]);
+        }
+        if(n.equals("setComponentEnabledSetting")){
+            SdComponentState.set((ComponentName)a[0],(Integer)a[1],(Integer)a[2],(Integer)a[3]);
+            return null;
+        }
+        if(n.equals("canRequestPackageInstalls")){
+            if((Integer)a[1]!=Process.myUid()/100000)throw new SecurityException("Cross-user install policy query unavailable");
+            if(app((String)a[0])==null)throw new IllegalArgumentException("Unknown package: "+a[0]);
+            return "org.saildroid.manager".equals(a[0]);
         }
         if(n.equals("hasSystemFeature")){
             String feature=(String)a[0];

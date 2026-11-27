@@ -21,6 +21,12 @@ int main(int argc,char **argv){
   require(mode=="rejected","expected trust mode");hints.ai_flags=0;errno=0;require(sd_libcore_canonical_getaddrinfofornet("1",nullptr,&hints,0,0,&result)==EAI_SYSTEM&&errno==EACCES&&!result,"invalid configuration cannot supply numeric alias");
  }
  hints.ai_flags=0;errno=0;require(sd_libcore_canonical_getaddrinfofornet("127.0.0.1",nullptr,&hints,77,0,&result)==EAI_SYSTEM&&errno==ENONET&&!result,"nondefault network remains real unsupported boundary");
+ const int live_ids[2]={100,101};sd_libcore_publish_network_ids(live_ids,2);
+ require(sd_libcore_canonical_getaddrinfofornet("127.0.0.1",nullptr,&hints,100,0,&result)==0&&result,"published primary netId resolves");freeaddrinfo(result);result=nullptr;
+ require(sd_libcore_canonical_getaddrinfofornet("0177.00.00.01",nullptr,&hints,101,0,&result)==0&&result,"published secondary netId resolves");freeaddrinfo(result);result=nullptr;
+ errno=0;require(sd_libcore_canonical_getaddrinfofornet("127.0.0.1",nullptr,&hints,77,0,&result)==EAI_SYSTEM&&errno==ENONET&&!result,"unpublished netId rejected");
+ errno=0;require(sd_libcore_canonical_getaddrinfofornet("127.0.0.1",nullptr,&hints,100,7,&result)==EAI_SYSTEM&&errno==ENONET&&!result,"fwmark on published netId rejected");
+ sd_libcore_publish_network_ids(nullptr,0);
  errno=0;require(sd_libcore_canonical_getaddrinfofornet("127.0.0.1",nullptr,&hints,0,7,&result)==EAI_SYSTEM&&errno==ENONET&&!result,"unsupported mark retains errno boundary");
  printf("CANONICAL_NUMERIC_HOSTS_NATIVE_CONTRACT=PASS|checks=%u|mode=%s|uid=%u\n",checks,mode.c_str(),getuid());return 0;
 }
