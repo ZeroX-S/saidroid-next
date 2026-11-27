@@ -153,7 +153,7 @@ stateDiagram-v2
   - [`SdRemoteServices.java`](../scripts/device/SdRemoteServices.java) 第 78 行每次广播调用 `listServices(15)` 拉取全量服务名并在客户端线性过滤前缀。
 
 #### 2. 参照 `svbox-Android` (`svbox_cameraserver.c` / `svbox_netd.c` / `svbox_binderd.c`) 改造设计
-新建 `native/binder/saildroid-binder-broker.c`（纯 C11，直接编译为 ~30 KB 原生二进制 `/home/art/api29-root/libexec/saildroid-binder-broker`）：
+新建 `native/binder/saildroid-binder-broker.c`（纯 C11，直接编译为 ~30 KB 原生二进制 `/home/art/current/libexec/saildroid-binder-broker`）：
 
 1. **直接操作私有内核 Binder 设备（`<linux/android/binder.h>` ABI v8）**：
    - 校验 `/home/art/runtime/binder/binder`（`S_ISCHR`、`uid == getuid()`、`mode == 0600`、`BINDER_VERSION == 8`），`mmap` 128 KiB 只读事务区，调用 `ioctl(fd, BINDER_SET_CONTEXT_MGR, 0)` 成为句柄 `0` 上下文管理器。
@@ -184,7 +184,7 @@ stateDiagram-v2
 
 #### 1. `native/CMakeLists.txt` 统一增量构建
 - 将目前重复散落在 [`scripts/runtime/build-product.py`](../scripts/runtime/build-product.py)（第 99–118 行）和 [`tools/run-tests.py`](../tools/run-tests.py)（`verify_native_builds`）中的 15 个 `gcc`/`g++` 编译命令统一收敛到顶层 `native/CMakeLists.txt` + `CMakePresets.json`：
-  - 目标列表：`sdbridge`、`sdwindow`（含 `wayland-scanner` 自定义产物规则）、`sdhost29`、`sdmaliit`、`saildroid-app`、`saildroid-host`、`sdhostapi`、`sdvoip`、`sdcamera-helper`、`sdcamera-host`、`sdmediaplayer-host`、`sdwebview-host`、`sdwebviewd`（启用 `CMAKE_AUTOMOC ON`）。
+  - 目标列表：`sdbridge`、`sdwindow`（含 `wayland-scanner` 自定义产物规则）、`sdcompat`、`sdmaliit`、`saildroid-app`、`saildroid-host`、`sdhostapi`、`sdvoip`、`sdcamera-helper`、`sdcamera-host`、`sdmediaplayer-host`、`sdwebview-host`、`sdwebviewd`（启用 `CMAKE_AUTOMOC ON`）。
   - 在 [`tools/macos-container-env.sh`](../tools/macos-container-env.sh) 的 `build-native` 中直接运行 `cmake -B build/cmake-aarch64 -G Ninja && ninja -C build/cmake-aarch64`，单文件修改重编耗时从 ~60s 降至 **< 1.5s**。
 
 #### 2. 真机 5 轮中位数性能基准脚本 `tools/bench-device.py`
@@ -217,7 +217,7 @@ bash tools/macos-container-env.sh build-native build/out-baseline
 ```
 
 > [!IMPORTANT]
-> **真机安全回滚规约**：每次向 Sailfish OS 设备（`root@192.168.2.15`）推送测试产物前，切勿直接覆盖原 `/home/art/releases/<accepted>` 目录！请先在设备上复制出一份候选目录（如 `cp -a $(readlink -f /home/art/api29-root) /home/art/releases/api28-dev-cand`），仅覆盖候选目录中的变更 `.so`/`runtime.jar`/`saildroid-host`，重新赋予 `setcap cap_dac_override,cap_sys_resource=ep /home/art/releases/api28-dev-cand/libexec/saildroid-app`，再用 `ln -sfn` 原子切换 `/home/art/api29-root`。一旦异常可 1 秒无损切回。
+> **真机安全回滚规约**：每次向 Sailfish OS 设备（`root@192.168.2.15`）推送测试产物前，切勿直接覆盖原 `/home/art/releases/<accepted>` 目录！请先在设备上复制出一份候选目录（如 `cp -a $(readlink -f /home/art/current) /home/art/releases/api28-dev-cand`），仅覆盖候选目录中的变更 `.so`/`runtime.jar`/`saildroid-host`，重新赋予 `setcap cap_dac_override,cap_sys_resource=ep /home/art/releases/api28-dev-cand/libexec/saildroid-app`，再用 `ln -sfn` 原子切换 `/home/art/current`。一旦异常可 1 秒无损切回。
 
 ---
 

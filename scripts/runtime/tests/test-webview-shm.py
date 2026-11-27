@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end WebView double-buffered SHM frame transport & pipe fallback test."""
+"""End-to-end WebView triple-slot SHM mailbox, async ACK, background pause & pipe fallback test."""
 from pathlib import Path
 import argparse
 import os
@@ -47,6 +47,7 @@ import java.nio.ByteBuffer;
 public final class Bitmap {
     public enum Config { ARGB_8888 }
     public enum CompressFormat { PNG }
+    public static volatile long simulatedCopyDelayMs = 0L;
     private final int width, height;
     private final byte[] store;
     private boolean recycled;
@@ -59,7 +60,14 @@ public final class Bitmap {
     public void copyPixelsFromBuffer(Buffer src) {
         ByteBuffer bb = (ByteBuffer) src;
         ByteBuffer view = bb.duplicate();
-        view.get(store, 0, width * height * 4);
+        int total = width * height * 4;
+        int half = total / 2;
+        view.get(store, 0, half);
+        long delay = simulatedCopyDelayMs;
+        if (delay > 0L) {
+            try { Thread.sleep(delay); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        view.get(store, half, total - half);
     }
     public byte[] rawBytes() { return store.clone(); }
     public boolean compress(CompressFormat fmt, int q, OutputStream out) { return true; }
@@ -69,11 +77,13 @@ public final class Bitmap {
 
 HELPER_CPP = r'''
 #include "native/host/third_party/json.hpp"
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <set>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -82,6 +92,7 @@ HELPER_CPP = r'''
 
 using Json = nlohmann::json;
 static constexpr size_t kMaxFrameBytes = 2160ULL * 4096ULL * 4ULL;
+static constexpr int kShmSlots = 3;
 
 static bool write_all(int fd, const void *buf, size_t len) {
     const auto *p = static_cast<const unsigned char *>(buf);
@@ -144,7 +155,7 @@ int main(int argc, char **argv) {
     size_t frame_bytes = size_t(w) * size_t(h) * 4u;
 
     unsigned char *shm_base = nullptr;
-    size_t expected_shm = kMaxFrameBytes * 2u;
+    size_t expected_shm = kMaxFrameBytes * size_t(kShmSlots);
     if (const char *shm_path = std::getenv("SAILDROID_WEBVIEW_SHM_PATH")) {
         int fd = ::open(shm_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         struct stat st{};
@@ -156,19 +167,24 @@ int main(int argc, char **argv) {
         if (fd >= 0) ::close(fd);
     }
 
-    send_packet({{"event", "ready"}, {"protocol", 1}, {"shm", shm_base != nullptr}});
-
+    int write_slot = 0;
+    int seq = 0;
+    bool active = true;
+    std::set<int> used_slots;
     std::vector<unsigned char> scratch(frame_bytes);
-    for (int seq = 1; seq <= 3; ++seq) {
+
+    auto emit_one_frame = [&]() {
+        ++seq;
         fill_pattern(scratch.data(), w, h, seq);
         if (shm_base) {
-            int slot = seq & 1;
-            std::memcpy(shm_base + size_t(slot) * kMaxFrameBytes, scratch.data(), frame_bytes);
+            used_slots.insert(write_slot);
+            std::memcpy(shm_base + size_t(write_slot) * kMaxFrameBytes, scratch.data(), frame_bytes);
             send_packet({
                 {"event", "frame"}, {"seq", seq}, {"width", w}, {"height", h},
-                {"bytes", frame_bytes}, {"format", "shm_rgba8888"}, {"slot", slot}
+                {"bytes", frame_bytes}, {"format", "shm_rgba8888"}, {"slot", write_slot}
             });
         } else {
+            used_slots.insert(write_slot);
             send_packet({
                 {"event", "frame"}, {"seq", seq}, {"width", w}, {"height", h},
                 {"bytes", frame_bytes}, {"format", "rgba8888"}
@@ -176,12 +192,58 @@ int main(int argc, char **argv) {
         }
         for (;;) {
             Json cmd = read_command();
-            if (cmd.value("op", "") == "frame_ack" && cmd.value("seq", 0) == seq) break;
+            const std::string op = cmd.value("op", "");
+            if (op == "visibility") {
+                active = cmd.value("active", true);
+                send_packet({{"event", "visibility"}, {"active", active}});
+                continue;
+            }
+            if (op == "frame_ack" && cmd.value("seq", 0) == seq) {
+                int next_slot = cmd.value("next_slot", -1);
+                if (next_slot < 0 || next_slot >= kShmSlots) std::exit(30);
+                write_slot = next_slot;
+                break;
+            }
+            if (op == "quit") std::exit(0);
         }
-    }
+    };
+
+    send_packet({{"event", "ready"}, {"protocol", 1}, {"shm", shm_base != nullptr}, {"slots", kShmSlots}});
+
     for (;;) {
         Json cmd = read_command();
-        if (cmd.value("op", "") == "quit") break;
+        const std::string op = cmd.value("op", "");
+        if (op == "quit") break;
+        if (op == "visibility") {
+            active = cmd.value("active", true);
+            send_packet({{"event", "visibility"}, {"active", active}});
+            continue;
+        }
+        if (op == "produce_one") {
+            if (active) {
+                emit_one_frame();
+            }
+            send_packet({{"event", "produced"}, {"active", active}, {"seq", seq}});
+            continue;
+        }
+        if (op == "burst") {
+            int count = cmd.value("count", 12);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < count; ++i) {
+                if (!active) break;
+                emit_one_frame();
+            }
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            send_packet({
+                {"event", "burst_done"},
+                {"count", count},
+                {"last_seq", seq},
+                {"elapsed_ms", elapsed_ms},
+                {"distinct_slots", int(used_slots.size())}
+            });
+            continue;
+        }
     }
     if (shm_base) ::munmap(shm_base, expected_shm);
     return 0;
@@ -192,8 +254,11 @@ PROBE_JAVA = r'''
 import android.graphics.Bitmap;
 import java.io.File;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 
@@ -213,9 +278,18 @@ public final class WebViewShmProbe {
                 g != ((i * 3 + seq * 31) & 0xFF) ||
                 b != ((i * 7 + seq * 13) & 0xFF) ||
                 a != 0xFF) {
-                throw new AssertionError("Pixel mismatch at pixel=" + i + " seq=" + seq);
+                throw new AssertionError("Torn/corrupt pixel at pixel=" + i + " seq=" + seq);
             }
         }
+    }
+
+    static JSONObject awaitEvent(LinkedBlockingQueue<JSONObject> events, String kind) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            JSONObject ev = events.poll(500, TimeUnit.MILLISECONDS);
+            if (ev != null && kind.equals(ev.optString("event"))) return ev;
+        }
+        throw new AssertionError("Timed out waiting for event=" + kind);
     }
 
     public static void main(String[] args) throws Throwable {
@@ -223,9 +297,14 @@ public final class WebViewShmProbe {
         boolean expectShm = Boolean.parseBoolean(args[1]);
         int w = 96, h = 64;
 
+        require(SdWebEngine.SHM_SLOT_COUNT == 3, "Expected 3 SHM slots");
+
         AtomicBoolean readyShm = new AtomicBoolean(false);
         AtomicReference<String> failure = new AtomicReference<String>();
-        CountDownLatch framesDone = new CountDownLatch(3);
+        AtomicInteger deliveredCount = new AtomicInteger(0);
+        AtomicLong lastDeliveredSeq = new AtomicLong(0);
+        LinkedBlockingQueue<JSONObject> events = new LinkedBlockingQueue<JSONObject>();
+        LinkedBlockingQueue<Long> frameSeqs = new LinkedBlockingQueue<Long>();
 
         SdWebEngine engine = new SdWebEngine(dir, w, h, new SdWebEngine.Listener() {
             @Override
@@ -233,29 +312,90 @@ public final class WebViewShmProbe {
                 if ("ready".equals(ev.optString("event"))) {
                     readyShm.set(ev.optBoolean("shm", false));
                 }
+                events.offer(ev);
             }
 
             @Override
             public void frame(Bitmap bitmap, long sequence) {
                 try {
                     verifyPattern(bitmap.rawBytes(), w, h, (int) sequence);
-                    framesDone.countDown();
+                    deliveredCount.incrementAndGet();
+                    lastDeliveredSeq.set(sequence);
+                    frameSeqs.offer(sequence);
                 } catch (Throwable t) {
                     failure.compareAndSet(null, t.toString());
-                    while (framesDone.getCount() > 0) framesDone.countDown();
+                    frameSeqs.offer(-1L);
                 }
             }
 
             @Override
             public void failed(String reason) {
                 failure.compareAndSet(null, "failed:" + reason);
-                while (framesDone.getCount() > 0) framesDone.countDown();
+                frameSeqs.offer(-1L);
             }
         });
 
-        require(framesDone.await(10, TimeUnit.SECONDS), "Timed out waiting for 3 WebView frames");
-        if (failure.get() != null) throw new AssertionError(failure.get());
+        JSONObject ready = awaitEvent(events, "ready");
         require(readyShm.get() == expectShm, "Expected shm=" + expectShm + " but got " + readyShm.get());
+        require(ready.optInt("slots") == 3, "Expected 3 helper slots");
+
+        // Phase 1: Paced 4 frames rotating across all 3 slots (0 -> 1 -> 2 -> 0).
+        for (int expectedSeq = 1; expectedSeq <= 4; expectedSeq++) {
+            engine.send(new JSONObject().put("op", "produce_one"));
+            awaitEvent(events, "produced");
+            Long got = frameSeqs.poll(5, TimeUnit.SECONDS);
+            if (failure.get() != null) throw new AssertionError(failure.get());
+            require(got != null && got.longValue() == expectedSeq,
+                    "Expected paced seq=" + expectedSeq + " but got " + got);
+        }
+
+        // Phase 2: Slow UI (45ms split-half copy delay) + 12-frame rapid burst.
+        // Lockstep UI ACK would take >= 12 * 45ms = 540ms; immediate reader-thread ACK completes in < 250ms,
+        // coalesces intermediate frames, never tears uiReadingSlot, and always lands the newest frame (seq=16).
+        Bitmap.simulatedCopyDelayMs = 45L;
+        int beforeBurstDelivered = deliveredCount.get();
+        engine.send(new JSONObject().put("op", "burst").put("count", 12));
+        JSONObject burst = awaitEvent(events, "burst_done");
+        long burstMs = burst.getLong("elapsed_ms");
+        int distinctSlots = burst.getInt("distinct_slots");
+        long targetSeq = burst.getLong("last_seq");
+        require(distinctSlots == 3, "Expected all 3 slots used during burst, got " + distinctSlots);
+        require(burstMs < 300L, "Async frame_ack blocked on slow UI thread: burst took " + burstMs + "ms");
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (lastDeliveredSeq.get() < targetSeq && System.nanoTime() < deadline) {
+            if (failure.get() != null) throw new AssertionError(failure.get());
+            Thread.sleep(15L);
+        }
+        Bitmap.simulatedCopyDelayMs = 0L;
+        if (failure.get() != null) throw new AssertionError(failure.get());
+        require(lastDeliveredSeq.get() == targetSeq,
+                "Expected latest coalesced frame seq=" + targetSeq + " but stopped at " + lastDeliveredSeq.get());
+        int burstDelivered = deliveredCount.get() - beforeBurstDelivered;
+        require(burstDelivered >= 1 && burstDelivered < 12,
+                "Expected UI Runnable coalescing (<12 copies for 12 burst frames), got " + burstDelivered);
+        frameSeqs.clear();
+
+        // Phase 3: Background visibility pause & foreground resume.
+        require(engine.setVisibility(false), "setVisibility(false) failed");
+        JSONObject visOff = awaitEvent(events, "visibility");
+        require(!visOff.getBoolean("active"), "Expected active=false");
+        int countWhileHidden = deliveredCount.get();
+        engine.send(new JSONObject().put("op", "produce_one"));
+        JSONObject hiddenProduced = awaitEvent(events, "produced");
+        require(!hiddenProduced.getBoolean("active"), "Helper should report active=false while hidden");
+        Thread.sleep(60L);
+        require(deliveredCount.get() == countWhileHidden, "No frames may be produced while hidden");
+
+        require(engine.setVisibility(true), "setVisibility(true) failed");
+        JSONObject visOn = awaitEvent(events, "visibility");
+        require(visOn.getBoolean("active"), "Expected active=true");
+        engine.send(new JSONObject().put("op", "produce_one"));
+        awaitEvent(events, "produced");
+        Long resumedSeq = frameSeqs.poll(5, TimeUnit.SECONDS);
+        if (failure.get() != null) throw new AssertionError(failure.get());
+        require(resumedSeq != null && resumedSeq.longValue() == targetSeq + 1,
+                "Expected resumed frame seq=" + (targetSeq + 1) + " but got " + resumedSeq);
 
         engine.send(new JSONObject().put("op", "quit"));
         engine.close();
@@ -263,7 +403,8 @@ public final class WebViewShmProbe {
         File hostDir = new File(dir, "webview-host");
         File[] leftovers = hostDir.listFiles((d, name) -> name.startsWith("webview-shm-"));
         require(leftovers == null || leftovers.length == 0, "Leftover WebView SHM file after close()");
-        System.out.println("WEBVIEW_SHM_CASE=PASS|shm=" + expectShm);
+        System.out.println("WEBVIEW_SHM_CASE=PASS|shm=" + expectShm + "|burst_ack_ms=" + burstMs
+                + "|burst_ui_copies=" + burstDelivered + "|slots=" + distinctSlots);
     }
 }
 '''
@@ -322,7 +463,7 @@ def main() -> None:
             *java_files,
         ], check=True)
 
-        # Case 1: Double-buffered SHM zero-pipe-copy path (slots 1, 0, 1).
+        # Case 1: Triple-slot SHM mailbox + immediate async ACK + background pause.
         shm_dir = work / 'run-shm'
         shm_dir.mkdir()
         env_shm = dict(os.environ, SAILDROID_WEBVIEW_HELPER=str(helper_bin))
@@ -331,7 +472,7 @@ def main() -> None:
             str(java), f'-Dsd.test.uid={uid}',
             '-cp', f'{out}:{args.android_jar}',
             'WebViewShmProbe', str(shm_dir), 'true',
-        ], env=env_shm, capture_output=True, text=True, timeout=20)
+        ], env=env_shm, capture_output=True, text=True, timeout=30)
         if res_shm.returncode != 0:
             raise RuntimeError(f'SHM mode failed:\nSTDOUT:\n{res_shm.stdout}\nSTDERR:\n{res_shm.stderr}')
         assert 'WEBVIEW_SHM_CASE=PASS|shm=true' in res_shm.stdout, res_shm.stdout
@@ -344,12 +485,14 @@ def main() -> None:
             str(java), f'-Dsd.test.uid={uid}',
             '-cp', f'{out}:{args.android_jar}',
             'WebViewShmProbe', str(pipe_dir), 'false',
-        ], env=env_pipe, capture_output=True, text=True, timeout=20)
+        ], env=env_pipe, capture_output=True, text=True, timeout=30)
         if res_pipe.returncode != 0:
             raise RuntimeError(f'Pipe fallback mode failed:\nSTDOUT:\n{res_pipe.stdout}\nSTDERR:\n{res_pipe.stderr}')
         assert 'WEBVIEW_SHM_CASE=PASS|shm=false' in res_pipe.stdout, res_pipe.stdout
 
-        print('WEBVIEW_SHM=PASS|modes=shm_rgba8888,rgba8888_fallback|frames_verified=6')
+        print(res_shm.stdout.strip())
+        print(res_pipe.stdout.strip())
+        print('WEBVIEW_SHM=PASS|modes=shm_rgba8888_3slot,rgba8888_fallback|async_ack=true|bg_pause=true')
 
 
 if __name__ == '__main__':

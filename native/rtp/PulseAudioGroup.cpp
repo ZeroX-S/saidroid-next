@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <map>
@@ -29,6 +31,25 @@ int elapsedRealtime() {
     timespec value{};
     clock_gettime(CLOCK_BOOTTIME, &value);
     return static_cast<int>(value.tv_sec * 1000 + value.tv_nsec / 1000000);
+}
+
+int64_t monotonicNs() {
+    timespec value{};
+    clock_gettime(CLOCK_MONOTONIC, &value);
+    return static_cast<int64_t>(value.tv_sec) * 1000000000LL + value.tv_nsec;
+}
+
+constexpr int64_t silence_cork_threshold_ns = 600000000LL;
+constexpr int silence_sample_threshold = 8;
+constexpr size_t silence_scan_stride = 4;
+
+bool hasNonSilentSamples(const int16_t *samples, size_t count) {
+    for (size_t index = 0; index < count; index += silence_scan_stride) {
+        if (std::abs(static_cast<int>(samples[index])) > silence_sample_threshold) {
+            return true;
+        }
+    }
+    return false;
 }
 
 #include "rtp-stream.inc"
@@ -106,6 +127,8 @@ public:
             iterate();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
+        last_active_ns = monotonicNs();
+        corked = false;
         return true;
     }
 
@@ -117,9 +140,31 @@ public:
     }
 
     bool write(const int16_t *samples) {
+        const int64_t now_ns = monotonicNs();
+        bool just_uncorked = false;
+        if (hasNonSilentSamples(samples, sample_count)) {
+            last_active_ns = now_ns;
+            if (corked) {
+                if (pa_operation *op = pa_stream_cork(playback, 0, nullptr, nullptr))
+                    pa_operation_unref(op);
+                corked = false;
+                just_uncorked = true;
+                iterate();
+            }
+        } else if (!corked && now_ns - last_active_ns > silence_cork_threshold_ns) {
+            if (pa_operation *fl = pa_stream_flush(playback, nullptr, nullptr))
+                pa_operation_unref(fl);
+            if (pa_operation *op = pa_stream_cork(playback, 1, nullptr, nullptr))
+                pa_operation_unref(op);
+            corked = true;
+            iterate();
+            return true;
+        } else if (corked) {
+            return true;
+        }
         size_t available = pa_stream_writable_size(playback);
         if (available == static_cast<size_t>(-1)) return false;
-        if (available < frame_bytes) return true;
+        if (!just_uncorked && available < frame_bytes) return true;
         return pa_stream_write(playback, samples, frame_bytes, nullptr, 0, PA_SEEK_RELATIVE) >= 0;
     }
 
@@ -152,6 +197,8 @@ private:
     pa_stream *playback = nullptr;
     pa_stream *capture = nullptr;
     size_t offset = 0;
+    int64_t last_active_ns = 0;
+    bool corked = false;
 };
 
 /** AOSP RTP mixing with PulseAudio replacing Android's native audio service. */
