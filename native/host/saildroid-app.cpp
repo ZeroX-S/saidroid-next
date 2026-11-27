@@ -1,5 +1,7 @@
 /* Stable per-application host. It owns the desktop PID, maps the Wayland
  * parent before ART, then creates ART in this same process. */
+#define SD_HOST_THREAD_IDENTITY_INTERPOSE
+#include "host-thread-identity.hpp"
 #include "jni.h"
 #include "nativehelper/JniInvocation.h"
 #include <algorithm>
@@ -162,6 +164,7 @@ int sd_art_main(int argc, char **argv) {
   args.ignoreUnrecognized = JNI_FALSE;
   JavaVM *vm = nullptr;
   JNIEnv *env = nullptr;
+  sd_label_host_workers();
   sd_host_phase("vm_create_start");
   if (JNI_CreateJavaVM(&vm, &env, &args) != JNI_OK) {
     fprintf(stderr, "SDHOST=jvm_create_failed\n");

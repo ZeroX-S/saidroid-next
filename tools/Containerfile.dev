@@ -45,6 +45,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     qtbase5-dev \
     qtbase5-dev-tools \
     qtdeclarative5-dev \
+    meson \
+    ninja-build \
+    libelf-dev \
+    autoconf \
+    automake \
+    libtool \
+    xz-utils \
     && if [ "$(uname -m)" != "aarch64" ]; then \
          apt-get install -y --no-install-recommends \
            gcc-aarch64-linux-gnu \
@@ -52,6 +59,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
            binutils-aarch64-linux-gnu \
            qemu-user-static; \
        fi \
+    && tmp_unw="$(mktemp -d)" \
+    && curl -fsSL https://github.com/libunwind/libunwind/releases/download/v1.8.1/libunwind-1.8.1.tar.gz \
+       | tar -xz -C "$tmp_unw" --strip-components=1 \
+    && (cd "$tmp_unw" \
+        && ./configure --prefix=/usr/local --disable-documentation --disable-tests --disable-coredump --disable-ptrace \
+        && make -j"$(nproc)" \
+        && make install \
+        && ldconfig) \
+    && rm -rf "$tmp_unw" \
     && ln -sfn "/usr/lib/jvm/java-21-openjdk-$(dpkg --print-architecture)" /usr/lib/jvm/saildroid-jdk21 \
     && git config --system safe.directory '*' \
     && rm -rf /var/lib/apt/lists/*
