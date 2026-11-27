@@ -3,6 +3,7 @@
 #include "instrumentation-policy.hpp"
 #include "app-filesystem-policy.hpp"
 #include <condition_variable>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <linux/capability.h>
 #include <mutex>
@@ -182,6 +183,8 @@ extern "C" int sd_host_wait_broker() {
     bool ready = false;
     auto broker_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    static constexpr int kPollMs[] = {1, 2, 5, 15, 50};
+    size_t poll_idx = 0;
     while (std::chrono::steady_clock::now() < broker_deadline) {
       uint64_t seen = wakeup.current();
       auto r =
@@ -200,7 +203,10 @@ extern "C" int sd_host_wait_broker() {
         }
       } catch (...) {
       }
-      wakeup.wait_up_to_ms(seen, 50);
+      int wait_ms = kPollMs[poll_idx < (sizeof(kPollMs) / sizeof(kPollMs[0]) - 1)
+                                ? poll_idx++
+                                : (sizeof(kPollMs) / sizeof(kPollMs[0]) - 1)];
+      wakeup.wait_up_to_ms(seen, wait_ms);
     }
     if (!ready)
       throw std::runtime_error("Binder startup deadline expired");
@@ -517,6 +523,89 @@ int main(int argc, char **argv) {
     instance =
         package +
         (process.empty() ? "" : ".service." + sha(process).substr(0, 16));
+    if (broker && action.empty()) {
+      connect_manager(root);
+      fs::path broker_exe = root / "libexec/saildroid-binder-broker";
+      trusted(broker_exe);
+      Json manifest = read_json(root / "runtime.json");
+      std::string binder_dev = "/home/art/runtime/binder/binder";
+      if (manifest.value("binder_device", Json()).is_string())
+        binder_dev = manifest.at("binder_device").get<std::string>();
+      std::string id = "org.saildroid.app.p" + sha(package).substr(0, 20),
+                  launch = nonce();
+      if (setsid() < 0 && getpgrp() != getpid())
+        throw std::runtime_error("Cannot establish host process group");
+      Json record = {{"package", package},
+                     {"role", "broker"},
+                     {"service", ""},
+                     {"activity_component", ""},
+                     {"provider_component", ""},
+                     {"receiver_component", ""},
+                     {"process_name", package},
+                     {"launch_id", launch},
+                     {"owner_launch_id", ""},
+                     {"component", root.string()},
+                     {"app_id", id},
+                     {"socket", (runtime_dir() /
+                                 ("window-" + launch.substr(0, 20) + ".sock"))
+                                    .string()},
+                     {"ready_file",
+                      (runtime_dir() /
+                       ("registry-ready-" + launch.substr(0, 20)))
+                          .string()}};
+      fs::path logdir = "/home/art/data/logs/" + package;
+      fs::create_directories(logdir);
+      chmod(logdir.c_str(), 0700);
+      auto log = logdir / ("native-" + launch + ".log");
+      record["log"] = log.string();
+      auto v =
+          call(bus, "RegisterHost",
+               g_variant_new("(ss)", instance.c_str(), record.dump().c_str()));
+      gboolean accepted;
+      const char *text;
+      g_variant_get(v, "(b&s)", &accepted, &text);
+      g_variant_unref(v);
+      if (!accepted)
+        return 0;
+      registered = true;
+      int fd = open(log.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+      if (fd < 0)
+        throw std::runtime_error("Cannot open host log");
+      dup2(fd, STDOUT_FILENO);
+      dup2(fd, STDERR_FILENO);
+      close(fd);
+      std::cerr << "SDHOST=registered|pid=" << getpid()
+                << "|start_ticks=" << start_ticks(getpid())
+                << "|component=" << root << "|launch=" << launch << '\n';
+      std::cerr << "SDHOST=phase|name=launch|mono_ms=" << launch_mono_ms
+                << "|since_launch_ms=0\n";
+      sd_host_phase("registered");
+      state("art-running");
+      std::cerr << "SDHOST=lifecycle_ready|pid=" << getpid()
+                << "|key=" << instance << '\n';
+      std::cerr.flush();
+      fflush(stdout);
+      fflush(stderr);
+      if (DIR *dir = opendir("/proc/self/fd")) {
+        int dir_fd = dirfd(dir);
+        while (struct dirent *ent = readdir(dir)) {
+          char *end = nullptr;
+          long f = strtol(ent->d_name, &end, 10);
+          if (end && *end == '\0' && f > 2 && f != dir_fd)
+            close(static_cast<int>(f));
+        }
+        closedir(dir);
+      }
+      unsetenv("LD_PRELOAD");
+      env("SAILDROID_CONTROL_SOCKET", record.at("socket"));
+      env("SAILDROID_READY_FILE", record.at("ready_file"));
+      env("SAILDROID_BINDER_DEVICE", binder_dev);
+      std::string argv0 = "org.saildroid.binder";
+      char *raw[] = {argv0.data(), nullptr};
+      execv(broker_exe.c_str(), raw);
+      fprintf(stderr, "SDHOST=broker_exec_failed|errno=%d\n", errno);
+      _exit(125);
+    }
     if (!runtime && action.empty()) {
       connect_manager(root);
       environment(root);

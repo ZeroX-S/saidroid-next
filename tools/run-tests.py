@@ -123,6 +123,11 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
         str(REPO / 'native/host/host-bootstrap.c'),
     ], check=True)
     subprocess.run([
+        'gcc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+        '-o', str(out / 'saildroid-binder-broker'),
+        str(REPO / 'native/binder/saildroid-binder-broker.c'),
+    ], check=True)
+    subprocess.run([
         'gcc', '-O2', '-Wall', '-Wextra', '-Werror',
         '-o', str(out / 'saildroid-launch'),
         str(REPO / 'native/launcher/saildroid-launch.c'),
@@ -280,7 +285,12 @@ def main() -> None:
         if native_out and (native_out / 'libsdwindow.so').is_file():
             wl_cmd.extend(['--window-so', str(native_out / 'libsdwindow.so')])
 
+        broker_cmd = [sys.executable, 'native/binder/tests/test-binder-broker.py']
+        if native_out and (native_out / 'saildroid-binder-broker').is_file():
+            broker_cmd.extend(['--broker-bin', str(native_out / 'saildroid-binder-broker')])
+
         for label, cmd in [
+            ('binder-broker', broker_cmd),
             ('hardware-identity', [sys.executable, 'scripts/runtime/tests/check-hardware-identity.py']),
             ('webview-geometry', [sys.executable, 'scripts/runtime/tests/test-webview-geometry-vm.py', '--android-jar', str(framework)]),
             ('webview-shm', [sys.executable, 'scripts/runtime/tests/test-webview-shm.py', '--android-jar', str(framework)]),

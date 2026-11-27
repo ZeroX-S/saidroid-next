@@ -117,11 +117,12 @@ ime_flags=subprocess.check_output(['pkg-config','--cflags','--libs','gio-2.0'],t
 with(args.output/'ime-build.log').open('xb')as log:
  subprocess.run(['gcc','-shared','-fPIC','-O2','-Wall','-o',str(args.output/'libsdmaliit.so'),str(repo/'native/ime/sdmaliit.c'),'-I'+str(args.output),'-I'+str(java.parent/'include'),'-I'+str(java.parent/'include/linux'),*ime_flags,'-pthread'],check=True,stdout=log,stderr=subprocess.STDOUT)
 subprocess.run(['bash',str(repo/'native/webview/qt-helper/build-host-vm.sh'),str(args.output/'webview-host')],check=True)
-record=dict(api=api,native_nice_limit=40,native_bootstrap=dict(schema='saildroid-native-bootstrap-v1',capabilities='cap_dac_override,cap_sys_resource=ep'),sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest()for f in sources},files={n:hashlib.sha256((args.output/n).read_bytes()).hexdigest()for n in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmaliit.so','saildroid-app','saildroid-host','libsdhostapi.so','libsdvoip.so']})
+record=dict(api=api,native_nice_limit=40,native_bootstrap=dict(schema='saildroid-native-bootstrap-v1',capabilities='cap_dac_override,cap_sys_resource=ep'),sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest()for f in sources},files={n:hashlib.sha256((args.output/n).read_bytes()).hexdigest()for n in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmaliit.so','saildroid-app','saildroid-host','saildroid-binder-broker','libsdhostapi.so','libsdvoip.so']})
 record['compatibility_preflight'] = dict(result='compatibility/result.json',
     sha256=hashlib.sha256((args.output / 'compatibility/result.json').read_bytes()).hexdigest())
 record['webview_host']=dict(files={name:hashlib.sha256((args.output/'webview-host'/name).read_bytes()).hexdigest() for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']},sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((repo/'native/webview/qt-helper').rglob('*')) if f.is_file() and f.suffix in ['.cpp','.h','.qml','.sh','.md','.json']})
 native_sources=[repo/'native/api28-jni-entries.inc',repo/'scripts/device/sdbridge.c']
+native_sources+=sorted((repo/'native/binder').glob('*.[ch]'))
 native_sources+=sorted((repo/'native/compat').glob('*.[ch]'))+sorted((repo/'native/window').glob('*.c'))+sorted((repo/'native/hwui').glob('*.c'))+sorted((repo/'native/hwui').glob('*.cpp'))
 native_sources+=sorted((repo/'native/host').glob('*.cpp'))+sorted((repo/'native/host').glob('*.hpp'))+sorted((repo/'native/host').glob('*.c'))+sorted((repo/'native/host').glob('*.sh'))+sorted((repo/'native/host/third_party').glob('*'))
 native_sources+=sorted((repo/'native/rtp').glob('*'))

@@ -14,7 +14,7 @@ def copy(source,relative):
  target=root/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,target);target.chmod(0o644);return target
 # Current-process glibc helpers are kept separate from Android ELF libraries.
 for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so']:copy(a.product/name,'lib/'+name)
-for name in ['saildroid-app','saildroid-host']:copy(a.product/name,'libexec/'+name).chmod(0o755)
+for name in ['saildroid-app','saildroid-host','saildroid-binder-broker']:copy(a.product/name,'libexec/'+name).chmod(0o755)
 for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']:
  copy(a.product/'webview-host'/name,'libexec/'+name).chmod(0o644 if name.endswith(('.qml','.json')) else 0o755)
 copy(a.linker/'libdl_bio.so.0','lib/libdl_bio.so.0')

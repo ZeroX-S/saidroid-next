@@ -52,7 +52,7 @@ for process in Path('/proc').iterdir():
         executable = os.readlink(process / 'exe').removesuffix(' (deleted)')
         if executable.startswith(release + '/') or (
                 executable.startswith(roots)
-                and Path(executable).name in ('saildroid-host', 'saildroid-app', 'dalvikvm', 'dalvikvm-real')):
+                and Path(executable).name in ('saildroid-host', 'saildroid-app', 'saildroid-binder-broker', 'dalvikvm', 'dalvikvm-real')):
             busy.append(process.name)
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         pass
@@ -349,7 +349,7 @@ class Platform:
                     exe = exe[:-10]
                 command = (p / 'cmdline').read_bytes()
                 scoped = any(exe.startswith(root + '/') for root in (RELEASES, LEGACY_RELEASES))
-                if ((scoped and Path(exe).name in ('saildroid-host', 'saildroid-app', 'dalvikvm', 'dalvikvm-real'))
+                if ((scoped and Path(exe).name in ('saildroid-host', 'saildroid-app', 'saildroid-binder-broker', 'dalvikvm', 'dalvikvm-real'))
                     or exe == '/home/art/bin/dalvikvm'
                     or b'current/lib/runtime.jar' in command
                     or (LEGACY_LINK_NAME + '/lib/runtime.jar').encode() in command
