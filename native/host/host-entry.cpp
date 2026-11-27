@@ -1,4 +1,5 @@
 #include "host-common.hpp"
+#include "host-thread-identity.hpp"
 #include "instrumentation-policy.hpp"
 #include "app-filesystem-policy.hpp"
 #include <condition_variable>
@@ -154,6 +155,7 @@ extern "C" int sd_host_prepare_art() {
       sd_host_phase("admission_acquired");
     }
     state("art-starting");
+    sd_label_host_workers();
     return 0;
   } catch (const std::exception &e) {
     std::cerr << "SDHOST=prepare_failed|" << e.what() << '\n';
@@ -202,6 +204,7 @@ extern "C" int sd_host_wait_broker() {
     if (!ready)
       throw std::runtime_error("Binder startup deadline expired");
     broker_ready = true;
+    sd_label_host_workers();
     sd_host_phase("broker_ready");
     return 0;
   } catch (const std::exception &e) {
@@ -329,8 +332,10 @@ static void connect_manager(const fs::path &root) {
     g_clear_error(&error);
     return present;
   };
-  if (ping())
+  if (ping()) {
+    sd_label_host_workers();
     return;
+  }
   int guard = open((runtime_dir() / "host-manager.lock").c_str(),
                    O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (guard < 0 || flock(guard, LOCK_EX))
@@ -364,6 +369,7 @@ static void connect_manager(const fs::path &root) {
   close(guard);
   if (!ready)
     throw std::runtime_error("Native manager did not become ready");
+  sd_label_host_workers();
 }
 static void print_limits() {
   rlimit l;

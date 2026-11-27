@@ -95,6 +95,48 @@ index c46c010..8c80697 100644
 +
 +
 +/* 无前缀的 __system_property_* 也在 libc/props.c 里，与 bionic_ 前缀版共用同一份实现。 */
+diff --git a/libc/libc-open-overrides.c b/libc/libc-open-overrides.c
+index e7cccdf..7547b42 100644
+--- a/libc/libc-open-overrides.c
++++ b/libc/libc-open-overrides.c
+@@ -31,37 +31,6 @@ int bionic_open(char *path, int oflag, ...)
+ 
+ 	bool free_path = (*apply_path_overrides_func)(&path);
+ 
+-	// Hide TracerPid from /proc/self/status for hideous apps that check for debugger.
+-	// Note, since /proc/self/status doesn't get updated anymore, this may break some stuff.
+-	// XXX: Turn this ON/OFF with env var maybe?
+-	if (!strcmp(path, "/proc/self/status")) {
+-		static FILE *faked = NULL;
+-
+-		if (!faked) {
+-			static char status[4096];
+-
+-			{
+-				FILE *f = fopen(path, "rb");
+-				assert(f && "/proc/self/status failed to open :/");
+-				const size_t ret = fread(status, 1, sizeof(status), f);
+-				assert(ret <= sizeof(status) && "/proc/self/status doesn't fit in 4096 bytes :/");
+-				fclose(f);
+-			}
+-
+-			for (char *s, *e; (s = strstr(status, "TracerPid:\t"));) {
+-				for (e = s; (size_t)(e - status) < sizeof(status) && *e && *e != '\n'; ++e)
+-					;
+-				memmove(s, e, sizeof(status) - (e - status));
+-				break;
+-			}
+-
+-			faked = fmemopen(status, sizeof(status), "rb");
+-			assert(faked && "fmemopen failed :/");
+-		}
+-
+-		return fileno(faked);
+-	}
+-
+ 	if(OPEN_NEEDS_MODE(oflag)) {
+ 		va_list arg;
+ 		va_start(arg, oflag);
 diff --git a/libc/libc.c b/libc/libc.c
 index 0f57724..96b0a60 100644
 --- a/libc/libc.c
@@ -558,10 +600,10 @@ index 0f57724..96b0a60 100644
 +}
 diff --git a/libc/props.c b/libc/props.c
 new file mode 100644
-index 0000000..de502f4
+index 0000000..ce0621a
 --- /dev/null
 +++ b/libc/props.c
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,385 @@
 +/* Android 系统属性存储。
 + *
 + * 原来这里是硬编码桩：ANDROID_ROOT 写死 /system、属性一律返回空串。
@@ -807,6 +849,23 @@ index 0000000..de502f4
 +	return p ? &p->info : NULL;
 +}
 +
++static const struct prop_info *sd_prop_find_nth(unsigned n)
++{
++	int b;
++	unsigned idx = 0;
++	sd_props_init();
++	for (b = 0; b < SD_PROP_BUCKETS; ++b) {
++		struct sd_prop *p;
++		for (p = sd_props[b]; p; p = p->next) {
++			if (idx == n) {
++				return &p->info;
++			}
++			idx++;
++		}
++	}
++	return NULL;
++}
++
 +static int sd_prop_read(const struct prop_info *pi, char *name, char *value)
 +{
 +	if (!pi) {
@@ -858,6 +917,9 @@ index 0000000..de502f4
 +
 +const struct prop_info *__system_property_find(const char *name) { return sd_prop_find(name); }
 +const struct prop_info *bionic___system_property_find(const char *name) { return sd_prop_find(name); }
++
++const struct prop_info *__system_property_find_nth(unsigned n) { return sd_prop_find_nth(n); }
++const struct prop_info *bionic___system_property_find_nth(unsigned n) { return sd_prop_find_nth(n); }
 +
 +int __system_property_read(const struct prop_info *pi, char *name, char *value)
 +{ return sd_prop_read(pi, name, value); }
@@ -928,10 +990,32 @@ index 0000000..de502f4
 +                                  unsigned *new_serial, const struct timespec *timeout)
 +{ return __system_property_wait(pi, old_serial, new_serial, timeout); }
 diff --git a/linker/dlfcn.c b/linker/dlfcn.c
-index bdbdef0..3e9ad59 100644
+index bdbdef0..96da094 100644
 --- a/linker/dlfcn.c
 +++ b/linker/dlfcn.c
-@@ -86,6 +86,15 @@ void *bionic_dlopen(const char *filename, int flag)
+@@ -41,8 +41,10 @@
+ #define DL_ERR_SYMBOL_NOT_FOUND	      4
+ #define DL_ERR_SYMBOL_NOT_GLOBAL      5
+ 
+-static char dl_err_buf[1024];
+-static const char *dl_err_str;
++/* dlerror is thread-local and consumed once. A process-global pending
++ * pointer lets another loader thread clear it before ART reads its own error. */
++static __thread char dl_err_buf[1024];
++static __thread const char *dl_err_str;
+ 
+ static const char *dl_errors[] = {
+     [DL_ERR_CANNOT_LOAD_LIBRARY] = "Cannot load library",
+@@ -57,7 +59,7 @@ static const char *dl_errors[] = {
+ #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP {{PTHREAD_MUTEX_RECURSIVE}}
+ #endif
+ 
+-static pthread_mutex_t apkenv_dl_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
++__attribute__((visibility("hidden"))) pthread_mutex_t apkenv_dl_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+ 
+ static void set_dlerror(int err)
+ {
+@@ -86,6 +88,15 @@ void *bionic_dlopen(const char *filename, int flag)
  	return ret;
  }
  
@@ -947,7 +1031,35 @@ index bdbdef0..3e9ad59 100644
  struct android_dlextinfo {
  	uint64_t flags;
  	void*   reserved_addr;
-@@ -134,6 +143,9 @@ void *bionic_dlsym(void *handle, const char *symbol)
+@@ -111,6 +122,16 @@ const char *bionic_dlerror(void)
+ 	return (const char *)tmp;
+ }
+ 
++/* Explicit private-loader API: check against the current owner under the
++ * same lock used for dlopen/dlclose, without symbolizing every target. */
++int bionic_cfi_check(uint64_t type, void *target, void *diagnostic)
++{
++	pthread_mutex_lock(&apkenv_dl_lock);
++	int result = apkenv_cfi_check_locked(type, target, diagnostic);
++	pthread_mutex_unlock(&apkenv_dl_lock);
++	return result;
++}
++
+ enum {
+ 	WRAPPER_DYNHOOK,
+ };
+@@ -119,6 +140,10 @@ enum {
+ 
+ void *bionic_dlsym(void *handle, const char *symbol)
+ {
++    int (*hardware_symbol)(void *,const char *,void **)=dlsym(RTLD_DEFAULT,"sd_hardware_symbol");
++    void *hardware_result=NULL;
++    if(hardware_symbol&&hardware_symbol(handle,symbol,&hardware_result))return hardware_result;
++
+ 	verbose("bionic_dlsym(%p, %s) called\n", handle, symbol);
+ 
+ 	soinfo *found;
+@@ -134,6 +159,9 @@ void *bionic_dlsym(void *handle, const char *symbol)
  
  	char wrap_sym_name[1024] = {'b', 'i', 'o', 'n', 'i', 'c', '_'};
  	memcpy(wrap_sym_name + 7, symbol, MIN(sizeof(wrap_sym_name) - 7, strlen(symbol)));
@@ -957,7 +1069,31 @@ index bdbdef0..3e9ad59 100644
  
  	/* technically for RTLD_NEXT / RTLD_DEFAULT we don't know, but it will be dealt with later */
  	bool is_this_our_handle = (handle == RTLD_NEXT || handle == RTLD_DEFAULT);
-@@ -363,6 +375,10 @@ __attribute__((constructor)) void construct(void)
+@@ -229,14 +257,21 @@ int bionic_dladdr(const void *addr, Dl_info *info)
+ 	pthread_mutex_unlock(&apkenv_dl_lock);
+ 
+ 	/* don't use else because this shouldn't be inside the critical zone */
+-	if (!si)
+-		return dladdr(addr, info);
++	if (!si) {
++        int (*hardware_address)(const void *,Dl_info *)=dlsym(RTLD_DEFAULT,"sd_hardware_address");
++        if(hardware_address&&hardware_address(addr,info))return 1;
++        return dladdr(addr,info);
++    }
+ 
+ 	return ret;
+ }
+ 
+ int bionic_dlclose(void *handle)
+ {
++    int (*hardware_close)(void *,int *)=dlsym(RTLD_DEFAULT,"sd_hardware_close");
++    int hardware_result;
++    if(hardware_close&&hardware_close(handle,&hardware_result))return hardware_result;
++
+ 	if (!do_we_have_this_handle(handle))
+ 		return dlclose(handle);
+ 
+@@ -363,6 +398,10 @@ __attribute__((constructor)) void construct(void)
  	memcpy(apkenv_libdl_symtab, symtab, sizeof(symtab));
  
  	// the config files contain overrides like libc.so -> libc_bio.so.0
@@ -968,7 +1104,7 @@ index bdbdef0..3e9ad59 100644
  	const char *xdg_data_dirs = getenv("XDG_DATA_DIRS") ?: "/usr/local/share:/usr/share";
  	char *cfg_path = malloc(strlen(xdg_data_dirs) + sizeof("/bionic_translation/cfg.d"));
  	while (*xdg_data_dirs) {
-@@ -375,6 +391,7 @@ __attribute__((constructor)) void construct(void)
+@@ -375,6 +414,7 @@ __attribute__((constructor)) void construct(void)
  	}
  	free(cfg_path);
  	read_cfg_dir(&lib_override_map, "/etc/bionic_translation/cfg.d");
@@ -977,7 +1113,7 @@ index bdbdef0..3e9ad59 100644
  
  	// since it seems to not be particularly trivial to figure out which
 diff --git a/linker/linker.c b/linker/linker.c
-index 7824cc1..b03c9c6 100644
+index 7824cc1..34c59f2 100644
 --- a/linker/linker.c
 +++ b/linker/linker.c
 @@ -80,11 +80,14 @@
@@ -998,7 +1134,19 @@ index 7824cc1..b03c9c6 100644
  
  #define LDPRELOAD_BUFSIZE 512
  #define LDPRELOAD_MAX	  8
-@@ -261,6 +264,14 @@ static void apkenv_remove_soinfo_from_debug_map(soinfo *info)
+@@ -128,6 +131,11 @@ static soinfo apkenv_sopool[SO_MAX];
+ static soinfo *apkenv_freelist = NULL;
+ static soinfo *apkenv_solist = &apkenv_libdl_info;
+ static soinfo *apkenv_sonext = &apkenv_libdl_info;
++static unsigned long long apkenv_dlpi_adds = 1;
++static unsigned long long apkenv_dlpi_subs = 0;
++static soinfo *apkenv_load_roots[SO_MAX];
++static size_t apkenv_load_root_count = 0;
++static int apkenv_find_depth = 0;
+ #if ALLOW_SYMBOLS_FROM_MAIN
+ static soinfo *apkenv_somain; /* main process, always the one after apkenv_libdl_info */
+ #endif
+@@ -261,6 +269,14 @@ static void apkenv_remove_soinfo_from_debug_map(soinfo *info)
  void apkenv_notify_gdb_of_libraries(void);
  
  static void apkenv_notify_gdb_of_load(soinfo *info)
@@ -1013,7 +1161,196 @@ index 7824cc1..b03c9c6 100644
  {
  	if (info->flags & FLAG_EXE) {
  		// GDB already knows about the main executable
-@@ -861,6 +872,12 @@ static int apkenv_open_library(const char *name, char *fullpath)
+@@ -283,6 +299,12 @@ static void apkenv_notify_gdb_of_load(soinfo *info)
+ 
+ static void apkenv_notify_gdb_of_unload(soinfo *info)
+ {
++	/* The glibc-hosted loader intentionally skips debug-map insertion in
++	 * apkenv_notify_gdb_of_load(). There is no matching debugger entry to
++	 * remove; _r_debug_ptr may be NULL. This skips only the notification,
++	 * not destructors, dependency refcounts, segment unmapping or freeing. */
++	(void)info;
++	return;
+ 	if (info->flags & FLAG_EXE) {
+ 		// GDB already knows about the main executable
+ 		return;
+@@ -384,6 +406,8 @@ static void apkenv_free_info(soinfo *si)
+ 	/* prev will never be NULL, because the first entry in apkenv_solist is
+ 	   always the static apkenv_libdl_info.
+ 	*/
++	if (si->flags & FLAG_LINKED)
++		++apkenv_dlpi_subs;
+ 	prev->next = si->next;
+ 	if (si == apkenv_sonext)
+ 		apkenv_sonext = prev;
+@@ -423,20 +447,44 @@ int bionic_dl_iterate_phdr(int (*cb)(struct dl_phdr_info *info, size_t size, voi
+ 			   void *data)
+ {
+ 	soinfo *si;
+-	struct dl_phdr_info dl_info;
+ 	int rv = 0;
++	pthread_mutex_lock(&apkenv_dl_lock);
+ 	for (si = apkenv_solist; si != NULL; si = si->next) {
+-		dl_info.dlpi_addr = si->linkmap.l_addr;
+-		dl_info.dlpi_name = si->linkmap.l_name;
+-		dl_info.dlpi_phdr = (void *)si->phdr;
++		if (!(si->flags & FLAG_LINKED) || (si->flags & FLAG_ERROR))
++			continue;
++		bool has_tls = false;
++		for (size_t i = 0; i < si->phnum; ++i) {
++			if (si->phdr && si->phdr[i].p_type == PT_TLS && si->phdr[i].p_memsz > 0) {
++				has_tls = true;
++				break;
++			}
++		}
++		struct dl_phdr_info dl_info = {0};
++		dl_info.dlpi_addr = si->base;
++		dl_info.dlpi_name = si->fullpath[0] ? si->fullpath : si->name;
++		dl_info.dlpi_phdr = (const ElfW(Phdr) *)si->phdr;
+ 		dl_info.dlpi_phnum = si->phnum;
++		dl_info.dlpi_adds = apkenv_dlpi_adds;
++		dl_info.dlpi_subs = apkenv_dlpi_subs;
++		dl_info.dlpi_tls_modid = (has_tls && si->tls_slot_id != (size_t)-1) ? si->tls_slot_id + 1 : 0;
++		dl_info.dlpi_tls_data = dl_info.dlpi_tls_modid ? __tls_get_module(si->tls_slot_id) : NULL;
+ 		if ((rv = cb(&dl_info, sizeof(struct dl_phdr_info), data)) != 0)
+ 			break;
+ 	}
+-	if (rv)
+-		return rv;
+-	else
+-		return dl_iterate_phdr(cb, data);
++	pthread_mutex_unlock(&apkenv_dl_lock);
++	return rv;
++}
++
++/* Android callbacks parse Bionic ELF dynamic entries, whose d_ptr values
++ * remain load-relative. glibc relocates those entries in-place. Exposing
++ * host implementation libraries through the Android iterator mixes ABIs and
++ * makes normal Android ELF parsers add the load bias twice. Native unwinding
++ * still needs both domains and uses this explicitly private combined view. */
++int sd_mixed_dl_iterate_phdr(int (*cb)(struct dl_phdr_info *, size_t, void *),
++                            void *data)
++{
++    int result = bionic_dl_iterate_phdr(cb, data);
++    return result ? result : dl_iterate_phdr(cb, data);
+ }
+ 
+ static inline bool is_gnu_hash(soinfo *si)
+@@ -554,9 +602,47 @@ static ElfW(Sym) * apkenv__elf_lookup_gnu(soinfo *si, struct symbol_name *symbol
+ 
+ static ElfW(Sym) * apkenv__elf_lookup(soinfo *si, struct symbol_name *symbol_name)
+ {
++	if (!si || !si->symtab || !si->strtab || !si->nbucket || (si->flags & FLAG_ERROR))
++		return NULL;
+ 	return is_gnu_hash(si) ? apkenv__elf_lookup_gnu(si, symbol_name) : apkenv__elf_lookup_sysv(si, symbol_name);
+ }
+ 
++
++/* Caller holds the recursive dl lock, so owner/checker cannot disappear during
++ * dispatch. No address cache or extra reference pins an unloadable DSO. */
++static bool apkenv_cfi_mapped(const soinfo *si, ElfW(Addr) address, bool executable)
++{
++	ElfW(Addr) relative = address - si->base;
++	for (int i = 0; i < si->phnum; i++) {
++		const ElfW(Phdr) *p = &si->phdr[i];
++		if (p->p_type == PT_LOAD && relative >= p->p_vaddr &&
++		    relative - p->p_vaddr < p->p_memsz &&
++		    (!executable || (p->p_flags & PF_X)))
++			return true;
++	}
++	return false;
++}
++
++int apkenv_cfi_check_locked(uint64_t type, void *target, void *diagnostic)
++{
++	soinfo *si = apkenv_find_containing_library(target);
++	if (!si) return 0; /* Host/glibc mapping uses its own dispatcher. */
++	if (!(si->flags & FLAG_LINKED) || (si->flags & FLAG_ERROR) ||
++	    !si->phdr || !apkenv_cfi_mapped(si, (ElfW(Addr))target, false))
++		return -1;
++	/* Cross-DSO virtual-call checks can target read-only vtable data, so
++	 * validate a real PT_LOAD range rather than requiring executable data. */
++	struct symbol_name name = { .name = "__cfi_check" };
++	ElfW(Sym) *symbol = apkenv__elf_lookup(si, &name);
++	if (!symbol) return 1; /* This owner is genuinely not CFI-instrumented. */
++	ElfW(Addr) checker = si->base + symbol->st_value;
++	if (ELF_ST_TYPE(symbol->st_info) != STT_FUNC ||
++	    !apkenv_cfi_mapped(si, checker, true))
++		return -1;
++	((void (*)(uint64_t, void *, void *))checker)(type, target, diagnostic);
++	return 1;
++}
++
+ const char *apkenv_last_library_used = NULL;
+ 
+ static ElfW(Sym) *
+@@ -589,21 +675,23 @@ static ElfW(Sym) *
+ 			goto done;
+ 	}
+ 
+-	for (ElfW(Dyn) *d = si->dynamic; d->d_tag != DT_NULL; d++) {
+-		if (d->d_tag == DT_NEEDED) {
+-			lsi = (soinfo *)d->d_un.d_val;
+-			if (!apkenv_validate_soinfo(lsi)) {
+-				DL_ERR("%5d bad DT_NEEDED pointer in %s",
+-				       apkenv_pid, si->name);
+-				return NULL;
+-			}
++	/* Relocations use the complete DT_NEEDED local group, breadth first,
++	 * just like handle-based dlsym. A direct dependency may export an ABI
++	 * from one of its own dependencies (e.g. RSDriver -> RSCpuRef). */
++	lsi = si;
++	s = apkenv_lookup_in_library(&lsi, name);
++	if (s != NULL)
++		goto done;
+ 
+-			DEBUG("%5d %s: looking up %s in %s\n",
+-			      apkenv_pid, si->name, name, lsi->name);
+-			s = apkenv__elf_lookup(lsi, &symbol_name);
+-			if ((s != NULL) && (s->st_shndx != SHN_UNDEF))
+-				goto done;
+-		}
++	for (size_t r = apkenv_load_root_count; r > 0; --r) {
++		soinfo *root = apkenv_load_roots[r - 1];
++		if (!root || root == si || !root->symtab || !root->strtab || !root->nbucket ||
++		    (root->flags & FLAG_ERROR))
++			continue;
++		lsi = root;
++		s = apkenv_lookup_in_library(&lsi, name);
++		if (s != NULL)
++			goto done;
+ 	}
+ 
+ #if ALLOW_SYMBOLS_FROM_MAIN
+@@ -674,10 +762,10 @@ ElfW(Sym) * apkenv_lookup_in_library(soinfo **found, const char *name)
+ 			for (ElfW(Dyn) *d = si->dynamic; d->d_tag != DT_NULL; d++) {
+ 				if (d->d_tag == DT_NEEDED) {
+ 					soinfo *lsi = (soinfo *)d->d_un.d_val;
++					if (!apkenv_validate_soinfo(lsi))
++						continue;
+ 					int slot = apkenv_soinfo_slot(lsi);
+-					if (slot < 0) {
+-						DL_ERR("%5d bad DT_NEEDED pointer in %s", apkenv_pid, si->name);
+-					} else if (!visited[slot]) {
++					if (slot >= 0 && !visited[slot]) {
+ 						visited[slot] = true;
+ 						queue[tail++] = lsi;
+ 					}
+@@ -802,8 +890,13 @@ static void dump(soinfo *si)
+ #define SOPATH_MAX 8
+ 
+ static const char *apkenv_sopaths[SOPATH_MAX + 1] = {
++#if __SIZEOF_POINTER__ == 8
++	"/vendor/lib64",
++	"/system/lib64",
++#else
+ 	"/vendor/lib",
+ 	"/system/lib",
++#endif
+ 	/* APKENV_PREFIX "/lib/" APKENV_TARGET "/bionic/", */
+ #ifdef APKENV_LOCAL_BIONIC_PATH
+ 	APKENV_LOCAL_BIONIC_PATH,
+@@ -861,6 +954,12 @@ static int apkenv_open_library(const char *name, char *fullpath)
  
  	strcpy(fullpath, name);
  
@@ -1026,7 +1363,101 @@ index 7824cc1..b03c9c6 100644
  	tmp_name = strdup(name);
  	path_normalized_name = realpath(dirname(tmp_name), NULL);
  	free(tmp_name);
-@@ -1057,13 +1074,19 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
+@@ -969,25 +1068,60 @@ apkenv_is_prelinked(int fd, const char *name)
+  *      -1 if no valid ELF object is found @ base.
+  */
+ static int
+-apkenv_verify_elf_object(void *base, const char *name)
++apkenv_verify_elf_object(void *base, size_t length, const char *name)
+ {
+-	ElfW(Ehdr) *hdr = (ElfW(Ehdr) *)base;
+-
+-	if (hdr->e_ident[EI_MAG0] != ELFMAG0)
+-		return -1;
+-	if (hdr->e_ident[EI_MAG1] != ELFMAG1)
++	if (length < sizeof(ElfW(Ehdr))) {
++		DL_ERR("Truncated ELF header in %s", name);
+ 		return -1;
+-	if (hdr->e_ident[EI_MAG2] != ELFMAG2)
++	}
++	ElfW(Ehdr) *hdr = base;
++#if __SIZEOF_POINTER__ == 8
++	const unsigned expected_class = ELFCLASS64;
++#else
++	const unsigned expected_class = ELFCLASS32;
++#endif
++#if defined(__aarch64__)
++	const unsigned expected_machine = EM_AARCH64;
++#elif defined(__arm__)
++	const unsigned expected_machine = EM_ARM;
++#elif defined(__x86_64__)
++	const unsigned expected_machine = EM_X86_64;
++#elif defined(__i386__)
++	const unsigned expected_machine = EM_386;
++#else
++#error Unsupported native ELF machine
++#endif
++	if (strncmp((const char *)hdr->e_ident, ELFMAG, SELFMAG) ||
++	    hdr->e_ident[EI_CLASS] != expected_class ||
++	    hdr->e_ident[EI_DATA] != ELFDATA2LSB ||
++	    hdr->e_ident[EI_VERSION] != EV_CURRENT ||
++	    hdr->e_machine != expected_machine || hdr->e_version != EV_CURRENT ||
++	    hdr->e_type != ET_DYN || hdr->e_ehsize != sizeof(*hdr)) {
++		DL_ERR("Incompatible ELF architecture or header in %s", name);
+ 		return -1;
+-	if (hdr->e_ident[EI_MAG3] != ELFMAG3)
++	}
++	/* Validate before computing a pointer from an untrusted file offset.
++	 * load_segments currently has a bounded 64-entry program-header copy. */
++	if (!hdr->e_phnum || hdr->e_phnum > 64 ||
++	    hdr->e_phentsize != sizeof(ElfW(Phdr)) ||
++	    hdr->e_phoff < sizeof(*hdr) || hdr->e_phoff > length ||
++	    hdr->e_phnum > (length - hdr->e_phoff) / sizeof(ElfW(Phdr))) {
++		DL_ERR("Invalid ELF program-header bounds in %s", name);
+ 		return -1;
+-
+-	/* TODO: make this proper for aarch64 / x86_64 */
+-	/*#ifdef ANDROID_ARM_LINKER
+-	    if (hdr->e_machine != EM_ARM) return -1;
+-	#elif defined(ANDROID_X86_LINKER)
+-	    if (hdr->e_machine != EM_386) return -1;
+-	#endif*/
++	}
++	ElfW(Phdr) *phdr = (ElfW(Phdr) *)((unsigned char *)base + hdr->e_phoff);
++	for (unsigned i = 0; i < hdr->e_phnum; i++) {
++		if (phdr[i].p_type != PT_LOAD) continue;
++		if (phdr[i].p_offset > length ||
++		    phdr[i].p_filesz > length - phdr[i].p_offset ||
++		    phdr[i].p_filesz > phdr[i].p_memsz ||
++		    phdr[i].p_memsz > (ElfW(Addr))-1 - phdr[i].p_vaddr ||
++		    phdr[i].p_vaddr + phdr[i].p_memsz > (ElfW(Addr))-1 - PAGE_SIZE ||
++		    (phdr[i].p_offset & PAGE_MASK) != (phdr[i].p_vaddr & PAGE_MASK)) {
++			DL_ERR("Invalid ELF load-segment bounds in %s", name);
++			return -1;
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -1013,7 +1147,7 @@ apkenv_verify_elf_object(void *base, const char *name)
+  *         This indicates a pre-linked library.
+  */
+ static intptr_t
+-apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
++apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t length, size_t *total_sz)
+ {
+ 	intptr_t req_base;
+ 	intptr_t min_vaddr = 0xffffffff;
+@@ -1024,7 +1158,7 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
+ 	int cnt;
+ 
+ 	TRACE("[ %5d Computing extents for '%s'. ]\n", apkenv_pid, name);
+-	if (apkenv_verify_elf_object(_hdr, name) < 0) {
++	if (apkenv_verify_elf_object(_hdr, length, name) < 0) {
+ 		DL_ERR("%5d - %s is not a valid ELF object", apkenv_pid, name);
+ 		return (intptr_t)-1;
+ 	}
+@@ -1057,13 +1191,19 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
  		return (intptr_t)-1;
  	}
  
@@ -1047,7 +1478,7 @@ index 7824cc1..b03c9c6 100644
  	return (intptr_t)req_base;
  }
  
-@@ -1155,8 +1178,19 @@ err:
+@@ -1155,8 +1295,19 @@ err:
  static int
  apkenv_load_segments(int fd, void *header, soinfo *si)
  {
@@ -1055,7 +1486,7 @@ index 7824cc1..b03c9c6 100644
 -	ElfW(Phdr) *phdr = (ElfW(Phdr) *)((unsigned char *)header + ehdr->e_phoff);
 +	/* 修复：库段会用 MAP_FIXED 映射到可能覆盖调用方堆缓冲区的地址范围，
 +	 * 头与 phdr 必须先复制到栈上，否则映射完成后解析全成垃圾。 */
-+	static ElfW(Phdr) phdr_copy[64];
++	ElfW(Phdr) phdr_copy[64];
 +	ElfW(Ehdr) ehdr_copy = *(ElfW(Ehdr) *)header;
 +	{
 +		ElfW(Phdr) *src = (ElfW(Phdr) *)((unsigned char *)header + ehdr_copy.e_phoff);
@@ -1069,7 +1500,57 @@ index 7824cc1..b03c9c6 100644
  	ElfW(Addr) base = (ElfW(Addr))si->base;
  	int cnt;
  	size_t len;
-@@ -1477,9 +1511,23 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+@@ -1383,7 +1534,7 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ {
+ 	char fullpath[512];
+ 	int fd = apkenv_open_library(name, fullpath);
+-	int cnt;
++	uint8_t *bytes = NULL;
+ 	size_t ext_sz;
+ 	size_t req_base;
+ 	const char *bname;
+@@ -1412,13 +1563,13 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ 	}
+ 
+ 	off_t end;
+-	if ((end = lseek(fd, 0, SEEK_END)) < 0) {
++	if ((end = lseek(fd, 0, SEEK_END)) < (off_t)sizeof(ElfW(Ehdr)) ||
++	    (uintmax_t)end > SIZE_MAX) {
+ 		DL_ERR("lseek() failed!");
+ 		goto fail;
+ 	}
+ 
+-	uint8_t *bytes;
+-	if (!(bytes = calloc(1, end))) {
++	if (!(bytes = calloc(1, (size_t)end))) {
+ 		DL_ERR("calloc() failed!");
+ 		goto fail;
+ 	}
+@@ -1430,14 +1581,19 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ 		goto fail;
+ 	}
+ 
+-	if ((cnt = read(fd, bytes, end)) < 0) {
+-		DL_ERR("read() failed!");
+-		goto fail;
++	for (size_t received = 0; received < (size_t)end;) {
++		ssize_t count = read(fd, bytes + received, (size_t)end - received);
++		if (count < 0 && errno == EINTR) continue;
++		if (count <= 0) {
++			DL_ERR("Incomplete ELF read for %s", name);
++			goto fail;
++		}
++		received += (size_t)count;
+ 	}
+ 
+ 	/* Parse the ELF header and get the size of the memory footprint for
+ 	 * the library */
+-	req_base = apkenv_get_lib_extents(fd, name, bytes, &ext_sz);
++	req_base = apkenv_get_lib_extents(fd, name, bytes, (size_t)end, &ext_sz);
+ 	if (req_base == (intptr_t)-1)
+ 		goto fail;
+ 	TRACE("[ %5d - '%s' (%s) wants base=0x%016lx sz=0x%016lx ]\n", apkenv_pid, name,
+@@ -1477,17 +1633,33 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
  
  	/* this might not be right. Technically, we don't even need this info
  	 * once we go through 'apkenv_load_segments'. */
@@ -1095,11 +1576,32 @@ index 7824cc1..b03c9c6 100644
 +	}
  	/**/
  
++	free(bytes);
  	close(fd);
-@@ -1514,6 +1562,16 @@ apkenv_init_library(soinfo *si)
+ 	return si;
+ 
+ fail:
+ 	if (si)
+ 		apkenv_free_info(si);
++	free(bytes);
+ 	close(fd);
+ 	return NULL;
+ }
+@@ -1506,6 +1678,9 @@ apkenv_init_library(soinfo *si)
+ 		** if no additional libraries have moved it since we updated it.
+ 		*/
+ 		munmap((void *)si->base, si->size);
++		/* Failed objects must leave the lookup list before their dynamic
++		 * strings become unmapped. This also permits a corrected retry. */
++		apkenv_free_info(si);
+ 		return NULL;
+ 	}
+ 
+@@ -1514,7 +1689,17 @@ apkenv_init_library(soinfo *si)
  
  extern struct override_map lib_override_map;
  
+-soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_flag, void **glibc_handle)
 +static const char *apkenv_soname(const soinfo *si)
 +{
 +	if (!si->strtab || !si->dynamic)
@@ -1110,23 +1612,127 @@ index 7824cc1..b03c9c6 100644
 +	return NULL;
 +}
 +
- soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_flag, void **glibc_handle)
++static soinfo *apkenv_find_library_locked(const char *name, const bool try_glibc, int glibc_flag, void **glibc_handle, bool is_load_root)
  {
  	soinfo *si;
-@@ -1549,7 +1607,11 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 	const char *bname;
+@@ -1538,6 +1723,18 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 	else if(!strncmp(name, prefix64, prefix64_len))
+ 		name += prefix64_len;
+ 
++	/* These immutable ELF files support dependency inspection. Execution still
++	 * uses the existing host ABI bridges, including an explicit Java load. */
++	const char *root = getenv("ANDROID_ROOT");
++	if (root && root[0] == '/') {
++		size_t n = strlen(root);
++		if (!strncmp(name, root, n) && !strncmp(name + n, "/android-libs/", 14)) {
++			const char *leaf = name + n + 14;
++			for (int i = 0; i < lib_override_map.len; ++i)
++				if (!strcmp(leaf, lib_override_map.overrides[i].from)) { name = leaf; break; }
++		}
++	}
++
+ 	for(int i = 0; i < lib_override_map.len; i++) {
+ 		if(!strcmp(lib_override_map.overrides[i].from, name)) {
+ 			name = lib_override_map.overrides[i].to;
+@@ -1548,22 +1745,58 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 	bname = strrchr(name, '/');
  	bname = bname ? bname + 1 : name;
  
++	char canonical[PATH_MAX];
++	const bool explicit_path = strchr(name, '/') != NULL;
++	const char *identity = explicit_path && realpath(name, canonical) ? canonical : name;
  	for (si = apkenv_solist; si != 0; si = si->next) {
 -		if (!strcmp(bname, si->name)) {
-+		const char *soname = strchr(name, '/') ? NULL : apkenv_soname(si);
++		const char *soname = explicit_path ? NULL : apkenv_soname(si);
 +		/* DT_NEEDED names refer to DT_SONAME, which may differ from the
 +		 * filename used by a preceding explicit dlopen (e.g. libkernel.so
 +		 * provides libwrapper.so in QQ). Reuse that exact loaded object. */
-+		if (!strcmp(bname, si->name) || (soname && !strcmp(name, soname))) {
++		if ((explicit_path ? !strcmp(identity, si->fullpath) : !strcmp(bname, si->name)) ||
++		    (soname && !strcmp(name, soname))) {
  			if (si->flags & FLAG_ERROR) {
  				DL_ERR("%5d '%s' failed to load previously", apkenv_pid, bname);
  				return NULL;
-@@ -1819,6 +1881,10 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+ 			}
+ 			if (si->flags & FLAG_LINKED)
+ 				return si;
++			if ((si->flags & FLAG_LINKING) && si->symtab != NULL && si->strtab != NULL && si->nbucket > 0)
++				return si;
+ 			DL_ERR("OOPS: %5d recursive link to '%s'", apkenv_pid, si->name);
+ 			return NULL;
+ 		}
+ 	}
+ 
++	/* RTLD_NOLOAD is a query, including for ELF files that exist on disk.
++	 * A preload guard must not run constructors or make a JNI library appear
++	 * loaded before ART has performed its real load/JNI_OnLoad transaction. */
++	if (glibc_flag & RTLD_NOLOAD) {
++		if (try_glibc && glibc_handle) {
++			int flags = glibc_flag;
++			if (!(flags & (RTLD_LAZY | RTLD_NOW))) flags |= RTLD_NOW;
++			*glibc_handle = dlopen(name, flags);
++			if (*glibc_handle) return NULL;
++		}
++		DL_ERR("Library '%s' is not loaded", name);
++		return NULL;
++	}
++
+ 	TRACE("[ %5d '%s' has not been loaded yet.  Locating...]\n", apkenv_pid, name);
+-	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)) || !(si = apkenv_init_library(si)))
++	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)))
++		return NULL;
++
++	bool pushed_root = false;
++	if (is_load_root && apkenv_load_root_count < SO_MAX) {
++		apkenv_load_roots[apkenv_load_root_count++] = si;
++		pushed_root = true;
++	}
++	soinfo *linked = apkenv_init_library(si);
++	if (pushed_root)
++		--apkenv_load_root_count;
++	if (!linked)
+ 		return NULL;
++	si = linked;
+ 
+ 	if (!strcmp(bname, "libstdc++.so")) {
+ 		soinfo *found = si;
+@@ -1575,6 +1808,14 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 	return si;
+ }
+ 
++soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_flag, void **glibc_handle)
++{
++	const bool is_load_root = (apkenv_find_depth++ == 0);
++	soinfo *result = apkenv_find_library_locked(name, try_glibc, glibc_flag, glibc_handle, is_load_root);
++	--apkenv_find_depth;
++	return result;
++}
++
+ /* TODO:
+  *   notify gdb of unload
+  *   for non-prelinked libraries, find a way to decrement libbase
+@@ -1582,6 +1823,11 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ static void apkenv_call_destructors(soinfo *si);
+ unsigned int apkenv_unload_library(soinfo *si)
+ {
++	if (si == &apkenv_libdl_info || (si->flags & FLAG_LINKING)) {
++		if (si->refcount > 0)
++			si->refcount--;
++		return si->refcount;
++	}
+ 	if (si->refcount == 1) {
+ 		TRACE("%5d unloading '%s'\n", apkenv_pid, si->name);
+ 		apkenv_call_destructors(si);
+@@ -1721,7 +1967,7 @@ void print_backtrace()
+ 	printf("simple backtrace:\n");
+ 
+ 	/* unwind info is in ELF sections, so we need to make sure libunwind knows about the elf files loaded by our linker */
+-	unw_set_iterate_phdr_function(unw_local_addr_space, &bionic_dl_iterate_phdr);
++	unw_set_iterate_phdr_function(unw_local_addr_space, &sd_mixed_dl_iterate_phdr);
+ 
+ 	do {
+ 		unw_word_t offset, pc;
+@@ -1819,9 +2065,22 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  			sym_name = (const char *)(si->strtab + si->symtab[sym].st_name);
  
  			memcpy(wrap_sym_name + 7, sym_name, MIN(sizeof(wrap_sym_name) - 7, strlen(sym_name)));
@@ -1136,8 +1742,21 @@ index 7824cc1..b03c9c6 100644
 +				strcpy(wrap_sym_name, "saildroid_bionic___system_properties_init");
  			sym_addr = 0;
  
- 			if ((sym_addr = (uintptr_t)dlsym(RTLD_DEFAULT, wrap_sym_name))) {
-@@ -1872,6 +1938,7 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+-			if ((sym_addr = (uintptr_t)dlsym(RTLD_DEFAULT, wrap_sym_name))) {
++			/* A defined data symbol can have the same name as a host API
++			 * function (e.g. a client's extension-function pointer). Preserve
++			 * its local storage; redirecting it to executable host code turns
++			 * normal assignments into writes through a function address. */
++			if (ELF_ST_TYPE(si->symtab[sym].st_info) == STT_OBJECT &&
++			    si->symtab[sym].st_shndx != SHN_UNDEF) {
++				s = &si->symtab[sym];
++				base = s->st_shndx == SHN_ABS ? 0 : si->base;
++				apkenv_last_library_used = si->name;
++			} else if ((sym_addr = (uintptr_t)dlsym(RTLD_DEFAULT, wrap_sym_name))) {
+ 				LINKER_DEBUG_PRINTF("%s hooked symbol %s to %p\n", si->name, wrap_sym_name, (void *)sym_addr);
+ 			} else if ((s = apkenv__do_lookup(si, sym_name, &base))) {
+ 				// normal symbol
+@@ -1872,6 +2131,7 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  				// We only allow an undefined symbol if this is a weak reference...
  				s = &si->symtab[sym];
  				if (ELF_ST_BIND(s->st_info) != STB_WEAK) {
@@ -1145,7 +1764,7 @@ index 7824cc1..b03c9c6 100644
  					DL_ERR("cannot locate symbol \"%s\" referenced by \"%s\"...", sym_name, si->name);
  					if(getenv("LINKER_PRINT_MISSING_SYMBOLS_AND_DIE")) {
  						die_because_of_missing_symbols = true;
-@@ -2268,11 +2335,14 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
+@@ -2268,11 +2528,14 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
  #endif
  			// FIXME: clean up apkenv_reloc_library so we don't need to do this
  			// (this function expects an array, and will probably be extra slow like this)
@@ -1162,7 +1781,164 @@ index 7824cc1..b03c9c6 100644
  			ret = apkenv_reloc_library(si, &reloc, 1);
  			if (unlikely(ret))
  				return false;
-@@ -2953,3 +3023,35 @@ void dl_parse_library_path(const char *path, char *delim)
+@@ -2395,6 +2658,9 @@ void apkenv_call_constructors_recursive(soinfo *si)
+ 
+ static void apkenv_call_destructors(soinfo *si)
+ {
++	/* A failed parent can release a dependency before initialization. */
++	if (!si->constructors_called)
++		return;
+ 	if (si->fini_array) {
+ 		TRACE("[ %5d Calling fini_array @ 0x%016lx [%lu] for '%s' ]\n", apkenv_pid,
+ 		      (intptr_t)si->fini_array, si->fini_array_count, si->name);
+@@ -2563,6 +2829,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ {
+ 	ElfW(Phdr) *phdr = si->phdr;
+ 	int phnum = si->phnum;
++	size_t resolved_needed = 0;
+ 
+ 	void *tls_init = NULL;
+ 	size_t tls_init_size = 0;
+@@ -2777,6 +3044,8 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 		goto fail;
+ 	}
+ 
++	si->flags |= FLAG_LINKING;
++
+ 	/* if this is the main executable, then load all of the apkenv_preloads now */
+ 	if (si->flags & FLAG_EXE) {
+ 		int i;
+@@ -2803,8 +3072,35 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 			DEBUG("%5d %s needs %s\n", apkenv_pid, si->name, si->strtab + d->d_un.d_val);
+ 			soinfo *lsi = NULL;
+ 			// if (get_builtin_lib_handle(si->strtab + d->d_un.d_val) == NULL)
+-			lsi = apkenv_find_library(si->strtab + d->d_un.d_val, true, RTLD_NOW, NULL);
++			const char *needed = si->strtab + d->d_un.d_val;
++			char sibling[PATH_MAX];
++			bool bridged = false;
++			for (int i = 0; i < lib_override_map.len; ++i)
++				if (!strcmp(needed, lib_override_map.overrides[i].from)) bridged = true;
++			/* An APK may bundle its own libcrypto/libssl with the same SONAME
++			 * as the framework. Resolve its real sibling before global reuse;
++			 * existing path trust and ELF validation remain in load_library. */
++			const char *slash = strrchr(si->fullpath, '/');
++			if (!bridged && !strchr(needed, '/') && slash) {
++				size_t length = (size_t)(slash - si->fullpath) + 1;
++				if (length + strlen(needed) < sizeof(sibling)) {
++					memcpy(sibling, si->fullpath, length);
++					strcpy(sibling + length, needed);
++					if (!access(sibling, R_OK)) needed = sibling;
++				}
++			}
++			void *needed_glibc = NULL;
++			lsi = apkenv_find_library(needed, true, RTLD_NOW, &needed_glibc);
+ 			if (lsi == 0) {
++				if (!needed_glibc && getenv("SAILDROID_STRICT_LINK")) {
++					apkenv_strlcpy(apkenv_tmp_err_buf, apkenv_linker_get_error(), sizeof(apkenv_tmp_err_buf));
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wformat-truncation"
++					DL_ERR("%5d could not load needed library '%s' for '%s' (%s)",
++					       apkenv_pid, needed, si->name, apkenv_tmp_err_buf);
++#pragma GCC diagnostic pop
++					goto fail;
++				}
+ 				/**
+ 				 * XXX Dirty Hack Alarm --thp XXX
+ 				 *
+@@ -2828,6 +3124,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 			*/
+ 			d->d_un.d_val = (intptr_t)lsi;
+ 			lsi->refcount++;
++			resolved_needed++;
+ 		}
+ 	}
+ 
+@@ -2870,34 +3167,27 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 
+ 	apkenv_create_latehook_wrappers(si);
+ 
+-	si->flags |= FLAG_LINKED;
+ 	DEBUG("[ %5d finished linking %s ]\n", apkenv_pid, si->name);
+ 
+-#if 0
+-	/* This is the way that the old dynamic linker did protection of
+-	* non-writable areas. It would scan section headers and find where
+-	* .text ended (rather where .data/.bss began) and assume that this is
+-	* the upper range of the non-writable area. This is too coarse,
+-	* and is kept here for reference until we fully move away from single
+-	* segment elf objects. See the code in get_wr_offset (also #if'd 0)
+-	* that made this possible.
+-	*/
+-	if(wr_offset < 0xffffffff){
+-	mprotect((void*) si->base, wr_offset, PROT_READ | PROT_EXEC);
+-}
+-#else
+-	/* TODO: Verify that this does the right thing in all cases, as it
+-	 * presently probably does not. It is possible that an ELF image will
+-	 * come with multiple read-only segments. What we ought to do is scan
+-	 * the program headers again and mprotect all the read-only segments.
+-	 * To prevent re-scanning the program header, we would have to build a
+-	 * list of loadable segments in si, and then scan that instead. */
+-	if (si->wrprotect_start != 0xffffffff && si->wrprotect_end != 0) {
+-		mprotect((void *)(intptr_t)si->wrprotect_start,
+-			 si->wrprotect_end - si->wrprotect_start,
+-			 PROT_READ | PROT_EXEC);
+-	}
+-#endif
++
++    /* A 32-bit aggregate write-protect range truncates aarch64 addresses.
++     * Its coarse RX mask also loses the distinction between R and RX data.
++     * Restore each PT_LOAD from the mapped ELF's own flags, before constructors
++     * execute. RELRO below then removes write access from its subset. */
++    for (size_t index = 0; index < si->phnum; ++index) {
++        const ElfW(Phdr) *segment = &si->phdr[index];
++        if (segment->p_type != PT_LOAD || !segment->p_memsz) continue;
++        ElfW(Addr) address = si->base + segment->p_vaddr;
++        ElfW(Addr) start = address & ~((ElfW(Addr))PAGE_MASK);
++        size_t length = (size_t)((address - start + segment->p_memsz + PAGE_MASK)
++                                & ~((ElfW(Addr))PAGE_MASK));
++        if (mprotect((void *)(uintptr_t)start, length,
++                     PFLAGS_TO_PROT(segment->p_flags)) < 0) {
++            DL_ERR("PT_LOAD mprotect of library '%s' failed: %d (%s)",
++                   si->name, errno, strerror(errno));
++            goto fail;
++        }
++    }
+ 
+ 	if (si->gnu_relro_start != 0 && si->gnu_relro_len != 0) {
+ 		ElfW(Addr) start = (si->gnu_relro_start & ~PAGE_MASK);
+@@ -2914,6 +3204,9 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 		goto fail;
+ 	}
+ 
++	si->flags = (si->flags & ~FLAG_LINKING) | FLAG_LINKED;
++	++apkenv_dlpi_adds;
++
+ 	/* If this is a SET?ID program, dup /dev/null to opened stdin,
+ 	   stdout and stderr to close a security hole described in:
+ 
+@@ -2927,7 +3220,19 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 
+ fail:
+ 	ERROR("failed to link %s\n", si->name);
+-	si->flags |= FLAG_ERROR;
++	/* Roll back only references acquired by this incomplete load. The
++	 * failed object's constructors and destructors have never run. */
++	if (resolved_needed) {
++		for (ElfW(Dyn) *d = si->dynamic; d->d_tag != DT_NULL && resolved_needed; d++) {
++			if (d->d_tag == DT_NEEDED) {
++				soinfo *dependency = (soinfo *)d->d_un.d_val;
++				resolved_needed--;
++				if (apkenv_validate_soinfo(dependency))
++					apkenv_unload_library(dependency);
++			}
++		}
++	}
++	si->flags = (si->flags & ~FLAG_LINKING) | FLAG_ERROR;
+ 	return -1;
+ }
+ 
+@@ -2953,3 +3258,35 @@ void dl_parse_library_path(const char *path, char *delim)
  		apkenv_ldpaths[i] = NULL;
  	}
  }
@@ -1198,11 +1974,51 @@ index 7824cc1..b03c9c6 100644
 +	free(incoming);
 +	return 0;
 +}
+diff --git a/linker/linker.h b/linker/linker.h
+index eeb61f3..7cec69f 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -31,6 +31,7 @@
+ 
+ #include <elf.h>
+ #include <link.h>
++#include <pthread.h>
+ #include <stdbool.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -141,6 +142,9 @@ typedef struct soinfo soinfo;
+ #define FLAG_EXE	0x00000004 // The main executable
+ #define FLAG_LINKER	0x00000010 // The linker itself
+ #define FLAG_GNU_HASH   0x00000040 // uses gnu hash
++#define FLAG_LINKING    0x00000080 // symtab parsed; DT_NEEDED/relocation in progress
++
++__attribute__((visibility("hidden"))) extern pthread_mutex_t apkenv_dl_lock;
+ 
+ #define SOINFO_NAME_LEN 512
+ 
+@@ -277,6 +281,7 @@ unsigned apkenv_unload_library(soinfo *si);
+ ElfW(Sym) *apkenv_lookup_in_library(soinfo **found, const char *name);
+ ElfW(Sym) *apkenv_lookup(const char *name, soinfo **found, soinfo *start);
+ soinfo *apkenv_find_containing_library(const void *addr);
++__attribute__((visibility("hidden"))) int apkenv_cfi_check_locked(uint64_t type, void *target, void *diagnostic);
+ ElfW(Sym) *apkenv_find_containing_symbol(const void *addr, soinfo *si);
+ const char *apkenv_linker_get_error(void);
+ void apkenv_call_constructors_recursive(soinfo *si);
 diff --git a/meson.build b/meson.build
-index d741726..16b9129 100644
+index d741726..ed52357 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -119,11 +119,14 @@ c_bio = shared_library('c_bio',
+@@ -75,7 +75,8 @@ dl_bio = shared_library('dl_bio',
+ 
+ pthread_bio = shared_library('pthread_bio',
+ 	sources: [
+-		'pthread_wrapper/libpthread.c'
++		'pthread_wrapper/libpthread.c',
++		'pthread_wrapper/thread-identity.c',
+ 	],
+ 	soversion: 0, # we're shimming a stable ABI; this should never need to change
+ 	install: true,
+@@ -119,11 +120,14 @@ c_bio = shared_library('c_bio',
  		'libc/libc-stdio.c',
  		'libc/libc-sha1.c',
  		'libc/libc-open-overrides.c',
@@ -1218,3 +2034,271 @@ index d741726..16b9129 100644
  		dependency('libunwind'), # see comments on https://reviews.llvm.org/D78787; for 32bit arm we may need more fun
  		libm_dep, # TODO: have separate libm_bio? (note: on musl this is a noop)
  	],
+diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
+index 3247a79..971657a 100644
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -137,7 +137,16 @@ struct bionic_pthread_cleanup_t {
+ #define IS_MAPPED(x) is_mapped(x->glibc, sizeof(*x))
+ 
+ // For handling static initialization.
+-#define INIT_IF_NOT_MAPPED(x, init) do { if (!IS_MAPPED(x)) init(x); } while(0)
++/* All lazy readers synchronize with initialization, including the interval
++ * after the native pointer is assigned but before its initializer is copied.
++ * A mapped pointer alone is not evidence that the object is ready. Never hold
++ * this guard while actually locking/waiting on an application primitive. */
++static pthread_mutex_t static_init_guard = PTHREAD_MUTEX_INITIALIZER;
++#define INIT_IF_NOT_MAPPED(x, init) do { \
++    pthread_mutex_lock(&static_init_guard); \
++    if (!IS_MAPPED(x)) init(x); \
++    pthread_mutex_unlock(&static_init_guard); \
++} while(0)
+ 
+ static bool is_mapped(void *mem, const size_t sz)
+ {
+@@ -330,7 +339,7 @@ int bionic_pthread_attr_init(bionic_attr_t *attr)
+ 	return pthread_attr_init(attr->glibc);
+ }
+ 
+-int bionic_pthread_getattr_np(bionic_pthread_t thread, bionic_attr_t *attr)
++int sd_legacy_bionic_pthread_getattr_np(bionic_pthread_t thread, bionic_attr_t *attr)
+ {
+ 	assert(thread && attr);
+ 	*attr = (bionic_attr_t){0};
+@@ -411,7 +420,7 @@ int bionic_pthread_attr_getdetachstate(bionic_attr_t *attr, int *detachstate)
+ 	return pthread_attr_getdetachstate(attr->glibc, detachstate);
+ }
+ 
+-int bionic_pthread_create(bionic_pthread_t *thread, const bionic_attr_t *attr, void* (*start)(void*), void *arg)
++int sd_legacy_bionic_pthread_create(bionic_pthread_t *thread, const bionic_attr_t *attr, void* (*start)(void*), void *arg)
+ {
+ 	assert(thread && (!attr || IS_MAPPED(attr)));
+ 	return pthread_create((pthread_t*)thread, (attr ? attr->glibc : NULL), start, arg);
+diff --git a/pthread_wrapper/thread-identity.c b/pthread_wrapper/thread-identity.c
+new file mode 100644
+index 0000000..7ad01ce
+--- /dev/null
++++ b/pthread_wrapper/thread-identity.c
+@@ -0,0 +1,222 @@
++#define _GNU_SOURCE
++#include <pthread.h>
++#include <sys/syscall.h>
++#include <signal.h>
++#include <unistd.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <limits.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <errno.h>
++#include <sched.h>
++#include <string.h>
++
++/* Android pthread_t is an opaque pointer to a Bionic thread descriptor. A
++ * glibc pthread_t is a different object: returning it to Android leaks a second
++ * libc's private layout. Keep Android handles in this registry and translate
++ * every handle-bearing operation at the boundary. Host pthread calls retain
++ * their ordinary ABI. The read-only prefix follows Android 10's ARM64 layout;
++ * its TID, process, stack and scheduling metadata come from the real thread.
++ */
++typedef uintptr_t android_thread;
++struct android_attr {
++    uint32_t flags;
++    void *stack_base;
++    size_t stack_size,guard_size;
++    int32_t sched_policy,sched_priority;
++    char reserved[16];
++};
++struct translated_attr {pthread_attr_t *host;};
++struct identity {
++    struct identity *next,*prev;
++    int32_t tid,pid;
++    struct android_attr attr;
++    _Atomic int join_state;
++    void *cleanup_stack;
++    void *(*start)(void*);
++    void *argument,*result;
++    /* The remainder belongs to this implementation, never to glibc's pthread. */
++    pthread_t host;
++    struct identity *registry_next;
++    unsigned refs,destructor_pass;
++    int started,live,exited,handle_owned,joined;
++};
++_Static_assert(sizeof(struct android_attr)==56,"Android ARM64 pthread_attr_t");
++_Static_assert(offsetof(struct identity,tid)==16,"Android ARM64 thread TID");
++_Static_assert(offsetof(struct identity,attr)==24,"Android ARM64 thread attributes");
++static pthread_mutex_t registry_lock=PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t registry_changed=PTHREAD_COND_INITIALIZER;
++static pthread_key_t identity_key;
++static pthread_once_t identity_once=PTHREAD_ONCE_INIT;
++static int initialization_error;
++static struct identity *registry,*live_head;
++static _Thread_local struct identity *current;
++static void unlink_live(struct identity *d){
++    if(!d->live)return;
++    if(d->prev)d->prev->next=d->next;else live_head=d->next;
++    if(d->next)d->next->prev=d->prev;
++    d->next=d->prev=NULL;d->live=0;
++}
++static void remove_registry(struct identity *d){
++    struct identity **p=&registry;while(*p&&*p!=d)p=&(*p)->registry_next;
++    if(*p)*p=d->registry_next;
++}
++static void reap(void){
++    struct identity **p=&registry;
++    while(*p){
++        struct identity *d=*p;
++        int gone=d->joined;
++        if(d->exited&&!d->refs&&!gone){
++            int saved=errno;
++            gone=syscall(SYS_tgkill,d->pid,d->tid,0)<0&&errno==ESRCH;
++            errno=saved;
++        }
++        if(d->exited&&!d->refs&&gone){*p=d->registry_next;free(d);}
++        else p=&d->registry_next;
++    }
++}
++static void describe(struct identity *d){
++    d->host=pthread_self();d->tid=(int32_t)syscall(SYS_gettid);d->pid=(int32_t)getpid();
++    pthread_attr_t a;
++    if(!pthread_getattr_np(d->host,&a)){
++        pthread_attr_getstack(&a,&d->attr.stack_base,&d->attr.stack_size);
++        pthread_attr_getguardsize(&a,&d->attr.guard_size);
++        int detached=0;pthread_attr_getdetachstate(&a,&detached);
++        if(detached==PTHREAD_CREATE_DETACHED)d->attr.flags|=1;
++        pthread_attr_destroy(&a);
++    }
++    struct sched_param parameter={0};int policy=0;
++    if(!pthread_getschedparam(d->host,&policy,&parameter)){
++        d->attr.sched_policy=policy;d->attr.sched_priority=parameter.sched_priority;
++    }
++}
++static void finish_identity(void *pointer){
++    struct identity *d=pointer;
++    /* Other keys may call pthread_self() or detach from JNI in their own
++     * destructors. Keep the descriptor valid through all POSIX destructor
++     * passes. Detached/borrowed descriptors are freed only after the kernel
++     * thread has actually ended, by a later registry operation. */
++    if(++d->destructor_pass<PTHREAD_DESTRUCTOR_ITERATIONS){pthread_setspecific(identity_key,d);return;}
++    pthread_mutex_lock(&registry_lock);
++    unlink_live(d);d->exited=1;d->join_state=d->handle_owned?1:3;
++    if(d->refs)d->refs--;
++    pthread_mutex_unlock(&registry_lock);
++}
++static void fork_prepare(void){pthread_mutex_lock(&registry_lock);}
++static void fork_parent(void){pthread_mutex_unlock(&registry_lock);}
++static void fork_child(void){
++    /* Only the calling thread survives fork. Old descriptors are intentionally
++     * not traversed or freed from an atfork callback. The child's independent
++     * registry starts with the actual surviving thread. */
++    registry=live_head=current;
++    if(current){
++        current->host=pthread_self();current->tid=(int32_t)syscall(SYS_gettid);
++        current->pid=(int32_t)getpid();current->next=current->prev=current->registry_next=NULL;
++        current->live=1;current->exited=current->joined=current->handle_owned=0;
++        current->refs=1;current->destructor_pass=0;current->join_state=0;
++    }
++    registry_changed=(pthread_cond_t)PTHREAD_COND_INITIALIZER;
++    pthread_mutex_unlock(&registry_lock);
++}
++static void initialize(void){
++    initialization_error=pthread_key_create(&identity_key,finish_identity);
++    if(!initialization_error)initialization_error=pthread_atfork(fork_prepare,fork_parent,fork_child);
++}
++static int enter(struct identity *d){
++    describe(d);current=d;
++    int error=pthread_setspecific(identity_key,d);if(error)return error;
++    pthread_mutex_lock(&registry_lock);reap();
++    d->next=live_head;if(live_head)live_head->prev=d;live_head=d;d->live=1;
++    d->started=1;pthread_cond_broadcast(&registry_changed);
++    pthread_mutex_unlock(&registry_lock);return 0;
++}
++android_thread bionic_pthread_self(void){
++    pthread_once(&identity_once,initialize);
++    if(initialization_error){errno=initialization_error;return 0;}
++    if(current)return (android_thread)current;
++    struct identity *d=calloc(1,sizeof(*d));if(!d)return 0;
++    d->refs=1;
++    pthread_mutex_lock(&registry_lock);reap();d->registry_next=registry;registry=d;
++    pthread_mutex_unlock(&registry_lock);
++    int error=enter(d);
++    if(error){pthread_mutex_lock(&registry_lock);remove_registry(d);pthread_mutex_unlock(&registry_lock);current=NULL;free(d);errno=error;return 0;}
++    return (android_thread)d;
++}
++__attribute__((constructor)) static void register_initial_thread(void){(void)bionic_pthread_self();}
++static void *start_thread(void *pointer){
++    struct identity *d=pointer;
++    int error=enter(d);
++    if(error){pthread_mutex_lock(&registry_lock);d->started=-error;d->exited=1;d->refs--;pthread_cond_broadcast(&registry_changed);pthread_mutex_unlock(&registry_lock);return NULL;}
++    return d->start(d->argument);
++}
++int bionic_pthread_create(android_thread *out,const struct translated_attr *attr,void *(*start)(void*),void *argument){
++    if(!out||!start)return EINVAL;
++    pthread_once(&identity_once,initialize);if(initialization_error)return initialization_error;
++    struct identity *d=calloc(1,sizeof(*d));if(!d)return ENOMEM;
++    int detached=PTHREAD_CREATE_JOINABLE;
++    if(attr)pthread_attr_getdetachstate(attr->host,&detached);
++    d->handle_owned=detached!=PTHREAD_CREATE_DETACHED;
++    d->refs=2+d->handle_owned;d->start=start;d->argument=argument;
++    pthread_mutex_lock(&registry_lock);reap();d->registry_next=registry;registry=d;pthread_mutex_unlock(&registry_lock);
++    int previous_cancel;pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&previous_cancel);
++    pthread_t host;int error=pthread_create(&host,attr?attr->host:NULL,start_thread,d);
++    pthread_mutex_lock(&registry_lock);
++    if(error){remove_registry(d);pthread_mutex_unlock(&registry_lock);free(d);pthread_setcancelstate(previous_cancel,NULL);return error;}
++    while(!d->started)pthread_cond_wait(&registry_changed,&registry_lock);
++    d->host=host;*out=(android_thread)d;d->refs--;
++    error=d->started<0?-d->started:0;
++    pthread_mutex_unlock(&registry_lock);
++    pthread_setcancelstate(previous_cancel,NULL);return error;
++}
++/* The legacy helper misspelled this entry as attr_settstack, causing the
++ * Android resolver to call glibc on a translated attribute object. */
++int bionic_pthread_attr_setstack(struct translated_attr *attr,void *base,size_t size){
++    if(!attr||!attr->host)return EINVAL;
++    return pthread_attr_setstack(attr->host,base,size);
++}
++struct reference {pthread_t host;struct identity *identity;};
++static struct reference acquire(android_thread handle){
++    struct reference r={(pthread_t)handle,NULL};
++    pthread_mutex_lock(&registry_lock);reap();
++    for(struct identity *d=registry;d;d=d->registry_next)
++        if((android_thread)d==handle){d->refs++;r.host=d->host;r.identity=d;break;}
++    pthread_mutex_unlock(&registry_lock);return r;
++}
++static void release(struct reference r){
++    if(!r.identity)return;
++    pthread_mutex_lock(&registry_lock);r.identity->refs--;reap();pthread_mutex_unlock(&registry_lock);
++}
++int bionic_pthread_equal(android_thread one,android_thread two){struct reference a=acquire(one),b=acquire(two);int result=pthread_equal(a.host,b.host);release(a);release(b);return result;}
++static void joined(struct reference r){if(r.identity){pthread_mutex_lock(&registry_lock);r.identity->joined=1;if(r.identity->handle_owned){r.identity->handle_owned=0;r.identity->refs--;}pthread_mutex_unlock(&registry_lock);}}
++static void cancel_join(void *pointer){release(*(struct reference*)pointer);}
++int bionic_pthread_join(android_thread thread,void **result){
++    struct reference r=acquire(thread);int error;
++    pthread_cleanup_push(cancel_join,&r);
++    error=pthread_join(r.host,result);if(!error)joined(r);
++    pthread_cleanup_pop(0);
++    release(r);return error;
++}
++int bionic_pthread_tryjoin_np(android_thread thread,void **result){struct reference r=acquire(thread);int error=pthread_tryjoin_np(r.host,result);if(!error)joined(r);release(r);return error;}
++int bionic_pthread_timedjoin_np(android_thread thread,void **result,const struct timespec *time){
++    struct reference r=acquire(thread);int error;
++    pthread_cleanup_push(cancel_join,&r);
++    error=pthread_timedjoin_np(r.host,result,time);if(!error)joined(r);
++    pthread_cleanup_pop(0);
++    release(r);return error;
++}
++int bionic_pthread_detach(android_thread thread){struct reference r=acquire(thread);int error=pthread_detach(r.host);if(!error&&r.identity){pthread_mutex_lock(&registry_lock);r.identity->join_state=3;r.identity->attr.flags|=1;if(r.identity->handle_owned){r.identity->handle_owned=0;r.identity->refs--;}pthread_mutex_unlock(&registry_lock);}release(r);return error;}
++int bionic_pthread_gettid_np(android_thread thread){struct reference r=acquire(thread);clockid_t clock;int error=pthread_getcpuclockid(r.host,&clock);int tid=error?-1:~((int)clock>>3);release(r);if(error)errno=error;return tid;}
++extern int sd_legacy_bionic_pthread_getattr_np(uintptr_t,void*);
++int bionic_pthread_getattr_np(android_thread thread,void *attr){struct reference r=acquire(thread);int error=sd_legacy_bionic_pthread_getattr_np((uintptr_t)r.host,attr);release(r);return error;}
++#define SIMPLE(name,parameters,arguments) int bionic_##name parameters {struct reference r=acquire(thread);int error=name arguments;release(r);return error;}
++SIMPLE(pthread_getcpuclockid,(android_thread thread,clockid_t *clock),(r.host,clock))
++SIMPLE(pthread_getschedparam,(android_thread thread,int *policy,struct sched_param *param),(r.host,policy,param))
++SIMPLE(pthread_setschedparam,(android_thread thread,int policy,const struct sched_param *param),(r.host,policy,param))
++SIMPLE(pthread_setschedprio,(android_thread thread,int priority),(r.host,priority))
++SIMPLE(pthread_setname_np,(android_thread thread,const char *name),(r.host,name))
++SIMPLE(pthread_getname_np,(android_thread thread,char *name,size_t size),(r.host,name,size))
++SIMPLE(pthread_getaffinity_np,(android_thread thread,size_t size,cpu_set_t *set),(r.host,size,set))
++SIMPLE(pthread_setaffinity_np,(android_thread thread,size_t size,const cpu_set_t *set),(r.host,size,set))
++SIMPLE(pthread_cancel,(android_thread thread),(r.host))
++int bionic_pthread_kill(android_thread thread,int signal){struct reference r=acquire(thread);int error=pthread_kill(r.host,signal==33?SIGRTMIN:signal);release(r);return error;}
