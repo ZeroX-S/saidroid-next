@@ -7,6 +7,49 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
+
+static _Atomic int64_t g_last_thaw_mono_ms;
+static struct sigaction g_prev_sigcont;
+static _Atomic int g_sigcont_installed;
+
+static int64_t sd_mono_ms_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void sd_sigcont_handler(int sig, siginfo_t *info, void *uctx) {
+    int saved = errno;
+    atomic_store_explicit(&g_last_thaw_mono_ms, sd_mono_ms_now(), memory_order_release);
+    if ((g_prev_sigcont.sa_flags & SA_SIGINFO) && g_prev_sigcont.sa_sigaction) {
+        g_prev_sigcont.sa_sigaction(sig, info, uctx);
+    } else if (g_prev_sigcont.sa_handler &&
+               g_prev_sigcont.sa_handler != SIG_DFL &&
+               g_prev_sigcont.sa_handler != SIG_IGN) {
+        g_prev_sigcont.sa_handler(sig);
+    }
+    errno = saved;
+}
+
+__attribute__((constructor))
+void sd_install_thaw_signal_handler(void) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_sigcont_installed, &expected, 1))
+        return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = sd_sigcont_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCONT, &sa, &g_prev_sigcont) != 0) {
+        atomic_store(&g_sigcont_installed, 0);
+    }
+}
+
+int64_t sd_last_thaw_mono_ms(void) {
+    return atomic_load_explicit(&g_last_thaw_mono_ms, memory_order_acquire);
+}
 
 /* Android ARM64 has an eight-byte sigset_t and a different sigaction layout.
  * Never pass those buffers to a glibc API, whose sigset_t is 128 bytes.
@@ -67,6 +110,20 @@ int bionic_sigaction(int number,const struct sd_bionic_sigaction *input,
         action.sa_flags=input->flags;
         action.sa_restorer=input->restorer;
         to_host_mask(input->mask,&action.sa_mask);
+    }
+    if(host_signal(number)==SIGCONT&&atomic_load(&g_sigcont_installed)) {
+        pthread_mutex_lock(&signal_lock);
+        previous=g_prev_sigcont;
+        if(input)g_prev_sigcont=action;
+        pthread_mutex_unlock(&signal_lock);
+        if(output) {
+            memset(output,0,sizeof(*output));
+            output->flags=previous.sa_flags;
+            output->callback.action=previous.sa_sigaction;
+            output->mask=from_host_mask(&previous.sa_mask);
+            output->restorer=previous.sa_restorer;
+        }
+        return 0;
     }
     action_function call=atomic_load(&chain_action);if(!call)call=sigaction;
     int result=call(host_signal(number),input?&action:NULL,output?&previous:NULL);

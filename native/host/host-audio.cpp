@@ -1,4 +1,6 @@
 #include "host-common.hpp"
+#include "sched-policy.hpp"
+#include <dlfcn.h>
 #include <jni.h>
 #include <pulse/pulseaudio.h>
 #include <atomic>
@@ -9,6 +11,24 @@
 #include "audio-connection.hpp"
 
 namespace {
+void notify_audio_active_delta(int delta) {
+  static auto fn = reinterpret_cast<void (*)(int)>(
+      dlsym(RTLD_DEFAULT, "sd_host_audio_active_delta"));
+  if (fn) fn(delta);
+}
+
+struct SinkInputCheck {
+  std::string own_pid;
+  bool active = false;
+};
+
+void sink_input_cb(pa_context *, const pa_sink_input_info *info, int end, void *data) {
+  if (end || !info) return;
+  auto *check = static_cast<SinkInputCheck *>(data);
+  if (info->corked) return;
+  const char *pid_prop = info->proplist ? pa_proplist_gets(info->proplist, PA_PROP_APPLICATION_PROCESS_ID) : nullptr;
+  if (pid_prop && check->own_pid == pid_prop) check->active = true;
+}
 struct QueryData {
   Json result = {{"outputs", Json::array()}, {"inputs", Json::array()}};
   std::string default_sink, default_source;
@@ -145,6 +165,13 @@ class AudioMonitor {
   std::string failure_reason;
   pa_mainloop *active_loop = nullptr;
   std::atomic<bool> dirty{false};
+  bool reported_playback_active = false;
+
+  void set_playback_active(bool active) {
+    if (active == reported_playback_active) return;
+    reported_playback_active = active;
+    notify_audio_active_delta(active ? 1 : -1);
+  }
 
   static bool wait_op(pa_mainloop *loop, pa_context *ctx, pa_operation *op) {
     if (!op) return false;
@@ -174,6 +201,10 @@ class AudioMonitor {
         !wait_op(loop, ctx, pa_context_get_source_info_list(ctx, source, &data)) ||
         !wait_op(loop, ctx, pa_context_get_source_info_list(ctx, connection_source, &data)))
       return false;
+    SinkInputCheck own_check{std::to_string(getpid()), false};
+    if (wait_op(loop, ctx, pa_context_get_sink_input_info_list(ctx, sink_input_cb, &own_check))) {
+      set_playback_active(own_check.active);
+    }
     std::string serialized = data.result.dump();
     std::lock_guard<std::mutex> lock(mutex);
     cached_snapshot = std::move(serialized);
@@ -186,6 +217,7 @@ class AudioMonitor {
   }
 
   void worker() {
+    sd_sched_apply_tier(0, TIER_AUDIO_RT, false);
     pa_mainloop *loop = pa_mainloop_new();
     if (!loop) {
       std::lock_guard<std::mutex> lock(mutex);
@@ -233,6 +265,7 @@ class AudioMonitor {
         this);
     auto mask = static_cast<pa_subscription_mask_t>(
         PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SOURCE |
+        PA_SUBSCRIPTION_MASK_SINK_INPUT |
         PA_SUBSCRIPTION_MASK_CARD | PA_SUBSCRIPTION_MASK_SERVER);
     wait_op(loop, ctx, pa_context_subscribe(ctx, mask, nullptr, nullptr));
     {
@@ -248,6 +281,7 @@ class AudioMonitor {
         if (pa_mainloop_iterate(loop, 1, nullptr) < 0) break;
       }
     }
+    set_playback_active(false);
     {
       std::lock_guard<std::mutex> lock(mutex);
       active_loop = nullptr;

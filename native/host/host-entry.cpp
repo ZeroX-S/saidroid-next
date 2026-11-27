@@ -2,9 +2,12 @@
 #include "host-thread-identity.hpp"
 #include "instrumentation-policy.hpp"
 #include "app-filesystem-policy.hpp"
+#include "sched-policy.hpp"
+#include <atomic>
 #include <condition_variable>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <gio/gunixfdlist.h>
 #include <linux/capability.h>
 #include <mutex>
 #include <pwd.h>
@@ -45,6 +48,54 @@ extern "C" void sd_host_window_event(const char *event, int value) {
                          g_variant_new("(ssi)", instance.c_str(), event, value),
                          nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr,
                          nullptr, nullptr);
+}
+extern "C" void sd_host_watch_wayland_fd(int wl_fd) {
+  if (!registered || !bus || wl_fd < 0)
+    return;
+  int dup_fd = fcntl(wl_fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0)
+    return;
+  GUnixFDList *fd_list = g_unix_fd_list_new();
+  GError *err = nullptr;
+  gint idx = g_unix_fd_list_append(fd_list, dup_fd, &err);
+  close(dup_fd);
+  if (idx < 0) {
+    g_clear_error(&err);
+    g_object_unref(fd_list);
+    return;
+  }
+  GVariant *reply = g_dbus_connection_call_with_unix_fd_list_sync(
+      bus, BUS, OBJECT, IFACE, "WatchWaylandFd",
+      g_variant_new("(sh)", instance.c_str(), idx), nullptr,
+      G_DBUS_CALL_FLAGS_NONE, 2000, fd_list, nullptr, nullptr, &err);
+  if (reply)
+    g_variant_unref(reply);
+  else
+    g_clear_error(&err);
+  g_object_unref(fd_list);
+}
+extern "C" void sd_host_set_process_flag(const char *flag, int active) {
+  if (!registered || !bus || !flag || !*flag)
+    return;
+  g_dbus_connection_call(
+      bus, BUS, OBJECT, IFACE, "SetProcessFlag",
+      g_variant_new("(ssb)", instance.c_str(), flag, active ? TRUE : FALSE),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr, nullptr);
+}
+extern "C" void sd_host_audio_active_delta(int delta) {
+  static std::atomic<int> refs{0};
+  if (delta > 0) {
+    if (refs.fetch_add(delta, std::memory_order_acq_rel) == 0)
+      sd_host_set_process_flag("audio-active", 1);
+  } else if (delta < 0) {
+    int prev = refs.fetch_add(delta, std::memory_order_acq_rel);
+    if (prev + delta <= 0) {
+      if (prev + delta < 0)
+        refs.store(0, std::memory_order_release);
+      if (prev > 0)
+        sd_host_set_process_flag("audio-active", 0);
+    }
+  }
 }
 extern "C" void sd_host_java_ready() {
   if (!registered)
@@ -403,6 +454,14 @@ int main(int argc, char **argv) {
       print_limits();
       return 0;
     }
+    if (argc >= 3 && std::string(argv[1]) == "--aot-idle") {
+      int idx = (std::string(argv[2]) == "--") ? 3 : 2;
+      if (idx >= argc)
+        throw std::runtime_error("Missing command for --aot-idle");
+      sd_sched_apply_tier(0, TIER_AOT_IDLE, false);
+      execvp(argv[idx], &argv[idx]);
+      throw std::runtime_error("AOT idle exec failed");
+    }
     auto root = own_root();
     std::string package, service, activity, provider, receiver, process, action, owner, install, desktop, instrumentation;
     bool manager = false, broker = false, runtime = false, session = false;
@@ -640,6 +699,12 @@ int main(int argc, char **argv) {
       if (!live)
         return 0;
       if (action == "--dump-threads") {
+        try {
+          auto tv = call(bus, "Thaw", g_variant_new("(s)", instance.c_str()));
+          g_variant_unref(tv);
+        } catch (...) {
+        }
+        signal_owned(r, SIGCONT);
         std::cout << control(r, "dump") << '\n';
         return 0;
       }
@@ -650,6 +715,7 @@ int main(int argc, char **argv) {
       for (int i = 0; i < 160 && alive(r); i++)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
       if (alive(r)) {
+        signal_owned(r, SIGCONT);
         signal_owned(r, SIGTERM);
         for (int i = 0; i < 60 && alive(r); i++)
           std::this_thread::sleep_for(std::chrono::milliseconds(50));

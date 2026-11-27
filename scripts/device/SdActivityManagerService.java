@@ -402,6 +402,7 @@ public final class SdActivityManagerService implements InvocationHandler {
         if ("getTasks".equals(name))return System.getProperty("saidroid.service")!=null?SdRemoteServices.tasks((Integer)args[0]):SdActivityHost.runningTasks((Integer)args[0]);
         if ("setServiceForeground".equals(name)){
             if((Integer)args[2]!=0)throw new UnsupportedOperationException("Foreground Service notifications are unavailable");
+            SdServiceHost.setForeground((android.content.ComponentName)args[0],(IBinder)args[1],false);
             return null; // No foreground notification was published by this backend.
         }
         if ("getForegroundServiceType".equals(name))return 0; // Foreground starts are rejected above.

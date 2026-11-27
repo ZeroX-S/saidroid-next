@@ -96,10 +96,29 @@ static int legacy_subsurface_stack;
 static struct wl_subcompositor *subcompositor;
 static struct sd_gpu_graveyard gpu_graveyard;
 static int gpu_graveyard_ready;
+static int gpu_busy_reported;
+static int cover_ready_reported;
 static int graveyard_timeout_ms=-1;
 static struct wl_callback *graveyard_frame_cb;
 static struct wl_callback *graveyard_sync_cb;
 static int teardown_requested,teardown_done,wayland_io_broken;
+
+static int sync_gpu_busy_locked(int *out_val){
+    int busy=gpu_graveyard_ready&&sd_gpu_graveyard_has_pending(&gpu_graveyard);
+    if(busy!=gpu_busy_reported){
+        gpu_busy_reported=busy;
+        *out_val=busy;
+        return 1;
+    }
+    return 0;
+}
+
+int sd_window_display_fd(void){
+    pthread_mutex_lock(&lock);
+    int fd=display?wl_display_get_fd(display):-1;
+    pthread_mutex_unlock(&lock);
+    return fd;
+}
 
 static struct gpu_layer *find_gpu_layer(int id) {
     for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->id==id)return p;
@@ -257,6 +276,7 @@ static void gpu_enqueue_parent_locked(void){
     sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
 }
 void sd_window_gpu_release_parent(void *egl_display,void *egl_surface,sd_egl_destroy_fn destroy_fn){
+    int gpu_busy_emit=0,gpu_busy_val=0;
     pthread_mutex_lock(&lock);
     void *win=gpu_background_window;
     gpu_background_window=NULL;
@@ -268,7 +288,9 @@ void sd_window_gpu_release_parent(void *egl_display,void *egl_surface,sd_egl_des
         g->egl_display=egl_display;g->egl_surface=egl_surface;g->destroy_egl=destroy_fn;
         sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
     }
+    gpu_busy_emit=sync_gpu_busy_locked(&gpu_busy_val);
     pthread_mutex_unlock(&lock);
+    if(gpu_busy_emit)host_window_event("gpu-busy",gpu_busy_val);
     wake_host();
 }
 
@@ -311,6 +333,7 @@ void sd_window_gpu_presented(void) {
     sd_window_gpu_presented_gen(0,0);
 }
 void sd_window_gpu_release(int id,uint64_t gen,void *egl_display,void *egl_surface,sd_egl_destroy_fn destroy_fn){
+    int gpu_busy_emit=0,gpu_busy_val=0;
     pthread_mutex_lock(&lock);
     ensure_gpu_graveyard_locked();
     struct gpu_layer *p=find_gpu_layer(id);
@@ -332,7 +355,9 @@ void sd_window_gpu_release(int id,uint64_t gen,void *egl_display,void *egl_surfa
         target->destroy_egl=destroy_fn;
         sd_gpu_graveyard_enqueue(&gpu_graveyard,target);
     }
+    gpu_busy_emit=sync_gpu_busy_locked(&gpu_busy_val);
     pthread_mutex_unlock(&lock);
+    if(gpu_busy_emit)host_window_event("gpu-busy",gpu_busy_val);
     wake_host();
 }
 void sd_window_gpu_z(int id,int z){
@@ -542,7 +567,10 @@ static void gpu_safe_teardown(void){
     sd_gpu_graveyard_force_reap_all(&gpu_graveyard,"teardown-force");
     if(graveyard_frame_cb){wl_callback_destroy(graveyard_frame_cb);graveyard_frame_cb=NULL;}
     if(graveyard_sync_cb){wl_callback_destroy(graveyard_sync_cb);graveyard_sync_cb=NULL;}
+    int gpu_busy_val=0;
+    int gpu_busy_emit=sync_gpu_busy_locked(&gpu_busy_val);
     pthread_mutex_unlock(&lock);
+    if(gpu_busy_emit)host_window_event("gpu-busy",gpu_busy_val);
 }
 void sd_window_gpu_layout(int id,int x,int y,int w,int h,int visible) {
     pthread_mutex_lock(&lock);struct gpu_layer *p=gpu_layer(id);
@@ -878,7 +906,7 @@ static int callbacks_available(void){
 }
 static void drop_pending_cover_locked(void){free(cover_pixels);cover_pixels=NULL;cover_pending=0;}
 static void check_callback(void){if((*thread_env)->ExceptionCheck(thread_env)){(*thread_env)->ExceptionDescribe(thread_env);(*thread_env)->ExceptionClear(thread_env);}}
-static void emit_focus(int value){if(value){pthread_mutex_lock(&lock);drop_pending_cover_locked();pthread_mutex_unlock(&lock);wake_host();}sd_clipboard_note_window_focus(value);if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
+static void emit_focus(int value){int clear_cover=0;if(value){pthread_mutex_lock(&lock);drop_pending_cover_locked();if(cover_ready_reported){cover_ready_reported=0;clear_cover=1;}pthread_mutex_unlock(&lock);if(clear_cover)host_window_event("cover-ready",0);wake_host();}sd_clipboard_note_window_focus(value);if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
 static void emit_input(int action,int id,float x,float y){if(!callbacks_available())return;perf_mark_input();(*thread_env)->CallStaticVoidMethod(thread_env,host_class,input_event,action,id,x*(float)source_w/width,y*(float)source_h/height,(jlong)monotonic_ns());check_callback();}
 static int request_activation(void){pthread_mutex_lock(&lock);int available=running&&extended_surface;if(available){drop_pending_cover_locked();want_raise=1;want_lower=0;}pthread_mutex_unlock(&lock);if(available){host_window_event("task-background",0);wake_host();}return available;}
 static int request_dump(void){
@@ -1180,6 +1208,7 @@ static void publish(void){
   if(cached_visibility>=0){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)cached_visibility);check_callback();}
  }
  sd_clipboard_pump(callbacks_available()?thread_env:NULL);
+ int emit_cover_ready=0,emit_gpu_busy=0,gpu_busy_val=0;
  pthread_mutex_lock(&lock);
  if(early_gpu&&!hardware_mode()){
   gpu_enqueue_parent_locked();early_gpu=0;
@@ -1188,6 +1217,7 @@ static void publish(void){
   fprintf(stderr,"SDHOST=backend_handoff|target=software|same_surface=true\n");
  }
  gpu_apply_layout();
+ emit_gpu_busy=sync_gpu_busy_locked(&gpu_busy_val);
  /* Lipstick's WindowPixmapItem samples only the top-level wl_surface, never
   * child wl_subsurfaces. Commit one app-render-tree snapshot to double-buffered
   * wl_shm on background transitions, with zero per-frame foreground readback. */
@@ -1201,6 +1231,8 @@ static void publish(void){
     target->busy=1;wl_surface_attach(surface,target->object,0,0);wl_surface_damage(surface,0,0,width,height);wl_surface_commit(surface);
     fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cover_width,cover_height,(long)(target-cover_buffers));
     drop_pending_cover_locked();
+    cover_ready_reported=1;
+    emit_cover_ready=1;
    }
   }
  }
@@ -1250,6 +1282,8 @@ static void publish(void){
  if(perf_on){if(has_frame)perf_frame_commits++;else if(commit_needed)perf_empty_commits++;}
  if(perf_on&&has_frame&&b)perf_record_commit(b);
  pthread_mutex_unlock(&lock);
+ if(emit_gpu_busy)host_window_event("gpu-busy",gpu_busy_val);
+ if(emit_cover_ready)host_window_event("cover-ready",1);
  if(bootstrap){
   if(++bootstrap_frames<=3)fprintf(stderr,"SDHWUI=unmapped_vsync_bootstrap|sequence=%u|presented=false\n",bootstrap_frames);
   int64_t timestamp=monotonic_ns();
@@ -1465,6 +1499,11 @@ static int start_window(const char *ts, const char *as, int w, int h) {
     pthread_mutex_unlock(&lock);
     if (success) {
         if (early_window) host_window_event("mapped", 1);
+        else {
+            void (*watch_wl)(int) = dlsym(RTLD_DEFAULT, "sd_host_watch_wayland_fd");
+            int wfd = sd_window_display_fd();
+            if (watch_wl && wfd >= 0) watch_wl(wfd);
+        }
         const char *control = getenv("SAILDROID_CONTROL_SOCKET");
         if (control && sd_activation_start(control, request_activation, request_close, request_open, request_dump) < 0) {
             fprintf(stderr, "SDWINDOW=activation_unavailable|errno=%d\n", errno);
@@ -1489,11 +1528,16 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jint
  uint32_t *pixels=malloc((size_t)w*h*4);if(!pixels)return;
  (*e)->GetIntArrayRegion(e,data,0,w*h,(jint*)pixels);
  if((*e)->ExceptionCheck(e)){free(pixels);return;}
- pthread_mutex_lock(&lock);free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;pthread_mutex_unlock(&lock);wake_host();
+ int emit_clear=0;
+ pthread_mutex_lock(&lock);free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}pthread_mutex_unlock(&lock);
+ if(emit_clear)host_window_event("cover-ready",0);
+ wake_host();
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverCancel(JNIEnv*e,jclass c){
  (void)e;(void)c;
- pthread_mutex_lock(&lock);drop_pending_cover_locked();pthread_mutex_unlock(&lock);
+ int emit_clear=0;
+ pthread_mutex_lock(&lock);drop_pending_cover_locked();if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}pthread_mutex_unlock(&lock);
+ if(emit_clear)host_window_event("cover-ready",0);
 }
 int sd_window_display_available(void){return atomic_load(&running);}
 void sd_window_request_display_frame(void){pthread_mutex_lock(&lock);if(perf_on)perf_request_frame_calls++;want_frame=1;pthread_mutex_unlock(&lock);wake_host();}

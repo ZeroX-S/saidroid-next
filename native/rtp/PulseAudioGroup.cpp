@@ -1,3 +1,5 @@
+#include "../host/sched-policy.hpp"
+#include <dlfcn.h>
 #include <jni.h>
 #include <pulse/pulseaudio.h>
 #include <algorithm>
@@ -27,6 +29,12 @@ AudioCodec *newUlawCodec();
 AudioCodec *newAlawCodec();
 
 namespace {
+void notify_voip_audio_active_delta(int delta) {
+    static auto fn = reinterpret_cast<void (*)(int)>(
+        dlsym(RTLD_DEFAULT, "sd_host_audio_active_delta"));
+    if (fn) fn(delta);
+}
+
 int elapsedRealtime() {
     timespec value{};
     clock_gettime(CLOCK_BOOTTIME, &value);
@@ -317,6 +325,7 @@ private:
     }
 
     void networkLoop() {
+        sd_sched_apply_tier(0, TIER_AUDIO_RT, false);
         std::vector<epoll_event> ready;
         for (AudioStream *stream = chain; stream; stream = stream->mNext) ready.emplace_back();
         while (network_running) {
@@ -338,6 +347,9 @@ private:
     }
 
     void deviceLoop() {
+        sd_sched_apply_tier(0, TIER_AUDIO_RT, false);
+        notify_voip_audio_active_delta(1);
+        struct ActiveGuard { ~ActiveGuard() { notify_voip_audio_active_delta(-1); } } active_guard;
         std::unique_ptr<EchoSuppressor> echo;
         if (mode == 3) echo.reset(new EchoSuppressor(sample_count, sample_rate / 10));
         auto next = std::chrono::steady_clock::now();

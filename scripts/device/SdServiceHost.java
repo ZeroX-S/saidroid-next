@@ -13,12 +13,29 @@ public final class SdServiceHost {
     private static final LinkedHashMap<ComponentName,Hosted> services=new LinkedHashMap<ComponentName,Hosted>();
     private static final IdentityHashMap<IBinder,Hosted> tokens=new IdentityHashMap<IBinder,Hosted>();
     private static final IdentityHashMap<IBinder,ArrayList<Connection>> connections=new IdentityHashMap<IBinder,ArrayList<Connection>>();
+    private static boolean foregroundFlagActive;
     private static final class Hosted {
         final Binder token=new Binder();final ServiceInfo info;final ComponentName name;
         final long since=SystemClock.elapsedRealtime();
         final HashMap<Intent.FilterComparison,Binding> bindings=new HashMap<Intent.FilterComparison,Binding>();
-        boolean created,started,closing;int startId,startResult;
+        boolean created,started,closing,foreground;int startId,startResult;
         Hosted(ServiceInfo info){this.info=info;name=new ComponentName(info.packageName,info.name);}
+    }
+    private static void updateForegroundFlagLocked(){
+        boolean active=false;
+        for(Hosted current:services.values())if(current.created&&current.foreground&&!current.closing){active=true;break;}
+        if(active==foregroundFlagActive)return;
+        foregroundFlagActive=active;
+        try{org.saildroid.host.HostApi.setProcessFlag("foreground-service",active);}
+        catch(LinkageError | RuntimeException ignored){}
+    }
+    public static void setForeground(ComponentName name,IBinder token,boolean active){
+        synchronized(lock){
+            Hosted current=token!=null?tokens.get(token):(name!=null?services.get(name):null);
+            if(current==null)return;
+            current.foreground=active;
+            updateForegroundFlagLocked();
+        }
     }
     private static final class Binding {
         final Hosted owner;final Intent intent;final ArrayList<Connection> clients=new ArrayList<Connection>();
@@ -71,7 +88,7 @@ public final class SdServiceHost {
     }});}
     private static void destroy(Hosted current)throws Exception{
         if(current.created)invoke("handleStopService",current.token,IBinder.class);
-        synchronized(lock){if(services.get(current.name)==current)services.remove(current.name);tokens.remove(current.token);current.created=false;}
+        synchronized(lock){if(services.get(current.name)==current)services.remove(current.name);tokens.remove(current.token);current.created=false;current.foreground=false;updateForegroundFlagLocked();}
         System.err.println("SDSERVICE=destroyed|class="+current.info.name);
     }
     private static boolean hasClients(Hosted current){for(Binding binding:current.bindings.values())for(Connection connection:binding.clients)if(connection.active)return true;return false;}
@@ -139,7 +156,7 @@ public final class SdServiceHost {
     }
     public static boolean hasLiveServices(){synchronized(lock){for(Hosted current:services.values())if(current.created&&(current.started||hasClients(current)))return true;return false;}}
     public static void closeAll()throws Exception{
-        ArrayList<Hosted> snapshot;synchronized(lock){snapshot=new ArrayList<Hosted>(services.values());connections.clear();for(Hosted current:snapshot){current.started=false;current.closing=true;}}
+        ArrayList<Hosted> snapshot;synchronized(lock){snapshot=new ArrayList<Hosted>(services.values());connections.clear();for(Hosted current:snapshot){current.started=false;current.closing=true;current.foreground=false;}updateForegroundFlagLocked();}
         for(Hosted current:snapshot)destroy(current);
     }
 }

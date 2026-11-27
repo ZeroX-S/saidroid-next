@@ -52,6 +52,33 @@ public final class SdRuntime {
         System.err.println("SDHARDWARE=framework|manufacturer="+android.os.Build.MANUFACTURER
             +"|brand="+android.os.Build.BRAND+"|model="+android.os.Build.MODEL
             +"|product="+android.os.Build.PRODUCT+"|device="+android.os.Build.DEVICE);
+        installThawWatchdogGuard();
+    }
+    private static final long THAW_WATCHDOG_GRACE_MS = 15000L;
+    private static void installThawWatchdogGuard() {
+        final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread thread, Throwable failure) {
+                if (thread != null && "FinalizerWatchdogDaemon".equals(thread.getName())
+                        && failure instanceof java.util.concurrent.TimeoutException) {
+                    long lastThaw = 0L;
+                    try { lastThaw = SdBridge.lastThawMonoMs(); } catch (LinkageError ignored) {}
+                    long nowMs = System.nanoTime() / 1000000L;
+                    if (lastThaw > 0L && nowMs >= lastThaw && (nowMs - lastThaw) < THAW_WATCHDOG_GRACE_MS) {
+                        System.err.println("SDRUNTIME=watchdog_suppressed|reason=post-thaw|since_thaw_ms="
+                                + (nowMs - lastThaw) + "|thread=" + thread.getName());
+                        return;
+                    }
+                }
+                if (previous != null) {
+                    previous.uncaughtException(thread, failure);
+                } else {
+                    failure.printStackTrace();
+                    Runtime.getRuntime().halt(10);
+                }
+            }
+        });
     }
     public static void main(String[] args){
         try{

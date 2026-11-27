@@ -1,8 +1,84 @@
 /* Test-only process client; never packaged into the phone component. */
 #include "../host-common.hpp"
+#include <atomic>
 #include <condition_variable>
+#include <gio/gunixfdlist.h>
 #include <mutex>
+#include <vector>
 int sd_manager_main(const fs::path &);
+
+namespace {
+struct ControlServer {
+  int listen_fd = -1;
+  std::string path;
+  std::atomic<bool> stop{false};
+  std::mutex m;
+  std::vector<std::string> commands;
+  std::thread worker;
+
+  void start(const std::string &sock_path) {
+    path = sock_path;
+    listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listen_fd < 0)
+      return;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(addr.sun_path)) {
+      close(listen_fd);
+      listen_fd = -1;
+      return;
+    }
+    unlink(path.c_str());
+    strcpy(addr.sun_path, path.c_str());
+    if (bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+        listen(listen_fd, 8) != 0) {
+      close(listen_fd);
+      listen_fd = -1;
+      return;
+    }
+    worker = std::thread([this]() {
+      while (!stop.load()) {
+        int c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+        if (c < 0) {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+        char buf[128] = {};
+        ssize_t n = read(c, buf, sizeof(buf) - 1);
+        std::string cmd = n > 0 ? std::string(buf, static_cast<size_t>(n)) : "";
+        while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r'))
+          cmd.pop_back();
+        if (!cmd.empty()) {
+          std::lock_guard<std::mutex> lock(m);
+          commands.push_back(cmd);
+        }
+        const char *resp = (cmd == "close") ? "closing\n" : "requested\n";
+        (void)send(c, resp, strlen(resp), MSG_NOSIGNAL);
+        close(c);
+      }
+    });
+  }
+
+  std::vector<std::string> take_commands() {
+    std::lock_guard<std::mutex> lock(m);
+    return commands;
+  }
+
+  ~ControlServer() {
+    stop = true;
+    if (listen_fd >= 0) {
+      shutdown(listen_fd, SHUT_RDWR);
+      close(listen_fd);
+    }
+    if (worker.joinable())
+      worker.join();
+    if (!path.empty())
+      unlink(path.c_str());
+  }
+};
+} // namespace
+
 int main(int argc, char **argv) {
   try {
     auto root = fs::canonical("/proc/self/exe").parent_path().parent_path();
@@ -62,15 +138,22 @@ int main(int argc, char **argv) {
     }
     std::string key = argv[1], role = argc > 2 ? argv[2] : "activity",
                 owner = argc > 3 ? argv[3] : "";
-    std::string package = role == "service" ? "org.example.a" : key;
+    std::string package = key;
+    if (argc > 4 && argv[4][0]) {
+      package = argv[4];
+    } else if (role == "service") {
+      auto pos = key.find(".service.");
+      package = pos != std::string::npos ? key.substr(0, pos) : "org.example.a";
+    }
+    std::string sock_path = (runtime_dir() / ("fixture-" + nonce() + ".sock")).string();
+    ControlServer control_server;
     Json record = {
         {"package", package},
         {"role", role},
         {"launch_id", nonce()},
         {"owner_launch_id", owner},
         {"component", root.string()},
-        {"socket",
-         (runtime_dir() / ("fixture-" + nonce() + ".sock")).string()}};
+        {"socket", sock_path}};
     auto v = call(bus, "RegisterHost",
                   g_variant_new("(ss)", key.c_str(), record.dump().c_str()));
     gboolean accepted;
@@ -78,18 +161,25 @@ int main(int argc, char **argv) {
     g_variant_get(v, "(b&s)", &accepted, &text);
     Json returned = Json::parse(text);
     returned["accepted"] = bool(accepted);
+    if (accepted)
+      control_server.start(sock_path);
     std::cout << returned.dump() << std::endl;
     g_variant_unref(v);
     if (!accepted)
       return 0;
+
+    int wl_client_fd = -1;
     std::string line;
     while (std::getline(std::cin, line)) {
       try {
         std::istringstream in(line);
         std::string method, arg;
         in >> method >> arg;
-        if (method == "exit")
+        if (method == "exit") {
+          if (wl_client_fd >= 0)
+            close(wl_client_fd);
           return 0;
+        }
         if (method == "SignalCount") {
           std::lock_guard<std::mutex> lock(tracker.m);
           std::cout << Json{{"signals", tracker.count}}.dump() << std::endl;
@@ -121,6 +211,67 @@ int main(int argc, char **argv) {
                     << std::endl;
           continue;
         }
+        if (method == "ControlLog") {
+          std::cout << Json{{"commands", control_server.take_commands()}}.dump()
+                    << std::endl;
+          continue;
+        }
+        if (method == "WatchWaylandPath") {
+          int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+          if (s < 0)
+            throw std::runtime_error("Wayland test socket failed");
+          sockaddr_un addr{};
+          addr.sun_family = AF_UNIX;
+          if (arg.size() >= sizeof(addr.sun_path)) {
+            close(s);
+            throw std::runtime_error("Wayland path too long");
+          }
+          strcpy(addr.sun_path, arg.c_str());
+          if (connect(s, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+            close(s);
+            throw std::runtime_error("Wayland test connect failed");
+          }
+          if (wl_client_fd >= 0)
+            close(wl_client_fd);
+          wl_client_fd = s;
+          GUnixFDList *fd_list = g_unix_fd_list_new();
+          GError *fd_err = nullptr;
+          gint idx = g_unix_fd_list_append(fd_list, wl_client_fd, &fd_err);
+          if (idx < 0) {
+            std::string msg = fd_err ? fd_err->message : "FD append failed";
+            g_clear_error(&fd_err);
+            g_object_unref(fd_list);
+            throw std::runtime_error(msg);
+          }
+          GVariant *r = g_dbus_connection_call_with_unix_fd_list_sync(
+              bus, BUS, OBJECT, IFACE, "WatchWaylandFd",
+              g_variant_new("(sh)", key.c_str(), idx), nullptr,
+              G_DBUS_CALL_FLAGS_NONE, 2000, fd_list, nullptr, nullptr, &fd_err);
+          g_object_unref(fd_list);
+          if (!r) {
+            std::string msg = fd_err ? fd_err->message : "WatchWaylandFd failed";
+            g_clear_error(&fd_err);
+            throw std::runtime_error(msg);
+          }
+          g_variant_unref(r);
+          std::cout << Json{{"reply", "()"}}.dump() << std::endl;
+          continue;
+        }
+        if (method == "ReadWayland") {
+          size_t want = static_cast<size_t>(std::stoul(arg));
+          if (wl_client_fd < 0)
+            throw std::runtime_error("No Wayland socket connected");
+          std::string buf(want, '\0');
+          size_t got = 0;
+          while (got < want) {
+            ssize_t n = read(wl_client_fd, &buf[got], want - got);
+            if (n <= 0)
+              throw std::runtime_error("Wayland socket read failed");
+            got += static_cast<size_t>(n);
+          }
+          std::cout << Json{{"bytes", buf}}.dump() << std::endl;
+          continue;
+        }
         if (method == "SpawnHelper") {
           pid_t child = fork();
           if (child < 0)
@@ -136,14 +287,34 @@ int main(int argc, char **argv) {
           continue;
         }
         if (method == "TryAcquireHeavy" || method == "ReleaseHeavy" ||
-            method == "GetState")
+            method == "GetState" || method == "Thaw")
           v = call(bus, method.c_str(),
                    g_variant_new("(s)", (arg.empty() ? key : arg).c_str()));
-        else if (method == "SetState" || method == "Close") {
+        else if (method == "SetState" || method == "Close" || method == "Activate" ||
+                 method == "ActivateApplication") {
           std::string value;
           in >> value;
           v = call(bus, method.c_str(),
                    g_variant_new("(ss)", arg.c_str(), value.c_str()));
+        } else if (method == "WindowEvent") {
+          std::string event;
+          int value = 0;
+          in >> event >> value;
+          v = call(bus, "WindowEvent",
+                   g_variant_new("(ssi)", arg.c_str(), event.c_str(), value));
+        } else if (method == "SetProcessFlag") {
+          std::string flag;
+          int active = 0;
+          in >> flag >> active;
+          v = call(bus, "SetProcessFlag",
+                   g_variant_new("(ssb)", arg.c_str(), flag.c_str(),
+                                 active ? TRUE : FALSE));
+        } else if (method == "StartService") {
+          std::string comp, proc;
+          in >> comp >> proc;
+          v = call(bus, "StartService",
+                   g_variant_new("(sss)", arg.c_str(), comp.c_str(),
+                                 proc.c_str()));
         } else if (method == "ClipboardPut") {
           Json payload = Json::parse(line.substr(line.find(' ') + 1));
           uint64_t seq = payload.at("seq").get<uint64_t>();
@@ -174,6 +345,8 @@ int main(int argc, char **argv) {
         std::cout << Json{{"error", e.what()}}.dump() << std::endl;
       }
     }
+    if (wl_client_fd >= 0)
+      close(wl_client_fd);
     return 0;
   } catch (const std::exception &e) {
     std::cout << Json{{"error", e.what()}}.dump() << std::endl;

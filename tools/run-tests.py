@@ -47,7 +47,7 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
     wayland_flags = subprocess.check_output(
         ['pkg-config', '--cflags', '--libs', 'wayland-client', 'libpng'], text=True
     ).split()
-    gio_flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'gio-2.0'], text=True).split()
+    gio_flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'gio-2.0', 'gio-unix-2.0'], text=True).split()
     pulse_flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'libpulse'], text=True).split()
     gst_flags = subprocess.check_output(
         ['pkg-config', '--cflags', '--libs', 'gstreamer-1.0', 'gstreamer-app-1.0', 'gstreamer-video-1.0'], text=True
@@ -144,7 +144,7 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
         str(REPO / 'native/host/host-audio.cpp'),
         str(REPO / 'native/host/host-audio-record.cpp'),
         str(REPO / 'native/host/host-network.cpp'),
-        *art_includes, *gio_flags, *pulse_flags, '-pthread',
+        *art_includes, *gio_flags, *pulse_flags, '-ldl', '-pthread',
     ], check=True)
     subprocess.run([
         'g++', '-std=c++17', '-O2', '-fwrapv', '-Wall', '-Wextra', '-fPIC', '-shared',
@@ -152,7 +152,7 @@ def verify_native_builds(work: Path, jni_include: Path) -> Path:
         str(REPO / 'native/rtp/PulseAudioGroup.cpp'),
         str(REPO / 'native/rtp/G711Codec.cpp'),
         str(REPO / 'native/rtp/EchoSuppressor.cpp'),
-        *art_includes, *pulse_flags, '-pthread',
+        *art_includes, *pulse_flags, '-ldl', '-pthread',
     ], check=True)
     for host_unit in ('saildroid-app.cpp', 'host-entry.cpp', 'host-manager.cpp'):
         subprocess.run([

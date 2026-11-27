@@ -66,6 +66,7 @@ static std::string window_library(int argc, char **argv) {
 }
 extern "C" int sd_host_prepare_art();
 extern "C" void sd_host_window_event(const char *, int);
+extern "C" void sd_host_watch_wayland_fd(int);
 extern "C" void sd_host_java_ready();
 extern "C" void sd_host_phase(const char *);
 int sd_art_main(int argc, char **argv) {
@@ -109,6 +110,14 @@ int sd_art_main(int argc, char **argv) {
   if (!headless && !bootstrap(title, id, width, height)) {
     fprintf(stderr, "SDHOST=early_window_failed\n");
     return 125;
+  }
+  if (!headless) {
+    auto display_fd = (int (*)(void))dlsym(handle, "sd_window_display_fd");
+    if (display_fd) {
+      int wl_fd = display_fd();
+      if (wl_fd >= 0)
+        sd_host_watch_wayland_fd(wl_fd);
+    }
   }
   sd_host_phase("window_bootstrapped");
   int prepare = sd_host_prepare_art();
