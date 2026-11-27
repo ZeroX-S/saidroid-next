@@ -43,6 +43,8 @@ APT_PACKAGES=(
   qtbase5-dev
   qtbase5-dev-tools
   qtdeclarative5-dev
+  cmake
+  ninja-build
 )
 
 if [[ "$ARCH" != "aarch64" ]]; then

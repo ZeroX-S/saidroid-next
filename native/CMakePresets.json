@@ -1,0 +1,26 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 19,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "SailDroid Native (Ninja)",
+      "description": "Portable arch-agnostic Ninja build for all SailDroid native libraries and host tools",
+      "generator": "Ninja",
+      "binaryDir": "${sourceParentDir}/build/cmake-native",
+      "cacheVariables": {
+        "SD_BUILD_QT_HELPERS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+# Generate maliit-client-xml.h from D-Bus introspection XML without external tools.
+if(NOT DEFINED INPUT OR NOT DEFINED OUTPUT)
+  message(FATAL_ERROR "gen-maliit-xml.cmake requires -DINPUT=<xml> and -DOUTPUT=<header>")
+endif()
+
+file(READ "${INPUT}" _xml_raw)
+string(REPLACE "\\" "\\\\" _xml_esc "${_xml_raw}")
+string(REPLACE "\"" "\\\"" _xml_esc "${_xml_esc}")
+string(REPLACE "\r" "\\r" _xml_esc "${_xml_esc}")
+string(REPLACE "\n" "\\n" _xml_esc "${_xml_esc}")
+string(REPLACE "\t" "\\t" _xml_esc "${_xml_esc}")
+
+set(_header_content "static const char maliit_client_xml[]=\"${_xml_esc}\";\n")
+if(EXISTS "${OUTPUT}")
+  file(READ "${OUTPUT}" _existing_content)
+  if(_existing_content STREQUAL _header_content)
+    return()
+  endif()
+endif()
+file(WRITE "${OUTPUT}" "${_header_content}")

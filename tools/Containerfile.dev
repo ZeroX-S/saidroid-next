@@ -72,6 +72,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && git config --system safe.directory '*' \
     && rm -rf /var/lib/apt/lists/*
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake \
+    && rm -rf /var/lib/apt/lists/*
+
 ENV JAVA_HOME=/usr/lib/jvm/saildroid-jdk21
 ENV PATH=/usr/lib/jvm/saildroid-jdk21/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV SAILDROID_INPUTS=/cache/saidroid-inputs

@@ -136,25 +136,28 @@ case "$cmd" in
     run_in_container 0 python3 tools/run-tests.py "$@"
     ;;
   build-native)
-    out_rel="${1:-build/out-aarch64}"
-    run_in_container 0 bash -lc "
+    out_rel="${1:-}"
+    run_in_container 0 bash -lc '
       set -euo pipefail
-      out=\"/workspace/${out_rel}\"
-      rm -rf \"\$out\"
-      python3 scripts/runtime/build-product.py /cache/saidroid-inputs \"\$out/product\" --compat-only
-      python3 - \"\$out/native\" \"\$JAVA_HOME/include\" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, '/workspace/tools')
-import importlib.util
-spec = importlib.util.spec_from_file_location('rt', '/workspace/tools/run-tests.py')
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-out_dir = mod.verify_native_builds(Path(sys.argv[1]), Path(sys.argv[2]))
-print('SAILDROID_NATIVE_OUT=' + str(out_dir))
-PY
-      ls -lh \"\$out/product/runtime.jar\" \"\$out/native/native\"
-    "
+      arch="$(uname -m)"
+      out_rel="$1"
+      if [[ -z "$out_rel" ]]; then
+        out_rel="build/out-${arch}"
+      fi
+      out="/workspace/${out_rel}"
+      cmake_dir="/workspace/build/cmake-${arch}"
+      stage_dir="${cmake_dir}/out"
+      rm -rf "$out"
+      python3 scripts/runtime/build-product.py /cache/saidroid-inputs "$out/product" --compat-only
+      cmake -S /workspace/native -B "$cmake_dir" -G Ninja \
+        -DSD_JNI_INCLUDE_DIR="$JAVA_HOME/include" \
+        -DSD_OUTPUT_DIR="$stage_dir"
+      cmake --build "$cmake_dir"
+      mkdir -p "$out/native/native"
+      cp -a "$stage_dir/." "$out/native/native/"
+      echo "SAILDROID_NATIVE_OUT=$out/native/native"
+      ls -lh "$out/product/runtime.jar" "$out/native/native"
+    ' _ "$out_rel"
     ;;
   shell)
     run_in_container 1 /bin/bash

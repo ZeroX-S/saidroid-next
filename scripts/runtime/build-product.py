@@ -97,31 +97,31 @@ subprocess.run(compatibility, check=True)
 if args.compat_only:
     print('API' + str(api) + '_PRODUCT=compatibility_checked|' + str(args.output))
     raise SystemExit(0)
-with(args.output/'native-build.log').open('xb')as log:
- subprocess.run(['g++','-c','-fPIC','-O2','-Wall','-fno-exceptions','-fno-rtti','-o',str(args.output/'binder.o'),str(repo/'native/compat/runtime-binder.cpp'),'-I'+str(java.parent/'include'),'-I'+str(java.parent/'include/linux')],check=True,stdout=log,stderr=subprocess.STDOUT)
- subprocess.run(['bash',str(repo/'native/host/build-host-vm.sh'),str(args.output)],check=True,stdout=log,stderr=subprocess.STDOUT)
- subprocess.run(['gcc','-c','-fPIC','-O2','-Wall','-Dsd_activation_start=sd_runtime_control_start','-Dsd_activation_stop=sd_runtime_control_stop','-o',str(args.output/'runtime-control.o'),str(repo/'native/window/sdactivate.c')],check=True,stdout=log,stderr=subprocess.STDOUT)
- subprocess.run(['gcc','-shared','-fPIC','-O2','-Wall','-o',str(args.output/'libsdbridge.so'),str(repo/'scripts/device/sdbridge.c'),str(repo/'native/compat/runtime-memory.c'),str(repo/'native/compat/runtime-eventlog.c'),str(repo/'native/compat/runtime-hardware-properties.c'),str(args.output/'binder.o'),str(args.output/'runtime-control.o'),str(repo/'native/launcher/sdruntime-control.c'),'-I'+str(java.parent/'include'),'-I'+str(java.parent/'include/linux'),'-ldl','-pthread'],check=True,stdout=log,stderr=subprocess.STDOUT)
- xml='/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml'
- subprocess.run(['wayland-scanner','client-header',xml,str(args.output/'xdg-shell-client-protocol.h')],check=True,stdout=log,stderr=subprocess.STDOUT)
- subprocess.run(['wayland-scanner','private-code',xml,str(args.output/'xdg-shell-protocol.c')],check=True,stdout=log,stderr=subprocess.STDOUT)
- subprocess.run(['wayland-scanner','client-header',str(repo/'native/window/surface-extension.xml'),str(args.output/'surface-extension-client-protocol.h')],check=True,stdout=log,stderr=subprocess.STDOUT)
- subprocess.run(['wayland-scanner','private-code',str(repo/'native/window/surface-extension.xml'),str(args.output/'surface-extension-protocol.c')],check=True,stdout=log,stderr=subprocess.STDOUT)
- flags=subprocess.check_output(['pkg-config','--cflags','--libs','wayland-client','libpng'],text=True).split()
- subprocess.run(['gcc','-shared','-fPIC','-O2','-Wall','-o',str(args.output/'libsdwindow.so'),str(repo/'native/window/sdwindow.c'),str(repo/'native/window/sdclipboard.c'),str(repo/'native/window/sdgpu-graveyard.c'),str(repo/'native/window/native-display-events.c'),str(repo/'native/hwui/sd-hwui-host.c'),str(repo/'native/hwui/sd-hwui-background.c'),str(repo/'native/window/sdcontrol.c'),str(repo/'native/window/sdactivate.c'),str(args.output/'xdg-shell-protocol.c'),str(args.output/'surface-extension-protocol.c'),'-I'+str(args.output),'-I'+str(java.parent/'include'),'-I'+str(java.parent/'include/linux'),*flags,'-pthread','-ldl'],check=True,stdout=log,stderr=subprocess.STDOUT)
- subprocess.run(['gcc','-shared','-fPIC','-O2','-Wall','-o',str(args.output/'libsdcompat.so'),str(repo/'native/compat/runtime-host.c'),str(repo/'native/compat/runtime-fdsan.c'),str(repo/'native/compat/runtime-signal.c'),str(repo/'native/compat/runtime-diagnostics.c'),str(repo/'native/compat/runtime-regex.c'),str(repo/'native/compat/runtime-egl-host.c'),str(repo/'native/compat/runtime-thread.c'),str(repo/'native/compat/runtime-cfi.c'),str(repo/'native/compat/runtime-renderscript.c'),str(repo/'native/compat/runtime-native-loader.c'),str(repo/'native/compat/runtime-hardware-loader.c'),str(repo/'native/compat/runtime-shared-dex.c'),'-I'+str(java.parent/'include'),'-I'+str(java.parent/'include/linux'),'-ldl','-pthread'],check=True,stdout=log,stderr=subprocess.STDOUT)
-import json as _json
-xml=(repo/'native/ime/minputmethodcontext1interface.xml').read_text()
-(args.output/'maliit-client-xml.h').write_text('static const char maliit_client_xml[]='+_json.dumps(xml)+';\n')
-ime_flags=subprocess.check_output(['pkg-config','--cflags','--libs','gio-2.0'],text=True).split()
-with(args.output/'ime-build.log').open('xb')as log:
- subprocess.run(['gcc','-shared','-fPIC','-O2','-Wall','-o',str(args.output/'libsdmaliit.so'),str(repo/'native/ime/sdmaliit.c'),'-I'+str(args.output),'-I'+str(java.parent/'include'),'-I'+str(java.parent/'include/linux'),*ime_flags,'-pthread'],check=True,stdout=log,stderr=subprocess.STDOUT)
-subprocess.run(['bash',str(repo/'native/webview/qt-helper/build-host-vm.sh'),str(args.output/'webview-host')],check=True)
+cmake_build = args.output / 'cmake-build'
+cmake_cmd = [
+    'cmake', '-S', str(repo / 'native'), '-B', str(cmake_build), '-G', 'Ninja',
+    f'-DSD_JNI_INCLUDE_DIR={java.parent / "include"}',
+    f'-DSD_OUTPUT_DIR={args.output}',
+]
+if os.environ.get('SAILDROID_ART_LIBDIR'):
+    cmake_cmd.append(f'-DSD_ART_LIBDIR={os.environ["SAILDROID_ART_LIBDIR"]}')
+with (args.output / 'native-build.log').open('xb') as log:
+    subprocess.run(cmake_cmd, check=True, stdout=log, stderr=subprocess.STDOUT)
+    subprocess.run(['cmake', '--build', str(cmake_build)], check=True, stdout=log, stderr=subprocess.STDOUT)
+webview_host_dir = args.output / 'webview-host'
+if (args.output / 'sdwebviewd').is_file() and (args.output / 'sdwebview-host').is_file():
+    webview_host_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(args.output / 'sdwebviewd', webview_host_dir / 'sdwebviewd')
+    shutil.copy2(args.output / 'sdwebview-host', webview_host_dir / 'sdwebview-host')
+    shutil.copyfile(repo / 'native/webview/qt-helper/engine.qml', webview_host_dir / 'webview-engine.qml')
+    shutil.copyfile(repo / 'native/webview/qt-helper/runtime-env.sailfish52.json', webview_host_dir / 'webview-host-env.json')
+else:
+    subprocess.run(['bash', str(repo / 'native/webview/qt-helper/build-host-vm.sh'), str(webview_host_dir)], check=True)
 record=dict(api=api,native_nice_limit=40,native_bootstrap=dict(schema='saildroid-native-bootstrap-v1',capabilities='cap_dac_override,cap_sys_resource=ep'),sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest()for f in sources},files={n:hashlib.sha256((args.output/n).read_bytes()).hexdigest()for n in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmaliit.so','saildroid-app','saildroid-host','saildroid-binder-broker','libsdhostapi.so','libsdvoip.so']})
 record['compatibility_preflight'] = dict(result='compatibility/result.json',
     sha256=hashlib.sha256((args.output / 'compatibility/result.json').read_bytes()).hexdigest())
-record['webview_host']=dict(files={name:hashlib.sha256((args.output/'webview-host'/name).read_bytes()).hexdigest() for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']},sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((repo/'native/webview/qt-helper').rglob('*')) if f.is_file() and f.suffix in ['.cpp','.h','.qml','.sh','.md','.json']})
-native_sources=[repo/'native/api28-jni-entries.inc',repo/'scripts/device/sdbridge.c']
+record['webview_host']=dict(files={name:hashlib.sha256((webview_host_dir/name).read_bytes()).hexdigest() for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']},sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((repo/'native/webview/qt-helper').rglob('*')) if f.is_file() and f.suffix in ['.cpp','.h','.qml','.sh','.md','.json']})
+native_sources=[repo/'native/CMakeLists.txt',repo/'native/api28-jni-entries.inc',repo/'scripts/device/sdbridge.c']
 native_sources+=sorted((repo/'native/binder').glob('*.[ch]'))
 native_sources+=sorted((repo/'native/compat').glob('*.[ch]'))+sorted((repo/'native/window').glob('*.c'))+sorted((repo/'native/hwui').glob('*.c'))+sorted((repo/'native/hwui').glob('*.cpp'))
 native_sources+=sorted((repo/'native/host').glob('*.cpp'))+sorted((repo/'native/host').glob('*.hpp'))+sorted((repo/'native/host').glob('*.c'))+sorted((repo/'native/host').glob('*.sh'))+sorted((repo/'native/host/third_party').glob('*'))

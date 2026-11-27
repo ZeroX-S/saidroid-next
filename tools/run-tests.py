@@ -36,187 +36,53 @@ def run_step(label: str, command: list[str], env: dict[str, str] | None = None) 
     return elapsed
 
 
-def verify_native_builds(work: Path, jni_include: Path) -> Path:
+def verify_native_builds(
+    work: Path,
+    jni_include: Path,
+    build_dir: Path | None = None,
+) -> Path:
     out = work / 'native'
     out.mkdir(parents=True, exist_ok=True)
-    jni_flags = [f'-I{jni_include}', f'-I{jni_include / "linux"}']
-    art_includes = [
-        f'-I{REPO / "third_party/art-standalone/libnativehelper/include/nativehelper"}',
-        f'-I{REPO / "third_party/art-standalone/libnativehelper/include"}',
+    cmake_build = build_dir if build_dir is not None else (work / 'cmake-build')
+    cmake_cmd = [
+        'cmake',
+        '-S', str(REPO / 'native'),
+        '-B', str(cmake_build),
+        '-G', 'Ninja',
+        f'-DSD_JNI_INCLUDE_DIR={jni_include}',
+        f'-DSD_OUTPUT_DIR={out}',
     ]
-    wayland_flags = subprocess.check_output(
-        ['pkg-config', '--cflags', '--libs', 'wayland-client', 'libpng'], text=True
-    ).split()
-    gio_flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'gio-2.0', 'gio-unix-2.0'], text=True).split()
-    pulse_flags = subprocess.check_output(['pkg-config', '--cflags', '--libs', 'libpulse'], text=True).split()
-    gst_flags = subprocess.check_output(
-        ['pkg-config', '--cflags', '--libs', 'gstreamer-1.0', 'gstreamer-app-1.0', 'gstreamer-video-1.0'], text=True
-    ).split()
+    art_libdir = os.environ.get('SAILDROID_ART_LIBDIR')
+    if art_libdir:
+        cmake_cmd.append(f'-DSD_ART_LIBDIR={art_libdir}')
+    subprocess.run(cmake_cmd, check=True)
+    subprocess.run(['cmake', '--build', str(cmake_build)], check=True)
 
-    xdg_xml = '/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml'
-    subprocess.run(['wayland-scanner', 'client-header', xdg_xml, str(out / 'xdg-shell-client-protocol.h')], check=True)
-    subprocess.run(['wayland-scanner', 'private-code', xdg_xml, str(out / 'xdg-shell-protocol.c')], check=True)
-    surf_xml = str(REPO / 'native/window/surface-extension.xml')
-    subprocess.run(['wayland-scanner', 'client-header', surf_xml, str(out / 'surface-extension-client-protocol.h')], check=True)
-    subprocess.run(['wayland-scanner', 'private-code', surf_xml, str(out / 'surface-extension-protocol.c')], check=True)
-
-    maliit_xml = (REPO / 'native/ime/minputmethodcontext1interface.xml').read_text(encoding='utf-8')
-    (out / 'maliit-client-xml.h').write_text(
-        'static const char maliit_client_xml[]=' + json.dumps(maliit_xml) + ';\n', encoding='utf-8'
-    )
-
-    subprocess.run([
-        'g++', '-c', '-fPIC', '-O2', '-Wall', '-fno-exceptions', '-fno-rtti',
-        '-o', str(out / 'binder.o'), str(REPO / 'native/compat/runtime-binder.cpp'), *jni_flags,
-    ], check=True)
-    subprocess.run([
-        'gcc', '-c', '-fPIC', '-O2', '-Wall',
-        '-Dsd_activation_start=sd_runtime_control_start',
-        '-Dsd_activation_stop=sd_runtime_control_stop',
-        '-o', str(out / 'runtime-control.o'), str(REPO / 'native/window/sdactivate.c'),
-    ], check=True)
-    subprocess.run([
-        'gcc', '-shared', '-fPIC', '-O2', '-Wall',
-        '-o', str(out / 'libsdbridge.so'),
-        str(REPO / 'scripts/device/sdbridge.c'),
-        str(REPO / 'native/compat/runtime-memory.c'),
-        str(REPO / 'native/compat/runtime-eventlog.c'),
-        str(REPO / 'native/compat/runtime-hardware-properties.c'),
-        str(out / 'binder.o'),
-        str(out / 'runtime-control.o'),
-        str(REPO / 'native/launcher/sdruntime-control.c'),
-        *jni_flags, '-ldl', '-pthread',
-    ], check=True)
-    subprocess.run([
-        'gcc', '-shared', '-fPIC', '-O2', '-Wall',
-        '-o', str(out / 'libsdwindow.so'),
-        str(REPO / 'native/window/sdwindow.c'),
-        str(REPO / 'native/window/sdclipboard.c'),
-        str(REPO / 'native/window/sdgpu-graveyard.c'),
-        str(REPO / 'native/window/native-display-events.c'),
-        str(REPO / 'native/hwui/sd-hwui-host.c'),
-        str(REPO / 'native/hwui/sd-hwui-background.c'),
-        str(REPO / 'native/window/sdcontrol.c'),
-        str(REPO / 'native/window/sdactivate.c'),
-        str(out / 'xdg-shell-protocol.c'),
-        str(out / 'surface-extension-protocol.c'),
-        f'-I{out}', *jni_flags, *wayland_flags, '-pthread', '-ldl',
-    ], check=True)
-    subprocess.run([
-        'gcc', '-shared', '-fPIC', '-O2', '-Wall',
-        '-o', str(out / 'libsdcompat.so'),
-        *[str(REPO / f'native/compat/runtime-{part}.c') for part in (
-            'host', 'fdsan', 'signal', 'diagnostics', 'regex', 'egl-host',
-            'thread', 'cfi', 'renderscript', 'native-loader', 'hardware-loader', 'shared-dex',
-        )],
-        *jni_flags, '-ldl', '-pthread',
-    ], check=True)
-    subprocess.run([
-        'gcc', '-shared', '-fPIC', '-O2', '-Wall',
-        '-o', str(out / 'libsdmaliit.so'),
-        str(REPO / 'native/ime/sdmaliit.c'),
-        f'-I{out}', *jni_flags, *gio_flags, '-pthread',
-    ], check=True)
-    subprocess.run([
-        'gcc', '-O2', '-Wall', '-Wextra',
-        '-o', str(out / 'saildroid-app'),
-        str(REPO / 'native/host/host-bootstrap.c'),
-    ], check=True)
-    subprocess.run([
-        'gcc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-        '-o', str(out / 'saildroid-binder-broker'),
-        str(REPO / 'native/binder/saildroid-binder-broker.c'),
-    ], check=True)
-    subprocess.run([
-        'gcc', '-O2', '-Wall', '-Wextra', '-Werror',
-        '-o', str(out / 'saildroid-launch'),
-        str(REPO / 'native/launcher/saildroid-launch.c'),
-    ], check=True)
-    subprocess.run([
-        'gcc', '-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror',
-        *jni_flags, str(REPO / 'native/permissions/client.c'),
-        '-o', str(out / 'libsdpermissions.so'), *gio_flags,
-    ], check=True)
-    subprocess.run([
-        'g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-fPIC', '-shared',
-        '-o', str(out / 'libsdhostapi.so'),
-        str(REPO / 'native/host/host-api.cpp'),
-        str(REPO / 'native/host/host-audio.cpp'),
-        str(REPO / 'native/host/host-audio-record.cpp'),
-        str(REPO / 'native/host/host-network.cpp'),
-        *art_includes, *gio_flags, *pulse_flags, '-ldl', '-pthread',
-    ], check=True)
-    subprocess.run([
-        'g++', '-std=c++17', '-O2', '-fwrapv', '-Wall', '-Wextra', '-fPIC', '-shared',
-        '-o', str(out / 'libsdvoip.so'),
-        str(REPO / 'native/rtp/PulseAudioGroup.cpp'),
-        str(REPO / 'native/rtp/G711Codec.cpp'),
-        str(REPO / 'native/rtp/EchoSuppressor.cpp'),
-        *art_includes, *pulse_flags, '-ldl', '-pthread',
-    ], check=True)
-    for host_unit in ('saildroid-app.cpp', 'host-entry.cpp', 'host-manager.cpp'):
-        subprocess.run([
-            'g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-c',
-            '-o', str(out / (host_unit + '.o')),
-            str(REPO / 'native/host' / host_unit),
-            *art_includes, *gio_flags,
-        ], check=True)
-    subprocess.run([
-        'g++', '-O2', '-std=c++17', '-Wall', '-Wextra', '-Werror=return-type',
-        str(REPO / 'native/media/droid-camera/camera-helper.cpp'),
-        '-o', str(out / 'sdcamera-helper'), '-ldl', '-pthread',
-    ], check=True)
-    subprocess.run([
-        'g++', '-shared', '-fPIC', '-O2', '-std=c++17', '-Wall', '-Wextra', '-Werror=return-type',
-        *jni_flags, str(REPO / 'native/media/droid-camera/camera-host.cpp'),
-        '-o', str(out / 'libsdcamera-host.so'), '-ldl', '-pthread', '-Wl,-z,defs',
-    ], check=True)
-    subprocess.run([
-        'g++', '-shared', '-fPIC', '-O2', '-std=c++17', '-Wall', '-Wextra', '-Werror=return-type',
-        *jni_flags, str(REPO / 'native/media/gstreamer-player/player-host.cpp'),
-        '-o', str(out / 'libsdmediaplayer-host.so'), *gst_flags, '-ldl', '-pthread', '-Wl,-z,defs',
-    ], check=True)
-    subprocess.run([
-        'g++', '-std=c++17', '-O2', '-Wall', '-Wextra',
-        str(REPO / 'native/webview/qt-helper/native-host.cpp'),
-        '-o', str(out / 'sdwebview-host'),
-    ], check=True)
+    expected = [
+        'libsdbridge.so',
+        'libsdwindow.so',
+        'libsdcompat.so',
+        'libsdmaliit.so',
+        'saildroid-app',
+        'saildroid-launch',
+        'saildroid-binder-broker',
+        'libsdpermissions.so',
+        'libsdhostapi.so',
+        'libsdvoip.so',
+        'saildroid-host',
+        'sdcamera-helper',
+        'libsdcamera-host.so',
+        'libsdmediaplayer-host.so',
+        'sdwebview-host',
+    ]
     moc = '/usr/lib/qt5/bin/moc' if Path('/usr/lib/qt5/bin/moc').is_file() else shutil.which('moc')
-    if moc:
-        qt_cflags = subprocess.check_output(
-            ['pkg-config', '--cflags', 'Qt5Quick', 'Qt5Qml', 'Qt5Gui', 'Qt5Core', 'glesv2', 'gobject-2.0', 'glib-2.0'],
-            text=True,
-        ).split()
-        qt_libs = subprocess.check_output(
-            ['pkg-config', '--libs', 'Qt5Quick', 'Qt5Qml', 'Qt5Gui', 'Qt5Core', 'glesv2', 'gobject-2.0', 'glib-2.0'],
-            text=True,
-        ).split()
-        subprocess.run([str(moc), str(REPO / 'native/webview/qt-helper/sdwebviewd.cpp'), '-o', str(out / 'sdwebviewd.moc')], check=True)
-        subprocess.run([
-            'g++', '-std=c++17', '-O2', '-fPIC', '-Wall', '-Wextra', '-Wno-deprecated-copy',
-            *qt_cflags, f'-I{out}',
-            str(REPO / 'native/webview/qt-helper/sdwebviewd.cpp'),
-            '-Wl,--allow-shlib-undefined', *qt_libs,
-            '-o', str(out / 'sdwebviewd'),
-        ], check=True)
+    if moc and subprocess.call(['pkg-config', '--exists', 'Qt5Quick', 'Qt5Qml', 'Qt5Gui', 'Qt5Core', 'glesv2', 'gobject-2.0', 'glib-2.0']) == 0:
+        expected.append('sdwebviewd')
         if subprocess.call(['pkg-config', '--exists', 'Qt5DBus']) == 0:
-            perm_cflags = subprocess.check_output(
-                ['pkg-config', '--cflags', 'Qt5Quick', 'Qt5Qml', 'Qt5Gui', 'Qt5DBus', 'Qt5Core'],
-                text=True,
-            ).split()
-            perm_libs = subprocess.check_output(
-                ['pkg-config', '--libs', 'Qt5Quick', 'Qt5Qml', 'Qt5Gui', 'Qt5DBus', 'Qt5Core'],
-                text=True,
-            ).split()
-            subprocess.run([str(moc), str(REPO / 'native/permissions/decision.h'), '-o', str(out / 'moc-decision.cpp')], check=True)
-            subprocess.run([
-                'g++', '-std=c++14', '-O2', '-fPIC', '-Wall', '-Wextra', '-Werror',
-                '-Wno-deprecated-copy', '-Wno-deprecated-declarations', '-Wno-stringop-overread', '-DQT_NO_KEYWORDS',
-                *perm_cflags,
-                str(REPO / 'native/permissions/broker.cpp'), str(out / 'moc-decision.cpp'),
-                '-Wl,--allow-shlib-undefined', *perm_libs,
-                '-o', str(out / 'saildroid-permission-broker'),
-            ], check=True)
+            expected.append('saildroid-permission-broker')
+    missing = [name for name in expected if not (out / name).is_file()]
+    if missing:
+        raise RuntimeError(f'Missing expected native build outputs in {out}: {", ".join(missing)}')
     return out
 
 
