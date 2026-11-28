@@ -152,10 +152,16 @@ public class BaseDexClassLoader extends ClassLoader {
      * @hide
      */
     public BaseDexClassLoader(ByteBuffer[] dexFiles, ClassLoader parent) {
-        // TODO We should support giving this a library search path maybe.
+        this(dexFiles, null, parent);
+    }
+
+    /** In-memory DEX constructor with optional native library search path. */
+    public BaseDexClassLoader(ByteBuffer[] dexFiles, String librarySearchPath,
+            ClassLoader parent) {
         super(parent);
         this.sharedLibraryLoaders = null;
-        this.pathList = new DexPathList(this, dexFiles);
+        notifyInitialNativePaths(librarySearchPath);
+        this.pathList = new DexPathList(this, dexFiles, librarySearchPath);
     }
 
     @Override

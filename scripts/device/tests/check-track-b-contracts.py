@@ -564,6 +564,7 @@ def main() -> None:
             'import java.io.File; import java.net.URL; import java.nio.ByteBuffer; import java.util.*;\n'
             'final class DexPathList {\n'
             '  DexPathList(ClassLoader c, ByteBuffer[] b) {}\n'
+            '  DexPathList(ClassLoader c, ByteBuffer[] b, String l) {}\n'
             '  DexPathList(ClassLoader c, String d, String l, File o) {}\n'
             '  void addNativePath(Collection<String> p) {}\n'
             '  void markTrusted() {}\n'

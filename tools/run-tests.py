@@ -155,6 +155,10 @@ def main() -> None:
         if native_out and (native_out / 'saildroid-binder-broker').is_file():
             broker_cmd.extend(['--broker-bin', str(native_out / 'saildroid-binder-broker')])
 
+        seccomp_cmd = [sys.executable, 'native/compat/tests/check-seccomp-bionic-compat.py']
+        if native_out and (native_out / 'libsdcompat.so').is_file():
+            seccomp_cmd.extend(['--sdcompat-so', str(native_out / 'libsdcompat.so')])
+
         for label, cmd in [
             ('binder-broker', broker_cmd),
             ('hardware-identity', [sys.executable, 'scripts/runtime/tests/check-hardware-identity.py']),
@@ -162,6 +166,7 @@ def main() -> None:
             ('webview-shm', [sys.executable, 'scripts/runtime/tests/test-webview-shm.py', '--android-jar', str(framework)]),
             ('native-loader', [sys.executable, 'scripts/runtime/tests/test-native-loader-vm.py']),
             ('bionic-compat', [sys.executable, 'native/compat/tests/check-bionic-compat-vm.py']),
+            ('seccomp-bionic-compat', seccomp_cmd),
             ('shared-props', [sys.executable, 'native/compat/tests/check-shared-props.py']),
             ('shared-dex-crc', [sys.executable, 'native/compat/tests/check-shared-dex-crc.py']),
             ('app-aot-cache', [sys.executable, 'scripts/perf/test-app-aot-cache-vm.py']),
@@ -178,6 +183,7 @@ def main() -> None:
             ('wayland-headless', wl_cmd),
             ('audio-output-registration', [sys.executable, 'scripts/api28/tests/check-audio-output-registration.py', '--jni-include', str(jni_include)]),
             ('audio-sink-metadata', [sys.executable, 'scripts/api28/tests/check-audio-sink-metadata.py', '--jni-include', str(jni_include)]),
+            ('basedex-inmemory-ctor', [sys.executable, 'scripts/api28/tests/check-basedex-inmemory-ctor.py', '--framework', str(framework)]),
             ('component-identity', [sys.executable, 'scripts/api28/tests/check-component-identity.py', '--jni-include', str(jni_include)]),
         ]:
             run_step(label, cmd, env=env)

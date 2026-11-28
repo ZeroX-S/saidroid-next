@@ -336,6 +336,14 @@ static void environment(const fs::path &root) {
   preload += (root / "lib/libsdcompat.so").string() + ":" +
              (root / "lib/libdl_bio.so.0").string() + ":libresolv.so.2";
   env("LD_PRELOAD", preload);
+  // glibc >= 2.35 registers rseq per thread on Linux >= 4.18, which Chromium's
+  // Android BaselinePolicyAndroid rejects (!BUILDFLAG(IS_ANDROID) guard).
+  const char *existing_tunables = getenv("GLIBC_TUNABLES");
+  if (!existing_tunables || !existing_tunables[0]) {
+    env("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
+  } else if (!strstr(existing_tunables, "glibc.pthread.rseq=")) {
+    env("GLIBC_TUNABLES", std::string(existing_tunables) + ":glibc.pthread.rseq=0");
+  }
   for (auto key : {"SAILDROID_HEADLESS", "SAILDROID_STARTUP_ICON",
                    "SAILDROID_CONTROL_SOCKET", "SAILDROID_APP_LAUNCH_ID",
                    "SAILDROID_PACKAGE", "SAILDROID_DATA_DIR", "SAILDROID_DESKTOP_ID"})

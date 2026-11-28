@@ -90,6 +90,7 @@ def main() -> None:
         "import java.util.*;\n"
         "final class DexPathList {\n"
         "    DexPathList(ClassLoader definingContext, ByteBuffer[] dexFiles) {}\n"
+        "    DexPathList(ClassLoader definingContext, ByteBuffer[] dexFiles, String librarySearchPath) {}\n"
         "    DexPathList(ClassLoader definingContext, String dexPath, String librarySearchPath, File optimizedDirectory) {}\n"
         "    void addNativePath(Collection<String> libPaths) {}\n"
         "    void markTrusted() {}\n"
@@ -225,6 +226,14 @@ def main() -> None:
 
     final_jar = output / "core-libart.jar"
     repack_stored_aligned(encoded_jar, final_jar)
+
+    with zipfile.ZipFile(final_jar, "r") as zf:
+        _, final_members, _, _ = encoder.read_members(zf.read("classes.dex"))
+    for required_ctor in (
+        "Ldalvik/system/BaseDexClassLoader;-><init>([Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
+        "Ldalvik/system/BaseDexClassLoader;-><init>([Ljava/nio/ByteBuffer;Ljava/lang/String;Ljava/lang/ClassLoader;)V",
+    ):
+        assert required_ctor in final_members, f"Missing rebuilt constructor {required_ctor}"
 
     record = {
         "passed": True,
