@@ -42,7 +42,10 @@ public final class SdRemoteActivities {
             return true;
         }
     }
-    public static void start(final Intent intent,final ActivityInfo info,final Lifecycle lifecycle){
+    public static IBinder start(final Intent intent,final ActivityInfo info,final Lifecycle lifecycle){
+        return start(intent,info,null,false,lifecycle);
+    }
+    public static IBinder start(final Intent intent,final ActivityInfo info,final String callerClass,final boolean forResult,final Lifecycle lifecycle){
         if(!SdKernelServices.enabled())throw new UnsupportedOperationException("Activity processes require private Binder");
         final Callback callback=new Callback(lifecycle);
         workers.execute(new Runnable(){public void run(){try{
@@ -60,6 +63,7 @@ public final class SdRemoteActivities {
                 data.writeInterfaceToken(SdServiceEndpoint.DESCRIPTOR);
                 new Intent(intent).setComponent(new android.content.ComponentName(info.packageName,info.name)).writeToParcel(data,0);
                 data.writeStrongBinder(callback);data.writeString(SdApkPackage.NAME);
+                data.writeString(callerClass);data.writeInt(forResult?1:0);
                 if(!endpoint.transact(SdServiceEndpoint.START_ACTIVITY,data,reply,0))throw new RemoteException("Activity endpoint unavailable");
                 reply.readException();
             }finally{data.recycle();reply.recycle();}
@@ -68,6 +72,21 @@ public final class SdRemoteActivities {
             System.err.println("SDREMOTE_ACTIVITY=start_failed|class="+info.name+"|type="+failure.getClass().getName());
             failure.printStackTrace();callback.failed(failure.getClass().getName());
         }}});
+        return callback;
+    }
+    public static void requestFinish(final ActivityInfo info,final IBinder callback){
+        if(!SdKernelServices.enabled()||info==null||callback==null)return;
+        workers.execute(new Runnable(){public void run(){try{
+            String name=SdKernelServices.processName(SdApkPackage.NAME,info.processName);
+            IBinder endpoint=SdKernelServices.registry().checkService(name);
+            if(endpoint==null||!endpoint.isBinderAlive())return;
+            Parcel data=Parcel.obtain(),reply=Parcel.obtain();
+            try{
+                data.writeInterfaceToken(SdServiceEndpoint.DESCRIPTOR);
+                data.writeStrongBinder(callback);data.writeString(SdApkPackage.NAME);
+                if(endpoint.transact(SdServiceEndpoint.FINISH_ACTIVITY,data,reply,0))reply.readException();
+            }finally{data.recycle();reply.recycle();}
+        }catch(Exception ignored){}}});
     }
     static void ready(IBinder callback)throws RemoteException{
         Parcel data=Parcel.obtain();try{

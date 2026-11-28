@@ -242,6 +242,9 @@ static bool pin_skip_string8(struct parcel_in *in) {
     if (!pin_read_i32(in, &len)) {
         return false;
     }
+    if (len == -1) {
+        return true;
+    }
     if (len < 0 || (uint32_t)len > MAX_STRING8_LEN) {
         return false;
     }
@@ -766,6 +769,54 @@ static void handle_service_manager(const struct binder_transaction_data *txn,
         struct service_entry *existing = find_service(name);
         if (existing) {
             if (existing->handle != obj.handle) {
+                if (existing->pid > 0 && existing->pid == (pid_t)txn->sender_pid) {
+                    uint32_t old_handle = existing->handle;
+                    binder_uintptr_t old_cookie = existing->death_cookie;
+                    existing->handle = 0U;
+                    bool old_still_shared = (find_service_by_handle(old_handle) != NULL);
+
+                    struct service_entry *new_shared = find_service_by_handle(obj.handle);
+                    bool has_new_shared = (new_shared != NULL);
+                    binder_uintptr_t new_cookie = has_new_shared ? new_shared->death_cookie : 0U;
+                    if (!has_new_shared) {
+                        new_cookie = g_next_death_cookie++;
+                        if (new_cookie < DEATH_COOKIE_BASE) {
+                            new_cookie = DEATH_COOKIE_BASE;
+                            g_next_death_cookie = new_cookie + 1U;
+                        }
+                    }
+                    existing->handle = obj.handle;
+                    existing->death_cookie = new_cookie;
+                    existing->pid = txn->sender_pid;
+
+                    if (!has_new_shared) {
+                        uint32_t handle = obj.handle;
+                        struct binder_handle_cookie hc = {
+                            .handle = handle,
+                            .cookie = new_cookie,
+                        };
+                        (void)bc_append_cmd(bc, BC_INCREFS, &handle, sizeof(handle));
+                        (void)bc_append_cmd(bc, BC_ACQUIRE, &handle, sizeof(handle));
+                        (void)bc_append_cmd(bc, BC_REQUEST_DEATH_NOTIFICATION, &hc,
+                                            sizeof(hc));
+                    }
+                    if (!old_still_shared && old_handle != 0U) {
+                        struct binder_handle_cookie old_hc = {
+                            .handle = old_handle,
+                            .cookie = old_cookie,
+                        };
+                        (void)bc_append_cmd(bc, BC_CLEAR_DEATH_NOTIFICATION,
+                                            &old_hc, sizeof(old_hc));
+                        (void)bc_append_cmd(bc, BC_RELEASE, &old_handle,
+                                            sizeof(old_handle));
+                        (void)bc_append_cmd(bc, BC_DECREFS, &old_handle,
+                                            sizeof(old_handle));
+                    }
+                    fprintf(stderr, "SDBINDER=endpoint_registered|name=%s|pid=%d\n",
+                            existing->name, (int)txn->sender_pid);
+                    *send_parcel = true;
+                    return;
+                }
                 fprintf(stderr,
                         "SDBINDER=add_service_duplicate|name=%s|existing_handle=%u|new_handle=%u|pid=%d\n",
                         existing->name, existing->handle, obj.handle,
@@ -1079,13 +1130,43 @@ static void handle_sensor_conn(const struct binder_transaction_data *txn,
     }
 }
 
+static void close_unclaimed_transaction_fds(const struct parcel_in *in) {
+    if (!in->data || !in->offsets || in->offsets_count == 0U) {
+        return;
+    }
+    for (size_t i = 0; i < in->offsets_count; i++) {
+        size_t off = (size_t)in->offsets[i];
+        if (off > in->size || in->size - off < sizeof(struct binder_fd_object)) {
+            continue;
+        }
+        struct binder_fd_object fd_obj;
+        memcpy(&fd_obj, in->data + off, sizeof(fd_obj));
+        if (fd_obj.hdr.type == BINDER_TYPE_FD) {
+            int received_fd = (int)fd_obj.fd;
+            if (received_fd >= 0 && received_fd != g_binder_fd &&
+                received_fd != g_epoll_fd && received_fd != g_ctrl_listen_fd) {
+                close(received_fd);
+            }
+        }
+    }
+}
+
 static void handle_transaction(const struct binder_transaction_data *txn) {
+    size_t valid_offsets = 0U;
+    if (txn->data.ptr.buffer != 0U && txn->data.ptr.offsets != 0U &&
+        (txn->offsets_size % sizeof(binder_size_t)) == 0U &&
+        (txn->offsets_size / sizeof(binder_size_t)) <=
+            (txn->data_size / sizeof(struct binder_object_header))) {
+        valid_offsets = (size_t)(txn->offsets_size / sizeof(binder_size_t));
+    }
     struct parcel_in in = {
         .data = (const uint8_t *)(uintptr_t)txn->data.ptr.buffer,
-        .size = (size_t)txn->data_size,
+        .size = txn->data.ptr.buffer != 0U ? (size_t)txn->data_size : 0U,
         .pos = 0,
-        .offsets = (const binder_size_t *)(uintptr_t)txn->data.ptr.offsets,
-        .offsets_count = (size_t)(txn->offsets_size / sizeof(binder_size_t)),
+        .offsets = valid_offsets > 0U
+                       ? (const binder_size_t *)(uintptr_t)txn->data.ptr.offsets
+                       : NULL,
+        .offsets_count = valid_offsets,
     };
 
     struct bc_buf bc;
@@ -1107,6 +1188,8 @@ static void handle_transaction(const struct binder_transaction_data *txn) {
     } else {
         reply_status = STATUS_UNKNOWN_TRANSACTION;
     }
+
+    close_unclaimed_transaction_fds(&in);
 
     /* Always emit BC_FREE_BUFFER for every received BR_TRANSACTION. */
     bc_emit_free_buffer(&bc, txn->data.ptr.buffer);

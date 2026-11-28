@@ -5,7 +5,7 @@ import android.os.*;
 /** Private-kernel Binder protocol to a real declared Android service process. */
 public final class SdServiceEndpoint extends Binder {
     public static final String DESCRIPTOR="org.saildroid.process.Services";
-    public static final int BIND=1,UNBIND=2,START=3,STOP=4,PEEK=5,TASKS=6,BROADCAST=7,START_ACTIVITY=8,MANIFEST_RECEIVER=9;
+    public static final int BIND=1,UNBIND=2,START=3,STOP=4,PEEK=5,TASKS=6,BROADCAST=7,START_ACTIVITY=8,MANIFEST_RECEIVER=9,FINISH_ACTIVITY=10;
     private static SdServiceEndpoint instance;
     private SdServiceEndpoint(){attachInterface(null,DESCRIPTOR);}
     public static void publish()throws RemoteException{
@@ -15,15 +15,22 @@ public final class SdServiceEndpoint extends Binder {
     }
     @Override protected boolean onTransact(int code,Parcel data,Parcel reply,int flags)throws RemoteException{
         if(code==INTERFACE_TRANSACTION){reply.writeString(DESCRIPTOR);return true;}
-        if(code<BIND||code>MANIFEST_RECEIVER)return super.onTransact(code,data,reply,flags);
+        if(code<BIND||code>FINISH_ACTIVITY)return super.onTransact(code,data,reply,flags);
         if(Binder.getCallingUid()!=android.os.Process.myUid())throw new SecurityException("Service process caller UID differs");
         data.enforceInterface(DESCRIPTOR);
         if(code==START_ACTIVITY){
             Intent intent=Intent.CREATOR.createFromParcel(data);IBinder callback=data.readStrongBinder();String caller=data.readString();
+            String callerClass=data.dataAvail()>0?data.readString():null;
+            boolean forResult=data.dataAvail()>0&&data.readInt()!=0;
             if(!SdApkPackage.NAME.equals(caller)||callback==null)throw new SecurityException("Activity caller differs");
             java.util.List<android.content.pm.ResolveInfo> choices=SdApkPackage.resolveActivities(intent,intent.getType(),0);
             if(choices.isEmpty()||!SdApkPackage.processName().equals(choices.get(0).activityInfo.processName))throw new SecurityException("Activity is not declared in this process");
-            SdActivityHost.requestRemoteStart(intent,callback);reply.writeNoException();return true;
+            SdActivityHost.requestRemoteStart(intent,callback,caller,callerClass,forResult);reply.writeNoException();return true;
+        }
+        if(code==FINISH_ACTIVITY){
+            IBinder callback=data.readStrongBinder();String caller=data.readString();
+            if(!SdApkPackage.NAME.equals(caller)||callback==null)throw new SecurityException("Activity caller differs");
+            SdActivityHost.requestRemoteFinish(callback);reply.writeNoException();return true;
         }
         if(code==MANIFEST_RECEIVER){
             String caller=data.readString();

@@ -847,7 +847,9 @@ class SdRemoteActivities {
         void backgrounded();
         void failed(String type);
     }
+    public static IBinder start(Intent intent, ActivityInfo info, String callerClass, boolean forResult, Lifecycle cb) { return null; }
     public static void start(Intent intent, ActivityInfo info, Lifecycle cb) {}
+    public static void requestFinish(ActivityInfo info, IBinder callbackToken) {}
     public static void ready(IBinder callback) {}
     public static void finish(IBinder callback, int code, Intent data, boolean fg) throws android.os.RemoteException {}
     public static void background(IBinder callback) throws android.os.RemoteException {}

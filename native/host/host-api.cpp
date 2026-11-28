@@ -278,6 +278,13 @@ Java_org_saildroid_host_HostApi_setProcessFlag(JNIEnv *e, jclass,
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_releaseHeavy(JNIEnv *, jclass) {
+  auto release = (void (*)(void))dlsym(RTLD_DEFAULT, "sd_host_release_heavy");
+  if (release)
+    release();
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_org_saildroid_host_HostApi_ready(JNIEnv *e, jclass) {
   try {
     auto ready = (void (*)(void))dlsym(RTLD_DEFAULT, "sd_host_java_ready");

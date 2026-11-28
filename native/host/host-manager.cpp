@@ -40,10 +40,12 @@ struct Entry {
   bool audio_active = false;
   bool foreground_service = false;
   bool frozen = false;
+  gint64 heavy_since_us = 0;
   gint64 background_since_us = 0;
   gint64 temp_thaw_until_us = 0;
 };
 static std::map<std::string, Entry> entries;
+static std::map<std::string, gint64> pending_child_until_us;
 static std::deque<std::string> heavy_queue;
 static std::string latest_activation;
 static uint64_t activation_serial;
@@ -107,6 +109,22 @@ static bool is_entry_backgrounded(const Entry &e) {
       return true;
   }
   return false;
+}
+static bool all_family_windows_backgrounded(const std::string &package) {
+  bool has_win = false;
+  for (const auto &[k, e] : entries) {
+    if (e.cleaned || e.record.value("package", "") != package || !alive(e.record))
+      continue;
+    bool is_win = (e.record.value("role", "") == "activity" ||
+                   e.record.value("window_mapped", false) ||
+                   !e.record.value("activity_component", "").empty());
+    if (is_win) {
+      has_win = true;
+      if (!is_entry_backgrounded(e))
+        return false;
+    }
+  }
+  return has_win;
 }
 
 static void retire_entry(const std::string &key);
@@ -363,6 +381,13 @@ static void reap_helpers() {
       reused = true;
     }
     bool members = false;
+    if (!reused && alive(r)) {
+      members = true;
+      if (g_get_monotonic_time() >= it->deadline) {
+        signal_owned(r, SIGCONT);
+        signal_owned(r, SIGKILL);
+      }
+    }
     if (!reused)
       for (auto &path : fs::directory_iterator("/proc")) {
         std::string name = path.path().filename();
@@ -510,7 +535,8 @@ static void retire_entry(const std::string &key) {
            (std::string(field) == "ready_file" && S_ISREG(info.st_mode))))
         unlink(path.c_str());
     }
-  if (r.value("role", "") == "activity")
+  if (r.value("role", "") == "activity") {
+    pending_child_until_us.erase(package);
     for (auto &[child, service] : entries)
       if (!service.cleaned && service.record.value("role", "") == "service" &&
           service.record.value("owner_launch_id", "") ==
@@ -519,9 +545,13 @@ static void retire_entry(const std::string &key) {
           service.frozen = false;
           service.record["frozen"] = false;
         }
+        service.record["close_requested"] = true;
         signal_owned(service.record, SIGCONT);
         signal_owned(service.record, SIGTERM);
+        retiring.push_back({service.record, g_get_monotonic_time() + 3000000});
       }
+    ensure_retiring_timer();
+  }
   if (!package.empty()) {
     bool any_live = false;
     for (const auto &[k, e] : entries)
@@ -586,6 +616,14 @@ static void evaluate_freeze(const std::string &package) {
   bool has_window = false;
   bool all_already_frozen = true;
   gint64 wait_until_us = 0;
+
+  auto pending_it = pending_child_until_us.find(package);
+  if (pending_it != pending_child_until_us.end()) {
+    if (pending_it->second > now)
+      wait_until_us = std::max(wait_until_us, pending_it->second);
+    else
+      pending_child_until_us.erase(pending_it);
+  }
 
   for (auto &[key, e] : entries) {
     if (e.cleaned || e.record.value("package", "") != package)
@@ -805,8 +843,11 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       entry.lease = lease;
       entries[key] = std::move(entry);
       attach_pidfd(key);
+      pending_child_until_us.erase(package);
       if (role == "activity")
         apply_family_tier(package, TIER_FOREGROUND_UI);
+      else if (!r.value("activity_component", "").empty())
+        sd_sched_apply_tier_with_topology(pid, TIER_FOREGROUND_UI, true, host_topology);
       publish(key);
       std::string result = entries.at(key).record.dump();
       g_dbus_method_invocation_return_value(
@@ -845,7 +886,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (!caller_owned)
         throw std::runtime_error(
             "Service caller differs from application family");
-      thaw_family(a, "start-child", false);
+      thaw_family(a, "start-child", m == "StartActivityProcess");
+      pending_child_until_us[a] = g_get_monotonic_time() + 3000000;
       launch({"--package", a, m == "StartService" ? "--service" : m == "StartActivityProcess" ? "--activity-process" : m == "StartReceiverProcess" ? "--receiver-process" : "--provider-process", b, "--process", c, "--owner-launch",
               it->second.record.at("launch_id"), "--component",
               it->second.record.at("component")});
@@ -886,14 +928,14 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (m == "ActivateApplication") {
         thaw_family(host.record.value("package", ""), "activate-app", true);
         auto selected=it;
-        uint64_t serial=0;
+        uint64_t serial=host.record.value("activation_serial",uint64_t(0));
         for(auto child=entries.begin();child!=entries.end();++child){
           const auto &r=child->second.record;
           if(r.value("role","")=="service" &&
              r.value("package","")==host.record.value("package","") &&
              r.value("owner_launch_id","")==host.record.value("launch_id","") &&
              r.value("window_mapped",false) && !r.value("task_background",false) && !r.value("close_requested",false) &&
-             alive(r) && r.value("activation_serial",uint64_t(0))>=serial){
+             alive(r) && r.value("activation_serial",uint64_t(0))>serial){
             selected=child;serial=r.value("activation_serial",uint64_t(0));
           }
         }
@@ -1013,7 +1055,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           bool now_bg = is_entry_backgrounded(host);
           if (now_bg && !was_bg) {
             host.background_since_us = g_get_monotonic_time();
-            apply_family_tier(pkg, TIER_BACKGROUND);
+            if (all_family_windows_backgrounded(pkg))
+              apply_family_tier(pkg, TIER_BACKGROUND);
           } else if (!now_bg && was_bg) {
             host.background_since_us = 0;
             thaw_family(pkg, "foreground", true);
@@ -1037,18 +1080,39 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             thaw_family(pkg, "closing", false);
         } else if (m == "TryAcquireHeavy") {
           std::string key = a;
+          gint64 now_heavy = g_get_monotonic_time();
+          gint64 heavy_max_us = env_ms("SAILDROID_HEAVY_MAX_MS", 6000) * 1000;
+          heavy_queue.erase(
+              std::remove_if(heavy_queue.begin(), heavy_queue.end(),
+                             [&](const std::string &q) {
+                               auto qit = entries.find(q);
+                               return qit == entries.end() || qit->second.cleaned ||
+                                      !alive(qit->second.record);
+                             }),
+              heavy_queue.end());
           if (std::find(heavy_queue.begin(), heavy_queue.end(), key) ==
                   heavy_queue.end() &&
               !host.heavy)
             heavy_queue.push_back(key);
           bool free = true;
-          for (auto &[k, e] : entries)
-            if (k != a && e.heavy && alive(e.record))
+          for (auto &[k, e] : entries) {
+            if (!e.heavy)
+              continue;
+            if (!alive(e.record) ||
+                (heavy_max_us > 0 && e.heavy_since_us > 0 &&
+                 now_heavy - e.heavy_since_us > heavy_max_us)) {
+              e.heavy = false;
+              e.heavy_since_us = 0;
+              continue;
+            }
+            if (k != a)
               free = false;
+          }
           if (!heavy_queue.empty() && heavy_queue.front() != key && !host.heavy)
             free = false;
           if (free) {
             host.heavy = true;
+            host.heavy_since_us = now_heavy;
             if (!heavy_queue.empty() && heavy_queue.front() == key)
               heavy_queue.pop_front();
           }
@@ -1057,6 +1121,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           return;
         } else if (m == "ReleaseHeavy") {
           host.heavy = false;
+          host.heavy_since_us = 0;
           notify_state_changed(a);
           defer_evaluate_freeze(pkg);
         } else

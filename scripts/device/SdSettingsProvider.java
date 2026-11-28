@@ -23,11 +23,45 @@ public final class SdSettingsProvider extends ContentProvider {
     private synchronized String get(String table,String name){
         if(table.equals("secure")&&name.equals("android_id")){
             String current=values.get("secure/android_id");if(current!=null)return current;
-            File file=new File(System.getProperty("saidroid.settings.directory","/home/art/data/settings"),"android-id");
+            File dir=new File(System.getProperty("saidroid.settings.directory","/home/art/data/settings"));
+            File file=new File(dir,"android-id");
+            File lockFile=new File(dir,"android-id.lock");
             try{
-                file.getParentFile().mkdirs();
-                if(file.isFile()){try(FileInputStream input=new FileInputStream(file)){byte[] raw=new byte[16];if(input.read(raw)==16)current=new String(raw,"US-ASCII");}}
-                if(current==null){byte[] random=new byte[8];new java.security.SecureRandom().nextBytes(random);StringBuilder text=new StringBuilder();for(byte b:random)text.append(String.format(java.util.Locale.US,"%02x",b&255));current=text.toString();try(FileOutputStream output=new FileOutputStream(file)){output.write(current.getBytes("US-ASCII"));}}
+                dir.mkdirs();
+                try(java.io.RandomAccessFile raf=new java.io.RandomAccessFile(lockFile,"rw");
+                    java.nio.channels.FileLock flock=raf.getChannel().lock()){
+                    if(file.isFile()){
+                        try(FileInputStream input=new FileInputStream(file)){
+                            byte[] raw=new byte[16];
+                            int off=0;
+                            while(off<16){
+                                int n=input.read(raw,off,16-off);
+                                if(n<=0)break;
+                                off+=n;
+                            }
+                            if(off==16)current=new String(raw,"US-ASCII");
+                        }
+                    }
+                    if(current==null){
+                        byte[] random=new byte[8];
+                        new java.security.SecureRandom().nextBytes(random);
+                        StringBuilder text=new StringBuilder();
+                        for(byte b:random)text.append(String.format(java.util.Locale.US,"%02x",b&255));
+                        current=text.toString();
+                        File tmp=new File(dir,"android-id.tmp."+android.os.Process.myPid());
+                        try(FileOutputStream output=new FileOutputStream(tmp)){
+                            output.write(current.getBytes("US-ASCII"));
+                            output.getFD().sync();
+                        }
+                        if(!tmp.renameTo(file)){
+                            try(FileOutputStream output=new FileOutputStream(file)){
+                                output.write(current.getBytes("US-ASCII"));
+                                output.getFD().sync();
+                            }
+                            tmp.delete();
+                        }
+                    }
+                }
                 values.put("secure/android_id",current);return current;
             }catch(java.io.IOException failure){throw new IllegalStateException("Cannot persist Android runtime identity",failure);}
         }

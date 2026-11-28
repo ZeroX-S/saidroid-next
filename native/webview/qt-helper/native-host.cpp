@@ -70,6 +70,12 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++)
       args.push_back(argv[i]);
     args.push_back(nullptr);
+    signal(SIGPIPE, SIG_DFL);
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGQUIT);
+    sigaddset(&unblock, SIGUSR1);
+    sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
     execv(target.c_str(), args.data());
     throw std::runtime_error("Cannot exec native WebView helper");
   } catch (const std::exception &e) {

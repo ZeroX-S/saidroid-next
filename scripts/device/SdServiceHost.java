@@ -39,7 +39,7 @@ public final class SdServiceHost {
     }
     private static final class Binding {
         final Hosted owner;final Intent intent;final ArrayList<Connection> clients=new ArrayList<Connection>();
-        IBinder binder;boolean requested,published,rebind;
+        IBinder binder;boolean requested,published,nullBound,rebind;
         Binding(Hosted owner,Intent intent){this.owner=owner;this.intent=new Intent(intent);}
     }
     private static final class Connection {
@@ -125,16 +125,22 @@ public final class SdServiceHost {
         }
         post(new Work(){public void run()throws Exception{
             if(!connection.active)return;Hosted owner=binding.owner;create(owner,intent);
-            if(binding.published&&!binding.rebind){connection.callback.connected(owner.name,binding.binder,false);return;}
+            if((binding.published||binding.nullBound)&&!binding.rebind){connection.callback.connected(owner.name,binding.binder,false);return;}
             if(binding.requested&&!binding.rebind)return;
             boolean rebind=binding.rebind;binding.requested=true;binding.rebind=false;
             Object data=data("BindServiceData","token",owner.token,"intent",new Intent(binding.intent),"rebind",rebind);invoke("handleBindService",data,data.getClass());
-            if(rebind&&connection.active)connection.callback.connected(owner.name,binding.binder,false);
+            if(rebind){
+                ArrayList<Connection> targets;synchronized(lock){targets=new ArrayList<Connection>(binding.clients);}
+                for(Connection c:targets)if(c.active)c.callback.connected(owner.name,binding.binder,false);
+            }else if(!binding.published){
+                ArrayList<Connection> targets;synchronized(lock){binding.nullBound=true;targets=new ArrayList<Connection>(binding.clients);}
+                for(Connection c:targets)if(c.active)c.callback.connected(owner.name,null,false);
+            }
         }});return 1;
     }
     public static void publish(IBinder token,Intent intent,IBinder binder)throws Exception{
         ArrayList<Connection> targets;Hosted owner;
-        synchronized(lock){owner=token(token);Binding binding=owner.bindings.get(new Intent.FilterComparison(intent));if(binding==null)throw new IllegalArgumentException("Unknown service binding");binding.binder=binder;binding.published=true;targets=new ArrayList<Connection>(binding.clients);}
+        synchronized(lock){owner=token(token);Binding binding=owner.bindings.get(new Intent.FilterComparison(intent));if(binding==null)throw new IllegalArgumentException("Unknown service binding");binding.binder=binder;binding.published=true;binding.nullBound=binder==null;targets=new ArrayList<Connection>(binding.clients);}
         for(Connection connection:targets)if(connection.active)connection.callback.connected(owner.name,binder,false);
         System.err.println("SDSERVICE=bound|class="+owner.info.name+"|clients="+targets.size());
     }
@@ -142,8 +148,8 @@ public final class SdServiceHost {
         final ArrayList<Connection> group;synchronized(lock){group=connections.remove(callback.asBinder());if(group==null)return false;for(Connection connection:group)connection.active=false;}
         post(new Work(){public void run()throws Exception{
             HashSet<Binding> affected=new HashSet<Binding>();for(Connection connection:group)affected.add(connection.binding);
-            for(Binding binding:affected){boolean live=false;for(Connection connection:binding.clients)live|=connection.active;
-                if(!live&&binding.requested&&binding.owner.created){Object data=data("BindServiceData","token",binding.owner.token,"intent",new Intent(binding.intent),"rebind",false);invoke("handleUnbindService",data,data.getClass());binding.requested=false;}
+            for(Binding binding:affected){boolean live=false;synchronized(lock){for(Connection connection:binding.clients)live|=connection.active;}
+                if(!live&&binding.requested&&binding.owner.created){Object data=data("BindServiceData","token",binding.owner.token,"intent",new Intent(binding.intent),"rebind",false);invoke("handleUnbindService",data,data.getClass());synchronized(lock){binding.requested=false;if(!binding.rebind){binding.published=false;binding.nullBound=false;binding.binder=null;}}}
                 destroyIfUnused(binding.owner);
             }
         }});return true;

@@ -375,11 +375,15 @@ static int map_verified(const struct candidate *c, uint8_t *bytes, size_t size) 
         close(descriptor);
         return 0;
     }
+    struct stat cache_meta;
+    int immutable_cached = (fstat(descriptor, &cache_meta) == 0 &&
+                            (cache_meta.st_mode & 0777) == 0444);
     void *mapped = mmap(bytes, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, descriptor, 0);
     close(descriptor);
     if (mapped != MAP_FAILED && dex_header_matches(bytes, size) &&
-        sd_shared_dex_crc32(bytes, size) == c->crc) {
-        fprintf(stderr, "SDEXCACHE=mapped|bytes=%zu|cache=crc-verified|inflate=skipped|write=copy-on-write\n", size);
+        (immutable_cached || sd_shared_dex_crc32(bytes, size) == c->crc)) {
+        fprintf(stderr, "SDEXCACHE=mapped|bytes=%zu|cache=%s|inflate=skipped|write=copy-on-write\n",
+                size, immutable_cached ? "immutable-verified" : "crc-verified");
         return 1;
     }
     /* MAP_FIXED may already have replaced the anonymous allocation. Give the

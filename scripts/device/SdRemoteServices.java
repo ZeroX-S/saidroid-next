@@ -11,15 +11,28 @@ public final class SdRemoteServices {
     private static final HashMap<String,IBinder> endpoints=new HashMap<String,IBinder>();
     private static final HashMap<String,Object> starters=new HashMap<String,Object>();
     private static final IdentityHashMap<IBinder,ArrayList<Connection>> connections=new IdentityHashMap<IBinder,ArrayList<Connection>>();
+    private static final Set<IBinder> deathLinked=Collections.newSetFromMap(new IdentityHashMap<IBinder,Boolean>());
     private static final ExecutorService workers=Executors.newCachedThreadPool();
     private static final class Connection {final IServiceConnection callback;final ServiceInfo info;volatile boolean active=true;IBinder endpoint;Connection(IServiceConnection callback,ServiceInfo info){this.callback=callback;this.info=info;}}
     private static void check(String caller,int user){if(!SdApkPackage.NAME.equals(caller)||user!=android.os.Process.myUid()/100000)throw new SecurityException("Remote Service caller differs");}
     private static ServiceInfo resolve(Intent intent,String type){List<ResolveInfo> result=SdApkPackage.resolveServices(intent,type,0);return result.isEmpty()?null:result.get(0).serviceInfo;}
     public static boolean isRemote(Intent intent,String type){ServiceInfo info=resolve(intent,type);return info!=null&&info.processName!=null&&!info.processName.equals(SdApkPackage.processName());}
+    private static void linkEndpointDeath(final String process,final IBinder bound)throws RemoteException{
+        synchronized(lock){
+            endpoints.put(process,bound);
+            if(!deathLinked.add(bound))return;
+        }
+        try{
+            bound.linkToDeath(new IBinder.DeathRecipient(){public void binderDied(){ArrayList<Connection> targets=new ArrayList<Connection>();synchronized(lock){deathLinked.remove(bound);if(endpoints.get(process)==bound)endpoints.remove(process);for(ArrayList<Connection> list:connections.values())for(Connection connection:list)if(connection.active&&connection.endpoint==bound)targets.add(connection);}for(Connection connection:targets)try{connection.callback.connected(new ComponentName(connection.info.packageName,connection.info.name),null,true);}catch(RemoteException ignored){}}},0);
+        }catch(RemoteException dead){
+            synchronized(lock){deathLinked.remove(bound);if(endpoints.get(process)==bound)endpoints.remove(process);}
+            throw dead;
+        }
+    }
     private static IBinder cached(ServiceInfo info)throws RemoteException{
         synchronized(lock){IBinder current=endpoints.get(info.processName);if(current!=null&&current.isBinderAlive())return current;}
         IBinder endpoint=SdKernelServices.registry().checkService(SdKernelServices.processName(SdApkPackage.NAME,info.processName));
-        if(endpoint!=null&&endpoint.isBinderAlive()){synchronized(lock){endpoints.put(info.processName,endpoint);}return endpoint;}return null;
+        if(endpoint!=null&&endpoint.isBinderAlive()){linkEndpointDeath(info.processName,endpoint);return endpoint;}return null;
     }
     private static IBinder ensure(ServiceInfo info)throws Exception{
         Object gate;synchronized(lock){gate=starters.get(info.processName);if(gate==null){gate=new Object();starters.put(info.processName,gate);}}
@@ -27,9 +40,7 @@ public final class SdRemoteServices {
             IBinder endpoint=cached(info);if(endpoint!=null)return endpoint;
             org.saildroid.host.HostApi.startService(SdApkPackage.NAME,info.name,info.processName);
             endpoint=SdProcessStartup.awaitEndpoint(SdKernelServices.processName(SdApkPackage.NAME,info.processName),"Service process did not publish its endpoint: "+info.processName);
-            synchronized(lock){endpoints.put(info.processName,endpoint);}
-            final String process=info.processName;final IBinder bound=endpoint;
-            endpoint.linkToDeath(new IBinder.DeathRecipient(){public void binderDied(){ArrayList<Connection> targets=new ArrayList<Connection>();synchronized(lock){if(endpoints.get(process)==bound)endpoints.remove(process);for(ArrayList<Connection> list:connections.values())for(Connection connection:list)if(connection.active&&connection.endpoint==bound)targets.add(connection);}for(Connection connection:targets)try{connection.callback.connected(new ComponentName(connection.info.packageName,connection.info.name),null,true);}catch(RemoteException ignored){}}},0);
+            linkEndpointDeath(info.processName,endpoint);
             System.err.println("SDSERVICE=remote_process_ready|process="+info.processName);return endpoint;
         }
     }

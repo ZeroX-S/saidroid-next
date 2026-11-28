@@ -386,6 +386,13 @@ int sd_window_color(int id,float red,float green,float blue){
  p->color_layer=1;p->color=0xff000000u|((uint32_t)(red*255.f+.5f)<<16)|((uint32_t)(green*255.f+.5f)<<8)|(uint32_t)(blue*255.f+.5f);p->color_pending=1;p->pending=1;
  pthread_mutex_unlock(&lock);wake_host();return 0;
 }
+static void set_empty_input_region(struct wl_surface *s){
+ if(!compositor||!s)return;
+ struct wl_region *reg=wl_compositor_create_region(compositor);
+ if(!reg)return;
+ wl_surface_set_input_region(s,reg);
+ wl_region_destroy(reg);
+}
 static int color_present(struct gpu_layer *p){
  if(p->width<1||p->height<1||p->width>8192||p->height>8192)return -1;
  struct color_buffer *b=calloc(1,sizeof(*b));if(!b)return -1;
@@ -396,7 +403,7 @@ static int color_present(struct gpu_layer *p){
  struct wl_shm_pool *pool=wl_shm_create_pool(shm,fd,b->size);close(fd);
  b->buffer=wl_shm_pool_create_buffer(pool,0,b->width,b->height,b->width*4,WL_SHM_FORMAT_ARGB8888);wl_shm_pool_destroy(pool);
  wl_buffer_add_listener(b->buffer,&color_buffer_listener,b);for(size_t i=0;i<b->size/4;i++)b->pixels[i]=p->color;
- if(!p->surface){p->surface=wl_compositor_create_surface(compositor);p->subsurface=wl_subcompositor_get_subsurface(subcompositor,p->surface,surface);p->stack_order=++gpu_stack_order;wl_subsurface_set_desync(p->subsurface);}
+ if(!p->surface){p->surface=wl_compositor_create_surface(compositor);set_empty_input_region(p->surface);p->subsurface=wl_subcompositor_get_subsurface(subcompositor,p->surface,surface);p->stack_order=++gpu_stack_order;wl_subsurface_set_desync(p->subsurface);}
  color_buffer_drop(p);p->color_buffer=b;b->current=1;b->busy=1;
  wl_surface_attach(p->surface,b->buffer,0,0);wl_surface_damage(p->surface,0,0,b->width,b->height);wl_surface_commit(p->surface);p->color_pending=0;p->color_frames++;
  fprintf(stderr,"SDSURFACEVIEW=color_shm|id=%d|frame=%u|size=%dx%d|egl_queue=false\n",p->id,p->color_frames,b->width,b->height);return 0;
@@ -519,6 +526,10 @@ static void gpu_apply_layout(void) {
         if(changed&&surface)wl_surface_commit(surface);
     }
     graveyard_timeout_ms=sd_gpu_graveyard_step(&gpu_graveyard,0);
+    if(!sd_gpu_graveyard_has_pending(&gpu_graveyard)){
+        if(graveyard_frame_cb){wl_callback_destroy(graveyard_frame_cb);graveyard_frame_cb=NULL;}
+        if(graveyard_sync_cb){wl_callback_destroy(graveyard_sync_cb);graveyard_sync_cb=NULL;}
+    }
 }
 static void gpu_safe_teardown(void){
     pthread_mutex_lock(&lock);
@@ -604,6 +615,7 @@ void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
     void *(*create)(struct wl_surface*,int,int)=library?dlsym(library,"wl_egl_window_create"):NULL;
     if(subcompositor){
         g->surface=wl_compositor_create_surface(compositor);
+        set_empty_input_region((struct wl_surface*)g->surface);
         if(g->surface&&!p->retired){
             g->subsurface=wl_subcompositor_get_subsurface(subcompositor,(struct wl_surface*)g->surface,surface);
             g->stack_order=++gpu_stack_order;
@@ -1051,9 +1063,16 @@ static void create_window_role(void) {
 struct touch_origin {int id;float x,y;int active;};
 static struct touch_origin touch_origins[32];
 static void gpu_surface_origin(struct wl_surface *target,float *x,float *y) {
-    *x=*y=0;if(!hardware_mode())return;
+    *x=*y=0;if(!hardware_mode()||!target||target==surface)return;
     pthread_mutex_lock(&lock);
-    for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->surface==target){*x=p->x;*y=p->y;break;}
+    for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+        if(p->surface==target){*x=p->x;*y=p->y;break;}
+        int found=0;
+        for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+            if((struct wl_surface*)g->surface==target){*x=g->x;*y=g->y;found=1;break;}
+        }
+        if(found)break;
+    }
     pthread_mutex_unlock(&lock);
 }
 static struct touch_origin *touch_origin(int id,int create) {
@@ -1079,13 +1098,14 @@ static void touch_motion(void*d,struct wl_touch*t,uint32_t tm,int32_t id,wl_fixe
  emit_input(2,id,wl_fixed_to_double(x)+(origin?origin->x:0),wl_fixed_to_double(y)+(origin?origin->y:0));
 }
 static void touch_frame(void*d,struct wl_touch*t){(void)d;(void)t;}
-static void touch_cancel(void*d,struct wl_touch*t){(void)d;(void)t;emit_input(3,0,0,0);}
+static void touch_cancel(void*d,struct wl_touch*t){(void)d;(void)t;for(unsigned i=0;i<32;i++)touch_origins[i].active=0;emit_input(3,0,0,0);}
 static const struct wl_touch_listener touch_listener={touch_down,touch_up,touch_motion,touch_frame,touch_cancel};
 static float pointer_origin_x,pointer_origin_y;
+static int pointer_button_down;
 static void pointer_enter(void*d,struct wl_pointer*p,uint32_t serial,struct wl_surface*s,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;if(s==surface||hardware_mode())sd_clipboard_note_serial(serial,0);gpu_surface_origin(s,&pointer_origin_x,&pointer_origin_y);pointer_x=wl_fixed_to_double(x)+pointer_origin_x;pointer_y=wl_fixed_to_double(y)+pointer_origin_y;}
-static void pointer_leave(void*d,struct wl_pointer*p,uint32_t serial,struct wl_surface*s){(void)d;(void)p;(void)serial;(void)s;}
-static void pointer_motion(void*d,struct wl_pointer*p,uint32_t tm,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;(void)tm;pointer_x=wl_fixed_to_double(x)+pointer_origin_x;pointer_y=wl_fixed_to_double(y)+pointer_origin_y;emit_input(2,0,pointer_x,pointer_y);}
-static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t tm,uint32_t button,uint32_t state){(void)d;(void)p;(void)tm;sd_clipboard_note_serial(serial,state!=0);fprintf(stderr,"SDINPUT=pointer_button|button=%u|state=%u|x=%d|y=%d\n",button,state,wl_fixed_to_int(pointer_x),wl_fixed_to_int(pointer_y));fflush(stderr);if(button==272){if(state){emit_focus(1);}emit_input(state?0:1,0,pointer_x,pointer_y);}}
+static void pointer_leave(void*d,struct wl_pointer*p,uint32_t serial,struct wl_surface*s){(void)d;(void)p;(void)serial;(void)s;if(pointer_button_down){pointer_button_down=0;emit_input(3,-100,0,0);}}
+static void pointer_motion(void*d,struct wl_pointer*p,uint32_t tm,wl_fixed_t x,wl_fixed_t y){(void)d;(void)p;(void)tm;pointer_x=wl_fixed_to_double(x)+pointer_origin_x;pointer_y=wl_fixed_to_double(y)+pointer_origin_y;if(pointer_button_down)emit_input(2,-100,pointer_x,pointer_y);}
+static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t tm,uint32_t button,uint32_t state){(void)d;(void)p;(void)tm;sd_clipboard_note_serial(serial,state!=0);fprintf(stderr,"SDINPUT=pointer_button|button=%u|state=%u|x=%d|y=%d\n",button,state,wl_fixed_to_int(pointer_x),wl_fixed_to_int(pointer_y));fflush(stderr);if(button==272){pointer_button_down=state!=0;if(state){emit_focus(1);}emit_input(state?0:1,-100,pointer_x,pointer_y);}}
 static void pointer_axis(void*d,struct wl_pointer*p,uint32_t tm,uint32_t a,wl_fixed_t v){(void)d;(void)p;(void)tm;(void)a;(void)v;}
 static const struct wl_pointer_listener pointer_listener={pointer_enter,pointer_leave,pointer_motion,pointer_button,pointer_axis};
 /* Sailfish can deliver keyboard focus without xdg-shell's activated state.
@@ -1181,11 +1201,17 @@ static int allocate_buffer(struct buffer *b) {
     b->direct_view = NULL;
     return 0;
 }
+static int64_t frame_callback_armed_ns;
 static void frame_complete(void *d, struct wl_callback *callback, uint32_t time) {
     (void)d;
     (void)time;
     wl_callback_destroy(callback);
-    frame_callback = NULL;
+    pthread_mutex_lock(&lock);
+    if (frame_callback == callback) {
+        frame_callback = NULL;
+        frame_callback_armed_ns = 0;
+    }
+    pthread_mutex_unlock(&lock);
     int64_t now = monotonic_ns();
     if (perf_on) {
         perf_frame_callbacks++;
@@ -1239,18 +1265,41 @@ static void publish(void){
  if(want_lower&&extended_surface){qt_extended_surface_lower(extended_surface);want_lower=0;}
  if(want_raise&&extended_surface&&(!hardware_mode()||gpu_startup_mapped||gpu_parent_mapped)){qt_extended_surface_raise(extended_surface);want_raise=0;}
  int frame=want_frame,has_frame=0,bootstrap=0;struct buffer*b=NULL;
+ int is_bg=(cached_visibility==0||cached_visibility==3)&&cached_focus!=1&&(gpu_parent_mapped||software_first_frame);
+ int64_t now_vsync=monotonic_ns();
  /* Do not pump 60Hz Wayland frame commits while minimized to a Home Cover or
-  * hidden in the background; retain want_frame and resume on foreground wake. */
- if((cached_visibility==0||cached_visibility==3)&&cached_focus!=1&&(gpu_parent_mapped||software_first_frame)){
+  * hidden behind a secondary process window. Drain pending Choreographer sync
+  * barriers via a bounded synthetic VSync without committing to Wayland, and
+  * retire any compositor frame callback stalled across occlusion. */
+ if(is_bg){
   frame=0;
+  if(frame_callback){
+   wl_callback_destroy(frame_callback);
+   frame_callback=NULL;
+   frame_callback_armed_ns=0;
+   want_frame=0;
+   bootstrap=1;
+   bootstrap_next_ns=now_vsync+33333333LL;
+  }else if(want_frame){
+   if(bootstrap_next_ns<=0||bootstrap_next_ns>now_vsync+33333333LL)bootstrap_next_ns=now_vsync+16666667LL;
+   if(now_vsync>=bootstrap_next_ns){want_frame=0;bootstrap=1;bootstrap_next_ns=now_vsync+33333333LL;}
+  }
+ }else if(frame_callback&&frame_callback_armed_ns>0&&now_vsync-frame_callback_armed_ns>=48000000LL){
+  wl_callback_destroy(frame_callback);
+  frame_callback=NULL;
+  frame_callback_armed_ns=0;
+  want_frame=0;
+  frame=0;
+  bootstrap=1;
+  bootstrap_next_ns=now_vsync+16666667LL;
  }
  /* A new unmapped parent cannot receive Wayland frame callbacks. Android's
     display vsync exists independently of window mapping, so provide a bounded
     16ms bootstrap clock until the first real HWUI buffer can map this parent.
     Never count these callbacks as presented frames. */
  if(hardware_mode()&&!gpu_parent_mapped&&frame){
-  int64_t now=monotonic_ns();frame=0;
-  if(now>=bootstrap_next_ns){want_frame=0;bootstrap=1;bootstrap_next_ns=now+16666667;}
+  frame=0;
+  if(now_vsync>=bootstrap_next_ns){want_frame=0;bootstrap=1;bootstrap_next_ns=now_vsync+16666667LL;}
  }
  /* A buffer filled directly by the UI thread (SAILDROID_DIRECT_COPY) is marked
     ready by nativeDirectCommit; publish it before the staging path, which only
@@ -1272,7 +1321,7 @@ static void publish(void){
   }
   if(changed&&!b){perf_dropped++;perf_dropped_pending++;}
  }
- if(frame&&!frame_callback){frame_callback=wl_surface_frame(surface);wl_callback_add_listener(frame_callback,&frame_listener,NULL);want_frame=0;}
+ if(frame&&!frame_callback){frame_callback=wl_surface_frame(surface);frame_callback_armed_ns=now_vsync;wl_callback_add_listener(frame_callback,&frame_listener,NULL);want_frame=0;}
  force_commit_init();
  if(has_frame&&b){if(early_window&&!software_first_frame){software_first_frame=1;host_window_event("first-frame",1);}b->busy=1;b->ready=0;wl_surface_attach(surface,b->object,0,0);wl_surface_damage(surface,0,0,width,height);last_attached=b;}
  int commit_needed=has_frame||frame;
@@ -1365,9 +1414,16 @@ static void *run_window(void *unused) {
         struct pollfd fds[] = {{wl_display_get_fd(display), POLLIN, 0}, {wake_fd, POLLIN, 0}};
         int wait_ms = 1000;
         pthread_mutex_lock(&lock);
-        if (hardware_mode() && !gpu_parent_mapped && want_frame) {
+        int bg_poll = (cached_visibility == 0 || cached_visibility == 3) && cached_focus != 1 && (gpu_parent_mapped || software_first_frame);
+        if (((hardware_mode() && !gpu_parent_mapped) || bg_poll) && want_frame) {
             int64_t left = bootstrap_next_ns - monotonic_ns();
-            wait_ms = left > 0 ? (int)((left + 999999) / 1000000) : 0;
+            int ms = left > 0 ? (int)((left + 999999) / 1000000) : 0;
+            if (ms < wait_ms) wait_ms = ms;
+        }
+        if (frame_callback && frame_callback_armed_ns > 0) {
+            int64_t cb_left = (frame_callback_armed_ns + 48000000LL) - monotonic_ns();
+            int cb_ms = cb_left > 0 ? (int)((cb_left + 999999) / 1000000) : 0;
+            if (cb_ms < wait_ms) wait_ms = cb_ms;
         }
         if (graveyard_timeout_ms >= 0 && graveyard_timeout_ms < wait_ms) {
             wait_ms = graveyard_timeout_ms;
@@ -1399,6 +1455,11 @@ done:
     sd_activation_stop();
     if (hardware_mode() || sd_gpu_graveyard_has_pending(&gpu_graveyard)) {
         gpu_safe_teardown();
+    }
+    if (frame_callback) {
+        wl_callback_destroy(frame_callback);
+        frame_callback = NULL;
+        frame_callback_armed_ns = 0;
     }
     if (extended_surface) {
         qt_extended_surface_destroy(extended_surface);

@@ -56,7 +56,7 @@ public final class SdActivityHost {
         }
     };
     private static final class Remote {
-        Entry caller;ActivityInfo info;String who;int requestCode;boolean awaiting=true,ready,backgrounded;
+        Entry caller;ActivityInfo info;String who;int requestCode;IBinder callbackToken;boolean awaiting=true,ready,backgrounded;
     }
     private static boolean remoteLaunchPending(){for(Remote r:remoteActivities)if(r.awaiting)return true;return false;}
     private static volatile List<ActivityManager.RunningTaskInfo> taskSnapshot=Collections.emptyList();
@@ -128,6 +128,8 @@ public final class SdActivityHost {
         Binder token;Object record;ActivityInfo info;Intent intent;Activity activity;boolean resumed,stopped,idle;
         IBinder resultTo;String resultWho;int requestCode=-1;
         IBinder remoteResult;
+        ComponentName remoteCaller;
+        boolean remoteForResult;
         final ArrayList<IBinder> remoteObservers=new ArrayList<IBinder>();
     }
     private static List<IBinder> remoteCallbacks(Entry entry){
@@ -146,11 +148,14 @@ public final class SdActivityHost {
     public static ComponentName component(IBinder token){Entry e=find(token);return new ComponentName(e.info.packageName,e.info.name);}
     public static ComponentName callingActivity(IBinder token){
         Entry e=find(token);
+        if(e.remoteForResult&&e.remoteCaller!=null)return e.remoteCaller;
         if(e.requestCode<0||e.resultTo==null)return null;
         for(Entry caller:stack)if(caller.token==e.resultTo)return new ComponentName(caller.info.packageName,caller.info.name);
         return null;
     }
     public static String callingPackage(IBinder token){
+        Entry e=find(token);
+        if(e.remoteForResult)return e.remoteCaller!=null?e.remoteCaller.getPackageName():SdApkPackage.NAME;
         ComponentName caller=callingActivity(token);
         return caller==null?null:caller.getPackageName();
     }
@@ -158,7 +163,6 @@ public final class SdActivityHost {
     public static void requestOrientation(IBinder token,int requested){
         Entry e=find(token);
         if(requested<ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED||requested>ActivityInfo.SCREEN_ORIENTATION_LOCKED)throw new IllegalArgumentException("Unknown orientation request");
-        if(requested==ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE||requested==ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE||requested==ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE||requested==ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE||requested==ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT)throw new UnsupportedOperationException("The current host output supports portrait orientation");
         e.info.screenOrientation=requested;
         System.err.println("SDACTIVITY=orientation_requested|value="+requested+"|configuration=portrait|activity="+e.info.name);
     }
@@ -232,7 +236,12 @@ public final class SdActivityHost {
         if(pendingStarts.get()>0){System.err.println("SDACTIVITY=activity_stack_empty|pending_starts="+pendingStarts.get());return;}
         if(remoteLaunchPending())return;
         if(SdInstrumentation.requested()){System.err.println("SDINSTRUMENTATION=activity_stack_empty|process_retained=true");return;}
-        if(lastFinished!=null&&lastFinished.remoteResult!=null){System.err.println("SDACTIVITY=remote_stack_empty|process_retained=true");return;}
+        if(lastFinished!=null&&lastFinished.remoteResult!=null){
+            hostVisible=false;
+            SdWindowHost.moveTaskToBack();
+            System.err.println("SDACTIVITY=remote_stack_empty|process_retained=true");
+            return;
+        }
         try{SdServiceHost.closeAll();}catch(Exception failure){throw new IllegalStateException("Service cleanup failed",failure);}
         SdWindowHost.stop();System.exit(0);
     }
@@ -326,8 +335,10 @@ public final class SdActivityHost {
         launch(request,resultTo,resultWho,requestCode,null,referrer);
     }
     private static void launch(Intent request,IBinder resultTo,String resultWho,int requestCode,IBinder remoteResult,String referrer)throws Exception{
+        launch(request,resultTo,resultWho,requestCode,remoteResult,referrer,null,false);
+    }
+    private static void launch(Intent request,IBinder resultTo,String resultWho,int requestCode,IBinder remoteResult,String referrer,ComponentName remoteCaller,boolean remoteForResult)throws Exception{
         if(Looper.myLooper()!=Looper.getMainLooper())throw new IllegalStateException("Activity launch must use main Looper");
-        if(!SdWindowHost.isStarted())SdRuntime.ensureUiHost();
         List<ResolveInfo> candidates=SdApkPackage.resolveActivities(request,request.getType(),0);
         if(candidates.isEmpty())throw new ActivityNotFoundException(request.toString());
         ActivityInfo info=candidates.get(0).activityInfo;
@@ -336,6 +347,7 @@ public final class SdActivityHost {
             if(remoteResult!=null)throw new SecurityException("Remote Activity reached the wrong process");
             startRemote(request,info,resultTo,resultWho,requestCode);return;
         }
+        if(!SdWindowHost.isStarted())SdRuntime.ensureUiHost();
         if(reuseClearTop(request,info,requestCode,remoteResult,referrer))return;
         Entry previous=stack.isEmpty()?null:stack.get(stack.size()-1);
         boolean singleTop=info.launchMode==ActivityInfo.LAUNCH_SINGLE_TOP||(request.getFlags()&Intent.FLAG_ACTIVITY_SINGLE_TOP)!=0;
@@ -355,6 +367,8 @@ public final class SdActivityHost {
         }
         final Entry e=new Entry();e.token=new Binder();e.info=info;e.intent=new Intent(request).setComponent(new ComponentName(info.packageName,info.name));
         e.remoteResult=remoteResult;
+        e.remoteCaller=remoteCaller;
+        e.remoteForResult=remoteForResult;
         if(requestCode>=0){find(resultTo);e.resultTo=resultTo;e.resultWho=resultWho;e.requestCode=requestCode;}
         info.applicationInfo=ActivityThread.currentApplication().getApplicationInfo();
         final ActivityThread thread=ActivityThread.currentActivityThread();
@@ -458,14 +472,16 @@ public final class SdActivityHost {
     private static void startRemote(Intent intent,ActivityInfo info,IBinder resultTo,String who,int requestCode){
         final Remote remote=new Remote();remote.info=info;remote.who=who;remote.requestCode=requestCode;
         remote.caller=resultTo!=null?find(resultTo):stack.isEmpty()?null:stack.get(stack.size()-1);
-        if(remote.caller==null)throw new IllegalStateException("Remote Activity requires a live task owner");
-        remoteActivities.add(remote);pause(remote.caller);
-        SdRemoteActivities.start(new Intent(intent),info,new SdRemoteActivities.Lifecycle(){
+        if(requestCode>=0&&remote.caller==null)throw new IllegalStateException("Remote Activity result requires a live caller");
+        remoteActivities.add(remote);
+        if(remote.caller!=null)pause(remote.caller);
+        String callerClass=remote.caller!=null?remote.caller.info.name:null;
+        remote.callbackToken=SdRemoteActivities.start(new Intent(intent),info,callerClass,requestCode>=0,new SdRemoteActivities.Lifecycle(){
             public void ready(){
                 if(!remoteActivities.contains(remote)||remote.ready)return;
                 remote.awaiting=false;remote.ready=true;
                 flushPendingTransitions("remote-ready");
-                if(stack.contains(remote.caller)){pause(remote.caller);stop(remote.caller);}
+                if(remote.caller!=null&&stack.contains(remote.caller)){pause(remote.caller);stop(remote.caller);}
                 refreshTask();System.err.println("SDACTIVITY=remote_ready|class="+remote.info.name+"|process="+remote.info.processName);
             }
             public void finished(int code,Intent value,boolean foreground){completeRemote(remote,code,value,foreground);}
@@ -487,7 +503,7 @@ public final class SdActivityHost {
     private static void completeRemote(Remote remote,int code,Intent value,boolean foreground){
         if(!remoteActivities.remove(remote))return;
         Entry caller=remote.caller;
-        if(stack.contains(caller)&&caller.activity!=null&&!caller.activity.isFinishing()&&remote.requestCode>=0){
+        if(caller!=null&&stack.contains(caller)&&caller.activity!=null&&!caller.activity.isFinishing()&&remote.requestCode>=0){
             ArrayList<ResultInfo> results=new ArrayList<ResultInfo>();results.add(new ResultInfo(remote.who,remote.requestCode,code,value));
             ActivityThread.currentActivityThread().handleSendResult(caller.token,results,"SailDroid remote Activity finished");
             System.err.println("SDACTIVITY=remote_result_delivered|request_code="+remote.requestCode+"|result_code="+code);
@@ -498,14 +514,19 @@ public final class SdActivityHost {
         }
     }
     public static void requestRemoteStart(final Intent intent,final IBinder callback){
+        requestRemoteStart(intent,callback,SdApkPackage.NAME,null,false);
+    }
+    public static void requestRemoteStart(final Intent intent,final IBinder callback,final String callerPkg,final String callerClass,final boolean forResult){
         final Intent snapshot=new Intent(intent);
+        final ComponentName remoteCaller=callerPkg!=null&&callerClass!=null?new ComponentName(callerPkg,callerClass):null;
+        final String referrer=callerPkg!=null?callerPkg:SdApkPackage.NAME;
         post(new Runnable(){
             public void run(){
                 try{
                     boolean idle=stack.isEmpty();
                     SdRuntime.ensureUiHost();
                     if(idle)hostVisibility(true);
-                    launch(snapshot,null,null,-1,callback,SdApkPackage.NAME);
+                    launch(snapshot,null,null,-1,callback,referrer,remoteCaller,forResult);
                     // Complete the foreground handoff before the queued Activity launch runs.
                     hostVisibility(true);
                     org.saildroid.host.HostApi.activateSelf();
@@ -513,6 +534,19 @@ public final class SdActivityHost {
                     try{SdRemoteActivities.finish(callback,Activity.RESULT_CANCELED,null,false);}catch(RemoteException ignored){}
                     throw new IllegalStateException("Remote Activity launch failed",failure);
                 }
+            }
+        });
+    }
+    public static void requestRemoteFinish(final IBinder callback){
+        if(callback==null)return;
+        post(new Runnable(){
+            public void run(){
+                ArrayList<Entry> matched=new ArrayList<Entry>();
+                for(int i=stack.size()-1;i>=0;i--){
+                    Entry candidate=stack.get(i);
+                    if(candidate.remoteResult==callback||candidate.remoteObservers.contains(callback))matched.add(candidate);
+                }
+                for(Entry candidate:matched)requestFinish(candidate.token,Activity.RESULT_CANCELED,null);
             }
         });
     }
@@ -588,7 +622,11 @@ public final class SdActivityHost {
     }
     public static void requestFinishSubActivities(final IBinder token,final String who,final int requestCode){
         final Entry caller=find(token);
-        for(Remote remote:remoteActivities)if(remote.caller==caller&&remote.requestCode==requestCode&&Objects.equals(remote.who,who))throw new UnsupportedOperationException("Closing a pending remote sub-Activity requires its process endpoint");
+        for(Remote remote:new ArrayList<Remote>(remoteActivities)){
+            if(remote.caller==caller&&remote.requestCode==requestCode&&Objects.equals(remote.who,who)){
+                SdRemoteActivities.requestFinish(remote.info,remote.callbackToken);
+            }
+        }
         post(new Runnable(){public void run(){
             if(!stack.contains(caller))return;
             ArrayList<Entry> matched=new ArrayList<Entry>();

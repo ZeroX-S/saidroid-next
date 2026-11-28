@@ -44,6 +44,19 @@ public final class SdPackageManagerService implements InvocationHandler {
         }
         return null;
     }
+    private static final Set<String> CORE_FEATURES = new LinkedHashSet<String>(Arrays.asList(
+            "android.hardware.touchscreen",
+            "android.hardware.touchscreen.multitouch",
+            "android.hardware.touchscreen.multitouch.distinct",
+            "android.hardware.faketouch",
+            "android.hardware.wifi",
+            "android.hardware.screen.portrait",
+            "android.hardware.screen.landscape",
+            "android.software.webview"
+    ));
+    private static FeatureInfo featureInfo(String name){
+        FeatureInfo fi=new FeatureInfo();fi.name=name;return fi;
+    }
     private static PackageParser.Package platform;
     private static synchronized PermissionInfo permissionInfo(String name,int flags)throws Exception{
         if(name==null)throw new IllegalArgumentException("Permission name required");
@@ -138,10 +151,12 @@ public final class SdPackageManagerService implements InvocationHandler {
         }
         if(n.equals("hasSystemFeature")){
             String feature=(String)a[0];
-            if (PackageManager.FEATURE_SIP.equals(feature)) return (Integer)a[1] == 0 && Build.VERSION.SDK_INT == 28 && SdSipService.available();
-            if (PackageManager.FEATURE_SIP_VOIP.equals(feature)) return (Integer)a[1] == 0 && SdRtp.available();
-            if ("android.hardware.microphone".equals(feature)) return (Integer)a[1] == 0 && SdAudio.recordingAvailable();
-            if((Integer)a[1]!=0||!("android.hardware.camera".equals(feature)||"android.hardware.camera.any".equals(feature)||"android.hardware.camera.front".equals(feature))||!SdCamera.available())return false;
+            int reqVersion=(Integer)a[1];
+            if (CORE_FEATURES.contains(feature)) return reqVersion <= 0;
+            if (PackageManager.FEATURE_SIP.equals(feature)) return reqVersion == 0 && Build.VERSION.SDK_INT == 28 && SdSipService.available();
+            if (PackageManager.FEATURE_SIP_VOIP.equals(feature)) return reqVersion == 0 && SdRtp.available();
+            if ("android.hardware.microphone".equals(feature)) return reqVersion == 0 && SdAudio.recordingAvailable();
+            if(reqVersion!=0||!("android.hardware.camera".equals(feature)||"android.hardware.camera.any".equals(feature)||"android.hardware.camera.front".equals(feature))||!SdCamera.available())return false;
             if("android.hardware.camera.any".equals(feature))return true;
             int facing="android.hardware.camera.front".equals(feature)?android.hardware.Camera.CameraInfo.CAMERA_FACING_FRONT:android.hardware.Camera.CameraInfo.CAMERA_FACING_BACK;
             for(int index=0;index<android.hardware.Camera.getNumberOfCameras();index++){
@@ -150,7 +165,32 @@ public final class SdPackageManagerService implements InvocationHandler {
             }
             return false;
         }
-        if(n.equals("getSystemAvailableFeatures"))return new ParceledListSlice<FeatureInfo>(Collections.<FeatureInfo>emptyList());
+        if(n.equals("getSystemAvailableFeatures")){
+            ArrayList<FeatureInfo> list=new ArrayList<FeatureInfo>();
+            for(String f:CORE_FEATURES)list.add(featureInfo(f));
+            try{if(Build.VERSION.SDK_INT==28&&SdSipService.available())list.add(featureInfo(PackageManager.FEATURE_SIP));}catch(Throwable ignored){}
+            try{if(SdRtp.available())list.add(featureInfo(PackageManager.FEATURE_SIP_VOIP));}catch(Throwable ignored){}
+            try{if(SdAudio.recordingAvailable())list.add(featureInfo("android.hardware.microphone"));}catch(Throwable ignored){}
+            try{if(SdCamera.available())list.add(featureInfo("android.hardware.camera.any"));}catch(Throwable ignored){}
+            return new ParceledListSlice<FeatureInfo>(list);
+        }
+        if(n.equals("checkSignatures")){
+            String p1=(String)a[0],p2=(String)a[1];
+            if(app(p1)==null||app(p2)==null)return PackageManager.SIGNATURE_UNKNOWN_PACKAGE;
+            return p1.equals(p2)?PackageManager.SIGNATURE_MATCH:PackageManager.SIGNATURE_NO_MATCH;
+        }
+        if(n.equals("checkUidSignatures")){
+            int u1=(Integer)a[0],u2=(Integer)a[1];
+            if((u1!=Process.myUid()&&u1!=Process.SYSTEM_UID)||(u2!=Process.myUid()&&u2!=Process.SYSTEM_UID))
+                return PackageManager.SIGNATURE_UNKNOWN_PACKAGE;
+            return u1==u2?PackageManager.SIGNATURE_MATCH:PackageManager.SIGNATURE_NO_MATCH;
+        }
+        if(n.equals("getTargetSdkVersion")){
+            ApplicationInfo ai=app((String)a[0]);
+            if(ai==null)throw new RemoteException("Unknown package: "+a[0]);
+            return ai.targetSdkVersion;
+        }
+        if(n.equals("hasSystemUidErrors"))return false;
         if(n.equals("getInstallerPackageName"))return app((String)a[0])==null?null:"org.saildroid.manager";
         if(n.equals("getPermissionControllerPackageName"))return SdActivityHost.PERMISSION_CONTROLLER_PACKAGE;
         if(n.equals("isPackageSuspendedForUser")){if(app((String)a[0])==null)throw new IllegalArgumentException("Unknown package");return false;}

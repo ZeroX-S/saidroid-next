@@ -61,7 +61,7 @@ class WebHost : public QObject {
     QTimer renderTimer, watchdog;
     QByteArray incoming, outgoing;
     int width, height;
-    bool renderPending = true, frameDirty = true, awaitingAck = false, initialized = false, configured = false, terminationHooked = false, active = true;
+    bool renderPending = true, frameDirty = false, awaitingAck = false, initialized = false, configured = false, terminationHooked = false, active = true;
     quint64 serial = 0, renders = 0, sentFrames = 0;
     QElapsedTimer lifetime;
     bool touchActive=false;
@@ -118,7 +118,7 @@ class WebHost : public QObject {
                 window.setGeometry(0,0,w,h); window.contentItem()->setSize(QSizeF(w,h));
                 root->setSize(QSizeF(w,h));
                 fbo.reset(new QOpenGLFramebufferObject(QSize(w,h),QOpenGLFramebufferObject::CombinedDepthStencil));
-                window.setRenderTarget(fbo.get()); frameDirty = true;
+                window.setRenderTarget(fbo.get()); frameDirty = false;
             }
             schedule(); return;
         }

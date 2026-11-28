@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <time.h>
 
 static _Atomic int64_t g_last_thaw_mono_ms;
@@ -165,3 +167,59 @@ static int valid_signal(const uint64_t *set,int number) {if(!set||number<1||numb
 int bionic_sigaddset(uint64_t *set,int number) {if(!valid_signal(set,number))return -1;*set|=UINT64_C(1)<<(number-1);return 0;}
 int bionic_sigdelset(uint64_t *set,int number) {if(!valid_signal(set,number))return -1;*set&=~(UINT64_C(1)<<(number-1));return 0;}
 int bionic_sigismember(const uint64_t *set,int number) {return valid_signal(set,number)?!!(*set&(UINT64_C(1)<<(number-1))):-1;}
+int bionic_sigpending(uint64_t *set) {
+    if(!set){errno=EFAULT;return -1;}
+    sigset_t host;
+    int rc=sigpending(&host);
+    if(rc==0)*set=from_host_mask(&host);
+    return rc;
+}
+int bionic_sigsuspend(const uint64_t *mask) {
+    if(!mask){errno=EFAULT;return -1;}
+    sigset_t host;
+    to_host_mask(*mask,&host);
+    return sigsuspend(&host);
+}
+int bionic_sigwait(const uint64_t *set,int *sig) {
+    if(!set||!sig)return EINVAL;
+    sigset_t host;
+    to_host_mask(*set,&host);
+    int out=0;
+    int rc=sigwait(&host,&out);
+    if(rc==0)*sig=(out==SIGRTMIN)?33:out;
+    return rc;
+}
+int bionic_sigtimedwait(const uint64_t *set,siginfo_t *info,const struct timespec *timeout) {
+    if(!set){errno=EFAULT;return -1;}
+    sigset_t host;
+    to_host_mask(*set,&host);
+    int rc=sigtimedwait(&host,info,timeout);
+    return (rc==SIGRTMIN)?33:rc;
+}
+int bionic_sigwaitinfo(const uint64_t *set,siginfo_t *info) {
+    return bionic_sigtimedwait(set,info,NULL);
+}
+int bionic_ppoll(struct pollfd *fds,nfds_t nfds,const struct timespec *tmo_p,const uint64_t *sigmask) {
+    sigset_t host;
+    if(sigmask)to_host_mask(*sigmask,&host);
+    return ppoll(fds,nfds,tmo_p,sigmask?&host:NULL);
+}
+int bionic_epoll_pwait(int epfd,struct epoll_event *events,int maxevents,int timeout,const uint64_t *sigmask) {
+    sigset_t host;
+    if(sigmask)to_host_mask(*sigmask,&host);
+    return epoll_pwait(epfd,events,maxevents,timeout,sigmask?&host:NULL);
+}
+int bionic_sigprocmask64(int how,const uint64_t *input,uint64_t *output) {return bionic_sigprocmask(how,input,output);}
+int bionic_pthread_sigmask64(int how,const uint64_t *input,uint64_t *output) {return bionic_pthread_sigmask(how,input,output);}
+int bionic_sigemptyset64(uint64_t *set) {return bionic_sigemptyset(set);}
+int bionic_sigfillset64(uint64_t *set) {return bionic_sigfillset(set);}
+int bionic_sigaddset64(uint64_t *set,int number) {return bionic_sigaddset(set,number);}
+int bionic_sigdelset64(uint64_t *set,int number) {return bionic_sigdelset(set,number);}
+int bionic_sigismember64(const uint64_t *set,int number) {return bionic_sigismember(set,number);}
+int bionic_sigpending64(uint64_t *set) {return bionic_sigpending(set);}
+int bionic_sigsuspend64(const uint64_t *mask) {return bionic_sigsuspend(mask);}
+int bionic_sigwait64(const uint64_t *set,int *sig) {return bionic_sigwait(set,sig);}
+int bionic_sigtimedwait64(const uint64_t *set,siginfo_t *info,const struct timespec *timeout) {return bionic_sigtimedwait(set,info,timeout);}
+int bionic_sigwaitinfo64(const uint64_t *set,siginfo_t *info) {return bionic_sigwaitinfo(set,info);}
+int bionic_ppoll64(struct pollfd *fds,nfds_t nfds,const struct timespec *tmo_p,const uint64_t *sigmask) {return bionic_ppoll(fds,nfds,tmo_p,sigmask);}
+int bionic_epoll_pwait64(int epfd,struct epoll_event *events,int maxevents,int timeout,const uint64_t *sigmask) {return bionic_epoll_pwait(epfd,events,maxevents,timeout,sigmask);}

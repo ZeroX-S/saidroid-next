@@ -107,7 +107,7 @@ EGLDisplay bionic_eglGetDisplay(void *native) {
 /* Successful submissions to each actual HWUI/Wayland queue. These are
  * submission counters, not display presentation timestamps. */
 struct queue_frames {int id;uint64_t frames;struct queue_frames *next;};
-struct surface_queue {EGLSurface surface;int id;uint64_t gen;struct surface_queue *next;};
+struct surface_queue {EGLSurface surface;int id;uint64_t gen;int interval_zeroed;struct surface_queue *next;};
 static pthread_mutex_t frames_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct queue_frames *queue_frames;
 static struct surface_queue *surface_queues;
@@ -119,12 +119,39 @@ static int remember_queue(EGLSurface surface, int id, uint64_t gen) {
         queue->surface = surface;
         queue->id = id;
         queue->gen = gen;
+        queue->interval_zeroed = 0;
         queue->next = surface_queues;
         surface_queues = queue;
         queue_frame(id);
     }
     pthread_mutex_unlock(&frames_lock);
     return queue != NULL;
+}
+/* Offscreen (-4w, -4h) subsurfaces never receive compositor frame callbacks.
+ * Android's Choreographer already paces UI/RenderThread frames; zero the
+ * libhybris Wayland swap interval once the surface is bound on RenderThread so
+ * eglSwapBuffers can never block indefinitely on an occluded subsurface. */
+static void ensure_nonblocking_swap_interval(EGLDisplay d, EGLSurface surface) {
+    int need_zero = 0;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *s = surface_queues; s; s = s->next) {
+        if (s->surface == surface) {
+            if (!s->interval_zeroed) {
+                s->interval_zeroed = 1;
+                need_zero = 1;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    if (need_zero) {
+        EGLBoolean (*set_interval)(EGLDisplay, EGLint) = entry("eglSwapInterval");
+        if (set_interval) {
+            pthread_rwlock_rdlock(&window_mappings);
+            (void)set_interval(d, 0);
+            pthread_rwlock_unlock(&window_mappings);
+        }
+    }
 }
 int64_t sd_hwui_submitted_frames(void *window){int id=hwui_identify?hwui_identify(window):0;if(!id)return -1;pthread_mutex_lock(&frames_lock);struct queue_frames *q=queue_frame(id);int64_t count=q?(int64_t)q->frames:-1;pthread_mutex_unlock(&frames_lock);return count;}
 static int submitted(EGLSurface surface,int *id_out,uint64_t *gen_out){
@@ -229,6 +256,7 @@ EGLSurface sd_egl_host_create_window(EGLDisplay d,EGLConfig c,void *window,const
 EGLBoolean sd_egl_host_swap(EGLDisplay d,EGLSurface surface){
     EGLBoolean(*fn)(EGLDisplay,EGLSurface)=entry("eglSwapBuffers");
     if(!fn)return unsupported(0x3001);
+    ensure_nonblocking_swap_interval(d,surface);
     pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,surface);pthread_rwlock_unlock(&window_mappings);return result;
 }
 EGLBoolean bionic_eglSwapInterval(EGLDisplay d,EGLint interval){
@@ -272,6 +300,7 @@ EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,co
      * KHR contract through its platform-aware EXT wrapper. */
     EGLBoolean(*fn)(EGLDisplay,EGLSurface,const EGLint*,EGLint)=entry("eglSwapBuffersWithDamageEXT");
     if(!fn)return bionic_eglSwapBuffers(d,surface);
+    ensure_nonblocking_swap_interval(d,surface);
     pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,surface,rects,count);pthread_rwlock_unlock(&window_mappings);
     return hwui_swapped(surface,result);
 }

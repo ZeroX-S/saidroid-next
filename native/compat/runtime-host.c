@@ -2,8 +2,10 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <malloc.h>
+#include <math.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +13,9 @@
 #include <stdatomic.h>
 #include <unistd.h>
 #include <netdb.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <jni.h>
 #include <pthread.h>
 
@@ -247,4 +251,101 @@ ssize_t bionic___pwrite_chk(int fd,const void *buffer,size_t count,
         off_t offset,size_t buffer_size) {
     _Static_assert(sizeof(off_t)==sizeof(off64_t), "AArch64 off_t required");
     return bionic___pwrite64_chk(fd,buffer,count,(off64_t)offset,buffer_size);
+}
+
+/* Correct ABI width/return types where libc_bio.so.0 diverges from Bionic:
+ * - bionic___isfinite in libc_bio.so.0 took float instead of double;
+ * - bionic___get_h_errno returned int instead of int*. */
+int bionic___isfinite(double x) { return isfinite(x); }
+int bionic___isfinitef(float x) { return isfinite(x); }
+int bionic___isfinitel(long double x) { return isfinite(x); }
+int bionic___isnan(double x) { return isnan(x); }
+int bionic___isnanf(float x) { return isnan(x); }
+int bionic___isnanl(long double x) { return isnan(x); }
+int bionic___isinf(double x) { return isinf(x); }
+int bionic___isinff(float x) { return isinf(x); }
+int bionic___isinfl(long double x) { return isinf(x); }
+int *bionic___get_h_errno(void) { return __h_errno_location(); }
+char *bionic___gnu_strerror_r(int errnum, char *buf, size_t buflen) {
+    return strerror_r(errnum, buf, buflen);
+}
+
+/* Bionic declares ioctl(int, int, ...); zero-extend 32-bit request codes so
+ * negative signed ints (e.g. 0xc0306201) are not sign-extended to 64 bits. */
+int bionic_ioctl(int fd, int request, ...) {
+    va_list ap;
+    va_start(ap, request);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    return ioctl(fd, (unsigned long)(unsigned int)request, arg);
+}
+
+static const char *sd_resolve_exec_path(const char *pathname, char *buf, size_t cap) {
+    if (!pathname) return NULL;
+    const char *base = NULL;
+    if (strncmp(pathname, "/system/bin/", 12) == 0) base = pathname + 12;
+    else if (strncmp(pathname, "/system/xbin/", 13) == 0) base = pathname + 13;
+    if (base && *base && strchr(base, '/') == NULL) {
+        const char *root = getenv("ANDROID_ROOT");
+        if (root && *root == '/') {
+            int n = snprintf(buf, cap, "%s/bin/%s", root, base);
+            if (n > 0 && (size_t)n < cap && access(buf, X_OK) == 0) return buf;
+        }
+        if (strcmp(base, "sh") == 0 && access("/bin/sh", X_OK) == 0) return "/bin/sh";
+    }
+    return pathname;
+}
+
+int bionic_execve(const char *pathname, char *const argv[], char *const envp[]) {
+    if (!pathname) { errno = EFAULT; return -1; }
+    char rewritten[PATH_MAX];
+    const char *target = sd_resolve_exec_path(pathname, rewritten, sizeof(rewritten));
+    char *const *source_env = envp ? envp : environ;
+    size_t count = 0;
+    if (source_env) {
+        while (source_env[count]) count++;
+    }
+    char **clean_env = calloc(count + 1, sizeof(char *));
+    if (!clean_env) { errno = ENOMEM; return -1; }
+    size_t out = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strncmp(source_env[i], "LD_PRELOAD=", 11) == 0) continue;
+        clean_env[out++] = source_env[i];
+    }
+    clean_env[out] = NULL;
+    int rc = execve(target, argv, clean_env);
+    int saved_errno = errno;
+    free(clean_env);
+    errno = saved_errno;
+    return rc;
+}
+
+int bionic_execv(const char *pathname, char *const argv[]) {
+    return bionic_execve(pathname, argv, environ);
+}
+
+int bionic_execvp(const char *file, char *const argv[]) {
+    if (!file) { errno = EFAULT; return -1; }
+    if (strchr(file, '/') != NULL) return bionic_execve(file, argv, environ);
+    const char *path_env = getenv("PATH");
+    if (!path_env || !*path_env) path_env = "/usr/bin:/bin";
+    const char *p = path_env;
+    int got_eacces = 0;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
+        char candidate[PATH_MAX];
+        int n = (dir_len == 0)
+                    ? snprintf(candidate, sizeof(candidate), "./%s", file)
+                    : snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)dir_len, p, file);
+        if (n > 0 && (size_t)n < sizeof(candidate)) {
+            bionic_execve(candidate, argv, environ);
+            if (errno == EACCES) got_eacces = 1;
+            else if (errno != ENOENT && errno != ENOTDIR) return -1;
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    errno = got_eacces ? EACCES : ENOENT;
+    return -1;
 }

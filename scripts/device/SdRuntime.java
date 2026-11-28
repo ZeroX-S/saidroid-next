@@ -116,6 +116,7 @@ public final class SdRuntime {
             // the first private Binder use.
             if(SdKernelServices.enabled()){org.saildroid.host.HostApi.awaitBroker();SdStartup.phase("broker_ready");SdBridge.startBinderPool();}
             if(!serviceProcess&&!SdInstrumentation.requested()){SdWindowHost.install(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));String desktopId=System.getenv("SAILDROID_DESKTOP_ID");SdWindowHost.start(SdApkPackage.NAME,desktopId!=null?desktopId:"saildroid-"+SdApkPackage.NAME);}
+            try{org.saildroid.host.HostApi.releaseHeavy();}catch(LinkageError | RuntimeException ignored){}
             // This is an application process. systemMain() initializes Android's
             // system-process renderer and is not its application attach path.
             Constructor<ActivityThread> threadConstructor=ActivityThread.class.getDeclaredConstructor();threadConstructor.setAccessible(true);

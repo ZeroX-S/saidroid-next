@@ -5,7 +5,7 @@ import org.json.JSONObject;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.util.Map;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 
 /** One isolated Qt/WPE host per WebView. Triple-slot SHM mailbox decouples WPE rendering from UI draw. */
@@ -36,12 +36,14 @@ public final class SdWebEngine {
     private static final java.util.concurrent.atomic.AtomicLong nextShmId = new java.util.concurrent.atomic.AtomicLong();
     private final Listener listener;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final ArrayBlockingQueue<JSONObject> commands = new ArrayBlockingQueue<JSONObject>(128);
+    private final LinkedBlockingDeque<JSONObject> commands = new LinkedBlockingDeque<JSONObject>(512);
+    private final Object queueLock = new Object();
     private final Object slotLock = new Object();
     private volatile boolean closed;
     private volatile boolean active = true;
     private java.lang.Process process;
-    private Bitmap bitmap;
+    private final Bitmap[] bitmaps = new Bitmap[2];
+    private int bitmapIndex = 0;
     private final byte[][] pipeSlots = new byte[SHM_SLOT_COUNT][];
     private File shmFile;
     private RandomAccessFile shmHandle;
@@ -86,19 +88,22 @@ public final class SdWebEngine {
                 }
             }
             try {
-                if (bitmap == null || bitmap.getWidth() != w || bitmap.getHeight() != h) {
-                    if (bitmap != null) bitmap.recycle();
-                    bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                int idx = bitmapIndex;
+                bitmapIndex = idx ^ 1;
+                Bitmap target = bitmaps[idx];
+                if (target == null || target.getWidth() != w || target.getHeight() != h) {
+                    target = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    bitmaps[idx] = target;
                 }
-                bitmap.copyPixelsFromBuffer(frameSource);
+                target.copyPixelsFromBuffer(frameSource);
                 if (System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS") != null && seq <= 20) {
                     try (java.io.FileOutputStream dump = new java.io.FileOutputStream(profile + "/frame-" + seq + ".png")) {
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, dump);
+                        target.compress(Bitmap.CompressFormat.PNG, 100, dump);
                     } catch (IOException diagnostic) {
                         System.err.println("SDWEBVIEW=frame_dump_failed");
                     }
                 }
-                listener.frame(bitmap, seq);
+                listener.frame(target, seq);
             } catch (Throwable failure) {
                 fail("frame:" + failure.getClass().getSimpleName());
             } finally {
@@ -262,12 +267,30 @@ public final class SdWebEngine {
         }
     }
     public boolean send(JSONObject command) {
-        if(closed)return false;
-        if(command!=null&&"visibility".equals(command.optString("op"))){
+        if(closed||command==null)return false;
+        String op=command.optString("op");
+        if("visibility".equals(op)){
             updateActiveState(command.optBoolean("active",true));
         }
-        if(!commands.offer(command)){fail("command queue overflow");return false;}
-        return true;
+        boolean isTouchMove="touch".equals(op)&&command.optInt("action",-1)==2;
+        synchronized(queueLock){
+            if(closed)return false;
+            if(isTouchMove){
+                JSONObject tail=commands.peekLast();
+                if(tail!=null&&"touch".equals(tail.optString("op"))&&tail.optInt("action",-1)==2){
+                    commands.pollLast();
+                }
+                if(!commands.offerLast(command)){
+                    return true;
+                }
+                return true;
+            }
+            if(!commands.offerLast(command)){
+                fail("command queue overflow");
+                return false;
+            }
+            return true;
+        }
     }
     private void fail(final String reason) {
         if(closed)return;close();

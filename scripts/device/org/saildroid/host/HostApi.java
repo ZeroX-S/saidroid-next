@@ -5,6 +5,7 @@ public final class HostApi {
     static { System.load(System.getenv("ANDROID_ROOT")+"/lib/libsdhostapi.so"); }
     private HostApi(){}
     public static native void ready();
+    public static native void releaseHeavy();
     public static native void setProcessFlag(String flag, boolean active);
     /** Blocks until the session's private Binder registry is ready. */
     public static native void awaitBroker();

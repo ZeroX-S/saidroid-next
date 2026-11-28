@@ -97,6 +97,19 @@ extern "C" void sd_host_audio_active_delta(int delta) {
     }
   }
 }
+static std::atomic<bool> heavy_held{false};
+extern "C" void sd_host_release_heavy() {
+  if (!registered || !bus)
+    return;
+  if (!heavy_held.exchange(false, std::memory_order_acq_rel))
+    return;
+  try {
+    auto v = call(bus, "ReleaseHeavy", g_variant_new("(s)", instance.c_str()));
+    g_variant_unref(v);
+  } catch (const std::exception &e) {
+    std::cerr << "SDHOST=lease_error|" << e.what() << '\n';
+  }
+}
 extern "C" void sd_host_java_ready() {
   if (!registered)
     return;
@@ -104,8 +117,7 @@ extern "C" void sd_host_java_ready() {
     state("art-running");
     std::cerr << "SDHOST=lifecycle_ready|pid=" << getpid()
               << "|key=" << instance << '\n';
-    auto v = call(bus, "ReleaseHeavy", g_variant_new("(s)", instance.c_str()));
-    g_variant_unref(v);
+    sd_host_release_heavy();
   } catch (const std::exception &e) {
     std::cerr << "SDHOST=lease_error|" << e.what() << '\n';
   }
@@ -199,6 +211,7 @@ extern "C" int sd_host_prepare_art() {
         g_variant_unref(r);
         if (ok) {
           acquired = true;
+          heavy_held.store(true, std::memory_order_release);
           break;
         }
         wakeup.wait_up_to_ms(seen, 50);
@@ -322,7 +335,9 @@ static void environment(const fs::path &root) {
   // The Android linker resolves allocator/mapper hooks while loading libui.
   // Publish the component's gralloc wrappers before that first resolution.
   trusted(root / "lib/libsdtexture-host.so");
-  std::string preload = (root / "lib/libsdtexture-host.so").string() + ":";
+  trusted(root / "lib/libsdcompat.so");
+  std::string preload = (root / "lib/libsdtexture-host.so").string() + ":" +
+                        (root / "lib/libsdcompat.so").string() + ":";
   if (fs::exists(root / "lib/libpthread_bio.so.0"))
     preload += (root / "lib/libpthread_bio.so.0").string() + ":";
   if (fs::exists(root / "lib/libsdstrictmath-fdlibm.so")) {
@@ -333,8 +348,7 @@ static void environment(const fs::path &root) {
     trusted(root / "lib/libsdcharacter-icu63.so");
     preload += (root / "lib/libsdcharacter-icu63.so").string() + ":";
   }
-  preload += (root / "lib/libsdcompat.so").string() + ":" +
-             (root / "lib/libdl_bio.so.0").string() + ":libresolv.so.2";
+  preload += (root / "lib/libdl_bio.so.0").string() + ":libresolv.so.2";
   env("LD_PRELOAD", preload);
   // glibc >= 2.35 registers rseq per thread on Linux >= 4.18, which Chromium's
   // Android BaselinePolicyAndroid rejects (!BUILDFLAG(IS_ANDROID) guard).
@@ -688,6 +702,14 @@ int main(int argc, char **argv) {
       env("SAILDROID_LAUNCH_MONO_MS", std::to_string(launch_mono_ms));
       execv(raw[0], raw.data());
       throw std::runtime_error("Host environment exec failed");
+    }
+    if (runtime && action.empty() && !broker && !session) {
+      signal(SIGPIPE, SIG_IGN);
+      sigset_t art_sigset;
+      sigemptyset(&art_sigset);
+      sigaddset(&art_sigset, SIGQUIT);
+      sigaddset(&art_sigset, SIGUSR1);
+      pthread_sigmask(SIG_BLOCK, &art_sigset, nullptr);
     }
     connect_manager(root);
     if (!action.empty()) {

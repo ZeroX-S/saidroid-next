@@ -199,7 +199,13 @@ int sd_gpu_graveyard_step(struct sd_gpu_graveyard *gy, int teardown_mode) {
         reap_generation(gy, g, now, g->reap_reason ? g->reap_reason : "reaped");
     }
 
-    return gy->head ? next_timeout_ms : -1;
+    if (!gy->head) {
+        gy->frame_callback_armed = 0;
+        gy->sync_callback_armed = 0;
+        return -1;
+    }
+
+    return next_timeout_ms;
 }
 
 void sd_gpu_graveyard_force_reap_all(struct sd_gpu_graveyard *gy, const char *reason) {
@@ -207,6 +213,8 @@ void sd_gpu_graveyard_force_reap_all(struct sd_gpu_graveyard *gy, const char *re
     int64_t now = gy->ops.clock_ns ? gy->ops.clock_ns(gy->ctx) : 0;
     struct sd_gpu_gen *list = gy->head;
     gy->head = NULL;
+    gy->frame_callback_armed = 0;
+    gy->sync_callback_armed = 0;
     while (list) {
         struct sd_gpu_gen *g = list;
         list = g->grave_next;

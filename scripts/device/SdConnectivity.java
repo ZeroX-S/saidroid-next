@@ -20,6 +20,7 @@ public final class SdConnectivity implements InvocationHandler {
     private final HostProvider provider;
     private final Object state = new Object();
     private final Map<Integer, Subscription> registrations = new LinkedHashMap<Integer, Subscription>();
+    private volatile List<Link> lastObservedLinks = Collections.emptyList();
     private ScheduledThreadPoolExecutor worker;
     private ScheduledFuture<?> nextPoll;
     private int nextRequest = 1;
@@ -167,6 +168,20 @@ public final class SdConnectivity implements InvocationHandler {
                             });
                     osField.set(null, wrapped);
                     resolverInstalled = true;
+                    if (publishedIds.length == 0) {
+                        Thread prime = new Thread(new Runnable() {
+                            public void run() {
+                                try {
+                                    List<Link> initial = INSTANCE.provider.read();
+                                    INSTANCE.lastObservedLinks = initial;
+                                    publishNativeNetworks(initial);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }, "saildroid-net-prime");
+                        prime.setDaemon(true);
+                        prime.start();
+                    }
                 }
             } catch (Throwable ignored) { }
         }
@@ -458,8 +473,15 @@ public final class SdConnectivity implements InvocationHandler {
             int type = (Integer) args[0];
             return type == ConnectivityManager.TYPE_WIFI || type == ConnectivityManager.TYPE_MOBILE || type == ConnectivityManager.TYPE_ETHERNET;
         }
-        List<Link> links = provider.read();
-        publishNativeNetworks(links);
+        List<Link> links;
+        try {
+            links = provider.read();
+            lastObservedLinks = links;
+            publishNativeNetworks(links);
+        } catch (IOException failure) {
+            System.err.println("SDCONNECTIVITY=query_fallback|error=" + failure);
+            links = lastObservedLinks;
+        }
         Link selected = active(links);
         if (name.equals("getNetworkInfoForUid")) {
             if ((Integer) args[1] != android.os.Process.myUid()) throw new SecurityException("Cross-user network query unavailable");

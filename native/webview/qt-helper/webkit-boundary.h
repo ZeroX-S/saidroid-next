@@ -203,6 +203,7 @@ public:
         content=manager(view);cookieManager=session&&sessionCookies?sessionCookies(session(view)):context&&cookies?cookies(context(view)):nullptr;
         if(!content||!cookieManager)return false;
         QByteArray file=(QString::fromLocal8Bit(qgetenv("HOME"))+"/cookies.sqlite").toUtf8();persistent(cookieManager,file.constData(),1);
+        if(auto setPolicy=SdWebApi::web<void(*)(void*,int)>("webkit_cookie_manager_set_accept_policy"))setPolicy(cookieManager,0);
         bool ok=connectSignal(view,"decide-policy",+[](void*,void *decision,int type,void *data)->int{return static_cast<WebBoundary*>(data)->policy(decision,type);});
         ok=connectSignal(view,"create",+[](void*,void *action,void *data)->void*{static_cast<WebBoundary*>(data)->popup(action);return nullptr;})&&ok;
         ok=connectSignal(view,"script-dialog",+[](void*,void *dialog,void *data)->int{return static_cast<WebBoundary*>(data)->dialog(dialog);})&&ok;

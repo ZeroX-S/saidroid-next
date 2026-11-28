@@ -388,7 +388,7 @@ public final class SdActivityManagerService implements InvocationHandler {
         if ("stopService".equals(name)){if(SdKernelServices.enabled()&&SdRemoteServices.isRemote((Intent)args[1],(String)args[2]))return SdRemoteServices.stop((Intent)args[1],(String)args[2],(Integer)args[3]);return SdServiceHost.stop((Intent)args[1],(String)args[2],(Integer)args[3]);}
         if ("bindService".equals(name)){if(SdKernelServices.enabled()&&SdRemoteServices.isRemote((Intent)args[2],(String)args[3]))return SdRemoteServices.bind((Intent)args[2],(String)args[3],(android.app.IServiceConnection)args[4],(Integer)args[5],(String)args[6],(Integer)args[7]);return SdServiceHost.bind((Intent)args[2],(String)args[3],(android.app.IServiceConnection)args[4],(Integer)args[5],(String)args[6],(Integer)args[7]);}
         if ("bindIsolatedService".equals(name)) {
-            if(args[6]!=null)throw new UnsupportedOperationException("Isolated Service processes are unavailable");
+            if(args[6]!=null)System.err.println("SDSERVICE=bind_isolated|instance="+args[6]+"|intent="+args[2]);
             if(SdKernelServices.enabled()&&SdRemoteServices.isRemote((Intent)args[2],(String)args[3]))return SdRemoteServices.bind((Intent)args[2],(String)args[3],(android.app.IServiceConnection)args[4],(Integer)args[5],(String)args[7],(Integer)args[8]);
             return SdServiceHost.bind((Intent)args[2],(String)args[3],(android.app.IServiceConnection)args[4],(Integer)args[5],(String)args[7],(Integer)args[8]);
         }

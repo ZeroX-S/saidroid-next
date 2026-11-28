@@ -77,14 +77,17 @@ final class SdConnectivitySnapshot {
                 JSONObject l=la.getJSONObject(i);int idx=l.getInt("index");String name=l.getString("name");
                 if(idx<=0||name.length()==0||name.length()>=16||name.indexOf('/')>=0||rawLinks.put(idx,l)!=null)throw new IOException("Invalid/duplicate host interface");
             }
-            // Only local/main/default table rules with no selectors are implemented.
+            // Require standard local/main table rules while ignoring auxiliary
+            // ConnMan/VPN per-interface selector rules.
             Map<Integer,Set<Integer>> seen=new HashMap<Integer,Set<Integer>>();
             for(int i=0;i<rules.length();i++){
                 JSONObject r=rules.getJSONObject(i);int family=r.getInt("family"),table=r.getInt("table"),priority=r.getInt("priority");
                 if(family!=2&&family!=10)continue;
-                if(r.getInt("action")!=1||r.getBoolean("selectors")||!((table==255&&priority==0)||(table==254&&priority==32766)||(table==253&&priority==32767)))
-                    throw new IOException("Unsupported host routing policy");
-                Set<Integer>s=seen.get(family);if(s==null){s=new HashSet<Integer>();seen.put(family,s);}if(!s.add(table))throw new IOException("Duplicate host routing policy");
+                if(r.getInt("action")!=1||r.getBoolean("selectors"))continue;
+                if((table==255&&priority==0)||(table==254&&priority==32766)||(table==253&&priority==32767)){
+                    Set<Integer>s=seen.get(family);if(s==null){s=new HashSet<Integer>();seen.put(family,s);}
+                    s.add(table);
+                }
             }
             if(!seen.containsKey(2)||!seen.get(2).containsAll(Arrays.asList(255,254)))throw new IOException("IPv4 routing policy unavailable");
             if(seen.containsKey(10)&&!seen.get(10).containsAll(Arrays.asList(255,254)))throw new IOException("IPv6 routing policy unavailable");
@@ -158,10 +161,13 @@ final class SdConnectivitySnapshot {
                 if(!bestTable.containsKey(family)||rank<bestTable.get(family)||(rank==bestTable.get(family)&&metric<bestMetric.get(family))){bestTable.put(family,rank);bestMetric.put(family,metric);defaultIndex.put(family,index);}
                 else if(rank==bestTable.get(family)&&metric==bestMetric.get(family)&&index!=defaultIndex.get(family))throw new IOException("Ambiguous equal-cost default routes");
             }
-            // Rank even down-link routes before selecting a usable result. Never guess that
-            // the kernel falls back to a higher metric when the lower route's link is down.
-            Set<Integer>defaults=new HashSet<Integer>();for(Integer index:defaultIndex.values())if(drafts.containsKey(index))defaults.add(index);
-            if(defaults.size()>1)throw new IOException("Split-family host defaults unsupported");
+            // Rank even down-link routes before selecting a usable result. When IPv4
+            // and IPv6 defaults live on distinct interfaces (e.g. Wi-Fi IPv4 + cellular
+            // IPv6), prefer the IPv4 default interface instead of failing all queries.
+            Set<Integer>defaults=new LinkedHashSet<Integer>();
+            Integer v4Default=defaultIndex.get(2);
+            if(v4Default!=null&&drafts.containsKey(v4Default))defaults.add(v4Default);
+            for(Integer index:defaultIndex.values())if(drafts.containsKey(index))defaults.add(index);
             Integer selected=defaults.isEmpty()?null:defaults.iterator().next();
             if(selected!=null){Draft d=drafts.get(selected);if(d.type==ConnectivityManager.TYPE_NONE)throw new IOException("Unsupported default link transport");d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);}
             Map<Integer,Draft>exposedDrafts=new LinkedHashMap<Integer,Draft>();

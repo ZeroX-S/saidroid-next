@@ -214,6 +214,14 @@ public final class SdAudio implements InvocationHandler {
         if(name.equals("unregisterRecordingCallback")){unregisterCallbackBinder(recordingCallbacks,(IRecordingConfigDispatcher)args[0]);return null;}
         if(name.equals("getActiveRecordingConfigurations"))return Collections.<AudioRecordingConfiguration>emptyList();
         if(name.equals("getRingtonePlayer"))return null;
+        if(name.equals("setStreamVolume")||name.equals("adjustStreamVolume")||name.equals("adjustSuggestedStreamVolume")
+                ||name.equals("setMasterMute")||name.equals("setRingerModeExternal")||name.equals("setRingerModeInternal")
+                ||name.equals("startBluetoothSco")||name.equals("stopBluetoothSco")||name.equals("stopBluetoothScoVirtualCall")
+                ||name.equals("playSoundEffect")||name.equals("playSoundEffectVolume")
+                ||name.equals("loadSoundEffects")||name.equals("unloadSoundEffects")
+                ||name.equals("avrcpSupportsAbsoluteVolume")||name.equals("disableSafeMediaVolume")){
+            return method.getReturnType()==Boolean.TYPE?Boolean.FALSE:method.getReturnType()==Integer.TYPE?Integer.valueOf(0):null;
+        }
         if(name.equals("trackPlayer")||name.equals("playerAttributes")||name.equals("playerEvent")||name.equals("releasePlayer")||name.equals("getActivePlaybackConfigurations"))return SdMediaPlayerAudio.invoke(name,args);
         throw SdRuntimeDiagnostics.unsupported("Host audio service",method);
     }

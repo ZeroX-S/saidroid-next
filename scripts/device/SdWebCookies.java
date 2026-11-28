@@ -47,32 +47,91 @@ public final class SdWebCookies extends CookieManager {
     public boolean acceptThirdPartyCookies(WebView view){return true;}
     public void setCookie(String url,String value){set(url,value);}
     public void setCookie(String url,String value,ValueCallback<Boolean> callback){boolean success=set(url,value);if(callback!=null)callback.onReceiveValue(success);}
+    private static URI normalizeUri(String url) throws Exception {
+        String trimmed = url.trim();
+        if (trimmed.isEmpty()) return null;
+        if (!trimmed.contains("://")) {
+            while (trimmed.startsWith(".")) trimmed = trimmed.substring(1);
+            trimmed = "https://" + trimmed;
+        }
+        return new URI(trimmed);
+    }
     private synchronized boolean set(String url,String value){
         if(!accepted||url==null||value==null)return false;
         try{
-            URI uri=new URI(url);String host=uri.getHost();if(host==null)return false;host=host.toLowerCase(java.util.Locale.ROOT);
+            boolean explicitDotDomain = !url.contains("://") && url.trim().startsWith(".");
+            URI uri=normalizeUri(url);if(uri==null)return false;
+            String host=uri.getHost();if(host==null)return false;host=host.toLowerCase(java.util.Locale.ROOT);
             String path=uri.getPath();if(path==null||!path.startsWith("/"))path="/";int slash=path.lastIndexOf('/');String defaultPath=slash<=0?"/":path.substring(0,slash);
-            // HttpCookie implements obsolete RFC2965 and rejects legal browser cookie
-            // names such as "domain" and "secure". Parse attributes with a neutral
-            // name, retaining the original validated RFC6265 token for storage.
-            int equals=value.indexOf('=');if(equals<=0)return false;
-            String name=value.substring(0,equals).trim();
+            String[] segments=value.split(";");
+            if(segments.length==0)return false;
+            String nameVal=segments[0].trim();
+            int equals=nameVal.indexOf('=');if(equals<=0)return false;
+            String name=nameVal.substring(0,equals).trim();
+            String cookieVal=nameVal.substring(equals+1).trim();
+            if(cookieVal.length()>=2&&cookieVal.startsWith("\"")&&cookieVal.endsWith("\""))
+                cookieVal=cookieVal.substring(1,cookieVal.length()-1);
             for(int i=0;i<name.length();i++){char ch=name.charAt(i);if(ch<=32||ch>=127||"()<>@,;:\\\"/[]?={}".indexOf(ch)>=0)return false;}
             if(name.isEmpty())return false;
-            for(HttpCookie c:HttpCookie.parse("sd_cookie"+value.substring(equals))){
-                String domain=c.getDomain();boolean hostOnly=domain==null;if(hostOnly)domain=host;else{domain=domain.toLowerCase(java.util.Locale.ROOT);while(domain.startsWith("."))domain=domain.substring(1);if(!host.equals(domain)&&!host.endsWith("."+domain))return false;}
-                String cookiePath=c.getPath();if(cookiePath==null||!cookiePath.startsWith("/"))cookiePath=defaultPath;
-                long expires=c.getMaxAge()<0?0:System.currentTimeMillis()/1000+c.getMaxAge();
-                JSONObject item=new JSONObject().put("name",name).put("value",c.getValue()).put("domain",hostOnly?domain:"."+domain).put("path",cookiePath).put("secure",c.getSecure()).put("httpOnly",c.isHttpOnly()).put("expires",expires).put("session",c.getMaxAge()<0);
-                if(c.getMaxAge()==0)jar.remove(key(item));else jar.put(key(item),item);
-                version++;JSONObject operation=new JSONObject().put("op","cookie_set").put("version",version).put("cookie",item);broadcast(operation);
+            String domainAttr=explicitDotDomain?host:null;
+            String cookiePath=null;
+            boolean secure=false,httpOnly=false,hasMaxAge=false,hasExpires=false;
+            long maxAge=-1L,expiresEpoch=0L;
+            for(int i=1;i<segments.length;i++){
+                String attr=segments[i].trim();
+                if(attr.isEmpty())continue;
+                int aeq=attr.indexOf('=');
+                String aname=(aeq<0?attr:attr.substring(0,aeq)).trim().toLowerCase(java.util.Locale.ROOT);
+                String aval=aeq<0?"":attr.substring(aeq+1).trim();
+                if("secure".equals(aname))secure=true;
+                else if("httponly".equals(aname))httpOnly=true;
+                else if("domain".equals(aname)&&!aval.isEmpty())domainAttr=aval;
+                else if("path".equals(aname)&&!aval.isEmpty())cookiePath=aval;
+                else if("max-age".equals(aname)&&!aval.isEmpty()){
+                    try{maxAge=Long.parseLong(aval);hasMaxAge=true;}catch(NumberFormatException ignored){}
+                }else if("expires".equals(aname)&&!aval.isEmpty()){
+                    try{
+                        java.util.Date parsed=java.text.DateFormat.getDateTimeInstance().parse(aval);
+                        if(parsed!=null){expiresEpoch=parsed.getTime()/1000L;hasExpires=true;}
+                    }catch(Exception ignored){
+                        try{
+                            java.time.ZonedDateTime zdt=java.time.ZonedDateTime.parse(aval,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME);
+                            expiresEpoch=zdt.toEpochSecond();hasExpires=true;
+                        }catch(Exception ignored2){}
+                    }
+                }
             }
+            boolean hostOnly=(domainAttr==null);
+            String domain;
+            if(hostOnly)domain=host;
+            else{
+                domain=domainAttr.toLowerCase(java.util.Locale.ROOT);
+                while(domain.startsWith("."))domain=domain.substring(1);
+                if(!host.equals(domain)&&!host.endsWith("."+domain))return false;
+            }
+            if(cookiePath==null||!cookiePath.startsWith("/"))cookiePath=defaultPath;
+            long nowSec=System.currentTimeMillis()/1000L;
+            long expires=0L;
+            boolean expiredNow=false;
+            if(hasMaxAge){
+                if(maxAge<=0)expiredNow=true;
+                else expires=nowSec+maxAge;
+            }else if(hasExpires){
+                if(expiresEpoch<=nowSec)expiredNow=true;
+                else expires=expiresEpoch;
+            }
+            boolean session=(!hasMaxAge&&!hasExpires);
+            JSONObject item=new JSONObject().put("name",name).put("value",cookieVal).put("domain",hostOnly?domain:"."+domain).put("path",cookiePath).put("secure",secure).put("httpOnly",httpOnly).put("expires",expires).put("session",session);
+            if(expiredNow)jar.remove(key(item));else jar.put(key(item),item);
+            version++;JSONObject operation=new JSONObject().put("op","cookie_set").put("version",version).put("cookie",item);broadcast(operation);
             persist();return true;
         }catch(Exception failure){System.err.println("SDWEBVIEW=cookie_rejected|type="+failure.getClass().getSimpleName());return false;}
     }
     public synchronized String getCookie(String url){
+        if(url==null)return null;
         try{
-            URI uri=new URI(url);String host=uri.getHost();if(host==null)return null;host=host.toLowerCase(java.util.Locale.ROOT);String path=uri.getPath();if(path==null||path.isEmpty())path="/";
+            URI uri=normalizeUri(url);if(uri==null)return null;
+            String host=uri.getHost();if(host==null)return null;host=host.toLowerCase(java.util.Locale.ROOT);String path=uri.getPath();if(path==null||path.isEmpty())path="/";
             ArrayList<JSONObject> found=new ArrayList<JSONObject>();long now=System.currentTimeMillis()/1000;
             for(JSONObject c:jar.values()){
                 String domain=c.optString("domain"),bare=domain.startsWith(".")?domain.substring(1):domain;String cp=c.optString("path","/");

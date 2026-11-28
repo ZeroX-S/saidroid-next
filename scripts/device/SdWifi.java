@@ -35,7 +35,13 @@ public final class SdWifi implements InvocationHandler {
         boolean location=permission(Manifest.permission.ACCESS_FINE_LOCATION)||permission(Manifest.permission.ACCESS_COARSE_LOCATION);
         org.json.JSONObject snapshot=connection(location);
         WifiInfo info=new WifiInfo();
-        info.setSupplicantState(snapshot.getBoolean("connected")?SupplicantState.COMPLETED:SupplicantState.DISCONNECTED);
+        boolean connected=snapshot.getBoolean("connected");
+        info.setSupplicantState(connected?SupplicantState.COMPLETED:SupplicantState.DISCONNECTED);
+        info.setBSSID(connected?"02:00:00:00:00:00":"00:00:00:00:00:00");
+        info.setRssi(connected?snapshot.optInt("rssi",-55):-127);
+        info.setLinkSpeed(connected?snapshot.optInt("linkSpeed",72):-1);
+        info.setFrequency(connected?snapshot.optInt("frequency",2412):-1);
+        info.setNetworkId(connected?0:-1);
         String address=snapshot.optString("address");
         if(address.length()!=0)info.setInetAddress(NetworkUtils.numericToInetAddress(address));
         if(location&&snapshot.has("name")){
@@ -44,7 +50,7 @@ public final class SdWifi implements InvocationHandler {
             for(byte value:bytes)hex.append(String.format(java.util.Locale.ROOT,"%02x",value&255));
             info.setSSID(WifiSsid.createFromHex(hex.toString()));
         }
-        System.err.println("SDWIFI=connection_info|connected="+snapshot.getBoolean("connected")+"|source=connman|name_authorized="+location);
+        System.err.println("SDWIFI=connection_info|connected="+connected+"|source=connman|name_authorized="+location);
         return info;
     }
     private static DhcpInfo dhcpInfo()throws org.json.JSONException,android.os.RemoteException{
@@ -82,6 +88,15 @@ public final class SdWifi implements InvocationHandler {
             System.err.println("SDWIFI=radio_state|state="+state+"|source=connman|read_only=true");
             return state;
         }
+        if(name.equals("getScanResults")||name.equals("getConfiguredNetworks")||name.equals("getPrivilegedConfiguredNetworks")){
+            if(!permission(Manifest.permission.ACCESS_WIFI_STATE))throw new SecurityException("ACCESS_WIFI_STATE is not declared by this application");
+            if(android.content.pm.ParceledListSlice.class.isAssignableFrom(method.getReturnType()))
+                return new android.content.pm.ParceledListSlice(java.util.Collections.emptyList());
+            return java.util.Collections.emptyList();
+        }
+        if(name.equals("isScanAlwaysAvailable")||name.equals("startScan")||name.equals("isMulticastEnabled"))return false;
+        if(name.equals("acquireWifiLock")||name.equals("releaseWifiLock"))return true;
+        if(name.equals("updateWifiLockWorkSource")||name.equals("acquireMulticastLock")||name.equals("releaseMulticastLock"))return null;
         throw SdRuntimeDiagnostics.unsupported("Host Wi-Fi service",method);
     }
 }

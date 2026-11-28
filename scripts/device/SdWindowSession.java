@@ -30,7 +30,7 @@ public final class SdWindowSession implements InvocationHandler {
     private final LinkedHashMap<IBinder,Window> windows=new LinkedHashMap<IBinder,Window>();
     private volatile boolean touchMode=true;
     private boolean focused,everFocused;
-    private boolean everVisible;
+    private boolean everVisible,hostSurfaceVisible=true;
     private Window gesture;
     private long downTime;
     private int sequence;
@@ -60,6 +60,8 @@ public final class SdWindowSession implements InvocationHandler {
         IWindowId id;
         int visibility;
         int order;
+        int touchableInsets;
+        int lastWidth,lastHeight;
         boolean drawn;
         boolean hasFocus;
         Window(IWindow client){this.client=client;}
@@ -67,40 +69,46 @@ public final class SdWindowSession implements InvocationHandler {
     private SdWindowSession(){service=(IWindowSession)Proxy.newProxyInstance(IWindowSession.class.getClassLoader(),new Class<?>[]{IWindowSession.class},this);binder.attachInterface(service,"android.view.IWindowSession");}
     public static IWindowSession service(){return instance.service;}
     public static boolean hasDrawnWindow(IBinder activityToken){
-        if(activityToken==null||instance.exitingActivities.contains(activityToken))return false;
-        for(Window w:instance.windows.values()){
-            if(w.attributes.token==activityToken&&w.visibility==View.VISIBLE&&w.drawn)return true;
+        synchronized(instance){
+            if(activityToken==null||instance.exitingActivities.contains(activityToken))return false;
+            for(Window w:instance.windows.values()){
+                if(w.attributes.token==activityToken&&w.visibility==View.VISIBLE&&w.drawn)return true;
+            }
+            return false;
         }
-        return false;
     }
     public static boolean hasAnyDrawnWindow(){
-        for(Window w:instance.windows.values()){
-            if(w.visibility==View.VISIBLE&&w.drawn)return true;
+        synchronized(instance){
+            for(Window w:instance.windows.values()){
+                if(w.visibility==View.VISIBLE&&w.drawn)return true;
+            }
+            return false;
         }
-        return false;
     }
     public static void markActivityExiting(IBinder activityToken){
         if(activityToken==null)return;
-        instance.exitingActivities.add(activityToken);
-        java.util.HashSet<IBinder> clientBinders=new java.util.HashSet<IBinder>();
-        for(Window w:instance.windows.values()){
-            if(w.attributes.token==activityToken){
-                w.attributes.flags|=WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-                clientBinders.add(w.client.asBinder());
-            }
-        }
-        if(!clientBinders.isEmpty()){
+        synchronized(instance){
+            instance.exitingActivities.add(activityToken);
+            java.util.HashSet<IBinder> clientBinders=new java.util.HashSet<IBinder>();
             for(Window w:instance.windows.values()){
-                if(clientBinders.contains(w.attributes.token)){
+                if(w.attributes.token==activityToken){
                     w.attributes.flags|=WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                    clientBinders.add(w.client.asBinder());
                 }
             }
+            if(!clientBinders.isEmpty()){
+                for(Window w:instance.windows.values()){
+                    if(clientBinders.contains(w.attributes.token)){
+                        w.attributes.flags|=WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                    }
+                }
+            }
+            try{instance.updateFocus();}
+            catch(android.os.RemoteException failure){throw new IllegalStateException(failure);}
         }
-        try{instance.updateFocus();}
-        catch(android.os.RemoteException failure){throw new IllegalStateException(failure);}
     }
     public static void clearActivityExiting(IBinder activityToken){
-        if(activityToken!=null)instance.exitingActivities.remove(activityToken);
+        if(activityToken!=null)synchronized(instance){instance.exitingActivities.remove(activityToken);}
     }
     /** One actual touch-mode state is shared by WindowManager and all local
      * window sessions; the host compositor remains outside this process scope. */
@@ -108,13 +116,16 @@ public final class SdWindowSession implements InvocationHandler {
         if(instance.touchMode==value)return;
         instance.touchMode=value;
         new android.os.Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
-            try{for(Window window:instance.windows.values())window.client.windowFocusChanged(window.hasFocus,instance.touchMode);}
-            catch(android.os.RemoteException failure){throw new IllegalStateException("Touch mode window notification failed",failure);}
+            synchronized(instance){
+                try{for(Window window:instance.windows.values())window.client.windowFocusChanged(window.hasFocus,instance.touchMode);}
+                catch(android.os.RemoteException failure){throw new IllegalStateException("Touch mode window notification failed",failure);}
+            }
         }});
     }
     /** Crash-time diagnostics: the client side of every registered window, in attach order. */
-    static Object[] windowClients(){synchronized(instance.windows){Object[] clients=new Object[instance.windows.size()];int index=0;for(Window window:instance.windows.values())clients[index++]=window.client;return clients;}}
-    private Window window(Object client){Window result=windows.get(((IWindow)client).asBinder());if(result==null)throw new IllegalArgumentException("Unregistered window");return result;}
+    static Object[] windowClients(){synchronized(instance){Object[] clients=new Object[instance.windows.size()];int index=0;for(Window window:instance.windows.values())clients[index++]=window.client;return clients;}}
+    private Window window(Object client){if(!(client instanceof IWindow))throw new IllegalArgumentException("Unregistered window");Window result=windows.get(((IWindow)client).asBinder());if(result==null)throw new IllegalArgumentException("Unregistered window");return result;}
+    private Window windowOrNull(Object client){return client instanceof IWindow?windows.get(((IWindow)client).asBinder()):null;}
     private int add(Object[] args,boolean display,boolean input)throws Exception{
         IWindow client=(IWindow)args[0];if(windows.containsKey(client.asBinder()))throw new IllegalStateException("Window already added");
         Window w=new Window(client);w.attributes.copyFrom((WindowManager.LayoutParams)args[2]);w.visibility=(Integer)args[3];
@@ -210,10 +221,13 @@ public final class SdWindowSession implements InvocationHandler {
         int requestedW=(Integer)a[3],requestedH=(Integer)a[4];
         int width=w.attributes.width==WindowManager.LayoutParams.MATCH_PARENT?SdDisplayShim.WIDTH:Math.max(1,Math.min(SdDisplayShim.WIDTH,requestedW));
         int height=w.attributes.height==WindowManager.LayoutParams.MATCH_PARENT?SdDisplayShim.HEIGHT:Math.max(1,Math.min(SdDisplayShim.HEIGHT,requestedH));
-        Gravity.apply(w.attributes.gravity==0?Gravity.TOP|Gravity.LEFT:w.attributes.gravity,width,height,new Rect(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT),w.attributes.x,w.attributes.y,w.frame);
+        boolean resized=w.lastWidth!=0&&(w.lastWidth!=width||w.lastHeight!=height);
+        w.lastWidth=width;w.lastHeight=height;
+        Gravity.apply(w.attributes.gravity,width,height,new Rect(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT),w.attributes.x,w.attributes.y,w.frame);
         ((Rect)a[8]).set(w.frame);for(int i=9;i<=14;i++)((Rect)a[i]).setEmpty();
-        if((w.attributes.softInputMode&WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)==WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)((Rect)a[10]).bottom=keyboardHeight;
-        ((Rect)a[11]).bottom=keyboardHeight;
+        int overlap=keyboardHeight>0?Math.max(0,w.frame.bottom-(SdDisplayShim.HEIGHT-keyboardHeight)):0;
+        if((w.attributes.softInputMode&WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)==WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)((Rect)a[10]).bottom=overlap;
+        ((Rect)a[11]).bottom=overlap;
         ((android.view.DisplayCutout.ParcelableWrapper)a[15]).set(android.view.DisplayCutout.NO_CUTOUT);
         android.content.res.Configuration config=android.app.ActivityThread.currentApplication().getResources().getConfiguration();
         ((android.util.MergedConfiguration)a[16]).setConfiguration(config,new Configuration());
@@ -228,9 +242,9 @@ public final class SdWindowSession implements InvocationHandler {
         // Activity windows are commonly added GONE and become VISIBLE only
         // during relayout. Deliver focus after that visibility transition.
         updateFocus();
-        return 2|4|(touchMode?1:0); // Newly supplied local surface and valid layout.
+        return 2|4|(resized?32:0)|(touchMode?1:0); // Newly supplied local surface and valid layout.
     }
-    @Override public Object invoke(Object p,Method m,Object[] a)throws Throwable{
+    @Override public synchronized Object invoke(Object p,Method m,Object[] a)throws Throwable{
         String n=m.getName();if(n.equals("asBinder"))return binder;
         if(n.equals("toString"))return "SailDroid local WindowSession";
         if(n.equals("hashCode"))return System.identityHashCode(p);if(n.equals("equals"))return p==a[0];
@@ -240,23 +254,28 @@ public final class SdWindowSession implements InvocationHandler {
         if(n.equals("addWithoutInputChannel"))return add(a,false,false);
         if(n.equals("relayout"))return relayout(a);
         if(n.equals("remove")){
-            Window w=window(a[0]);if(gesture==w)deliver(MotionEvent.ACTION_CANCEL,0,0,0,System.nanoTime());windows.remove(w.client.asBinder());cachedOrderedWindows=null;if(w.sender!=null)w.sender.dispose();if(w.channel!=null)w.channel.dispose();SdSurfaceStore.remove(w.surface);updateLayers();updateFocus();return null;
+            Window w=windowOrNull(a[0]);if(w==null)return null;
+            if(gesture==w)deliver(MotionEvent.ACTION_CANCEL,0,0,0,System.nanoTime());
+            windows.remove(w.client.asBinder());cachedOrderedWindows=null;
+            if(w.sender!=null)w.sender.dispose();if(w.channel!=null)w.channel.dispose();
+            SdSurfaceStore.remove(w.surface);updateLayers();updateFocus();return null;
         }
         if(n.equals("getInTouchMode"))return touchMode;
         if(n.equals("setInTouchMode")){setInTouchMode((Boolean)a[0]);return null;}
-        if(n.equals("getDisplayFrame")){window(a[0]);((Rect)a[1]).set(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT);return null;}
+        if(n.equals("getDisplayFrame")){((Rect)a[1]).set(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT);return null;}
         if(n.equals("finishDrawing")){
-            Window w=window(a[0]);w.drawn=true;
+            Window w=windowOrNull(a[0]);if(w==null)return null;
+            w.drawn=true;
             System.err.println("SDWINDOW_SESSION=drawn|title="+w.attributes.getTitle());
             if(w.visibility==View.VISIBLE&&w.attributes.token!=null&&!exitingActivities.contains(w.attributes.token)){
                 SdActivityHost.onWindowDrawn(w.attributes.token);
             }
             return null;
         }
-        if(n.equals("setTransparentRegion")){window(a[0]).transparent.set((Region)a[1]);return null;}
-        if(n.equals("setInsets")){Window w=window(a[0]);w.contentInsets.set((Rect)a[2]);w.visibleInsets.set((Rect)a[3]);w.touchable.set((Region)a[4]);return null;}
+        if(n.equals("setTransparentRegion")){Window w=windowOrNull(a[0]);if(w!=null&&a[1] instanceof Region)w.transparent.set((Region)a[1]);return null;}
+        if(n.equals("setInsets")){Window w=windowOrNull(a[0]);if(w!=null){w.touchableInsets=(Integer)a[1];w.contentInsets.set((Rect)a[2]);w.visibleInsets.set((Rect)a[3]);w.touchable.set((Region)a[4]);}return null;}
         if(n.equals("getWindowId")){Window w=windows.get((IBinder)a[0]);if(w==null)throw new IllegalArgumentException("Unknown window token");return w.id;}
-        if(n.equals("outOfMemory")){window(a[0]);return false;}
+        if(n.equals("outOfMemory")){return false;}
         if(n.equals("performHapticFeedback")){
             window(a[0]);
             int effectId = (Integer)a[1];
@@ -264,44 +283,72 @@ public final class SdWindowSession implements InvocationHandler {
             System.err.println("SDWINDOW_SESSION=haptic_feedback|effect="+effectId+"|always="+always+"|supported=false");
             return false;
         }
-        if(n.equals("performDeferredDestroy")){Window w=window(a[0]);if(w.visibility!=View.VISIBLE)SdSurfaceStore.layout(w.surface,w.frame,false);return null;}
-        if(n.equals("onRectangleOnScreenRequested")){if(!windows.containsKey((IBinder)a[0]))throw new IllegalArgumentException("Unknown window token");return null; /* Entire Android display is inside this one host window. */}
+        if(n.equals("performDeferredDestroy")){Window w=windowOrNull(a[0]);if(w!=null&&w.visibility!=View.VISIBLE)SdSurfaceStore.layout(w.surface,w.frame,false);return null;}
+        if(n.equals("onRectangleOnScreenRequested")){return null; /* Entire Android display is inside this one host window. */}
         throw SdRuntimeDiagnostics.unsupported("Local WindowSession",m);
     }
     public static void imeHeight(int height) throws android.os.RemoteException {
-        if (instance.keyboardHeight == height) return;
-        instance.keyboardHeight = height;
-        Configuration configuration = SdActivityHost.displayConfiguration();
-        android.util.MergedConfiguration merged = new android.util.MergedConfiguration(configuration, new Configuration());
-        for (Window window : instance.windows.values()) {
-            Rect content = new Rect();
-            if ((window.attributes.softInputMode & WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)
-                    == WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) content.bottom = height;
-            Rect visible = new Rect(0, 0, 0, height);
-            window.client.resized(new Rect(window.frame), new Rect(), new Rect(), content, visible,
-                new Rect(), false, merged, new Rect(window.frame), false, false,
-                SdDisplayShim.DISPLAY_ID, new android.view.DisplayCutout.ParcelableWrapper());
+        synchronized (instance) {
+            if (instance.keyboardHeight == height) return;
+            instance.keyboardHeight = height;
+            Configuration configuration = SdActivityHost.displayConfiguration();
+            android.util.MergedConfiguration merged = new android.util.MergedConfiguration(configuration, new Configuration());
+            android.view.DisplayCutout.ParcelableWrapper cutout =
+                    new android.view.DisplayCutout.ParcelableWrapper(android.view.DisplayCutout.NO_CUTOUT);
+            for (Window window : instance.windows.values()) {
+                int overlap = height > 0 ? Math.max(0, window.frame.bottom - (SdDisplayShim.HEIGHT - height)) : 0;
+                Rect content = new Rect();
+                if ((window.attributes.softInputMode & WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)
+                        == WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) content.bottom = overlap;
+                Rect visible = new Rect(0, 0, 0, overlap);
+                window.client.resized(new Rect(window.frame), new Rect(), content, visible, new Rect(),
+                    new Rect(), false, merged, new Rect(window.frame), false, false,
+                    SdDisplayShim.DISPLAY_ID, cutout);
+            }
         }
     }
     public static void visibility(int value){
         boolean visible=value!=0&&value!=3;
-        if(visible)instance.everVisible=true;
-        if((visible&&!instance.everFocused)||(!visible&&instance.everVisible))SdActivityHost.hostVisibility(visible);
+        synchronized(instance){
+            instance.everVisible=true;
+            instance.hostSurfaceVisible=visible;
+        }
+        SdActivityHost.hostVisibility(visible);
         System.err.println("SDWINDOW=visibility|state="+value);
     }
     public static void focus(boolean active){
-        if(instance.focused==active)return;
-        if(!active)instance.deliver(MotionEvent.ACTION_CANCEL,0,0,0,System.nanoTime());
-        instance.focused=active;
-        if(active)instance.everFocused=true;
+        boolean notifyVisibility=false;
+        synchronized(instance){
+            if(instance.focused==active)return;
+            if(!active)instance.deliver(MotionEvent.ACTION_CANCEL,0,0,0,System.nanoTime());
+            instance.focused=active;
+            if(active)instance.everFocused=true;
+            // When qt_extended_surface provides authoritative visibility, transient
+            // seat focus loss (notification shade / overlay) must not stop a visible Activity.
+            if(active&&(!instance.everVisible||instance.hostSurfaceVisible))notifyVisibility=true;
+            else if(!active&&instance.everFocused&&!instance.everVisible)notifyVisibility=true;
+        }
         SdInputMethods.hostFocus(active);
-        // An initial inactive configure precedes mapping. Complete the first
-        // draw before interpreting a later deactivation as backgrounding.
-        if(active||instance.everFocused)SdActivityHost.hostVisibility(active);
-        try{instance.updateFocus();}
-        catch(android.os.RemoteException failure){throw new IllegalStateException(failure);}
+        if(notifyVisibility)SdActivityHost.hostVisibility(active);
+        synchronized(instance){
+            try{instance.updateFocus();}
+            catch(android.os.RemoteException failure){throw new IllegalStateException(failure);}
+        }
     }
-    public static void input(int action,int id,float x,float y,long timestamp){instance.deliver(action,id,x,y,timestamp);}
+    public static void input(int action,int id,float x,float y,long timestamp){synchronized(instance){instance.deliver(action,id,x,y,timestamp);}}
+    private void notifyOutsideWindows(Window selected,float x,float y,long time){
+        ArrayList<Window> ordered=orderedWindows();
+        for(int index=ordered.size()-1;index>=0;index--){
+            Window candidate=ordered.get(index);
+            if(candidate==selected)break;
+            int flags=candidate.attributes.flags;
+            if(candidate.visibility!=View.VISIBLE||candidate.sender==null||(flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0)continue;
+            if((flags&WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH)==0)continue;
+            MotionEvent outside=MotionEvent.obtain(time,time,MotionEvent.ACTION_OUTSIDE,x-candidate.frame.left,y-candidate.frame.top,0);
+            outside.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try{candidate.sender.sendInputEvent(++sequence,outside);}finally{outside.recycle();}
+        }
+    }
     private MotionEvent.PointerProperties[] obtainPointerProperties(int count){
         MotionEvent.PointerProperties[] array=pointerPropertiesPool[count];
         if(array==null){array=new MotionEvent.PointerProperties[count];for(int i=0;i<count;i++)array[i]=new MotionEvent.PointerProperties();pointerPropertiesPool[count]=array;}
@@ -314,12 +361,15 @@ public final class SdWindowSession implements InvocationHandler {
     }
     private void deliver(int action,int id,float x,float y,long timestamp){
         long time=timestamp/1000000;
+        if(gesture!=null&&(!windows.containsValue(gesture)||gesture.visibility!=View.VISIBLE||(gesture.attributes.flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0)){
+            touches.clear();gesture=null;
+        }
         if(diagInput)System.err.println("SDINPUT=deliver|action="+action+"|id="+id+"|x="+x+"|y="+y+"|windows="+windows.size()+"|touches="+touches.size());
         /* 第一次按下时把目标窗口的坐标系和整棵 View 树打出来：坐标到底是"送错了地方"
            还是"送对了但没人接"，只能看真实 bounds 才能判定，不猜。 */
         if(diagInput&&action==MotionEvent.ACTION_DOWN&&!diagDumped){diagDumped=true;Window target=touchTarget(x,y);if(target!=null)System.err.println("SDINPUT=window|frame="+target.frame+"|layout="+target.attributes.width+"x"+target.attributes.height+"|vis="+target.visibility+"|title="+target.attributes.getTitle());try{SdViewDump.dump();}catch(Throwable ignored){}}
         if(action==MotionEvent.ACTION_DOWN){
-            if(touches.isEmpty()){gesture=touchTarget(x,y);if(gesture==null||gesture.sender==null){if(diagInput)System.err.println("SDINPUT=drop_no_window|gestureNull="+(gesture==null)+"|senderNull="+(gesture!=null&&gesture.sender==null)+"|windows="+windows.size());return;}downTime=time;}
+            if(touches.isEmpty()){gesture=touchTarget(x,y);notifyOutsideWindows(gesture,x,y,time);if(gesture==null||gesture.sender==null){if(diagInput)System.err.println("SDINPUT=drop_no_window|gestureNull="+(gesture==null)+"|senderNull="+(gesture!=null&&gesture.sender==null)+"|windows="+windows.size());return;}downTime=time;}
             if(touches.containsKey(id))return;
             int pointerId=0;boolean used;
             do{used=false;for(Touch point:touches.values())if(point.pointerId==pointerId){used=true;pointerId++;break;}}while(used);
@@ -341,7 +391,14 @@ public final class SdWindowSession implements InvocationHandler {
         }
         int eventAction=action;if(count>1&&(action==MotionEvent.ACTION_DOWN||action==MotionEvent.ACTION_UP))eventAction=(action==MotionEvent.ACTION_DOWN?MotionEvent.ACTION_POINTER_DOWN:MotionEvent.ACTION_POINTER_UP)|(changed<<MotionEvent.ACTION_POINTER_INDEX_SHIFT);
         MotionEvent event=MotionEvent.obtain(downTime,time,eventAction,count,properties,coordinates,0,0,1,1,0,0,InputDevice.SOURCE_TOUCHSCREEN,0);
-        try{boolean accepted=gesture.sender.sendInputEvent(++sequence,event);if(diagInput)System.err.println("SDINPUT=sent|sequence="+sequence+"|accepted="+accepted+"|action="+eventAction);if(!accepted&&action!=MotionEvent.ACTION_CANCEL)throw new IllegalStateException("InputChannel rejected touch event");}finally{event.recycle();}
-        if(action==MotionEvent.ACTION_UP)touches.remove(id);if(action==MotionEvent.ACTION_CANCEL)touches.clear();if(touches.isEmpty())gesture=null;
+        try{
+            boolean accepted=gesture.sender.sendInputEvent(++sequence,event);
+            if(diagInput||!accepted)System.err.println("SDINPUT=sent|sequence="+sequence+"|accepted="+accepted+"|action="+eventAction);
+        }finally{
+            event.recycle();
+            if(action==MotionEvent.ACTION_UP)touches.remove(id);
+            if(action==MotionEvent.ACTION_CANCEL)touches.clear();
+            if(touches.isEmpty())gesture=null;
+        }
     }
 }

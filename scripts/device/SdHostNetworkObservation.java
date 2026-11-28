@@ -10,18 +10,74 @@ import org.json.JSONObject;
 
 /** Bounded read-only ConnMan, route and resolver observation. */
 final class SdHostNetworkObservation {
+    private static final long CACHE_TTL_MS = 2000L;
+    private static final long STALE_FALLBACK_MAX_MS = 30000L;
     private final SdConnectivitySnapshot.Identities identities = new SdConnectivitySnapshot.Identities();
-    private SdConnectivitySnapshot cached;
-    private long sampledAt;
+    private final Object refreshLock = new Object();
+    private volatile SdConnectivitySnapshot cached;
+    private volatile long sampledAt;
+    private boolean refreshRunning;
 
-    public synchronized SdConnectivitySnapshot read() throws IOException {
+    private static boolean isMainThread() {
+        try {
+            android.os.Looper main = android.os.Looper.getMainLooper();
+            return main != null && main == android.os.Looper.myLooper();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void scheduleBackgroundRefresh() {
+        synchronized (refreshLock) {
+            if (refreshRunning) return;
+            refreshRunning = true;
+        }
+        Thread worker = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    refreshSync();
+                } catch (Throwable ignored) {
+                } finally {
+                    synchronized (refreshLock) {
+                        refreshRunning = false;
+                    }
+                }
+            }
+        }, "saildroid-net-obs");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    public SdConnectivitySnapshot read() throws IOException {
+        SdConnectivitySnapshot current = cached;
         long now = SystemClock.elapsedRealtime();
-        if (cached != null && now - sampledAt < 500) return cached;
+        if (current != null) {
+            if (now - sampledAt < CACHE_TTL_MS) return current;
+            if (isMainThread()) {
+                scheduleBackgroundRefresh();
+                return current;
+            }
+        }
+        try {
+            return refreshSync();
+        } catch (IOException failure) {
+            SdConnectivitySnapshot fallback = cached;
+            if (fallback != null && SystemClock.elapsedRealtime() - sampledAt < STALE_FALLBACK_MAX_MS) {
+                return fallback;
+            }
+            throw failure;
+        }
+    }
+
+    private synchronized SdConnectivitySnapshot refreshSync() throws IOException {
+        long now = SystemClock.elapsedRealtime();
+        if (cached != null && now - sampledAt < CACHE_TTL_MS) return cached;
         String text = snapshot();
         SdConnectivitySnapshot snapshot = SdConnectivitySnapshot.parse(text, identities);
         try {
             JSONObject services = new JSONObject(text).getJSONObject("services");
             JSONArray values = services.getJSONArray("values");
+            boolean resolverReady = "configured".equals(snapshot.resolverStatus);
             for (SdConnectivitySnapshot.Link observed : snapshot.links.values()) {
                 // Retain the existing Wi-Fi/ethernet metering policy when
                 // ConnMan provides no metering field.
@@ -36,15 +92,17 @@ final class SdHostNetworkObservation {
                         if (service.getString("interface").equals(observed.name)
                                 && (state.equals("ready") || state.equals("online"))) {
                             activeServices++;
-                            online = state.equals("online");
+                            online |= state.equals("online");
                         }
                     }
-                    if (activeServices == 1 && online && snapshot.active != null && snapshot.active == observed.id)
+                    boolean validated = (activeServices >= 1 && (online || resolverReady))
+                            || (activeServices == 0 && observed.type == ConnectivityManager.TYPE_MOBILE && resolverReady);
+                    if (validated && snapshot.active != null && snapshot.active == observed.id)
                         observed.capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                 }
             }
             cached = snapshot;
-            sampledAt = now;
+            sampledAt = SystemClock.elapsedRealtime();
             return snapshot;
         }
         catch (Exception failure) { throw new IOException("Invalid host service observation", failure); }

@@ -1,6 +1,15 @@
 /* Stable per-application host. It owns the desktop PID, maps the Wayland
  * parent before ART, then creates ART in this same process. */
 #define SD_HOST_THREAD_IDENTITY_INTERPOSE
+#if defined(__aarch64__)
+/* Reserve [tpidr_el0 + 16 .. 63] in the main executable's initial-exec PT_TLS
+ * block so Android ARM64 NDK code reading/writing Bionic TLS_SLOT_OPENGL (+24)
+ * or TLS_SLOT_STACK_GUARD (+40) never clobbers Glibc/C++ thread_local state. */
+extern "C" {
+__thread void *__sd_bionic_tls_guard[6]
+    __attribute__((tls_model("initial-exec"), used));
+}
+#endif
 #include "host-thread-identity.hpp"
 #include "jni.h"
 #include "nativehelper/JniInvocation.h"

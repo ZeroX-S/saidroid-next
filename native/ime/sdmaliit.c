@@ -50,9 +50,13 @@ static void call_finished(GObject *object,GAsyncResult *result,gpointer data){
     if(!strcmp(method,"reset")&&pending_resets>0)pending_resets--;
     if(error){fprintf(stderr,"SDIME=peer_call_failed|method=%s|code=%d\n",method,error->code);g_error_free(error);}if(reply)g_variant_unref(reply);
 }
-static void call(const char *method,GVariant *args){
-    if(!connection||g_dbus_connection_is_closed(connection))return;
+static gboolean call(const char *method,GVariant *args){
+    if(!connection||g_dbus_connection_is_closed(connection)){
+        if(args){g_variant_ref_sink(args);g_variant_unref(args);}
+        return FALSE;
+    }
     g_dbus_connection_call(connection,NULL,"/com/meego/inputmethod/uiserver1","com.meego.inputmethod.uiserver1",method,args,NULL,G_DBUS_CALL_FLAGS_NONE,2000,NULL,call_finished,(gpointer)method);
+    return TRUE;
 }
 struct job {const char *method;GVariant *args;gint64 generation;gboolean widget,changed,focus;gchar *text;gint cursor,anchor;};
 static void free_job(gpointer data){struct job *job=data;g_variant_unref(job->args);g_free(job->text);g_free(job);}
@@ -60,7 +64,7 @@ static gboolean send_job(gpointer data){
     struct job *job=data;
     if(job->widget){
         generation=job->generation;
-        if(job->changed){pending_resets++;call("reset",NULL);if(job->focus)call("activateContext",NULL);}
+        if(job->changed){if(call("reset",NULL))pending_resets++;if(job->focus)call("activateContext",NULL);}
         g_free(surrounding);surrounding=job->text;job->text=NULL;cursor=job->cursor;anchor=job->anchor;
     }
     if(!strcmp(job->method,"showInputMethod"))call("activateContext",NULL);
@@ -92,7 +96,7 @@ static void *run_peer(void *unused){
     }
     if(error){fprintf(stderr,"SDIME=connection_unavailable|code=%d\n",error->code);g_error_free(error);}
     emit(0,NULL,0,0,0,0);
-    if(connection){g_dbus_connection_close_sync(connection,NULL,NULL);g_object_unref(connection);connection=NULL;}
+    if(connection){if(!g_dbus_connection_is_closed(connection))g_dbus_connection_close_sync(connection,NULL,NULL);g_object_unref(connection);connection=NULL;}
     if(node)g_dbus_node_info_unref(node);
     g_free(surrounding);surrounding=NULL;pending_resets=0;
     pthread_mutex_lock(&state_lock);started=0;pthread_mutex_unlock(&state_lock);
