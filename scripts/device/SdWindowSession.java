@@ -344,7 +344,8 @@ public final class SdWindowSession implements InvocationHandler {
             int flags=candidate.attributes.flags;
             if(candidate.visibility!=View.VISIBLE||candidate.sender==null||(flags&WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)!=0)continue;
             if((flags&WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH)==0)continue;
-            MotionEvent outside=MotionEvent.obtain(time,time,MotionEvent.ACTION_OUTSIDE,x-candidate.frame.left,y-candidate.frame.top,0);
+            MotionEvent outside=MotionEvent.obtain(time,time,MotionEvent.ACTION_OUTSIDE,x,y,0);
+            outside.offsetLocation(-candidate.frame.left,-candidate.frame.top);
             outside.setSource(InputDevice.SOURCE_TOUCHSCREEN);
             try{candidate.sender.sendInputEvent(++sequence,outside);}finally{outside.recycle();}
         }
@@ -387,10 +388,11 @@ public final class SdWindowSession implements InvocationHandler {
         for(java.util.Map.Entry<Integer,Touch> item:touches.entrySet()){
             Touch point=item.getValue();if(item.getKey()==id)changed=index;
             MotionEvent.PointerProperties property=properties[index];property.clear();property.id=point.pointerId;property.toolType=MotionEvent.TOOL_TYPE_FINGER;
-            MotionEvent.PointerCoords coordinate=coordinates[index];coordinate.clear();coordinate.x=point.x-gesture.frame.left;coordinate.y=point.y-gesture.frame.top;coordinate.pressure=action==MotionEvent.ACTION_CANCEL||(action==MotionEvent.ACTION_UP&&item.getKey()==id)?0:1;coordinate.size=1;index++;
+            MotionEvent.PointerCoords coordinate=coordinates[index];coordinate.clear();coordinate.x=point.x;coordinate.y=point.y;coordinate.pressure=action==MotionEvent.ACTION_CANCEL||(action==MotionEvent.ACTION_UP&&item.getKey()==id)?0:1;coordinate.size=1;index++;
         }
         int eventAction=action;if(count>1&&(action==MotionEvent.ACTION_DOWN||action==MotionEvent.ACTION_UP))eventAction=(action==MotionEvent.ACTION_DOWN?MotionEvent.ACTION_POINTER_DOWN:MotionEvent.ACTION_POINTER_UP)|(changed<<MotionEvent.ACTION_POINTER_INDEX_SHIFT);
         MotionEvent event=MotionEvent.obtain(downTime,time,eventAction,count,properties,coordinates,0,0,1,1,0,0,InputDevice.SOURCE_TOUCHSCREEN,0);
+        event.offsetLocation(-gesture.frame.left,-gesture.frame.top);
         try{
             boolean accepted=gesture.sender.sendInputEvent(++sequence,event);
             if(diagInput||!accepted)System.err.println("SDINPUT=sent|sequence="+sequence+"|accepted="+accepted+"|action="+eventAction);

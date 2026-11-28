@@ -5,7 +5,9 @@
 #include <pulse/pulseaudio.h>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 #include "audio-connection.hpp"
@@ -388,11 +390,27 @@ static jint patches(JNIEnv*e,jclass,jobject list,jintArray gen){
  if(!patches_method)patches_method=e->GetStaticMethodID(audio_class,"listPatches","(Ljava/util/ArrayList;[I)I");
  return e->CallStaticIntMethod(audio_class,patches_method,list,gen);
 }
+static std::atomic<jint> next_audio_session_id{1};
+static std::atomic<jint> next_audio_player_id{1};
 static jint fcc(JNIEnv*,jclass){return 8;}
+static jint track_min_buffer(JNIEnv*,jclass,jint rate,jint channels,jint encoding){
+ if(rate<4000||rate>192000||channels<1||channels>8)return -2;
+ int bytes_per_sample=0;
+ switch(encoding){
+  case 2: bytes_per_sample=2; break; // AudioFormat.ENCODING_PCM_16BIT
+  case 3: bytes_per_sample=1; break; // AudioFormat.ENCODING_PCM_8BIT
+  case 4: bytes_per_sample=4; break; // AudioFormat.ENCODING_PCM_FLOAT
+  default: return -2;
+ }
+ uint64_t frames=static_cast<uint64_t>(std::max<jint>(1,rate/25));
+ uint64_t bytes=frames*static_cast<uint64_t>(channels)*static_cast<uint64_t>(bytes_per_sample);
+ return bytes>static_cast<uint64_t>(INT32_MAX)?-2:static_cast<jint>(bytes);
+}
 static jboolean stream(JNIEnv*e,jclass,jint id,jint ms){
  if(!stream_method)stream_method=e->GetStaticMethodID(audio_class,"streamActive","(II)Z");
  return e->CallStaticBooleanMethod(audio_class,stream_method,id,ms);
 }
+static jboolean stream_remotely(JNIEnv*,jclass,jint,jint){return JNI_FALSE;}
 static jboolean mic(JNIEnv*e,jclass){
  if(!mic_method)mic_method=e->GetStaticMethodID(audio_class,"microphoneMuted","()Z");
  return e->CallStaticBooleanMethod(audio_class,mic_method);
@@ -401,10 +419,21 @@ static jint primary_rate(JNIEnv*env,jclass){
  if(!primary_rate_method)primary_rate_method=env->GetStaticMethodID(audio_class,"primaryOutputSamplingRate","()I");
  return env->CallStaticIntMethod(audio_class,primary_rate_method);
 }
+static jint track_output_sample_rate(JNIEnv*env,jclass cls,jint){
+ jint rate=primary_rate(env,cls);
+ if(env->ExceptionCheck())return 0;
+ return rate>0?rate:48000;
+}
 static jint primary_frames(JNIEnv*env,jclass){
  if(!primary_frames_method)primary_frames_method=env->GetStaticMethodID(audio_class,"primaryOutputFrameCount","()I");
  return env->CallStaticIntMethod(audio_class,primary_frames_method);
 }
+static jint output_latency(JNIEnv*,jclass,jint){return 40;}
+static jint new_session_id(JNIEnv*,jclass){return next_audio_session_id.fetch_add(1,std::memory_order_relaxed);}
+static jint new_player_id(JNIEnv*,jclass){return next_audio_player_id.fetch_add(1,std::memory_order_relaxed);}
+static jstring get_parameters(JNIEnv*env,jclass,jstring){return env->NewStringUTF("");}
+static jint set_parameters(JNIEnv*,jclass,jstring){return 0;}
+static jint devices_for_stream(JNIEnv*,jclass,jint){return 2;} // AudioSystem.DEVICE_OUT_SPEAKER
 static void events(JNIEnv*e,jobject,jobject ref){
  if(!events_method)events_method=e->GetStaticMethodID(audio_class,"setupEvents","(Ljava/lang/Object;)V");
  e->CallStaticVoidMethod(audio_class,events_method,ref);
@@ -415,15 +444,31 @@ extern "C" JNIEXPORT void JNICALL Java_SdAudio_nativeInstall(JNIEnv*e,jclass c,j
  ports_method=patches_method=stream_method=mic_method=primary_rate_method=primary_frames_method=events_method=nullptr;
  JNINativeMethod channels[]={{(char*)"native_get_FCC_8",(char*)"()I",(void*)fcc}};
  if(e->RegisterNatives(channel_owner,channels,1)<0)return;
+ jclass audio_track=e->FindClass("android/media/AudioTrack");
+ if(audio_track){
+  JNINativeMethod track[]={
+   {(char*)"native_get_min_buff_size",(char*)"(III)I",(void*)track_min_buffer},
+   {(char*)"native_get_output_sample_rate",(char*)"(I)I",(void*)track_output_sample_rate}};
+  if(e->RegisterNatives(audio_track,track,sizeof(track)/sizeof(track[0]))<0)return;
+ }else if(e->ExceptionCheck()){
+  e->ExceptionClear();
+ }
  jclass audio_system=e->FindClass("android/media/AudioSystem");
  if(!audio_system)return;
  JNINativeMethod system[]={
   {(char*)"getDeviceConnectionState",(char*)"(ILjava/lang/String;)I",(void*)connection_state},
   {(char*)"getPrimaryOutputSamplingRate",(char*)"()I",(void*)primary_rate},
   {(char*)"getPrimaryOutputFrameCount",(char*)"()I",(void*)primary_frames},
+  {(char*)"getOutputLatency",(char*)"(I)I",(void*)output_latency},
+  {(char*)"newAudioSessionId",(char*)"()I",(void*)new_session_id},
+  {(char*)"newAudioPlayerId",(char*)"()I",(void*)new_player_id},
+  {(char*)"getParameters",(char*)"(Ljava/lang/String;)Ljava/lang/String;",(void*)get_parameters},
+  {(char*)"setParameters",(char*)"(Ljava/lang/String;)I",(void*)set_parameters},
   {(char*)"listAudioPorts",(char*)"(Ljava/util/ArrayList;[I)I",(void*)ports},
   {(char*)"listAudioPatches",(char*)"(Ljava/util/ArrayList;[I)I",(void*)patches},
   {(char*)"isStreamActive",(char*)"(II)Z",(void*)stream},
+  {(char*)"isStreamActiveRemotely",(char*)"(II)Z",(void*)stream_remotely},
+  {(char*)"getDevicesForStream",(char*)"(I)I",(void*)devices_for_stream},
   {(char*)"isMicrophoneMuted",(char*)"()Z",(void*)mic}};
  if(e->RegisterNatives(audio_system,system,sizeof(system)/sizeof(system[0]))<0)return;
  JNINativeMethod handler[]={{(char*)"native_setup",(char*)"(Ljava/lang/Object;)V",(void*)events},{(char*)"native_finalize",(char*)"()V",(void*)finalize_events}};

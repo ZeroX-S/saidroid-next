@@ -222,6 +222,48 @@ public final class InputMethodFinishProbe {
             retired(editor);
             check(((Map<?, ?>) read(manager, "clients")).isEmpty(), "Client remains registered");
         });
+        run("window_focus_same_window_retains_editor", () -> {
+            Editor editor = new Editor();
+            Binder activityWindow = new Binder();
+            editor.focus();
+            write(editor.client, "window", activityWindow);
+            try {
+                SdInputMethods.service().startInputOrWindowGainedFocus(
+                    2, editor.callback, activityWindow, 0, 0, 0, null, null, 0, 28);
+            } catch (RemoteException failure) { throw new AssertionError(failure); }
+            check(read(manager, "focused") == editor.client, "Same-window focus report cleared focused editor");
+            check(read(editor.client, "editor") != null, "Same-window focus report cleared EditorInfo");
+            check((Boolean) read(editor.client, "wantsShow"), "Same-window focus report hid IME");
+        });
+        run("window_focus_different_window_finishes_editor", () -> {
+            Editor editor = new Editor();
+            Binder activityWindow = new Binder();
+            Binder dialogWindow = new Binder();
+            editor.focus();
+            write(editor.client, "window", activityWindow);
+            try {
+                SdInputMethods.service().startInputOrWindowGainedFocus(
+                    2, editor.callback, dialogWindow, 0, 0, 0, null, null, 0, 28);
+            } catch (RemoteException failure) { throw new AssertionError(failure); }
+            retired(editor);
+            check(read(editor.client, "window") == dialogWindow, "Dialog window token was not recorded");
+        });
+        run("window_focus_type_null_placeholder_finishes_editor", () -> {
+            Editor editor = new Editor();
+            Binder activityWindow = new Binder();
+            Binder dialogWindow = new Binder();
+            editor.focus();
+            write(editor.client, "window", activityWindow);
+            EditorInfo placeholder = new EditorInfo();
+            placeholder.inputType = 0; // InputType.TYPE_NULL
+            placeholder.packageName = "com.example.app";
+            try {
+                SdInputMethods.service().startInputOrWindowGainedFocus(
+                    1, editor.callback, dialogWindow, 4, 0, 0, placeholder, null, 0, 28);
+            } catch (RemoteException failure) { throw new AssertionError(failure); }
+            retired(editor);
+            check(read(editor.client, "window") == dialogWindow, "Dialog window token was not recorded");
+        });
         System.out.println("INPUT_FINISH_REGRESSION=PASS|cases=" + passed);
     }
 }

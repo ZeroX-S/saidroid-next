@@ -132,18 +132,36 @@ public final class SdInputMethods implements InvocationHandler,SdMaliit.Listener
             if(c!=null)finish(c);return null;
         }
         if(n.equals("startInputOrWindowGainedFocus")){
-            Client c=client(a[1]);c.window=(IBinder)a[2];EditorInfo editor=(EditorInfo)a[6];
-            // A focus-only report has no new EditorInfo/InputContext. Android
-            // sends this when an already-bound editor regains window focus;
-            // it must not destroy that editor's existing input connection.
-            if(editor==null){if(focused!=null&&focused!=c)finish(focused);System.err.println("SDIME=window_focus_only|retained_editor="+(focused==c&&c.editor!=null));return InputBindResult.NO_EDITOR;}
-            c.context=(IInputContext)a[7];
+            Client c=client(a[1]);IBinder previousWindow=c.window;c.window=(IBinder)a[2];
+            int softInputState=((Integer)a[4])&WindowManager.LayoutParams.SOFT_INPUT_MASK_STATE;
+            EditorInfo editor=(EditorInfo)a[6];IInputContext inputContext=(IInputContext)a[7];
+            boolean windowChanged=previousWindow!=null&&c.window!=null&&previousWindow!=c.window;
+            // A focus-only report has no EditorInfo, or carries a placeholder
+            // TYPE_NULL EditorInfo with no InputContext when focus moves to a
+            // non-editor view/window (such as a bottom-sheet Dialog). Retain an
+            // existing editor only for same-window focus-only reports; retire
+            // it when focus leaves for another window or a non-editor target
+            // so the host IME hides instead of covering the newly focused window.
+            boolean noEditor=editor==null||(editor.inputType==InputType.TYPE_NULL&&inputContext==null);
+            if(noEditor){
+                if(focused!=null&&focused!=c)finish(focused);
+                else if(focused==c&&c.editor!=null&&(windowChanged||editor!=null))finish(c);
+                System.err.println("SDIME=window_focus_only|retained_editor="+(focused==c&&c.editor!=null));
+                return InputBindResult.NO_EDITOR;
+            }
+            c.context=inputContext;
             if(!SdApkPackage.NAME.equals(editor.packageName))return InputBindResult.INVALID_PACKAGE_NAME;
-            if(focused!=null&&focused!=c)finish(focused);focused=c;c.editor=editor;c.generation=++generation;c.sequence=++sequence;c.start=editor.initialSelStart;c.end=editor.initialSelEnd;c.surrounding="";c.offset=0;c.composingStart=-1;
+            if(focused!=null&&focused!=c)finish(focused);
+            if(windowChanged&&softInputState!=WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                    &&softInputState!=WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE){
+                c.wantsShow=false;
+            }
+            focused=c;c.editor=editor;c.generation=++generation;c.sequence=++sequence;c.start=editor.initialSelStart;c.end=editor.initialSelEnd;c.surrounding="";c.offset=0;c.composingStart=-1;
             SdMaliit.start(this);c.callback.setActive(true,false);widget(c,true);extract(c);c.bound=SdMaliit.connected();
             // Window focus can restart input after the host already restored
             // this editor. Reapply its show request after the context reset.
             if(c.wantsShow&&hostActive&&SdMaliit.connected())SdMaliit.show(true);
+            else if(windowChanged&&keyboardHeight>0)SdMaliit.show(false);
             return result(c);
         }
         if(n.equals("finishInput")){finish(client(a[0]));return null;}

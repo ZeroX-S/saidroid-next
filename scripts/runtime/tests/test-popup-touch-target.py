@@ -115,9 +115,11 @@ class PopupTouchTests(unittest.TestCase):
         delivery = method(source, 'private void deliver(')
         self.assertIn('if(touches.isEmpty()){gesture=touchTarget(x,y);', delivery)
         self.assertNotIn('gesture=top()', delivery)
-        self.assertIn('coordinate.x=point.x-gesture.frame.left', delivery)
-        self.assertIn('coordinate.y=point.y-gesture.frame.top', delivery)
+        self.assertIn('coordinate.x=point.x;coordinate.y=point.y;', delivery)
+        self.assertIn('event.offsetLocation(-gesture.frame.left,-gesture.frame.top);', delivery)
         self.assertIn('MotionEvent.ACTION_POINTER_DOWN', delivery)
+        outside = method(source, 'private void notifyOutsideWindows(')
+        self.assertIn('outside.offsetLocation(-candidate.frame.left,-candidate.frame.top);', outside)
 
 
 if __name__ == '__main__':

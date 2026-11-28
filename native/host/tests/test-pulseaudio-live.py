@@ -31,7 +31,10 @@ public final class SystemClock {
 '''
 
 PROBE_JAVA = r'''
+import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioSystem;
+import android.media.AudioTrack;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import org.json.JSONArray;
@@ -76,6 +79,13 @@ public final class PulseAudioLiveProbe {
 
         require(AudioSystem.getPrimaryOutputSamplingRate() == 48000, "Primary sampling rate mismatch");
         require(AudioSystem.getPrimaryOutputFrameCount() == 0, "Primary frame count mismatch");
+        require(AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT) == 7680,
+                "AudioTrack.getMinBufferSize mismatch");
+        require(AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC) == 48000,
+                "AudioTrack.getNativeOutputSampleRate mismatch");
+        require(AudioSystem.getOutputLatency(AudioManager.STREAM_MUSIC) > 0,
+                "AudioSystem.getOutputLatency mismatch");
+        require(AudioSystem.newAudioSessionId() > 0, "AudioSystem.newAudioSessionId mismatch");
         // 0x4000 == DEVICE_OUT_USB_DEVICE; initially absent.
         require(AudioSystem.getDeviceConnectionState(0x4000, "") == 0, "USB sink should not be connected yet");
 
