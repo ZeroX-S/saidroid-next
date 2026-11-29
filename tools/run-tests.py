@@ -159,6 +159,10 @@ def main() -> None:
         if native_out and (native_out / 'libsdcompat.so').is_file():
             seccomp_cmd.extend(['--sdcompat-so', str(native_out / 'libsdcompat.so')])
 
+        gles_guard_cmd = [sys.executable, 'native/compat/tests/check-gles-no-context.py']
+        if native_out and (native_out / 'libsdcompat.so').is_file():
+            gles_guard_cmd.extend(['--sdcompat-so', str(native_out / 'libsdcompat.so')])
+
         for label, cmd in [
             ('binder-broker', broker_cmd),
             ('hardware-identity', [sys.executable, 'scripts/runtime/tests/check-hardware-identity.py']),
@@ -167,6 +171,7 @@ def main() -> None:
             ('native-loader', [sys.executable, 'scripts/runtime/tests/test-native-loader-vm.py']),
             ('bionic-compat', [sys.executable, 'native/compat/tests/check-bionic-compat-vm.py']),
             ('seccomp-bionic-compat', seccomp_cmd),
+            ('gles-no-context-guard', gles_guard_cmd),
             ('shared-props', [sys.executable, 'native/compat/tests/check-shared-props.py']),
             ('shared-dex-crc', [sys.executable, 'native/compat/tests/check-shared-dex-crc.py']),
             ('app-aot-cache', [sys.executable, 'scripts/perf/test-app-aot-cache-vm.py']),

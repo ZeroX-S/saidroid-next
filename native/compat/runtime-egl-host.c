@@ -11,11 +11,13 @@
 typedef void *EGLDisplay;typedef void *EGLConfig;typedef void *EGLContext;typedef void *EGLSurface;typedef void *EGLSync;typedef void *EGLImage;typedef void *EGLClientBuffer;
 typedef unsigned EGLBoolean;typedef unsigned EGLenum;typedef int EGLint;typedef intptr_t EGLAttrib;typedef uint64_t EGLTime;
 enum { EGL_BUFFER_AGE_EXT = 0x313d };
-typedef unsigned GLenum;typedef unsigned GLuint;typedef int GLint;typedef int GLsizei;typedef unsigned char GLboolean;typedef float GLfloat;typedef char GLchar;typedef intptr_t GLintptr;typedef intptr_t GLsizeiptr;typedef int64_t GLint64;
+typedef unsigned GLenum;typedef unsigned GLuint;typedef int GLint;typedef int GLsizei;typedef unsigned char GLboolean;typedef unsigned char GLubyte;typedef signed char GLbyte;typedef short GLshort;typedef unsigned short GLushort;typedef float GLfloat;typedef float GLclampf;typedef char GLchar;typedef unsigned GLbitfield;typedef intptr_t GLintptr;typedef intptr_t GLsizeiptr;typedef int64_t GLint64;typedef uint64_t GLuint64;typedef int32_t GLfixed;typedef void *GLeglImageOES;typedef struct __GLsync *GLsync;typedef void (*GLDEBUGPROC)(GLenum source,GLenum type,GLuint id,GLenum severity,GLsizei length,const GLchar *message,const void *userParam);typedef GLDEBUGPROC GLDEBUGPROCKHR;
 _Static_assert(sizeof(void*)==8&&sizeof(EGLint)==4,"API 28 ARM64 EGL ABI");
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static void *egl_library,*gles_library;
 static void *(*get_proc)(const char*);
+static EGLContext (*cached_egl_get_current_context)(void);
+static unsigned gl_no_context_logs;
 static _Thread_local EGLint egl_error;
 static _Thread_local GLenum gl_error;
 /* libhybris helper.cpp keeps an unsynchronized process-wide std::map of
@@ -42,11 +44,54 @@ void sd_hwui_register_host(void *(*display)(void),void *(*window)(int),int (*ide
 void sd_hwui_register_lifecycle(void *(*window_acquire)(int,uint64_t *),void (*presented_gen)(int,uint64_t),void (*release)(int,uint64_t,void *,void *,sd_egl_destroy_cb)) {
     hwui_window_acquire=window_acquire;hwui_presented_gen=presented_gen;hwui_release=release;
 }
-static void initialize(void){egl_library=dlopen("libEGL.so.1",RTLD_NOW|RTLD_LOCAL);gles_library=dlopen("libGLESv2.so.2",RTLD_NOW|RTLD_LOCAL);if(egl_library)get_proc=dlsym(egl_library,"eglGetProcAddress");}
+static void initialize(void){
+    egl_library=dlopen("libEGL.so.1",RTLD_NOW|RTLD_LOCAL);
+    gles_library=dlopen("libGLESv2.so.2",RTLD_NOW|RTLD_LOCAL);
+    if(egl_library){
+        get_proc=dlsym(egl_library,"eglGetProcAddress");
+        EGLContext (*get_ctx)(void)=dlsym(egl_library,"eglGetCurrentContext");
+        __atomic_store_n(&cached_egl_get_current_context,get_ctx,__ATOMIC_RELEASE);
+    }
+}
 static void *entry(const char *name){pthread_once(&once,initialize);void *result=egl_library?dlsym(egl_library,name):NULL;if(!result&&gles_library)result=dlsym(gles_library,name);return result?result:get_proc?get_proc(name):NULL;}
+/* AOSP libGLESv2 routes GLES calls made without a current EGL context to
+ * gHooksNoContext stubs. Under libhybris, libGLESv2.so.2 forwards directly to
+ * vendor drivers (e.g. Adreno libGLESv2_adreno.so) whose TLS dispatch table is
+ * NULL on threads without a bound context, causing SIGSEGV. Guard every GLES
+ * entry point with a fast eglGetCurrentContext() check. */
+static int gl_has_current_context(void){
+    EGLContext (*get_ctx)(void)=__atomic_load_n(&cached_egl_get_current_context,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!get_ctx,0)){
+        pthread_once(&once,initialize);
+        get_ctx=__atomic_load_n(&cached_egl_get_current_context,__ATOMIC_ACQUIRE);
+        if(!get_ctx)return 0;
+    }
+    return get_ctx()!=NULL;
+}
+static void gl_log_no_context(const char *name){
+    unsigned count=__atomic_fetch_add(&gl_no_context_logs,1,__ATOMIC_RELAXED);
+    if(count<8){
+        fprintf(stderr,"SDGLES=no_current_context|func=%s|suppressed=true|count=%u\n",name,count+1);
+    }
+}
 static EGLBoolean unsupported(EGLint error){egl_error=error;return 0;}
 EGLint bionic_eglGetError(void){int(*native_error)(void)=dlsym(RTLD_DEFAULT,"sd_texture_egl_take_error");if(native_error){int error=native_error();if(error)return error;}if(egl_error){EGLint result=egl_error;egl_error=0;return result;}EGLint(*fn)(void)=entry("eglGetError");return fn?fn():0x3001;}
-GLenum bionic_glGetError(void){if(gl_error){GLenum result=gl_error;gl_error=0;return result;}GLenum(*fn)(void)=entry("glGetError");return fn?fn():0x0502;}
+GLenum bionic_glGetError(void){
+    if(gl_error){GLenum result=gl_error;gl_error=0;return result;}
+    if(__builtin_expect(!gl_has_current_context(),0)){
+        gl_log_no_context("glGetError");
+        return 0;
+    }
+    typedef GLenum (*fn_t)(void);
+    static fn_t cached;
+    fn_t fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!fn,0)){
+        fn=(fn_t)entry("glGetError");
+        if(!fn)return 0x0502;
+        __atomic_store_n(&cached,fn,__ATOMIC_RELEASE);
+    }
+    return fn();
+}
 
 /* Host EGL and Android's raster Surface store have different native-window and
  * AHardwareBuffer representations. Expose the actual offscreen API, and exclude
@@ -284,7 +329,7 @@ static EGLBoolean hwui_swapped(EGLSurface surface,EGLBoolean result) {
     }
     static unsigned count;
     if(hwui_window && (count<3 || !result)) {
-        const unsigned char *(*renderer)(GLenum)=entry("glGetString");
+        const unsigned char *(*renderer)(GLenum)=gl_has_current_context()?entry("glGetString"):NULL;
         fprintf(stderr,"SDHWUI=gpu_swap|count=%u|success=%u|renderer=%s|cpu_readback=0\n",
             ++count,result,renderer?(const char*)renderer(0x1f01):"unavailable");
     }
@@ -316,42 +361,7 @@ EGLImage bionic_eglCreateImage(EGLDisplay d,EGLContext context,EGLenum target,EG
 EGLBoolean bionic_eglDestroyImage(EGLDisplay d,EGLImage image){EGLBoolean(*fn)(EGLDisplay,EGLImage)=entry("eglDestroyImage");return fn?fn(d,image):bionic_eglDestroyImageKHR(d,image);}
 EGLBoolean bionic_eglGetSyncAttrib(EGLDisplay d,EGLSync sync,EGLint attr,EGLAttrib *value){EGLBoolean(*fn)(EGLDisplay,EGLSync,EGLint,EGLAttrib*)=entry("eglGetSyncAttrib");if(fn)return fn(d,sync,attr,value);EGLBoolean(*khr)(EGLDisplay,EGLSync,EGLint,EGLint*)=entry("eglGetSyncAttribKHR");if(!khr)return unsupported(0x3009);EGLint small;EGLBoolean result=khr(d,sync,attr,&small);if(result&&value)*value=small;return result;}
 
-#define GL_FORWARD(name,decl,args) void bionic_##name decl {void(*fn)decl=entry(#name);if(!fn){gl_error=0x0502;return;}fn args;}
-GL_FORWARD(glBeginQueryEXT,(GLenum target,GLuint id),(target,id))
-GL_FORWARD(glBlendBarrierKHR,(void),())
-GL_FORWARD(glBlendEquationSeparateiEXT,(GLuint b,GLenum rgb,GLenum alpha),(b,rgb,alpha))
-GL_FORWARD(glBlendEquationiEXT,(GLuint b,GLenum mode),(b,mode))
-GL_FORWARD(glBlendFuncSeparateiEXT,(GLuint b,GLenum sr,GLenum dr,GLenum sa,GLenum da),(b,sr,dr,sa,da))
-GL_FORWARD(glBlendFunciEXT,(GLuint b,GLenum src,GLenum dst),(b,src,dst))
-GL_FORWARD(glColorMaskiEXT,(GLuint b,GLboolean r,GLboolean g,GLboolean blue,GLboolean a),(b,r,g,blue,a))
-GL_FORWARD(glCopyImageSubDataEXT,(GLuint sn,GLenum st,GLint sl,GLint sx,GLint sy,GLint sz,GLuint dn,GLenum dt,GLint dl,GLint dx,GLint dy,GLint dz,GLsizei w,GLsizei h,GLsizei depth),(sn,st,sl,sx,sy,sz,dn,dt,dl,dx,dy,dz,w,h,depth))
-GL_FORWARD(glDebugMessageControlKHR,(GLenum s,GLenum t,GLenum severity,GLsizei n,const GLuint *ids,GLboolean enabled),(s,t,severity,n,ids,enabled))
-GL_FORWARD(glDebugMessageInsertKHR,(GLenum s,GLenum t,GLuint id,GLenum severity,GLsizei n,const GLchar *text),(s,t,id,severity,n,text))
-GL_FORWARD(glDisableiEXT,(GLenum target,GLuint index),(target,index))
-GL_FORWARD(glEnableiEXT,(GLenum target,GLuint index),(target,index))
-GL_FORWARD(glEndQueryEXT,(GLenum target),(target))
-GL_FORWARD(glFramebufferTextureEXT,(GLenum target,GLenum attachment,GLuint texture,GLint level),(target,attachment,texture,level))
-GL_FORWARD(glGenQueriesEXT,(GLsizei n,GLuint *ids),(n,ids))
-GL_FORWARD(glGetQueryObjecti64vEXT,(GLuint id,GLenum pname,GLint64 *params),(id,pname,params))
-GL_FORWARD(glGetQueryObjectivEXT,(GLuint id,GLenum pname,GLint *params),(id,pname,params))
-GL_FORWARD(glGetSamplerParameterIivEXT,(GLuint s,GLenum pname,GLint *params),(s,pname,params))
-GL_FORWARD(glGetSamplerParameterIuivEXT,(GLuint s,GLenum pname,GLuint *params),(s,pname,params))
-GL_FORWARD(glGetTexParameterIivEXT,(GLenum target,GLenum pname,GLint *params),(target,pname,params))
-GL_FORWARD(glGetTexParameterIuivEXT,(GLenum target,GLenum pname,GLuint *params),(target,pname,params))
-GLboolean bionic_glIsEnablediEXT(GLenum target,GLuint index){GLboolean(*fn)(GLenum,GLuint)=entry("glIsEnablediEXT");if(!fn){gl_error=0x0502;return 0;}return fn(target,index);}
-GL_FORWARD(glMinSampleShadingOES,(GLfloat value),(value))
-GL_FORWARD(glObjectLabelKHR,(GLenum type,GLuint name,GLsizei n,const GLchar *label),(type,name,n,label))
-GL_FORWARD(glPatchParameteriEXT,(GLenum pname,GLint value),(pname,value))
-GL_FORWARD(glPopDebugGroupKHR,(void),())
-GL_FORWARD(glPrimitiveBoundingBoxEXT,(GLfloat x,GLfloat y,GLfloat z,GLfloat w,GLfloat X,GLfloat Y,GLfloat Z,GLfloat W),(x,y,z,w,X,Y,Z,W))
-GL_FORWARD(glPushDebugGroupKHR,(GLenum source,GLuint id,GLsizei n,const GLchar *text),(source,id,n,text))
-GL_FORWARD(glSamplerParameterIivEXT,(GLuint s,GLenum pname,const GLint *params),(s,pname,params))
-GL_FORWARD(glSamplerParameterIuivEXT,(GLuint s,GLenum pname,const GLuint *params),(s,pname,params))
-GL_FORWARD(glTexBufferEXT,(GLenum target,GLenum format,GLuint buffer),(target,format,buffer))
-GL_FORWARD(glTexBufferRangeEXT,(GLenum target,GLenum format,GLuint buffer,GLintptr offset,GLsizeiptr size),(target,format,buffer,offset,size))
-GL_FORWARD(glTexParameterIivEXT,(GLenum target,GLenum pname,const GLint *params),(target,pname,params))
-GL_FORWARD(glTexParameterIuivEXT,(GLenum target,GLenum pname,const GLuint *params),(target,pname,params))
-GL_FORWARD(glTexStorage3DMultisampleOES,(GLenum target,GLsizei samples,GLenum format,GLsizei w,GLsizei h,GLsizei depth,GLboolean fixed),(target,samples,format,w,h,depth,fixed))
+#include "runtime-gles-guard.inc"
 
 void *bionic_eglGetProcAddress(const char *name){if(!name){unsupported(0x300c);return NULL;}
 #define OVERRIDE(symbol) if(!strcmp(name,#symbol))return (void*)bionic_##symbol;
@@ -389,42 +399,8 @@ OVERRIDE(eglSwapBuffersWithDamageEXT)
 OVERRIDE(eglTerminate)
 OVERRIDE(eglWaitSync)
 OVERRIDE(eglWaitSyncKHR)
-OVERRIDE(glBeginQueryEXT)
-OVERRIDE(glBlendBarrierKHR)
-OVERRIDE(glBlendEquationSeparateiEXT)
-OVERRIDE(glBlendEquationiEXT)
-OVERRIDE(glBlendFuncSeparateiEXT)
-OVERRIDE(glBlendFunciEXT)
-OVERRIDE(glColorMaskiEXT)
-OVERRIDE(glCopyImageSubDataEXT)
-OVERRIDE(glDebugMessageControlKHR)
-OVERRIDE(glDebugMessageInsertKHR)
-OVERRIDE(glDisableiEXT)
-OVERRIDE(glEnableiEXT)
-OVERRIDE(glEndQueryEXT)
-OVERRIDE(glFramebufferTextureEXT)
-OVERRIDE(glGenQueriesEXT)
-OVERRIDE(glGetError)
-OVERRIDE(glGetQueryObjecti64vEXT)
-OVERRIDE(glGetQueryObjectivEXT)
-OVERRIDE(glGetSamplerParameterIivEXT)
-OVERRIDE(glGetSamplerParameterIuivEXT)
-OVERRIDE(glGetTexParameterIivEXT)
-OVERRIDE(glGetTexParameterIuivEXT)
-OVERRIDE(glIsEnablediEXT)
-OVERRIDE(glMinSampleShadingOES)
-OVERRIDE(glObjectLabelKHR)
-OVERRIDE(glPatchParameteriEXT)
-OVERRIDE(glPopDebugGroupKHR)
-OVERRIDE(glPrimitiveBoundingBoxEXT)
-OVERRIDE(glPushDebugGroupKHR)
-OVERRIDE(glSamplerParameterIivEXT)
-OVERRIDE(glSamplerParameterIuivEXT)
-OVERRIDE(glTexBufferEXT)
-OVERRIDE(glTexBufferRangeEXT)
-OVERRIDE(glTexParameterIivEXT)
-OVERRIDE(glTexParameterIuivEXT)
-OVERRIDE(glTexStorage3DMultisampleOES)
 #undef OVERRIDE
- return entry(name);
+    void *gl_override=sd_lookup_gles_override(name);
+    if(gl_override)return entry(name)?gl_override:NULL;
+    return entry(name);
 }
