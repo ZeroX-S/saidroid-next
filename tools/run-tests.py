@@ -184,6 +184,7 @@ def main() -> None:
             ('audio-output-registration', [sys.executable, 'scripts/api28/tests/check-audio-output-registration.py', '--jni-include', str(jni_include)]),
             ('audio-sink-metadata', [sys.executable, 'scripts/api28/tests/check-audio-sink-metadata.py', '--jni-include', str(jni_include)]),
             ('basedex-inmemory-ctor', [sys.executable, 'scripts/api28/tests/check-basedex-inmemory-ctor.py', '--framework', str(framework)]),
+            ('framework-icu63-coherency', [sys.executable, 'scripts/api28/tests/check-framework-icu63-coherency.py', '--inputs', str(inputs)]),
             ('component-identity', [sys.executable, 'scripts/api28/tests/check-component-identity.py', '--jni-include', str(jni_include)]),
         ]:
             run_step(label, cmd, env=env)

@@ -388,7 +388,7 @@ try:
     stop(again)
     daemon.terminate()
     daemon.wait(timeout=3)
-    daemon = start_daemon({'SAILDROID_DISABLE_PIDFD': '1'})
+    daemon = start_daemon({'SAILDROID_DISABLE_PIDFD': '1', 'SAILDROID_ORPHAN_POLL_MS': '100'})
     fb, rfb = start('org.example.fallback')
     assert rfb['accepted']
     t_exit = time.monotonic()
@@ -402,6 +402,37 @@ try:
         raise AssertionError('NameOwnerChanged fallback did not retire dead host')
     assert (time.monotonic() - t_exit) < 0.8, 'NameOwnerChanged fallback retirement too slow'
 
+    # 9. Linux 4.9 fallback when forked child inherits D-Bus + Wayland FDs and outlives parent:
+    #    NameOwnerChanged never fires, yet orphan_monitor must retire the dead parent, reap the
+    #    forked child, and close the Wayland socket (EOF) without any external GetState trigger.
+    wl_fb_path = root / 'wl-fallback-orphan.sock'
+    wl_srv_fb = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    wl_srv_fb.bind(str(wl_fb_path))
+    wl_srv_fb.listen(4)
+    fb2, rfb2 = start('org.example.fallback2')
+    assert rfb2['accepted']
+    assert request(fb2, f'WatchWaylandPath {wl_fb_path}')['reply'] == '()'
+    wl_conn_fb, _ = wl_srv_fb.accept()
+    fb2_helper = request(fb2, 'SpawnHelper')['helper_pid']
+    stop(fb2)
+    # Wait for EOF on compositor Wayland peer socket WITHOUT calling GetState first!
+    deadline_fb = time.monotonic() + 3.0
+    eof_seen = False
+    while time.monotonic() < deadline_fb:
+        rdy, _, _ = select.select([wl_conn_fb], [], [], 0.05)
+        if rdy:
+            data = wl_conn_fb.recv(16)
+            if data == b'':
+                eof_seen = True
+                break
+    assert eof_seen, 'Wayland socket stayed open after dead parent with forked helper under pidfd fallback'
+    wait_state(fb2_helper, ('X', 'Z'), timeout=2.0)
+    st_fb2 = get_state_json('org.example.fallback2')
+    assert st_fb2.get('state') == 'exited' and st_fb2.get('running') is False, st_fb2
+    wl_conn_fb.close()
+    wl_srv_fb.close()
+    wl_fb_path.unlink(missing_ok=True)
+
     print(
         'NATIVE_MANAGER=PASS|cases=dedup,concurrent-apps,fair-admission,lease-auth,'
         'stale-close,install-lock,service-generation,owner-cleanup,immediate-relaunch-cleanup,'
@@ -409,7 +440,8 @@ try:
         'manager-readoption,forged-executable-rejected,state-changed-signal,session-clipboard,'
         'host-props-mmap,timezone-changed-signal,'
         'no-wl-guard,manager-unfreezable,family-sigstop-freeze,wayland-instant-wake-no-read,'
-        'freeze-guards-4,activate-prethaw,close-prethaw,pidfd-fallback-zero-poll'
+        'freeze-guards-4,activate-prethaw,close-prethaw,pidfd-fallback-zero-poll,'
+        'pidfd-fallback-orphan-helper-reap'
     )
 finally:
     for p in children:

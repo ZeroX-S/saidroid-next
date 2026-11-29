@@ -257,6 +257,10 @@ static gboolean on_wayland_wake(gint, GIOCondition condition, gpointer data) {
       it->second.record.value("launch_id", "") == tok->launch_id) {
     auto &e = it->second;
     e.wayland_watch = 0;
+    if (!alive(e.record)) {
+      retire_entry(tok->key);
+      return G_SOURCE_REMOVE;
+    }
     if ((condition & (G_IO_HUP | G_IO_ERR | G_IO_NVAL)) && e.wayland_fd >= 0) {
       close(e.wayland_fd);
       e.wayland_fd = -1;
@@ -435,25 +439,25 @@ static void ensure_retiring_timer() {
     retiring_timer_id = g_timeout_add(250, retiring_monitor, nullptr);
 }
 static gboolean orphan_monitor(gpointer) {
-  bool any_orphans = false;
+  bool any_monitored = false;
   try {
     std::vector<std::string> dead;
     for (auto &[key, value] : entries) {
       if (value.cleaned)
         continue;
-      if (value.pidfd >= 0 || !value.sender.empty())
+      if (value.pidfd >= 0)
         continue;
       if (!alive(value.record))
         dead.push_back(key);
       else
-        any_orphans = true;
+        any_monitored = true;
     }
     for (const auto &k : dead)
       retire_entry(k);
   } catch (const std::exception &e) {
     std::cerr << "SDHOST_MANAGER=orphan_error|" << e.what() << '\n';
   }
-  if (!any_orphans) {
+  if (!any_monitored) {
     orphan_timer_id = 0;
     return G_SOURCE_REMOVE;
   }
@@ -463,8 +467,10 @@ static void ensure_orphan_timer() {
   if (orphan_timer_id)
     return;
   for (const auto &[key, value] : entries) {
-    if (!value.cleaned && value.pidfd < 0 && value.sender.empty()) {
-      orphan_timer_id = g_timeout_add(1000, orphan_monitor, nullptr);
+    if (!value.cleaned && value.pidfd < 0) {
+      guint interval_ms =
+          static_cast<guint>(std::max<gint64>(50, env_ms("SAILDROID_ORPHAN_POLL_MS", 1000)));
+      orphan_timer_id = g_timeout_add(interval_ms, orphan_monitor, nullptr);
       return;
     }
   }
@@ -522,7 +528,7 @@ static void retire_entry(const std::string &key) {
   r["exit_code"] = nullptr;
   r["frozen"] = false;
   publish(key);
-  retiring.push_back({r, g_get_monotonic_time() + 3000000});
+  retiring.push_back({r, g_get_monotonic_time() + 1500000});
   reap_helpers();
   ensure_retiring_timer();
   for (auto field : {"socket", "ready_file"})
@@ -842,7 +848,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       entry.sender = sender;
       entry.lease = lease;
       entries[key] = std::move(entry);
-      attach_pidfd(key);
+      if (!attach_pidfd(key))
+        ensure_orphan_timer();
       pending_child_until_us.erase(package);
       if (role == "activity")
         apply_family_tier(package, TIER_FOREGROUND_UI);
@@ -907,6 +914,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         g_variant_get(params, "(&s)", &a);
       auto it = entries.find(a);
       if (m == "GetState") {
+        if (it != entries.end() && !it->second.cleaned && !alive(it->second.record))
+          retire_entry(a);
         Json record = it == entries.end() ? Json::object() : it->second.record;
         record["running"] = alive(record);
         std::string result = record.dump();
@@ -914,8 +923,11 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             reply, g_variant_new("(s)", result.c_str()));
         return;
       }
-      if (it == entries.end() || !alive(it->second.record))
+      if (it == entries.end() || !alive(it->second.record)) {
+        if (it != entries.end() && !it->second.cleaned)
+          retire_entry(a);
         throw std::runtime_error("Host no longer exists");
+      }
       auto &host = it->second;
       if (m == "Thaw") {
         thaw_family(host.record.value("package", ""), "explicit-thaw", false);

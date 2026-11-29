@@ -10,6 +10,7 @@
 #include <gio/gunixfdlist.h>
 #include <linux/capability.h>
 #include <mutex>
+#include <pthread.h>
 #include <pwd.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -49,7 +50,26 @@ extern "C" void sd_host_window_event(const char *event, int value) {
                          nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr,
                          nullptr, nullptr);
 }
+static std::atomic<int> tracked_wayland_fd{-1};
+static void close_tracked_wayland_in_child() {
+  int fd = tracked_wayland_fd.exchange(-1, std::memory_order_relaxed);
+  if (fd >= 0) {
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode))
+      close(fd);
+  }
+}
+static void ensure_wayland_atfork() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    pthread_atfork(nullptr, nullptr, close_tracked_wayland_in_child);
+  });
+}
 extern "C" void sd_host_watch_wayland_fd(int wl_fd) {
+  if (wl_fd >= 0) {
+    tracked_wayland_fd.store(wl_fd, std::memory_order_release);
+    ensure_wayland_atfork();
+  }
   if (!registered || !bus || wl_fd < 0)
     return;
   int dup_fd = fcntl(wl_fd, F_DUPFD_CLOEXEC, 0);

@@ -15,7 +15,7 @@
       "url": "https://gitlab.com/android_translation_layer/bionic_translation.git",
       "revision": "6253dec7f24a57a94039a088cb436d880e92e3be",
       "patch": "patches/third-party/bionic_translation.patch",
-      "patch_sha256": "debcc17d22ae6900876f3f4cf98935691a0a97a59f8c91bb8595976082f3d894",
+      "patch_sha256": "0bb476bd638f1c24530a1678df19996c45d995c2306cda180f3f743eb8881755",
       "development_revision": "8ab395c794d4cb0e29f1bc58fcb850e2fa7e1357",
       "patch_includes_local_commits_and_worktree": true
     },

@@ -419,6 +419,134 @@ int main(int argc, char **argv) {
             str(work / 'libhost_only.so'),
         ], env=run_env, check=True, timeout=30)
 
+        # 3. Multi-threaded lazy static mutex initialization race + post-fork deadlock regression.
+        subprocess.run([
+            'gcc', '-O2', '-Wall', '-Wextra',
+            '-o', str(work / 'mutex-static-init'),
+            str(REPO / 'native/compat/tests/mutex-static-init.c'),
+            '-ldl', '-lpthread',
+        ], check=True)
+        subprocess.run([str(work / 'mutex-static-init'), str(pthread_bio)],
+                       env=run_env, check=True, timeout=30)
+
+        fork_stress = work / 'mutex-fork-stress.c'
+        fork_stress.write_text(r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int (*lock_guest)(void *);
+static int (*unlock_guest)(void *);
+static int (*destroy_guest)(void *);
+static atomic_int stop_flag;
+static uint64_t hot_mutex[5];
+
+static void *hammer_lazy_and_hot(void *arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&stop_flag, memory_order_relaxed)) {
+        uint64_t fresh[5];
+        memset(fresh, 0, sizeof(fresh));
+        assert(lock_guest(fresh) == 0);
+        assert(unlock_guest(fresh) == 0);
+        assert(destroy_guest(fresh) == 0);
+
+        assert(lock_guest(hot_mutex) == 0);
+        assert(unlock_guest(hot_mutex) == 0);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    assert(lib != NULL);
+    lock_guest = dlsym(lib, "bionic_pthread_mutex_lock");
+    unlock_guest = dlsym(lib, "bionic_pthread_mutex_unlock");
+    destroy_guest = dlsym(lib, "bionic_pthread_mutex_destroy");
+    assert(lock_guest && unlock_guest && destroy_guest);
+
+    int (*init_guest)(void *, void *) = dlsym(lib, "bionic_pthread_mutex_init");
+    int (*rw_rdlock)(void *) = dlsym(lib, "bionic_pthread_rwlock_rdlock");
+    int (*rw_unlock)(void *) = dlsym(lib, "bionic_pthread_rwlock_unlock");
+    int (*rw_destroy)(void *) = dlsym(lib, "bionic_pthread_rwlock_destroy");
+    int (*cond_sig)(void *) = dlsym(lib, "bionic_pthread_cond_signal");
+    int (*cond_destroy)(void *) = dlsym(lib, "bionic_pthread_cond_destroy");
+    int (*sem_post_g)(void *) = dlsym(lib, "bionic_sem_post");
+    int (*sem_wait_g)(void *) = dlsym(lib, "bionic_sem_wait");
+    int (*sem_destroy_g)(void *) = dlsym(lib, "bionic_sem_destroy");
+    assert(init_guest && rw_rdlock && rw_unlock && rw_destroy &&
+           cond_sig && cond_destroy && sem_post_g && sem_wait_g && sem_destroy_g);
+
+    /* Verify 4-byte-aligned (non-8-byte-aligned) Bionic primitives never SIGBUS on ARM64 */
+    struct { uint32_t pad; uint32_t m[10]; uint32_t c[12]; uint32_t r[14]; uint32_t s[4]; } unaligned;
+    memset(&unaligned, 0, sizeof(unaligned));
+    assert((((uintptr_t)unaligned.m) & 7) == 4);
+    assert(lock_guest(unaligned.m) == 0 && unlock_guest(unaligned.m) == 0 && destroy_guest(unaligned.m) == 0);
+    assert(init_guest(unaligned.m, NULL) == 0 && lock_guest(unaligned.m) == 0 && unlock_guest(unaligned.m) == 0 && destroy_guest(unaligned.m) == 0);
+    assert(cond_sig(unaligned.c) == 0 && cond_destroy(unaligned.c) == 0);
+    assert(rw_rdlock(unaligned.r) == 0 && rw_unlock(unaligned.r) == 0 && rw_destroy(unaligned.r) == 0);
+    assert(sem_post_g(unaligned.s) == 0 && sem_wait_g(unaligned.s) == 0 && sem_destroy_g(unaligned.s) == 0);
+
+    memset(hot_mutex, 0, sizeof(hot_mutex));
+    assert(lock_guest(hot_mutex) == 0);
+    assert(unlock_guest(hot_mutex) == 0);
+
+    pthread_t workers[4];
+    for (int i = 0; i < 4; i++)
+        assert(pthread_create(&workers[i], NULL, hammer_lazy_and_hot, NULL) == 0);
+
+    for (int round = 0; round < 32; round++) {
+        uint64_t child_hot[5];
+        memset(child_hot, 0, sizeof(child_hot));
+        assert(lock_guest(child_hot) == 0);
+        assert(unlock_guest(child_hot) == 0);
+
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            alarm(3);
+            /* Fast path on already-initialized mutex */
+            if (lock_guest(child_hot) != 0 || unlock_guest(child_hot) != 0)
+                _exit(11);
+            /* Slow path acquiring static_init_guard on fresh static mutex */
+            uint64_t child_fresh[5];
+            memset(child_fresh, 0, sizeof(child_fresh));
+            if (lock_guest(child_fresh) != 0 || unlock_guest(child_fresh) != 0 ||
+                destroy_guest(child_fresh) != 0)
+                _exit(12);
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(destroy_guest(child_hot) == 0);
+    }
+
+    atomic_store_explicit(&stop_flag, 1, memory_order_relaxed);
+    for (int i = 0; i < 4; i++)
+        pthread_join(workers[i], NULL);
+    assert(destroy_guest(hot_mutex) == 0);
+    puts("MUTEX_FORK_STRESS=passed|rounds=32");
+    return 0;
+}
+''')
+        subprocess.run([
+            'gcc', '-O2', '-Wall', '-Wextra',
+            '-o', str(work / 'mutex-fork-stress'), str(fork_stress),
+            '-ldl', '-lpthread',
+        ], check=True)
+        subprocess.run([str(work / 'mutex-fork-stress'), str(pthread_bio)],
+                       env=run_env, check=True, timeout=30)
+
 
 if __name__ == '__main__':
     main()

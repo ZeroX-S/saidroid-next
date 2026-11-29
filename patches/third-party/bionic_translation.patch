@@ -2335,28 +2335,304 @@ index d741726..ed52357 100644
  		libm_dep, # TODO: have separate libm_bio? (note: on musl this is a noop)
  	],
 diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
-index 3247a79..971657a 100644
+index 3247a79..04518af 100644
 --- a/pthread_wrapper/libpthread.c
 +++ b/pthread_wrapper/libpthread.c
-@@ -137,7 +137,16 @@ struct bionic_pthread_cleanup_t {
- #define IS_MAPPED(x) is_mapped(x->glibc, sizeof(*x))
+@@ -132,21 +132,117 @@ struct bionic_pthread_cleanup_t {
  
- // For handling static initialization.
+ #define ARRAY_SIZE(x) (sizeof(x) / sizeof(x[0]))
+ 
+-// For checking, if our glibc version is mapped to memory.
+-// Used for sanity checking and static initialization below.
+-#define IS_MAPPED(x) is_mapped(x->glibc, sizeof(*x))
+-
+-// For handling static initialization.
 -#define INIT_IF_NOT_MAPPED(x, init) do { if (!IS_MAPPED(x)) init(x); } while(0)
-+/* All lazy readers synchronize with initialization, including the interval
-+ * after the native pointer is assigned but before its initializer is copied.
-+ * A mapped pointer alone is not evidence that the object is ready. Never hold
-+ * this guard while actually locking/waiting on an application primitive. */
-+static pthread_mutex_t static_init_guard = PTHREAD_MUTEX_INITIALIZER;
-+#define INIT_IF_NOT_MAPPED(x, init) do { \
-+    pthread_mutex_lock(&static_init_guard); \
-+    if (!IS_MAPPED(x)) init(x); \
-+    pthread_mutex_unlock(&static_init_guard); \
-+} while(0)
- 
+-
  static bool is_mapped(void *mem, const size_t sz)
  {
-@@ -330,7 +339,7 @@ int bionic_pthread_attr_init(bionic_attr_t *attr)
++	if ((uintptr_t)mem < 0x10000)
++		return false;
+ 	const size_t ps = sysconf(_SC_PAGESIZE);
+ 	assert(ps > 0);
+ 	unsigned char vec[(sz + ps - 1) / ps];
+ 	return !mincore(mem, sz, vec);
+ }
+ 
++static inline void *load_unaligned_ptr(const void *slot)
++{
++	void *p;
++	memcpy(&p, slot, sizeof(p));
++	return p;
++}
++
++// For checking, if our glibc version is mapped to memory.
++// Used for sanity checking and static initialization below.
++#define IS_MAPPED(x) is_mapped(load_unaligned_ptr(&(x)->glibc), sizeof(*(x)->glibc))
++
++/* Android's Bionic pthread_mutex_t / pthread_cond_t / pthread_rwlock_t / sem_t
++ * are defined as int32_t[] arrays and therefore have only 4-byte alignment on
++ * ARM64 (even though sizeof >= 16 bytes on LP64). ARM64 64-bit LDAR/STLR faults
++ * with SIGBUS (BUS_ADRALN) on 4-byte-aligned addresses, so we publish the
++ * initialized pointer via a 4-byte-aligned 32-bit release/acquire tag in
++ * word[2] (always 0 in every Bionic static initializer). */
++#define SD_PRIM_READY_TAG 0x53445244u
++
++_Static_assert(sizeof(bionic_sem_t) >= 12, "bionic_sem_t tag slot");
++_Static_assert(sizeof(bionic_mutex_t) >= 12, "bionic_mutex_t tag slot");
++_Static_assert(sizeof(bionic_cond_t) >= 12, "bionic_cond_t tag slot");
++_Static_assert(sizeof(bionic_rwlock_t) >= 12, "bionic_rwlock_t tag slot");
++
++static inline void *load_primitive_ptr(const void *prim, size_t sz)
++{
++	if (__builtin_expect(((uintptr_t)prim & 3) != 0, 0))
++		return NULL;
++	const uint32_t *w = (const uint32_t *)prim;
++	if (__builtin_expect(__atomic_load_n(&w[2], __ATOMIC_ACQUIRE) != SD_PRIM_READY_TAG, 0))
++		return NULL;
++	uint64_t lo = __atomic_load_n(&w[0], __ATOMIC_RELAXED);
++	uint64_t hi = __atomic_load_n(&w[1], __ATOMIC_RELAXED);
++	void *p = (void *)(uintptr_t)((hi << 32) | lo);
++	return is_mapped(p, sz) ? p : NULL;
++}
++
++static inline void store_primitive_ptr(void *prim, void *p)
++{
++	uint64_t v = (uint64_t)(uintptr_t)p;
++	if (__builtin_expect(((uintptr_t)prim & 3) == 0, 1)) {
++		uint32_t *w = (uint32_t *)prim;
++		__atomic_store_n(&w[0], (uint32_t)v, __ATOMIC_RELAXED);
++		__atomic_store_n(&w[1], (uint32_t)(v >> 32), __ATOMIC_RELAXED);
++		__atomic_store_n(&w[2], SD_PRIM_READY_TAG, __ATOMIC_RELEASE);
++	} else {
++		memcpy(prim, &p, sizeof(p));
++	}
++}
++
++static inline void clear_primitive_ptr(void *prim)
++{
++	if (__builtin_expect(((uintptr_t)prim & 3) == 0, 1)) {
++		uint32_t *w = (uint32_t *)prim;
++		__atomic_store_n(&w[2], 0u, __ATOMIC_RELEASE);
++		__atomic_store_n(&w[0], 0u, __ATOMIC_RELAXED);
++		__atomic_store_n(&w[1], 0u, __ATOMIC_RELAXED);
++	} else {
++		void *z = NULL;
++		memcpy(prim, &z, sizeof(z));
++	}
++}
++
++// For handling static initialization.
++/* Lazy initializers allocate and fully initialize the native primitive into a
++ * local pointer before publishing it with release semantics, so hot-path
++ * callers verify readiness lock-free without touching static_init_guard.
++ * static_init_guard is also synchronized across fork() via pthread_atfork so a
++ * child process never inherits a permanently locked guard. */
++static pthread_mutex_t static_init_guard = PTHREAD_MUTEX_INITIALIZER;
++static void static_init_fork_prepare(void)
++{
++	pthread_mutex_lock(&static_init_guard);
++}
++static void static_init_fork_parent(void)
++{
++	pthread_mutex_unlock(&static_init_guard);
++}
++static void static_init_fork_child(void)
++{
++	pthread_mutex_unlock(&static_init_guard);
++}
++__attribute__((constructor)) static void register_static_init_atfork(void)
++{
++	pthread_atfork(static_init_fork_prepare, static_init_fork_parent, static_init_fork_child);
++}
++#define GET_OR_INIT_PRIMITIVE(out_var, x, init) do { \
++    void *_sd_ptr = load_primitive_ptr((x), sizeof(*(x)->glibc)); \
++    if (__builtin_expect(_sd_ptr == NULL, 0)) { \
++        pthread_mutex_lock(&static_init_guard); \
++        _sd_ptr = load_primitive_ptr((x), sizeof(*(x)->glibc)); \
++        if (_sd_ptr == NULL) { \
++            init(x); \
++            _sd_ptr = load_primitive_ptr((x), sizeof(*(x)->glibc)); \
++            if (_sd_ptr == NULL) _sd_ptr = load_unaligned_ptr(&(x)->glibc); \
++        } \
++        pthread_mutex_unlock(&static_init_guard); \
++    } \
++    (out_var) = _sd_ptr; \
++} while(0)
++
+ void bionic___pthread_cleanup_push(struct bionic_pthread_cleanup_t *c, void (*routine)(void*), void *arg)
+ {
+ 	assert(c && routine);
+@@ -196,9 +292,16 @@ int bionic_sem_destroy(bionic_sem_t *sem)
+ {
+ 	assert(sem);
+ 	int ret = 0;
+-	if (IS_MAPPED(sem)) {
+-		ret = sem_destroy(sem->glibc);
+-		munmap(sem->glibc, sizeof(*sem->glibc));
++	sem_t *p = load_primitive_ptr(sem, sizeof(*p));
++	if (!p) {
++		sem_t *raw = load_unaligned_ptr(&sem->glibc);
++		if (is_mapped(raw, sizeof(*raw)))
++			p = raw;
++	}
++	if (p) {
++		ret = sem_destroy(p);
++		clear_primitive_ptr(sem);
++		munmap(p, sizeof(*p));
+ 	}
+ 	return ret;
+ }
+@@ -207,8 +310,9 @@ static void default_sem_init(bionic_sem_t *sem)
+ {
+ 	// Apparently some android apps (hearthstone) do not call sem_init()
+ 	assert(sem);
+-	sem->glibc = mmap(NULL, sizeof(*sem->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	memset(sem->glibc, 0, sizeof(*sem->glibc));
++	sem_t *tmp = mmap(NULL, sizeof(*tmp), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	memset(tmp, 0, sizeof(*tmp));
++	store_primitive_ptr(sem, tmp);
+ }
+ 
+ int bionic_sem_init(bionic_sem_t *sem, int pshared, unsigned int value)
+@@ -216,37 +320,47 @@ int bionic_sem_init(bionic_sem_t *sem, int pshared, unsigned int value)
+ 	assert(sem);
+ 	// From SEM_INIT(3)
+ 	// Initializing a semaphore that has already been initialized results in underined behavior.
+-	*sem = (bionic_sem_t){0};
+-	sem->glibc = mmap(NULL, sizeof(*sem->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	return sem_init(sem->glibc, pshared, value);
++	sem_t *tmp = mmap(NULL, sizeof(*tmp), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	int ret = sem_init(tmp, pshared, value);
++	if (ret != 0) {
++		munmap(tmp, sizeof(*tmp));
++		return ret;
++	}
++	memset(sem, 0, sizeof(*sem));
++	store_primitive_ptr(sem, tmp);
++	return 0;
+ }
+ 
+ int bionic_sem_post(bionic_sem_t *sem)
+ {
+ 	assert(sem);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
+-	return sem_post(sem->glibc);
++	sem_t *p;
++	GET_OR_INIT_PRIMITIVE(p, sem, default_sem_init);
++	return sem_post(p);
+ }
+ 
+ int bionic_sem_wait(bionic_sem_t *sem)
+ {
+ 	assert(sem);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
+-	return sem_wait(sem->glibc);
++	sem_t *p;
++	GET_OR_INIT_PRIMITIVE(p, sem, default_sem_init);
++	return sem_wait(p);
+ }
+ 
+ int bionic_sem_trywait(bionic_sem_t *sem)
+ {
+ 	assert(sem);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
+-	return sem_trywait(sem->glibc);
++	sem_t *p;
++	GET_OR_INIT_PRIMITIVE(p, sem, default_sem_init);
++	return sem_trywait(p);
+ }
+ 
+ int bionic_sem_timedwait(bionic_sem_t *sem, const struct timespec *abs_timeout)
+ {
+ 	assert(sem && abs_timeout);
+-	INIT_IF_NOT_MAPPED(sem, default_sem_init);
+-	return sem_timedwait(sem->glibc, abs_timeout);
++	sem_t *p;
++	GET_OR_INIT_PRIMITIVE(p, sem, default_sem_init);
++	return sem_timedwait(p, abs_timeout);
+ }
+ 
+ /* ---------------------------------------------------------------------------------------------- *
+@@ -259,9 +373,16 @@ int bionic_pthread_rwlock_destroy(bionic_rwlock_t *rwlock)
+ {
+ 	assert(rwlock);
+ 	int ret = 0;
+-	if (IS_MAPPED(rwlock)) {
+-		ret = pthread_rwlock_destroy(rwlock->glibc);
+-		munmap(rwlock->glibc, sizeof(*rwlock->glibc));
++	pthread_rwlock_t *p = load_primitive_ptr(rwlock, sizeof(*p));
++	if (!p) {
++		pthread_rwlock_t *raw = load_unaligned_ptr(&rwlock->glibc);
++		if (is_mapped(raw, sizeof(*raw)))
++			p = raw;
++	}
++	if (p) {
++		ret = pthread_rwlock_destroy(p);
++		clear_primitive_ptr(rwlock);
++		munmap(p, sizeof(*p));
+ 	}
+ 	return ret;
+ 
+@@ -271,36 +392,47 @@ static void default_rwlock_init(bionic_rwlock_t *rwlock)
+ {
+ 	// Apparently some android apps/libs (Qt5) do not call pthread_rwlock_init()
+ 	assert(rwlock);
+-	rwlock->glibc = mmap(NULL, sizeof(*rwlock->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	memset(rwlock->glibc, 0, sizeof(*rwlock->glibc));
++	pthread_rwlock_t *tmp = mmap(NULL, sizeof(*tmp), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	memset(tmp, 0, sizeof(*tmp));
++	store_primitive_ptr(rwlock, tmp);
+ }
+ 
+ int bionic_pthread_rwlock_init(bionic_rwlock_t *restrict rwlock, const bionic_rwlockattr_t *restrict attr)
+ {
+ 	assert(rwlock);
+-	rwlock->glibc = mmap(NULL, sizeof(*rwlock->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	return pthread_rwlock_init(rwlock->glibc, (pthread_rwlockattr_t *)attr);
++	pthread_rwlock_t *tmp = mmap(NULL, sizeof(*tmp), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	int ret = pthread_rwlock_init(tmp, (pthread_rwlockattr_t *)attr);
++	if (ret != 0) {
++		munmap(tmp, sizeof(*tmp));
++		return ret;
++	}
++	memset(rwlock, 0, sizeof(*rwlock));
++	store_primitive_ptr(rwlock, tmp);
++	return 0;
+ }
+ 
+ int bionic_pthread_rwlock_rdlock(bionic_rwlock_t *rwlock)
+ {
+ 	assert(rwlock);
+-	INIT_IF_NOT_MAPPED(rwlock, default_rwlock_init);
+-	return pthread_rwlock_rdlock(rwlock->glibc);
++	pthread_rwlock_t *p;
++	GET_OR_INIT_PRIMITIVE(p, rwlock, default_rwlock_init);
++	return pthread_rwlock_rdlock(p);
+ }
+ 
+ int bionic_pthread_rwlock_unlock(bionic_rwlock_t *rwlock)
+ {
+ 	assert(rwlock);
+-	INIT_IF_NOT_MAPPED(rwlock, default_rwlock_init);
+-	return pthread_rwlock_unlock(rwlock->glibc);
++	pthread_rwlock_t *p;
++	GET_OR_INIT_PRIMITIVE(p, rwlock, default_rwlock_init);
++	return pthread_rwlock_unlock(p);
+ }
+ 
+ int bionic_pthread_rwlock_wrlock(bionic_rwlock_t *rwlock)
+ {
+ 	assert(rwlock);
+-	INIT_IF_NOT_MAPPED(rwlock, default_rwlock_init);
+-	return pthread_rwlock_wrlock(rwlock->glibc);
++	pthread_rwlock_t *p;
++	GET_OR_INIT_PRIMITIVE(p, rwlock, default_rwlock_init);
++	return pthread_rwlock_wrlock(p);
+ }
+ 
+ /* ---------------------------------------------------------------------------------------------- *
+@@ -330,7 +462,7 @@ int bionic_pthread_attr_init(bionic_attr_t *attr)
  	return pthread_attr_init(attr->glibc);
  }
  
@@ -2365,7 +2641,7 @@ index 3247a79..971657a 100644
  {
  	assert(thread && attr);
  	*attr = (bionic_attr_t){0};
-@@ -411,7 +420,7 @@ int bionic_pthread_attr_getdetachstate(bionic_attr_t *attr, int *detachstate)
+@@ -411,7 +543,7 @@ int bionic_pthread_attr_getdetachstate(bionic_attr_t *attr, int *detachstate)
  	return pthread_attr_getdetachstate(attr->glibc, detachstate);
  }
  
@@ -2374,6 +2650,213 @@ index 3247a79..971657a 100644
  {
  	assert(thread && (!attr || IS_MAPPED(attr)));
  	return pthread_create((pthread_t*)thread, (attr ? attr->glibc : NULL), start, arg);
+@@ -464,8 +596,9 @@ static void default_pthread_mutex_init(bionic_mutex_t *mutex)
+ 		if (memcmp(&bionic_mutex_init_map[i].bionic, mutex, sizeof(*mutex)))
+ 			continue;
+ 
+-		mutex->glibc = mmap(NULL, sizeof(*mutex->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-		memcpy(mutex->glibc, &bionic_mutex_init_map[i].glibc, sizeof(bionic_mutex_init_map[i].glibc));
++		pthread_mutex_t *tmp = mmap(NULL, sizeof(*tmp), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++		memcpy(tmp, &bionic_mutex_init_map[i].glibc, sizeof(bionic_mutex_init_map[i].glibc));
++		store_primitive_ptr(mutex, tmp);
+ 		return;
+ 	}
+ 
+@@ -477,9 +610,16 @@ int bionic_pthread_mutex_destroy(bionic_mutex_t *mutex)
+ {
+ 	assert(mutex);
+ 	int ret = 0;
+-	if (IS_MAPPED(mutex)) {
+-		ret = pthread_mutex_destroy(mutex->glibc);
+-		munmap(mutex->glibc, sizeof(*mutex->glibc));
++	pthread_mutex_t *p = load_primitive_ptr(mutex, sizeof(*p));
++	if (!p) {
++		pthread_mutex_t *raw = load_unaligned_ptr(&mutex->glibc);
++		if (is_mapped(raw, sizeof(*raw)))
++			p = raw;
++	}
++	if (p) {
++		ret = pthread_mutex_destroy(p);
++		clear_primitive_ptr(mutex);
++		munmap(p, sizeof(*p));
+ 	}
+ 	return ret;
+ }
+@@ -489,31 +629,40 @@ int bionic_pthread_mutex_init(bionic_mutex_t *mutex, const bionic_mutexattr_t *a
+ 	assert(mutex && (!attr || IS_MAPPED(attr)));
+ 	// From PTHREAD_MUTEX_INIT(3)
+ 	// Attempting to initialize an already initialized mutex result in undefined behavior.
+-	*mutex = (bionic_mutex_t){0};
+-	mutex->glibc = mmap(NULL, sizeof(*mutex->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	return pthread_mutex_init(mutex->glibc, (attr ? attr->glibc : NULL));
++	pthread_mutex_t *tmp = mmap(NULL, sizeof(*tmp), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	int ret = pthread_mutex_init(tmp, (attr ? (pthread_mutexattr_t *)load_unaligned_ptr(&attr->glibc) : NULL));
++	if (ret != 0) {
++		munmap(tmp, sizeof(*tmp));
++		return ret;
++	}
++	memset(mutex, 0, sizeof(*mutex));
++	store_primitive_ptr(mutex, tmp);
++	return 0;
+ }
+ 
+ int
+ bionic_pthread_mutex_lock(bionic_mutex_t *mutex)
+ {
+ 	assert(mutex);
+-	INIT_IF_NOT_MAPPED(mutex, default_pthread_mutex_init);
+-	return pthread_mutex_lock(mutex->glibc);
++	pthread_mutex_t *p;
++	GET_OR_INIT_PRIMITIVE(p, mutex, default_pthread_mutex_init);
++	return pthread_mutex_lock(p);
+ }
+ 
+ int bionic_pthread_mutex_trylock(bionic_mutex_t *mutex)
+ {
+ 	assert(mutex);
+-	INIT_IF_NOT_MAPPED(mutex, default_pthread_mutex_init);
+-	return pthread_mutex_trylock(mutex->glibc);
++	pthread_mutex_t *p;
++	GET_OR_INIT_PRIMITIVE(p, mutex, default_pthread_mutex_init);
++	return pthread_mutex_trylock(p);
+ }
+ 
+ int bionic_pthread_mutex_unlock(bionic_mutex_t *mutex)
+ {
+ 	assert(mutex);
+-	INIT_IF_NOT_MAPPED(mutex, default_pthread_mutex_init);
+-	return pthread_mutex_unlock(mutex->glibc);
++	pthread_mutex_t *p;
++	GET_OR_INIT_PRIMITIVE(p, mutex, default_pthread_mutex_init);
++	return pthread_mutex_unlock(p);
+ }
+ 
+ /* ---------------------------------------------------------------------------------------------- *
+@@ -555,17 +704,25 @@ int bionic_pthread_condattr_setclock(bionic_condattr_t *attr, clockid_t clock_id
+ static void default_pthread_cond_init(bionic_cond_t *cond)
+ {
+ 	assert(cond);
+-	cond->glibc = mmap(NULL, sizeof(*cond->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	memset(cond->glibc, 0, sizeof(*cond->glibc));
++	pthread_cond_t *tmp = mmap(NULL, sizeof(*tmp), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	memset(tmp, 0, sizeof(*tmp));
++	store_primitive_ptr(cond, tmp);
+ }
+ 
+ int bionic_pthread_cond_destroy(bionic_cond_t *cond)
+ {
+ 	assert(cond);
+ 	int ret = 0;
+-	if (IS_MAPPED(cond)) {
+-		ret = pthread_cond_destroy(cond->glibc);
+-		munmap(cond->glibc, sizeof(*cond->glibc));
++	pthread_cond_t *p = load_primitive_ptr(cond, sizeof(*p));
++	if (!p) {
++		pthread_cond_t *raw = load_unaligned_ptr(&cond->glibc);
++		if (is_mapped(raw, sizeof(*raw)))
++			p = raw;
++	}
++	if (p) {
++		ret = pthread_cond_destroy(p);
++		clear_primitive_ptr(cond);
++		munmap(p, sizeof(*p));
+ 	}
+ 	return ret;
+ }
+@@ -575,49 +732,61 @@ int bionic_pthread_cond_init(bionic_cond_t *cond, const bionic_condattr_t *attr)
+ 	// SUS // assert(cond && (!attr || IS_MAPPED(attr)));
+ 	// From PTHREAD_COND_INIT(3)
+ 	// Attempting to initialize an already initialized mutex result in undefined behavior.
+-	*cond = (bionic_cond_t){0};
+-	cond->glibc = mmap(NULL, sizeof(*cond->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-	return pthread_cond_init(cond->glibc, (attr ? attr->glibc : NULL));
++	pthread_cond_t *tmp = mmap(NULL, sizeof(*tmp), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
++	int ret = pthread_cond_init(tmp, (attr ? (pthread_condattr_t *)load_unaligned_ptr(&attr->glibc) : NULL));
++	if (ret != 0) {
++		munmap(tmp, sizeof(*tmp));
++		return ret;
++	}
++	memset(cond, 0, sizeof(*cond));
++	store_primitive_ptr(cond, tmp);
++	return 0;
+ }
+ 
+ int bionic_pthread_cond_broadcast(bionic_cond_t *cond)
+ {
+ 	assert(cond);
+-	INIT_IF_NOT_MAPPED(cond, default_pthread_cond_init);
+-	return pthread_cond_broadcast(cond->glibc);
++	pthread_cond_t *c;
++	GET_OR_INIT_PRIMITIVE(c, cond, default_pthread_cond_init);
++	return pthread_cond_broadcast(c);
+ }
+ 
+ int bionic_pthread_cond_signal(bionic_cond_t *cond)
+ {
+ 	assert(cond);
+-	INIT_IF_NOT_MAPPED(cond, default_pthread_cond_init);
+-	return pthread_cond_signal(cond->glibc);
++	pthread_cond_t *c;
++	GET_OR_INIT_PRIMITIVE(c, cond, default_pthread_cond_init);
++	return pthread_cond_signal(c);
+ }
+ 
+ int
+ bionic_pthread_cond_wait(bionic_cond_t *cond, bionic_mutex_t *mutex) {
+ 	assert(cond && mutex);
+-	INIT_IF_NOT_MAPPED(cond, default_pthread_cond_init);
+-	INIT_IF_NOT_MAPPED(mutex, default_pthread_mutex_init);
+-	return pthread_cond_wait(cond->glibc, mutex->glibc);
++	pthread_cond_t *c;
++	pthread_mutex_t *m;
++	GET_OR_INIT_PRIMITIVE(c, cond, default_pthread_cond_init);
++	GET_OR_INIT_PRIMITIVE(m, mutex, default_pthread_mutex_init);
++	return pthread_cond_wait(c, m);
+ }
+ 
+ int bionic_pthread_cond_clockwait(bionic_cond_t *cond, bionic_mutex_t *mutex, clockid_t clock_id, const struct timespec *abs_timeout) {
+ 	assert(cond && mutex);
+-	INIT_IF_NOT_MAPPED(cond, default_pthread_cond_init);
+-	INIT_IF_NOT_MAPPED(mutex, default_pthread_mutex_init);
++	pthread_cond_t *c;
++	pthread_mutex_t *m;
++	GET_OR_INIT_PRIMITIVE(c, cond, default_pthread_cond_init);
++	GET_OR_INIT_PRIMITIVE(m, mutex, default_pthread_mutex_init);
+ #ifdef __GLIBC__
+-	return pthread_cond_clockwait(cond->glibc, mutex->glibc, clock_id, abs_timeout);
++	return pthread_cond_clockwait(c, m, clock_id, abs_timeout);
+ #else /* musl */
+ 	/*
+ 	 * FIXME: This is a bit ugly but musl doesn't implement _clockwait yet.
+ 	 * Instead we just patch the cond manually to update the clock type,
+ 	 * which is a TERRIBLE idea but what else can we do...
+ 	 */
+-	clockid_t old_clock = cond->glibc->__u.__i[4]; /* _c_clock */
+-	cond->glibc->__u.__i[4] = clock_id;
+-	int ret = pthread_cond_timedwait(cond->glibc, mutex->glibc, abs_timeout);
+-	cond->glibc->__u.__i[4] = old_clock;
++	clockid_t old_clock = c->__u.__i[4]; /* _c_clock */
++	c->__u.__i[4] = clock_id;
++	int ret = pthread_cond_timedwait(c, m, abs_timeout);
++	c->__u.__i[4] = old_clock;
+ 	return ret;
+ #endif
+ }
+@@ -625,9 +794,11 @@ int bionic_pthread_cond_clockwait(bionic_cond_t *cond, bionic_mutex_t *mutex, cl
+ int bionic_pthread_cond_timedwait(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abs_timeout)
+ {
+ 	assert(cond && mutex);
+-	INIT_IF_NOT_MAPPED(cond, default_pthread_cond_init);
+-	INIT_IF_NOT_MAPPED(mutex, default_pthread_mutex_init);
+-	return pthread_cond_timedwait(cond->glibc, mutex->glibc, abs_timeout);
++	pthread_cond_t *c;
++	pthread_mutex_t *m;
++	GET_OR_INIT_PRIMITIVE(c, cond, default_pthread_cond_init);
++	GET_OR_INIT_PRIMITIVE(m, mutex, default_pthread_mutex_init);
++	return pthread_cond_timedwait(c, m, abs_timeout);
+ }
+ 
+ int bionic_pthread_cond_timedwait_relative_np(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *reltime)
 diff --git a/pthread_wrapper/thread-identity.c b/pthread_wrapper/thread-identity.c
 new file mode 100644
 index 0000000..7ad01ce
