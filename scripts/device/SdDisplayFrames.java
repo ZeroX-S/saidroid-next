@@ -21,16 +21,25 @@ public final class SdDisplayFrames {
             dispatch.setAccessible(true);
         } catch (Exception failure) { throw new ExceptionInInitializerError(failure); }
     }
-    private static final class Receiver {
+    private static final class Receiver implements Runnable {
         final long id;
         final WeakReference<?> target;
         final Handler handler;
         boolean pending;
         int frame;
+        volatile long timestamp;
         Receiver(long id, WeakReference<?> target) {
             this.id=id;this.target=target;this.handler=new Handler(Looper.myLooper());
         }
+        @Override public void run(){
+            synchronized(SdDisplayFrames.class){if(receivers.get(id)!=this)return;}
+            Object targetRef=target.get();
+            if(targetRef==null){dispose(id);return;}
+            try{dispatch.invoke(targetRef,timestamp,SdDisplayShim.DISPLAY_ID,++frame);}
+            catch(Exception failure){throw new IllegalStateException("Wayland frame callback failed",failure);}
+        }
     }
+    private static final ArrayList<Receiver> dispatchScratch = new ArrayList<Receiver>(4);
     public static synchronized long initialize(WeakReference<?> target, MessageQueue queue) {
         if (Looper.myLooper()==null || queue!=Looper.myQueue()) {
             throw new IllegalStateException("Display receiver must belong to this thread's MessageQueue");
@@ -51,21 +60,27 @@ public final class SdDisplayFrames {
         /* 遍历之前把 null 的 LayoutParams 补上：应用若在 addView 路径上漏了参数，
            measure 阶段会 NPE 并把整个进程带走（见 SdViewRepair 的注释与真机证据）。 */
         SdViewRepair.repair();
-        ArrayList<Receiver> pending=new ArrayList<Receiver>();
+        Receiver[] batch = null;
+        int count = 0;
         synchronized(SdDisplayFrames.class) {
             callbacks++;
-            for(Receiver receiver:receivers.values())if(receiver.pending){receiver.pending=false;pending.add(receiver);}
-        }
-        for(final Receiver receiver:pending){
-          Message message=Message.obtain(receiver.handler,new Runnable(){
-            @Override public void run(){
-                synchronized(SdDisplayFrames.class){if(receivers.get(receiver.id)!=receiver)return;}
-                Object target=receiver.target.get();
-                if(target==null){dispose(receiver.id);return;}
-                try{dispatch.invoke(target,timestamp,SdDisplayShim.DISPLAY_ID,++receiver.frame);}
-                catch(Exception failure){throw new IllegalStateException("Wayland frame callback failed",failure);}
+            dispatchScratch.clear();
+            for(Receiver receiver:receivers.values()){
+                if(receiver.pending){
+                    receiver.pending=false;
+                    receiver.timestamp=timestamp;
+                    dispatchScratch.add(receiver);
+                }
             }
-          });
+            count = dispatchScratch.size();
+            if (count > 0) {
+                batch = dispatchScratch.toArray(new Receiver[count]);
+                dispatchScratch.clear();
+            }
+        }
+        for(int i = 0; i < count; i++){
+          Receiver receiver = batch[i];
+          Message message=Message.obtain(receiver.handler, receiver);
           // A ViewRoot traversal inserts a synchronization barrier. Native
           // display callbacks are asynchronous events and must cross it.
           message.setAsynchronous(true);

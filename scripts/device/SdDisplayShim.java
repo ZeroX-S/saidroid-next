@@ -79,6 +79,9 @@ public final class SdDisplayShim {
             if(n.equals("getStableDisplaySize"))return new android.graphics.Point(WIDTH,HEIGHT);
             if(n.equals("isUidPresentOnDisplay"))return (Integer)a[0]==android.os.Process.myUid()&&(Integer)a[1]==DISPLAY_ID;
             if(n.equals("getPreferredWideGamutColorSpaceId"))return android.graphics.ColorSpace.Named.SRGB.ordinal();
+            if(n.equals("getWifiDisplayStatus"))return new android.hardware.display.WifiDisplayStatus();
+            if(n.equals("startWifiDisplayScan")||n.equals("stopWifiDisplayScan")
+                    ||n.equals("connectWifiDisplay")||n.equals("disconnectWifiDisplay"))return null;
             throw SdRuntimeDiagnostics.unsupported("Wayland display",method);
         }
     }

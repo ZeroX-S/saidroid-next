@@ -9,7 +9,7 @@ public final class SdAudio implements InvocationHandler {
     private final Binder binder=new Binder();
     private final IAudioService service;
     private static final SdAudio instance=new SdAudio();
-    private static JSONObject snapshot;private static long sampled;private static volatile int portGeneration=1;
+    private static JSONObject snapshot;private static boolean snapshotValid;private static long sampled;private static String lastSnapshotRaw;private static int lastLoggedVolume=-1;private static volatile int portGeneration=1;
     private static native void nativeInstall(Class<?> channelOwner);
     private SdAudio(){service=(IAudioService)Proxy.newProxyInstance(IAudioService.class.getClassLoader(),new Class<?>[]{IAudioService.class},this);binder.attachInterface(service,"android.media.IAudioService");}
     public static IBinder binder(){return instance.binder;}
@@ -23,10 +23,21 @@ public final class SdAudio implements InvocationHandler {
         }catch(ClassNotFoundException failure){throw new IllegalStateException("Audio channel constant owner unavailable",failure);}
         SdCamera.install();
         SdAudioRecord.install();
+        SdAudioTrack.install();
         SdRtp.install();
     }
     private static synchronized JSONObject snapshot()throws Exception{
-        long now=SystemClock.uptimeMillis();if(snapshot==null||now-sampled>50){snapshot=new JSONObject(org.saildroid.host.HostApi.audioSnapshot());sampled=now;}return snapshot;
+        long now=System.nanoTime();
+        if(!snapshotValid||snapshot==null||now-sampled>500_000_000L){
+            String raw=org.saildroid.host.HostApi.audioSnapshot();
+            if(snapshot==null||!raw.equals(lastSnapshotRaw)){
+                snapshot=new JSONObject(raw);
+                lastSnapshotRaw=raw;
+            }
+            sampled=now;
+            snapshotValid=true;
+        }
+        return snapshot;
     }
     private static JSONObject output()throws Exception{
         JSONArray outputs=snapshot().getJSONArray("outputs");for(int i=0;i<outputs.length();i++)if(outputs.getJSONObject(i).getBoolean("default"))return outputs.getJSONObject(i);throw new IllegalStateException("Host default audio output unavailable");
@@ -77,6 +88,35 @@ public final class SdAudio implements InvocationHandler {
         System.err.println("SDAUDIO=bluetooth_sco|on="+on+"|source=pulseaudio-default-sink");
         return on;
     }
+    public static boolean bluetoothA2dpRoute(JSONObject output)throws Exception{
+        String api=output.optString("device_api","");
+        String protocol=output.optString("bluetooth_protocol","").toLowerCase(Locale.ROOT);
+        String profile=output.optString("bluez5_profile","").toLowerCase(Locale.ROOT);
+        boolean bluetooth=api.equals("bluez")||api.equals("bluez5");
+        boolean a2dp=protocol.contains("a2dp")||profile.contains("a2dp");
+        return bluetooth&&a2dp;
+    }
+    public static boolean bluetoothA2dpOn()throws Exception{
+        return bluetoothA2dpRoute(output());
+    }
+    public static AudioRoutesInfo currentAudioRoutesInfo(){
+        AudioRoutesInfo info=new AudioRoutesInfo();
+        info.mainType=AudioRoutesInfo.MAIN_SPEAKER;
+        try{
+            JSONObject route=output();
+            if(bluetoothA2dpRoute(route)){
+                String desc=route.optString("description","");
+                info.bluetoothName=desc.isEmpty()?route.optString("name","Bluetooth"):desc;
+            }
+            String name=route.optString("name","").toLowerCase(Locale.ROOT);
+            String desc=route.optString("description","").toLowerCase(Locale.ROOT);
+            if(name.contains("hdmi")||desc.contains("hdmi"))info.mainType=AudioRoutesInfo.MAIN_HDMI;
+            else if(name.contains("usb")||desc.contains("usb"))info.mainType=AudioRoutesInfo.MAIN_USB;
+            else if(name.contains("headset")||desc.contains("headset"))info.mainType=AudioRoutesInfo.MAIN_HEADSET;
+            else if(name.contains("headphone")||desc.contains("headphone"))info.mainType=AudioRoutesInfo.MAIN_HEADPHONES;
+        }catch(Exception ignored){}
+        return info;
+    }
     public static boolean streamActive(int stream,int lookback)throws Exception{
         JSONArray outputs=snapshot().getJSONArray("outputs");for(int i=0;i<outputs.length();i++)if(outputs.getJSONObject(i).getBoolean("active"))return true;return false;
     }
@@ -110,7 +150,7 @@ public final class SdAudio implements InvocationHandler {
         Thread thread=new Thread(new Runnable(){public void run(){String previous=null;long generation=0;try{
             Method post=Class.forName("android.media.AudioPortEventHandler").getDeclaredMethod("postEventFromNative",Object.class,int.class,int.class,int.class,Object.class);post.setAccessible(true);
             while(owner.get()!=null){
-                synchronized(SdAudio.class){sampled=0;}
+                synchronized(SdAudio.class){snapshotValid=false;}
                 String now=snapshot().toString();
                 if(previous!=null&&!previous.equals(now))post.invoke(null,reference,1,0,0,null);
                 previous=now;
@@ -122,6 +162,7 @@ public final class SdAudio implements InvocationHandler {
     private static final Map<IBinder, IBinder.DeathRecipient> communicationOwners = new IdentityHashMap<IBinder, IBinder.DeathRecipient>();
     private static final Map<IBinder, IBinder.DeathRecipient> playbackCallbacks = new IdentityHashMap<IBinder, IBinder.DeathRecipient>();
     private static final Map<IBinder, IBinder.DeathRecipient> recordingCallbacks = new IdentityHashMap<IBinder, IBinder.DeathRecipient>();
+    private static final Map<IBinder, IBinder.DeathRecipient> routeObservers = new IdentityHashMap<IBinder, IBinder.DeathRecipient>();
     private static SdAppPermissions modePermissions;
     private static synchronized void registerCallbackBinder(final Map<IBinder, IBinder.DeathRecipient> map, IInterface dispatcher) throws RemoteException {
         if (dispatcher == null) throw new IllegalArgumentException("Audio configuration dispatcher is required");
@@ -180,7 +221,7 @@ public final class SdAudio implements InvocationHandler {
             System.err.println("SDAUDIO=speakerphone|on=false|source=android-applied-communication-policy|supported_transitions=none");
             return false;
         }
-        if(name.equals("getStreamVolume")||name.equals("getLastAudibleStreamVolume")){int value=volume();System.err.println("SDAUDIO=volume|index="+value+"|source=pulseaudio|range=0-100");return value;}
+        if(name.equals("getStreamVolume")||name.equals("getLastAudibleStreamVolume")){int value=volume();if(value!=lastLoggedVolume){lastLoggedVolume=value;System.err.println("SDAUDIO=volume|index="+value+"|source=pulseaudio|range=0-100");}return value;}
         if(name.equals("getStreamMaxVolume"))return 100;
         if(name.equals("getStreamMinVolume"))return 0;
         if(name.equals("isStreamMute")||name.equals("isMasterMute"))return output().getBoolean("muted");
@@ -193,6 +234,13 @@ public final class SdAudio implements InvocationHandler {
             System.err.println("SDAUDIO=camera_sound_forced|value="+forced+"|source=android-resource-and-property|host_policy=unchanged");return forced;
         }
         if(name.equals("isBluetoothScoOn"))return bluetoothScoOn();
+        if(name.equals("isBluetoothA2dpOn"))return bluetoothA2dpOn();
+        if(name.equals("startWatchingRoutes")){
+            if(args!=null&&args.length>0&&args[0] instanceof IAudioRoutesObserver){
+                registerCallbackBinder(routeObservers,(IAudioRoutesObserver)args[0]);
+            }
+            return currentAudioRoutesInfo();
+        }
         if(name.equals("requestAudioFocus")){
             if(args==null||args.length!=9||!SdApkPackage.NAME.equals(args[5]))throw new SecurityException("Audio focus caller differs from application");
             // PulseAudio playback does not implement Android's focus arbitration.
@@ -217,6 +265,7 @@ public final class SdAudio implements InvocationHandler {
         if(name.equals("setStreamVolume")||name.equals("adjustStreamVolume")||name.equals("adjustSuggestedStreamVolume")
                 ||name.equals("setMasterMute")||name.equals("setRingerModeExternal")||name.equals("setRingerModeInternal")
                 ||name.equals("startBluetoothSco")||name.equals("stopBluetoothSco")||name.equals("stopBluetoothScoVirtualCall")
+                ||name.equals("setBluetoothA2dpOn")
                 ||name.equals("playSoundEffect")||name.equals("playSoundEffectVolume")
                 ||name.equals("loadSoundEffects")||name.equals("unloadSoundEffects")
                 ||name.equals("avrcpSupportsAbsoluteVolume")||name.equals("disableSafeMediaVolume")){

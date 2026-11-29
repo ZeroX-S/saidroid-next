@@ -30,12 +30,75 @@ public final class SystemClock {
 }
 '''
 
+SYSTEM_PROPERTIES_JAVA = r'''
+package android.os;
+public class SystemProperties {
+    public static String get(String key) { return ""; }
+    public static String get(String key, String def) { return def; }
+    public static int getInt(String key, int def) { return def; }
+    public static long getLong(String key, long def) { return def; }
+    public static boolean getBoolean(String key, boolean def) { return def; }
+}
+'''
+
+PROCESS_JAVA = r'''
+package android.os;
+public class Process {
+    public static int myUid() { return 10000; }
+    public static int myPid() { return 1000; }
+    public static int myTid() { return 1000; }
+}
+'''
+
+LOG_JAVA = r'''
+package android.util;
+public final class Log {
+    public static int d(String tag, String msg) { return 0; }
+    public static int i(String tag, String msg) { return 0; }
+    public static int w(String tag, String msg) { return 0; }
+    public static int e(String tag, String msg) { return 0; }
+    public static int v(String tag, String msg) { return 0; }
+    public static int wtf(String tag, String msg) { return 0; }
+    public static boolean isLoggable(String tag, int level) { return false; }
+}
+'''
+
+SERVICE_MANAGER_JAVA = r'''
+package android.os;
+import java.lang.reflect.Proxy;
+public final class ServiceManager {
+    private static IBinder stub(final Class<?> iface, final String desc) {
+        Binder b = new Binder();
+        Object p = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[]{iface}, (proxy, m, args) -> {
+            if ("asBinder".equals(m.getName())) return b;
+            Class<?> r = m.getReturnType();
+            if (r == int.class) return "trackPlayer".equals(m.getName()) ? 1 : 0;
+            if (r == boolean.class) return false;
+            return null;
+        });
+        b.attachInterface((IInterface) p, desc);
+        return b;
+    }
+    private static final IBinder APPOPS = stub(com.android.internal.app.IAppOpsService.class, "com.android.internal.app.IAppOpsService");
+    private static final IBinder AUDIO = stub(android.media.IAudioService.class, "android.media.IAudioService");
+    public static IBinder getService(String name) {
+        if ("appops".equals(name)) return APPOPS;
+        if ("audio".equals(name)) return AUDIO;
+        return null;
+    }
+}
+'''
+
 PROBE_JAVA = r'''
+import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioSystem;
+import android.media.AudioTimestamp;
 import android.media.AudioTrack;
+import android.media.PlaybackParams;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -136,7 +199,126 @@ public final class PulseAudioLiveProbe {
         require(AudioSystem.getDeviceConnectionState(0x4000, "") == 1,
                 "Hotplugged USB sink not reflected in getDeviceConnectionState");
 
-        System.out.println("PULSEAUDIO_LIVE=PASS|cached_avg_us=" + avgUs + "|wake_ms=" + wakeMs + "|gen=" + gen1);
+        // Install SdAudioTrack native playback bindings and exercise live PulseAudio playback.
+        Method trackInstall = SdAudioTrack.class.getDeclaredMethod("nativeInstall");
+        trackInstall.setAccessible(true);
+        trackInstall.invoke(null);
+
+        int minBuf = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioTrack track = new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build())
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(48000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build())
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        try {
+            require(track.getState() == AudioTrack.STATE_INITIALIZED, "AudioTrack failed to initialize");
+            require(track.getSampleRate() == 48000, "AudioTrack sampleRate mismatch");
+            require(track.getAudioSessionId() > 0, "AudioTrack sessionId must be positive");
+            require(track.getBufferSizeInFrames() > 0, "AudioTrack bufferSizeInFrames must be positive");
+            require(track.getBufferCapacityInFrames() >= track.getBufferSizeInFrames(),
+                    "AudioTrack capacity < bufferSize");
+
+            track.play();
+            require(track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING, "AudioTrack not playing");
+
+            short[] pcm16 = new short[4800 * 2]; // 100 ms stereo
+            for (int i = 0; i < pcm16.length; i += 2) {
+                short sample = (short) (Math.sin(i * 0.05) * 4000.0);
+                pcm16[i] = sample;
+                pcm16[i + 1] = sample;
+            }
+            int writtenShorts = track.write(pcm16, 0, pcm16.length, AudioTrack.WRITE_BLOCKING);
+            require(writtenShorts == pcm16.length, "AudioTrack short[] write mismatch: " + writtenShorts);
+
+            byte[] pcmBytes = new byte[1024];
+            int writtenBytes = track.write(pcmBytes, 0, pcmBytes.length, AudioTrack.WRITE_NON_BLOCKING);
+            require(writtenBytes >= 0, "AudioTrack byte[] write failed: " + writtenBytes);
+
+            ByteBuffer direct = ByteBuffer.allocateDirect(1024);
+            int writtenDirect = track.write(direct, 1024, AudioTrack.WRITE_NON_BLOCKING);
+            require(writtenDirect >= 0, "AudioTrack direct ByteBuffer write failed: " + writtenDirect);
+
+            Thread.sleep(80L);
+            int headPos = track.getPlaybackHeadPosition();
+            require(headPos > 0, "AudioTrack playback head did not advance: " + headPos);
+
+            AudioTimestamp ts = new AudioTimestamp();
+            require(track.getTimestamp(ts), "AudioTrack.getTimestamp returned false");
+            require(ts.nanoTime > 0 && ts.framePosition >= 0,
+                    "Invalid AudioTimestamp: frames=" + ts.framePosition + " ns=" + ts.nanoTime);
+
+            require(track.setVolume(0.5f) == AudioTrack.SUCCESS, "AudioTrack.setVolume failed");
+            require(track.setPlaybackRate(44100) == AudioTrack.SUCCESS, "AudioTrack.setPlaybackRate failed");
+            require(track.getPlaybackRate() == 44100, "AudioTrack.getPlaybackRate mismatch");
+            track.setPlaybackParams(new PlaybackParams().setSpeed(1.25f));
+            require(Math.abs(track.getPlaybackParams().getSpeed() - 1.25f) < 0.01f,
+                    "AudioTrack.getPlaybackParams speed mismatch");
+
+            track.pause();
+            require(track.getPlayState() == AudioTrack.PLAYSTATE_PAUSED, "AudioTrack not paused");
+            track.flush();
+            track.stop();
+            require(track.getPlayState() == AudioTrack.PLAYSTATE_STOPPED, "AudioTrack not stopped");
+        } finally {
+            track.release();
+        }
+
+        // Verify ENCODING_PCM_FLOAT playback path.
+        int floatBuf = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT);
+        AudioTrack floatTrack = new AudioTrack.Builder()
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(48000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                        .build())
+                .setBufferSizeInBytes(floatBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        try {
+            require(floatTrack.getState() == AudioTrack.STATE_INITIALIZED, "Float AudioTrack failed to init");
+            floatTrack.play();
+            float[] floats = new float[480];
+            int wf = floatTrack.write(floats, 0, floats.length, AudioTrack.WRITE_BLOCKING);
+            require(wf == floats.length, "Float AudioTrack write mismatch: " + wf);
+            floatTrack.stop();
+        } finally {
+            floatTrack.release();
+        }
+
+        // Verify MODE_STATIC playback path.
+        AudioTrack staticTrack = new AudioTrack.Builder()
+                .setAudioFormat(new AudioFormat.Builder()
+                        .setSampleRate(48000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build())
+                .setBufferSizeInBytes(4096)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build();
+        try {
+            require(staticTrack.getState() == AudioTrack.STATE_NO_STATIC_DATA,
+                    "Static AudioTrack initial state mismatch: " + staticTrack.getState());
+            short[] sdata = new short[512];
+            int ws = staticTrack.write(sdata, 0, sdata.length);
+            require(ws == sdata.length, "Static AudioTrack write mismatch: " + ws);
+            require(staticTrack.getState() == AudioTrack.STATE_INITIALIZED,
+                    "Static AudioTrack not initialized after write");
+            staticTrack.play();
+            staticTrack.stop();
+            require(staticTrack.reloadStaticData() == AudioTrack.SUCCESS, "reloadStaticData failed");
+        } finally {
+            staticTrack.release();
+        }
+
+        System.out.println("PULSEAUDIO_LIVE=PASS|cached_avg_us=" + avgUs + "|wake_ms=" + wakeMs + "|gen=" + gen1 + "|audiotrack=ok");
     }
 }
 '''
@@ -182,6 +364,7 @@ def main() -> None:
                 str(REPO / 'native/host/host-api.cpp'),
                 str(REPO / 'native/host/host-audio.cpp'),
                 str(REPO / 'native/host/host-audio-record.cpp'),
+                str(REPO / 'native/host/host-audio-track.cpp'),
                 str(REPO / 'native/host/host-network.cpp'),
                 f'-I{args.jni_include}', f'-I{args.jni_include / "linux"}',
                 *gio_flags, *pulse_flags, '-pthread',
@@ -208,10 +391,15 @@ def main() -> None:
         probe_out = work / 'out'
         (probe_src / 'dalvik/system').mkdir(parents=True)
         (probe_src / 'android/os').mkdir(parents=True)
+        (probe_src / 'android/util').mkdir(parents=True)
         probe_out.mkdir()
         (probe_src / 'dalvik/system/VMRuntime.java').write_text(VM_RUNTIME_JAVA, encoding='utf-8')
         (probe_src / 'android/os/Binder.java').write_text(fixture.BINDER, encoding='utf-8')
         (probe_src / 'android/os/SystemClock.java').write_text(SYSTEM_CLOCK_JAVA, encoding='utf-8')
+        (probe_src / 'android/os/SystemProperties.java').write_text(SYSTEM_PROPERTIES_JAVA, encoding='utf-8')
+        (probe_src / 'android/os/Process.java').write_text(PROCESS_JAVA, encoding='utf-8')
+        (probe_src / 'android/os/ServiceManager.java').write_text(SERVICE_MANAGER_JAVA, encoding='utf-8')
+        (probe_src / 'android/util/Log.java').write_text(LOG_JAVA, encoding='utf-8')
         (probe_src / 'PulseAudioLiveProbe.java').write_text(PROBE_JAVA, encoding='utf-8')
         subprocess.run([
             str(javac), '-nowarn', '--release', '11',
@@ -220,6 +408,10 @@ def main() -> None:
             str(probe_src / 'dalvik/system/VMRuntime.java'),
             str(probe_src / 'android/os/Binder.java'),
             str(probe_src / 'android/os/SystemClock.java'),
+            str(probe_src / 'android/os/SystemProperties.java'),
+            str(probe_src / 'android/os/Process.java'),
+            str(probe_src / 'android/os/ServiceManager.java'),
+            str(probe_src / 'android/util/Log.java'),
             str(probe_src / 'PulseAudioLiveProbe.java'),
         ], check=True)
 

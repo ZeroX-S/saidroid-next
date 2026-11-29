@@ -75,7 +75,28 @@ static void gl_log_no_context(const char *name){
     }
 }
 static EGLBoolean unsupported(EGLint error){egl_error=error;return 0;}
-EGLint bionic_eglGetError(void){int(*native_error)(void)=dlsym(RTLD_DEFAULT,"sd_texture_egl_take_error");if(native_error){int error=native_error();if(error)return error;}if(egl_error){EGLint result=egl_error;egl_error=0;return result;}EGLint(*fn)(void)=entry("eglGetError");return fn?fn():0x3001;}
+#define CACHED_ENTRY(type, var, sym) \
+    static void *var##_cached; \
+    void *var##_raw = __atomic_load_n(&var##_cached, __ATOMIC_ACQUIRE); \
+    if (__builtin_expect(!var##_raw, 0)) { \
+        var##_raw = entry(sym); \
+        if (var##_raw) __atomic_store_n(&var##_cached, var##_raw, __ATOMIC_RELEASE); \
+    } \
+    __typeof__((type)0) var = (type)var##_raw
+EGLint bionic_eglGetError(void){
+    static int (*native_error_cached)(void);
+    static int native_error_checked;
+    int (*native_error)(void) = __atomic_load_n(&native_error_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!native_error && !__atomic_load_n(&native_error_checked, __ATOMIC_ACQUIRE), 0)) {
+        native_error = dlsym(RTLD_DEFAULT, "sd_texture_egl_take_error");
+        if (native_error) __atomic_store_n(&native_error_cached, native_error, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_error_checked, 1, __ATOMIC_RELEASE);
+    }
+    if(native_error){int error=native_error();if(error)return error;}
+    if(egl_error){EGLint result=egl_error;egl_error=0;return result;}
+    CACHED_ENTRY(EGLint(*)(void), fn, "eglGetError");
+    return fn?fn():0x3001;
+}
 GLenum bionic_glGetError(void){
     if(gl_error){GLenum result=gl_error;gl_error=0;return result;}
     if(__builtin_expect(!gl_has_current_context(),0)){
@@ -216,7 +237,7 @@ static int submitted(EGLSurface surface,int *id_out,uint64_t *gen_out){
     return found;
 }
 EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value) {
-    EGLBoolean (*query)(EGLDisplay, EGLSurface, EGLint, EGLint *) = entry("eglQuerySurface");
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay, EGLSurface, EGLint, EGLint *), query, "eglQuerySurface");
     if (!query) return unsupported(0x3001);
     pthread_rwlock_rdlock(&window_mappings);
     EGLBoolean result = query(display, surface, attribute, value);
@@ -299,20 +320,35 @@ EGLSurface sd_egl_host_create_window(EGLDisplay d,EGLConfig c,void *window,const
     pthread_rwlock_wrlock(&window_mappings);EGLSurface result=fn(d,c,window,attrs);pthread_rwlock_unlock(&window_mappings);return result;
 }
 EGLBoolean sd_egl_host_swap(EGLDisplay d,EGLSurface surface){
-    EGLBoolean(*fn)(EGLDisplay,EGLSurface)=entry("eglSwapBuffers");
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface), fn, "eglSwapBuffers");
     if(!fn)return unsupported(0x3001);
     ensure_nonblocking_swap_interval(d,surface);
     pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,surface);pthread_rwlock_unlock(&window_mappings);return result;
 }
 EGLBoolean bionic_eglSwapInterval(EGLDisplay d,EGLint interval){
-    EGLBoolean(*fn)(EGLDisplay,EGLint)=entry("eglSwapInterval");
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLint), fn, "eglSwapInterval");
     if(!fn)return unsupported(0x3001);
+    if(interval>0){
+        CACHED_ENTRY(EGLSurface(*)(EGLint), get_surface, "eglGetCurrentSurface");
+        if(get_surface){
+            EGLSurface current=get_surface(0x3059); /* EGL_DRAW */
+            if(current){
+                int tracked=0;
+                pthread_mutex_lock(&frames_lock);
+                for(struct surface_queue *s=surface_queues;s;s=s->next){
+                    if(s->surface==current){tracked=1;s->interval_zeroed=1;break;}
+                }
+                pthread_mutex_unlock(&frames_lock);
+                if(tracked)interval=0;
+            }
+        }
+    }
     pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,interval);pthread_rwlock_unlock(&window_mappings);return result;
 }
 EGLSurface bionic_eglCreatePlatformWindowSurface(EGLDisplay d,EGLConfig c,void *window,const EGLAttrib *attrs){(void)d;(void)c;(void)window;(void)attrs;unsupported(0x300b);return NULL;}
 EGLClientBuffer bionic_eglGetNativeClientBufferANDROID(const void *buffer){void*(*convert)(void*)=dlsym(RTLD_DEFAULT,"sd_texture_native_client_buffer");void*result=convert?convert((void*)buffer):NULL;if(!result)unsupported(0x300c);return result;}
 
-#define EGL_FORWARD(result,name,decl,args,failure) result bionic_##name decl {result(*fn)decl=entry(#name);if(!fn){unsupported(0x3009);return failure;}return fn args;}
+#define EGL_FORWARD(result,name,decl,args,failure) result bionic_##name decl {CACHED_ENTRY(result(*)decl, fn, #name);if(!fn){unsupported(0x3009);return failure;}return fn args;}
 EGL_FORWARD(EGLSync,eglCreateSyncKHR,(EGLDisplay d,EGLenum type,const EGLint *attrs),(d,type,attrs),NULL)
 EGL_FORWARD(EGLBoolean,eglDestroySyncKHR,(EGLDisplay d,EGLSync sync),(d,sync),0)
 EGL_FORWARD(EGLint,eglClientWaitSyncKHR,(EGLDisplay d,EGLSync sync,EGLint flags,EGLTime timeout),(d,sync,flags,timeout),0)
@@ -343,7 +379,7 @@ EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,co
      * lookup returns the vendor function. Calling that bypasses wl_surface
      * attach/commit and exhausts all three GPU buffers. Route the equivalent
      * KHR contract through its platform-aware EXT wrapper. */
-    EGLBoolean(*fn)(EGLDisplay,EGLSurface,const EGLint*,EGLint)=entry("eglSwapBuffersWithDamageEXT");
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface,const EGLint*,EGLint), fn, "eglSwapBuffersWithDamageEXT");
     if(!fn)return bionic_eglSwapBuffers(d,surface);
     ensure_nonblocking_swap_interval(d,surface);
     pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,surface,rects,count);pthread_rwlock_unlock(&window_mappings);

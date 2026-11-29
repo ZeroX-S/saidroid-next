@@ -13,6 +13,15 @@ import java.lang.reflect.*;
 /** Read-only Wi-Fi radio state backed by the host ConnMan technology. */
 public final class SdWifi implements InvocationHandler {
     private static final SdWifi instance=new SdWifi();
+    private static final long CACHE_TTL_NS=1_000_000_000L;
+    private static int cachedRadioState=-1;
+    private static long cachedRadioAt;
+    private static int lastLoggedRadioState=-1;
+    private static org.json.JSONObject cachedConnNoName;
+    private static long cachedConnNoNameAt;
+    private static org.json.JSONObject cachedConnWithName;
+    private static long cachedConnWithNameAt;
+    private static String lastLoggedConnKey;
     private final Binder binder=new Binder();
     private final IWifiManager service;
     private SdWifi(){
@@ -23,9 +32,33 @@ public final class SdWifi implements InvocationHandler {
     private static boolean permission(String name)throws android.os.RemoteException{
         return SdPackageManagerService.service().checkPermission(name,SdApkPackage.NAME,android.os.Process.myUid()/100000)==PackageManager.PERMISSION_GRANTED;
     }
-    private static org.json.JSONObject connection(boolean includeName)throws org.json.JSONException,android.os.RemoteException{
+    private static synchronized org.json.JSONObject connection(boolean includeName)throws org.json.JSONException,android.os.RemoteException{
         if(!permission(Manifest.permission.ACCESS_WIFI_STATE))throw new SecurityException("ACCESS_WIFI_STATE is not declared by this application");
-        return new org.json.JSONObject(org.saildroid.host.HostApi.wifiConnectionInfo(includeName));
+        long now=System.nanoTime();
+        if(includeName){
+            if(cachedConnWithName!=null&&now-cachedConnWithNameAt<=CACHE_TTL_NS)return cachedConnWithName;
+            cachedConnWithName=new org.json.JSONObject(org.saildroid.host.HostApi.wifiConnectionInfo(true));
+            cachedConnWithNameAt=now;
+            return cachedConnWithName;
+        }
+        if(cachedConnNoName!=null&&now-cachedConnNoNameAt<=CACHE_TTL_NS)return cachedConnNoName;
+        cachedConnNoName=new org.json.JSONObject(org.saildroid.host.HostApi.wifiConnectionInfo(false));
+        cachedConnNoNameAt=now;
+        return cachedConnNoName;
+    }
+    private static synchronized int radioState()throws android.os.RemoteException{
+        if(SdPackageManagerService.service().checkPermission(Manifest.permission.ACCESS_WIFI_STATE,SdApkPackage.NAME,android.os.Process.myUid()/100000)!=PackageManager.PERMISSION_GRANTED)
+            throw new SecurityException("ACCESS_WIFI_STATE is not declared by this application");
+        long now=System.nanoTime();
+        if(cachedRadioState>=0&&now-cachedRadioAt<=CACHE_TTL_NS)return cachedRadioState;
+        int state=org.saildroid.host.HostApi.wifiEnabledState();
+        cachedRadioState=state;
+        cachedRadioAt=now;
+        if(state!=lastLoggedRadioState){
+            lastLoggedRadioState=state;
+            System.err.println("SDWIFI=radio_state|state="+state+"|source=connman|read_only=true");
+        }
+        return state;
     }
     private static int ipv4(String address){
         if(address.length()==0)return 0;
@@ -50,7 +83,11 @@ public final class SdWifi implements InvocationHandler {
             for(byte value:bytes)hex.append(String.format(java.util.Locale.ROOT,"%02x",value&255));
             info.setSSID(WifiSsid.createFromHex(hex.toString()));
         }
-        System.err.println("SDWIFI=connection_info|connected="+connected+"|source=connman|name_authorized="+location);
+        String connKey=connected+"|"+location;
+        if(!connKey.equals(lastLoggedConnKey)){
+            lastLoggedConnKey=connKey;
+            System.err.println("SDWIFI=connection_info|connected="+connected+"|source=connman|name_authorized="+location);
+        }
         return info;
     }
     private static DhcpInfo dhcpInfo()throws org.json.JSONException,android.os.RemoteException{
@@ -81,13 +118,7 @@ public final class SdWifi implements InvocationHandler {
             if(!permission(Manifest.permission.ACCESS_WIFI_STATE))throw new SecurityException("ACCESS_WIFI_STATE is not declared by this application");
             return org.saildroid.host.HostApi.wifiSupportedFeatures();
         }
-        if(name.equals("getWifiEnabledState")){
-            if(SdPackageManagerService.service().checkPermission(Manifest.permission.ACCESS_WIFI_STATE,SdApkPackage.NAME,android.os.Process.myUid()/100000)!=PackageManager.PERMISSION_GRANTED)
-                throw new SecurityException("ACCESS_WIFI_STATE is not declared by this application");
-            int state=org.saildroid.host.HostApi.wifiEnabledState();
-            System.err.println("SDWIFI=radio_state|state="+state+"|source=connman|read_only=true");
-            return state;
-        }
+        if(name.equals("getWifiEnabledState"))return radioState();
         if(name.equals("getScanResults")||name.equals("getConfiguredNetworks")||name.equals("getPrivilegedConfiguredNetworks")){
             if(!permission(Manifest.permission.ACCESS_WIFI_STATE))throw new SecurityException("ACCESS_WIFI_STATE is not declared by this application");
             if(android.content.pm.ParceledListSlice.class.isAssignableFrom(method.getReturnType()))

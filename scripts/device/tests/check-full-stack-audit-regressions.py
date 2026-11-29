@@ -115,10 +115,20 @@ int main(int argc, char **argv) {
 JAVA_PROBE = r'''
 import android.content.pm.FeatureInfo;
 import android.content.pm.IPackageManager;
+import android.hardware.display.IDisplayManager;
+import android.hardware.display.WifiDisplayStatus;
+import android.media.AudioRoutesInfo;
+import android.media.IAudioRoutesObserver;
+import android.media.IAudioService;
+import android.media.IMediaRouterClient;
+import android.media.IMediaRouterService;
+import android.media.MediaRouterClientState;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
+import android.os.Binder;
 import android.os.IDeviceIdentifiersPolicyService;
 import java.io.File;
+import java.lang.reflect.Proxy;
 import java.util.List;
 import org.json.JSONObject;
 
@@ -193,7 +203,45 @@ public final class AuditJavaRegressionProbe {
         List<FeatureInfo> features = pm.getSystemAvailableFeatures().getList();
         require(features != null && features.size() >= 8, "Expected core available features");
 
-        System.out.println("AUDIT_JAVA_REGRESSIONS=PASS|device_id=true|split_net=true|rfc6265_cookies=true|features=true");
+        // 5. MediaRouter + WiFi display status + audio route watching (API 28 video player readiness)
+        IDisplayManager displayMgr = IDisplayManager.Stub.asInterface(SdDisplayShim.binder());
+        WifiDisplayStatus wfd = displayMgr.getWifiDisplayStatus();
+        require(wfd != null && wfd.getFeatureState() == WifiDisplayStatus.FEATURE_STATE_UNAVAILABLE,
+                "Expected default unavailable WifiDisplayStatus");
+        displayMgr.startWifiDisplayScan();
+        displayMgr.stopWifiDisplayScan();
+
+        IMediaRouterService router = IMediaRouterService.Stub.asInterface(SdMediaRouter.binder());
+        final Binder routerClientBinder = new Binder();
+        IMediaRouterClient routerClient = (IMediaRouterClient) Proxy.newProxyInstance(
+                IMediaRouterClient.class.getClassLoader(),
+                new Class<?>[]{IMediaRouterClient.class},
+                (proxy, method, methodArgs) -> method.getName().equals("asBinder") ? routerClientBinder : null);
+        router.registerClientAsUser(routerClient, "org.example.audit", 0);
+        MediaRouterClientState routerState = router.getState(routerClient);
+        require(routerState != null, "Expected non-null MediaRouterClientState");
+        router.setDiscoveryRequest(routerClient, 0, false);
+        router.setSelectedRoute(routerClient, null, false);
+        router.requestSetVolume(routerClient, "route-0", 10);
+        router.requestUpdateVolume(routerClient, "route-0", 1);
+        router.unregisterClient(routerClient);
+
+        IAudioService audioSvc = IAudioService.Stub.asInterface(SdAudio.binder());
+        final Binder routeObserverBinder = new Binder();
+        IAudioRoutesObserver routeObserver = (IAudioRoutesObserver) Proxy.newProxyInstance(
+                IAudioRoutesObserver.class.getClassLoader(),
+                new Class<?>[]{IAudioRoutesObserver.class},
+                (proxy, method, methodArgs) -> method.getName().equals("asBinder") ? routeObserverBinder : null);
+        AudioRoutesInfo routes = audioSvc.startWatchingRoutes(routeObserver);
+        require(routes != null && routes.mainType == AudioRoutesInfo.MAIN_SPEAKER && routes.bluetoothName == null,
+                "Expected default speaker AudioRoutesInfo");
+        require(!audioSvc.isBluetoothA2dpOn(), "Expected A2DP off on speaker sink");
+        audioSvc.setBluetoothA2dpOn(false);
+        require(SdAudio.bluetoothA2dpRoute(new JSONObject(
+                "{\"device_api\":\"bluez5\",\"bluez5_profile\":\"a2dp_sink\",\"bluetooth_protocol\":\"\"}")),
+                "Expected bluez5 a2dp_sink to match bluetoothA2dpRoute");
+
+        System.out.println("AUDIT_JAVA_REGRESSIONS=PASS|device_id=true|split_net=true|rfc6265_cookies=true|features=true|media_router=true");
     }
 }
 '''
@@ -295,6 +343,18 @@ def main() -> None:
             '    public static VMRuntime getRuntime() { return INSTANCE; }\n'
             '    public Object newUnpaddedArray(Class<?> c, int len) { return java.lang.reflect.Array.newInstance(c, len); }\n'
             '    public int getTargetSdkVersion() { return 28; }\n'
+            '}\n',
+            encoding='utf-8',
+        )
+        (stubs / 'org/saildroid/host').mkdir(parents=True)
+        (stubs / 'org/saildroid/host/HostApi.java').write_text(
+            'package org.saildroid.host;\n'
+            'public final class HostApi {\n'
+            '    public static String audioSnapshot() {\n'
+            '        return "{\\"outputs\\":[{\\"id\\":1,\\"name\\":\\"sink.primary\\",\\"description\\":\\"Built-in Speaker\\",'
+            '\\"default\\":true,\\"active\\":false,\\"muted\\":false,\\"volume\\":0.5,\\"rate\\":48000,\\"channels\\":2,'
+            '\\"device_api\\":\\"alsa\\",\\"bluetooth_protocol\\":\\"\\",\\"bluez5_profile\\":\\"\\"}],\\"inputs\\":[]}";\n'
+            '    }\n'
             '}\n',
             encoding='utf-8',
         )

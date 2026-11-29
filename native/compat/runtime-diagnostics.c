@@ -10,6 +10,9 @@
 #include <sys/uio.h>
 #include <fcntl.h>
 #include <dlfcn.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
 
 /* Opt-in failure evidence only. No allocation, unwinder, or signal suppression:
  * preserve the allocator's first failure even when ART's crash printer cannot
@@ -72,3 +75,71 @@ static void termination(int signal){
 }
 int bionic_kill(pid_t pid,int signal){termination(signal);return (int)syscall(SYS_kill,pid,signal);}
 int bionic_tgkill(pid_t pid,pid_t tid,int signal){termination(signal);return (int)syscall(SYS_tgkill,pid,tid,signal);}
+
+static int native_log_stderr_enabled(void){
+    static atomic_int cached=-1;
+    int state=atomic_load_explicit(&cached,memory_order_relaxed);
+    if(state<0){
+        const char *env=getenv("SAILDROID_ANDROID_LOG_STDERR");
+        state=(env&&*env=='1')?1:0;
+        atomic_store_explicit(&cached,state,memory_order_relaxed);
+    }
+    return state;
+}
+
+static int emit_native_log(int buf_id,int prio,const char *tag,const char *msg){
+    if(!native_log_stderr_enabled())return 1;
+    const char *safe_tag=tag?tag:"(null)";
+    const char *safe_msg=msg?msg:"";
+    int len=fprintf(stderr,"SDNATIVE_LOG|buffer=%d|priority=%d|tag=%s|%s\n",buf_id,prio,safe_tag,safe_msg);
+    return len>0?len:1;
+}
+
+int bionic___android_log_buf_write(int buf_id,int prio,const char *tag,const char *msg){
+    return emit_native_log(buf_id,prio,tag,msg);
+}
+
+int bionic___android_log_write(int prio,const char *tag,const char *msg){
+    return emit_native_log(0,prio,tag,msg);
+}
+
+int bionic___android_log_vprint(int prio,const char *tag,const char *fmt,va_list ap){
+    if(!native_log_stderr_enabled())return 1;
+    char buf[1024];
+    vsnprintf(buf,sizeof(buf),fmt?fmt:"",ap);
+    return emit_native_log(0,prio,tag,buf);
+}
+
+int bionic___android_log_print(int prio,const char *tag,const char *fmt,...){
+    if(!native_log_stderr_enabled())return 1;
+    char buf[1024];
+    va_list ap;
+    va_start(ap,fmt);
+    vsnprintf(buf,sizeof(buf),fmt?fmt:"",ap);
+    va_end(ap);
+    return emit_native_log(0,prio,tag,buf);
+}
+
+int bionic___android_log_buf_print(int buf_id,int prio,const char *tag,const char *fmt,...){
+    if(!native_log_stderr_enabled())return 1;
+    char buf[1024];
+    va_list ap;
+    va_start(ap,fmt);
+    vsnprintf(buf,sizeof(buf),fmt?fmt:"",ap);
+    va_end(ap);
+    return emit_native_log(buf_id,prio,tag,buf);
+}
+
+void bionic___android_log_assert(const char *cond,const char *tag,const char *fmt,...){
+    char buf[1024];
+    if(fmt){
+        va_list ap;
+        va_start(ap,fmt);
+        vsnprintf(buf,sizeof(buf),fmt,ap);
+        va_end(ap);
+    }else{
+        snprintf(buf,sizeof(buf),"Assertion failed: %s",cond?cond:"(null)");
+    }
+    fprintf(stderr,"SDNATIVE_ASSERT|tag=%s|cond=%s|%s\n",tag?tag:"(null)",cond?cond:"(null)",buf);
+    abort();
+}

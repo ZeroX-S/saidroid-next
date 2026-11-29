@@ -971,9 +971,11 @@ int main(int argc, char **argv) {
         "-Dsaidroid.data=" + data.string()};
     if (!broker && !manager) {
       // Android-like application heap sizing. ART's library defaults (2 MiB
-      // initial heap, 512 KiB-2 MiB free) force dozens of GCs during startup.
+      // initial heap, 512 KiB-2 MiB free) force dozens of GCs during startup,
+      // and a 16 MiB max-free cap causes constant CMS GC / HeapTrim thrashing
+      // on large modern apps with 70-120 MiB live heaps.
       // The maximum heap size is unchanged.
-      int initial_mb = 16, min_free_mb = 4, max_free_mb = 16;
+      int initial_mb = 32, min_free_mb = 8, max_free_mb = 48;
       double target = 0.75;
       const char *source = "default";
       if (manifest.contains("art_heap_policy")) {

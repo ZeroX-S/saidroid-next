@@ -27,8 +27,13 @@ public final class SdConnectivity implements InvocationHandler {
 
     private static final class LinuxLinks implements HostProvider {
         private final SdHostNetworkObservation host = new SdHostNetworkObservation();
-        public List<Link> read() throws IOException {
+        private SdConnectivitySnapshot cachedSnapshot;
+        private List<Link> cachedLinks;
+        public synchronized List<Link> read() throws IOException {
             SdConnectivitySnapshot snapshot = host.read();
+            if (snapshot == cachedSnapshot && cachedLinks != null) {
+                return cachedLinks;
+            }
             List<Link> links = new ArrayList<Link>();
             for (SdConnectivitySnapshot.Link observed : snapshot.links.values()) {
                 Link link = new Link();
@@ -43,7 +48,9 @@ public final class SdConnectivity implements InvocationHandler {
                 links.add(link);
             }
             publishNativeNetworks(links);
-            return links;
+            cachedSnapshot = snapshot;
+            cachedLinks = Collections.unmodifiableList(links);
+            return cachedLinks;
         }
     }
 

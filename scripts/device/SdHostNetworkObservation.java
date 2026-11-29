@@ -2,6 +2,8 @@ import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.os.SystemClock;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.concurrent.TimeUnit;
@@ -11,12 +13,35 @@ import org.json.JSONObject;
 /** Bounded read-only ConnMan, route and resolver observation. */
 final class SdHostNetworkObservation {
     private static final long CACHE_TTL_MS = 2000L;
+    private static final long FORCE_REFRESH_MS = 30000L;
     private static final long STALE_FALLBACK_MAX_MS = 30000L;
     private final SdConnectivitySnapshot.Identities identities = new SdConnectivitySnapshot.Identities();
     private final Object refreshLock = new Object();
     private volatile SdConnectivitySnapshot cached;
     private volatile long sampledAt;
+    private volatile long checkedAt;
+    private String lastFingerprint;
     private boolean refreshRunning;
+
+    private static void appendSmallFile(StringBuilder out, String path) {
+        byte[] buf = new byte[4096];
+        try (FileInputStream in = new FileInputStream(path)) {
+            int n = in.read(buf);
+            if (n > 0) out.append(new String(buf, 0, n, "ISO-8859-1"));
+        } catch (IOException ignored) {
+            out.append("missing");
+        }
+        out.append('|');
+    }
+
+    private static String localNetworkFingerprint() {
+        StringBuilder sb = new StringBuilder(1024);
+        appendSmallFile(sb, "/proc/net/route");
+        appendSmallFile(sb, "/proc/net/if_inet6");
+        File resolv = new File("/etc/resolv.conf");
+        sb.append(resolv.lastModified()).append(':').append(resolv.length());
+        return sb.toString();
+    }
 
     private static boolean isMainThread() {
         try {
@@ -52,7 +77,7 @@ final class SdHostNetworkObservation {
         SdConnectivitySnapshot current = cached;
         long now = SystemClock.elapsedRealtime();
         if (current != null) {
-            if (now - sampledAt < CACHE_TTL_MS) return current;
+            if (now - checkedAt < CACHE_TTL_MS) return current;
             if (isMainThread()) {
                 scheduleBackgroundRefresh();
                 return current;
@@ -71,7 +96,13 @@ final class SdHostNetworkObservation {
 
     private synchronized SdConnectivitySnapshot refreshSync() throws IOException {
         long now = SystemClock.elapsedRealtime();
-        if (cached != null && now - sampledAt < CACHE_TTL_MS) return cached;
+        if (cached != null && now - checkedAt < CACHE_TTL_MS) return cached;
+        String fingerprint = localNetworkFingerprint();
+        if (cached != null && lastFingerprint != null && lastFingerprint.equals(fingerprint)
+                && (now - sampledAt) < FORCE_REFRESH_MS) {
+            checkedAt = now;
+            return cached;
+        }
         String text = snapshot();
         SdConnectivitySnapshot snapshot = SdConnectivitySnapshot.parse(text, identities);
         try {
@@ -102,7 +133,10 @@ final class SdHostNetworkObservation {
                 }
             }
             cached = snapshot;
-            sampledAt = SystemClock.elapsedRealtime();
+            lastFingerprint = fingerprint;
+            long doneAt = SystemClock.elapsedRealtime();
+            sampledAt = doneAt;
+            checkedAt = doneAt;
             return snapshot;
         }
         catch (Exception failure) { throw new IOException("Invalid host service observation", failure); }

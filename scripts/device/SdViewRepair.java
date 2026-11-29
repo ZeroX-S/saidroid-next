@@ -28,6 +28,11 @@ final class SdViewRepair{
     private static final int MAX_VIEWS=1200;
     private static volatile boolean enabled;
     private static boolean reported;
+    private static volatile Class<?> cachedClientClass;
+    private static volatile java.lang.reflect.Field cachedAncestorField;
+    private static volatile Class<?> cachedViewRootClass;
+    private static volatile java.lang.reflect.Field cachedViewField;
+    private static volatile java.lang.reflect.Method cachedDefaultParamsMethod;
 
     private SdViewRepair(){}
 
@@ -73,8 +78,12 @@ final class SdViewRepair{
     private static void fill(View child,ViewGroup parent){
         ViewGroup.LayoutParams params;
         try{
-            java.lang.reflect.Method method=ViewGroup.class.getDeclaredMethod("generateDefaultLayoutParams");
-            method.setAccessible(true);
+            java.lang.reflect.Method method=cachedDefaultParamsMethod;
+            if(method==null){
+                method=ViewGroup.class.getDeclaredMethod("generateDefaultLayoutParams");
+                method.setAccessible(true);
+                cachedDefaultParamsMethod=method;
+            }
             params=(ViewGroup.LayoutParams)method.invoke(parent);
         }catch(Throwable failure){
             System.err.println("SDREPAIR=failed|child="+child.getClass().getName()+"|parent="+parent.getClass().getName()+"|error="+failure.getClass().getName());
@@ -96,15 +105,25 @@ final class SdViewRepair{
     static boolean reported(){return reported;}
 
     private static Object decorView(Object client)throws ReflectiveOperationException{
-        Object viewRoot=null;
-        try{
-            Object holder=field(client.getClass(),"mViewAncestor").get(client);
-            if(holder instanceof java.lang.ref.WeakReference)viewRoot=((java.lang.ref.WeakReference<?>)holder).get();
-            else if(holder!=null)viewRoot=holder;
-        }catch(NoSuchFieldException older){/* fall back to this$0 below */}
-        if(viewRoot==null)viewRoot=field(client.getClass(),"this$0").get(client);
+        Class<?> clientClass=client.getClass();
+        java.lang.reflect.Field ancestorField=cachedAncestorField;
+        if(ancestorField==null||cachedClientClass!=clientClass){
+            try{ancestorField=field(clientClass,"mViewAncestor");}
+            catch(NoSuchFieldException older){ancestorField=field(clientClass,"this$0");}
+            cachedClientClass=clientClass;
+            cachedAncestorField=ancestorField;
+        }
+        Object holder=ancestorField.get(client);
+        Object viewRoot=(holder instanceof java.lang.ref.WeakReference)?((java.lang.ref.WeakReference<?>)holder).get():holder;
         if(viewRoot==null)return null;
-        return field(viewRoot.getClass(),"mView").get(viewRoot);
+        Class<?> viewRootClass=viewRoot.getClass();
+        java.lang.reflect.Field viewField=cachedViewField;
+        if(viewField==null||cachedViewRootClass!=viewRootClass){
+            viewField=field(viewRootClass,"mView");
+            cachedViewRootClass=viewRootClass;
+            cachedViewField=viewField;
+        }
+        return viewField.get(viewRoot);
     }
 
     private static java.lang.reflect.Field field(Class<?> type,String name)throws NoSuchFieldException{
