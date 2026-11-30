@@ -12,19 +12,41 @@ import java.util.ArrayList;
 
 /** Product entry point: bind the real installed app, then run its main Activity. */
 public final class SdRuntime {
+    private static volatile boolean uiBackendsInstalled;
+
+    private static synchronized void ensureUiBackends() {
+        if (uiBackendsInstalled) return;
+        if (!SdBridge.installGraphicsEnvironment()) {
+            throw new IllegalStateException("Graphics configuration backend unavailable");
+        }
+        SdMediaPlayer.installBackend();
+        if (android.graphics.Typeface.DEFAULT == null) {
+            throw new IllegalStateException("Android system font map unavailable");
+        }
+        uiBackendsInstalled = true;
+    }
+
     public static void ensureUiHost(){
         if(SdWindowHost.isStarted())return;
+        ensureUiBackends();
         SdRuntimeControl.stop();
         SdWindowHost.install(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));
         SdWindowHost.start(SdApkPackage.NAME,"org.saildroid.app.p"+packageHash());
         org.saildroid.host.HostApi.activateSelf();
     }
+
     private static String packageHash(){
         try{byte[] value=java.security.MessageDigest.getInstance("SHA-256").digest(SdApkPackage.NAME.getBytes("UTF-8"));StringBuilder out=new StringBuilder();for(int i=0;i<10;i++)out.append(String.format(java.util.Locale.US,"%02x",value[i]&255));return out.toString();}
         catch(Exception failure){throw new IllegalStateException(failure);}
     }
+
     private static void set(Object object,String name,Object value)throws Exception{Field field=object.getClass().getDeclaredField(name);field.setAccessible(true);field.set(object,value);}
+
     public static void initializeFramework(boolean application)throws Exception{
+        initializeFramework(application,false);
+    }
+
+    private static void initializeFramework(boolean application,boolean deferUiBackends)throws Exception{
         System.load(System.getProperty("saidroid.bridge.library","/home/art/lib/libsdbridge.so"));
         String nativeRuntime=System.getProperty("saidroid.native.runtime",System.getenv("ANDROID_ROOT")+"/android-libs");
         if(!SdBridge.loadBionicLibrary(nativeRuntime+"/libandroid_runtime.so",nativeRuntime))throw new IllegalStateException("Android native bootstrap failed");
@@ -36,13 +58,14 @@ public final class SdRuntime {
         SdTls.install();
         SdConnectivity.installResolver();
         if(application){
-        if(!SdBridge.installClassLoaderNamespaces())throw new IllegalStateException("Application native namespace backend unavailable");
-        SdClassLoaderNamespaces.installNativePathListener();
-        if(!SdBridge.installGraphicsEnvironment())throw new IllegalStateException("Graphics configuration backend unavailable");
-        SdMediaPlayer.installBackend();
+            if(!SdBridge.installClassLoaderNamespaces())throw new IllegalStateException("Application native namespace backend unavailable");
+            SdClassLoaderNamespaces.installNativePathListener();
+            if(!deferUiBackends){
+                ensureUiBackends();
+            }
         }
         if(Boolean.getBoolean("saidroid.vmExitDiagnostics")){SdBridge.installExitDiagnostics();SdRuntimeDiagnostics.captureUncaught();}
-        if(android.graphics.Typeface.DEFAULT==null)throw new IllegalStateException("Android system font map unavailable");
+        if(!deferUiBackends&&android.graphics.Typeface.DEFAULT==null)throw new IllegalStateException("Android system font map unavailable");
         if(android.os.Build.VERSION.SDK_INT!=28)throw new IllegalStateException("SailDroid requires its actual API 28 framework");
         System.err.println("SDRUNTIME=platform|sdk="+android.os.Build.VERSION.SDK_INT
             +"|release="+android.os.Build.VERSION.RELEASE);
@@ -54,6 +77,19 @@ public final class SdRuntime {
             +"|product="+android.os.Build.PRODUCT+"|device="+android.os.Build.DEVICE);
         installThawWatchdogGuard();
     }
+
+    private static void registerJitProfileIfAvailable(ApplicationInfo app) {
+        String profilePath = System.getProperty("saidroid.profile");
+        if (profilePath == null || profilePath.isEmpty() || app == null || app.sourceDir == null) return;
+        try {
+            Method reg = dalvik.system.VMRuntime.class.getDeclaredMethod(
+                    "registerAppInfo", String.class, String[].class);
+            reg.setAccessible(true);
+            reg.invoke(null, profilePath, new String[]{app.sourceDir});
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static final long THAW_WATCHDOG_GRACE_MS = 15000L;
     private static void installThawWatchdogGuard() {
         final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
@@ -84,12 +120,17 @@ public final class SdRuntime {
             }
         });
     }
+
     public static void main(String[] args){
         try{
-            SdStartup.phase("framework_start");initializeFramework(true);SdStartup.phase("framework_ready");
-            SdAudio.install();SdServices.installAll();Looper.prepareMainLooper();SdStartup.phase("services_ready");
+            boolean serviceProcess=System.getProperty("saidroid.service")!=null||System.getProperty("saidroid.activity")!=null||System.getProperty("saidroid.provider")!=null||System.getProperty("saidroid.receiver")!=null;
+            boolean headlessBackground=serviceProcess&&System.getProperty("saidroid.activity")==null&&!SdInstrumentation.requested();
+            SdStartup.phase("framework_start");initializeFramework(true,headlessBackground);SdStartup.phase("framework_ready");
+            if(!headlessBackground)SdAudio.install();
+            SdServices.installAll();Looper.prepareMainLooper();SdStartup.phase("services_ready");
             SdStartup.phase("apk_metadata_start");
-            int targetSdk=SdApkPackage.applicationInfo().targetSdkVersion;
+            ApplicationInfo initialApp=SdApkPackage.applicationInfo();
+            int targetSdk=initialApp.targetSdkVersion;
             if(targetSdk<1)throw new IllegalStateException("APK target SDK is invalid");
             // Android normally sets this during process/application binding.
             // Set it before loading any APK code: this setter updates both
@@ -98,12 +139,12 @@ public final class SdRuntime {
             if(dalvik.system.VMRuntime.getRuntime().getTargetSdkVersion()!=targetSdk)
                 throw new IllegalStateException("ART target SDK did not match the real APK");
             System.err.println("SDRUNTIME=sdk_policy|target="+targetSdk+"|source=parsed-apk-manifest|before_apk_classloader=true");
-            boolean debuggable=(SdApkPackage.applicationInfo().flags&ApplicationInfo.FLAG_DEBUGGABLE)!=0;
+            boolean debuggable=(initialApp.flags&ApplicationInfo.FLAG_DEBUGGABLE)!=0;
             if(debuggable!=Boolean.getBoolean("saidroid.package.debuggable")||debuggable!=dalvik.system.VMRuntime.getRuntime().isJavaDebuggable())
                 throw new SecurityException("Runtime debugging policy differs from actual APK manifest; refresh installed metadata");
-            if((SdApkPackage.applicationInfo().flags&ApplicationInfo.FLAG_HARDWARE_ACCELERATED)==0)
+            if((initialApp.flags&ApplicationInfo.FLAG_HARDWARE_ACCELERATED)==0)
                 SdWindowHost.appOptedOutOfHardware();
-            if(SdWindowHost.hardware()){
+            if(!headlessBackground&&SdWindowHost.hardware()){
                 android.view.ThreadedRenderer.setIsolatedProcess(true);
                 System.err.println("SDHWUI=enabled|pipeline=android-hwui-gles-wayland|cpu_readback=0");
             }else android.view.ThreadedRenderer.disable(true);
@@ -111,7 +152,6 @@ public final class SdRuntime {
             // Publish Android's actual process identity before the Wayland
             // surface maps, so Sailfish can merge its cold-start Cover too.
             android.os.Process.setArgV0(SdApkPackage.processName());
-            boolean serviceProcess=System.getProperty("saidroid.service")!=null||System.getProperty("saidroid.activity")!=null||System.getProperty("saidroid.provider")!=null||System.getProperty("saidroid.receiver")!=null;
             // The registry boots in parallel with this VM; wait only before
             // the first private Binder use.
             if(SdKernelServices.enabled()){org.saildroid.host.HostApi.awaitBroker();SdStartup.phase("broker_ready");SdBridge.startBinderPool();}
@@ -138,6 +178,7 @@ public final class SdRuntime {
             metrics.widthPixels=SdDisplayShim.WIDTH;metrics.heightPixels=SdDisplayShim.HEIGHT;metrics.densityDpi=SdDisplayShim.DENSITY;metrics.density=metrics.scaledDensity=SdDisplayShim.DENSITY/160f;metrics.xdpi=metrics.ydpi=SdDisplayShim.DENSITY;
             android.content.res.Resources.getSystem().updateConfiguration(hostConfiguration,metrics);
             ApplicationInfo app=SdApkPackage.applicationInfo();SdServices.bindApplication(app);
+            registerJitProfileIfAvailable(app);
             android.app.LoadedApk loaded=thread.getPackageInfoNoCheck(app,CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO);
             SdBridge.addBionicLibraryPath(app.nativeLibraryDir);
             SdClassLoaderNamespaces.registerApplicationCodeCache(app);

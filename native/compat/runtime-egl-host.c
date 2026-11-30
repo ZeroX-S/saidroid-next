@@ -20,6 +20,8 @@ static EGLContext (*cached_egl_get_current_context)(void);
 static unsigned gl_no_context_logs;
 static _Thread_local EGLint egl_error;
 static _Thread_local GLenum gl_error;
+static _Thread_local EGLContext g_sd_bound_ctx;
+static _Thread_local int g_sd_ctx_tracked;
 /* libhybris helper.cpp keeps an unsynchronized process-wide std::map of
  * EGLSurface -> native window. Android's RenderThread, GLThread and local
  * color producers can create/destroy queues concurrently. Writers must exclude
@@ -29,6 +31,7 @@ static pthread_rwlock_t window_mappings=PTHREAD_RWLOCK_INITIALIZER;
 EGLSurface sd_egl_host_create_window(EGLDisplay d,EGLConfig c,void *window,const EGLint *attrs);
 EGLBoolean sd_egl_host_swap(EGLDisplay d,EGLSurface surface);
 EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface);
+void sd_egl_notify_resize(void *native_window);
 
 typedef unsigned (*sd_egl_destroy_cb)(void *,void *);
 static void *(*hwui_display)(void);
@@ -57,9 +60,13 @@ static void *entry(const char *name){pthread_once(&once,initialize);void *result
 /* AOSP libGLESv2 routes GLES calls made without a current EGL context to
  * gHooksNoContext stubs. Under libhybris, libGLESv2.so.2 forwards directly to
  * vendor drivers (e.g. Adreno libGLESv2_adreno.so) whose TLS dispatch table is
- * NULL on threads without a bound context, causing SIGSEGV. Guard every GLES
- * entry point with a fast eglGetCurrentContext() check. */
-static int gl_has_current_context(void){
+ * NULL on threads without a bound context, causing SIGSEGV. Maintain a TLS
+ * shadow updated by eglMakeCurrent/eglReleaseThread for single-instruction
+ * (<1 ns) checks on RenderThread/GLThread, falling back to host
+ * eglGetCurrentContext() when context state was not established via bionic_egl*. */
+static inline int gl_has_current_context(void){
+    if(__builtin_expect(g_sd_bound_ctx!=NULL,1))return 1;
+    if(__builtin_expect(g_sd_ctx_tracked!=0,0))return 0;
     EGLContext (*get_ctx)(void)=__atomic_load_n(&cached_egl_get_current_context,__ATOMIC_ACQUIRE);
     if(__builtin_expect(!get_ctx,0)){
         pthread_once(&once,initialize);
@@ -144,7 +151,32 @@ static pthread_mutex_t displays_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct display_state *displays;
 static void initialized(EGLDisplay display,int state){pthread_mutex_lock(&displays_lock);struct display_state *found=displays;while(found&&found->display!=display)found=found->next;if(!found){found=calloc(1,sizeof(*found));if(found){found->display=display;found->next=displays;displays=found;}}if(found)found->initialized=state;pthread_mutex_unlock(&displays_lock);}
 EGLBoolean bionic_eglInitialize(EGLDisplay d,EGLint *major,EGLint *minor){EGLBoolean(*fn)(EGLDisplay,EGLint*,EGLint*)=entry("eglInitialize");if(!fn)return unsupported(0x3001);pthread_rwlock_wrlock(&window_mappings);EGLBoolean result=fn(d,major,minor);pthread_rwlock_unlock(&window_mappings);if(result)initialized(d,1);return result;}
-EGLBoolean bionic_eglTerminate(EGLDisplay d){EGLBoolean(*fn)(EGLDisplay)=entry("eglTerminate");if(!fn)return unsupported(0x3001);pthread_rwlock_wrlock(&window_mappings);EGLBoolean result=fn(d);pthread_rwlock_unlock(&window_mappings);if(result)initialized(d,0);return result;}
+EGLBoolean bionic_eglTerminate(EGLDisplay d){EGLBoolean(*fn)(EGLDisplay)=entry("eglTerminate");if(!fn)return unsupported(0x3001);pthread_rwlock_wrlock(&window_mappings);EGLBoolean result=fn(d);pthread_rwlock_unlock(&window_mappings);if(result){initialized(d,0);g_sd_bound_ctx=NULL;g_sd_ctx_tracked=0;}return result;}
+EGLBoolean bionic_eglMakeCurrent(EGLDisplay d,EGLSurface draw,EGLSurface read,EGLContext ctx){
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface,EGLSurface,EGLContext),fn,"eglMakeCurrent");
+    if(!fn)return unsupported(0x3001);
+    pthread_rwlock_rdlock(&window_mappings);
+    EGLBoolean result=fn(d,draw,read,ctx);
+    pthread_rwlock_unlock(&window_mappings);
+    if(result){g_sd_bound_ctx=ctx;g_sd_ctx_tracked=1;}
+    return result;
+}
+EGLBoolean bionic_eglDestroyContext(EGLDisplay d,EGLContext ctx){
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLContext),fn,"eglDestroyContext");
+    if(!fn)return unsupported(0x3001);
+    pthread_rwlock_wrlock(&window_mappings);
+    EGLBoolean result=fn(d,ctx);
+    pthread_rwlock_unlock(&window_mappings);
+    if(result&&g_sd_bound_ctx==ctx)g_sd_bound_ctx=NULL;
+    return result;
+}
+EGLBoolean bionic_eglReleaseThread(void){
+    CACHED_ENTRY(EGLBoolean(*)(void),fn,"eglReleaseThread");
+    if(!fn)return unsupported(0x3001);
+    EGLBoolean result=fn();
+    if(result){g_sd_bound_ctx=NULL;g_sd_ctx_tracked=1;}
+    return result;
+}
 /* Android's EGLImpl asks for display initialization references. The host API
  * initializes a display idempotently; expose its actual initialized state. */
 int bionic__ZN7android18egl_get_init_countEPv(void *d){int result=0;pthread_mutex_lock(&displays_lock);for(struct display_state *s=displays;s;s=s->next)if(s->display==d){result=s->initialized;break;}pthread_mutex_unlock(&displays_lock);return result;}
@@ -173,18 +205,20 @@ EGLDisplay bionic_eglGetDisplay(void *native) {
 /* Successful submissions to each actual HWUI/Wayland queue. These are
  * submission counters, not display presentation timestamps. */
 struct queue_frames {int id;uint64_t frames;struct queue_frames *next;};
-struct surface_queue {EGLSurface surface;int id;uint64_t gen;int interval_zeroed;struct surface_queue *next;};
+struct surface_queue {EGLSurface surface;void *native_window;int id;uint64_t gen;uint64_t swaps_since_reset;int interval_zeroed;struct surface_queue *next;};
 static pthread_mutex_t frames_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct queue_frames *queue_frames;
 static struct surface_queue *surface_queues;
 static struct queue_frames *queue_frame(int id){for(struct queue_frames *q=queue_frames;q;q=q->next)if(q->id==id)return q;struct queue_frames *q=calloc(1,sizeof(*q));if(q){q->id=id;q->next=queue_frames;queue_frames=q;}return q;}
-static int remember_queue(EGLSurface surface, int id, uint64_t gen) {
+static int remember_queue(EGLSurface surface, void *native_window, int id, uint64_t gen) {
     pthread_mutex_lock(&frames_lock);
     struct surface_queue *queue = malloc(sizeof(*queue));
     if (queue) {
         queue->surface = surface;
+        queue->native_window = native_window;
         queue->id = id;
         queue->gen = gen;
+        queue->swaps_since_reset = 0;
         queue->interval_zeroed = 0;
         queue->next = surface_queues;
         surface_queues = queue;
@@ -192,6 +226,16 @@ static int remember_queue(EGLSurface surface, int id, uint64_t gen) {
     }
     pthread_mutex_unlock(&frames_lock);
     return queue != NULL;
+}
+void sd_egl_notify_resize(void *native_window) {
+    if (!native_window) return;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *s = surface_queues; s; s = s->next) {
+        if (s->native_window == native_window) {
+            s->swaps_since_reset = 0;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
 }
 /* Offscreen (-4w, -4h) subsurfaces never receive compositor frame callbacks.
  * Android's Choreographer already paces UI/RenderThread frames; zero the
@@ -227,6 +271,7 @@ static int submitted(EGLSurface surface,int *id_out,uint64_t *gen_out){
         if(s->surface==surface){
             struct queue_frames *q=queue_frame(s->id);
             if(q)q->frames++;
+            s->swaps_since_reset++;
             if(id_out)*id_out=s->id;
             if(gen_out)*gen_out=s->gen;
             found=1;
@@ -243,13 +288,21 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
     EGLBoolean result = query(display, surface, attribute, value);
     pthread_rwlock_unlock(&window_mappings);
     if (result && value && attribute == EGL_BUFFER_AGE_EXT) {
-        /* libhybris reports a fixed NATIVE_WINDOW_BUFFER_AGE of two while
-         * these Wayland queues rotate three buffers. Age zero requests a
-         * complete HWUI redraw until the native queue supplies a real age. */
+        /* libhybris WaylandNativeWindow rotates 3 buffers while upstream reports
+         * a fixed age of 2. Report age 0 for the first 3 swaps after surface
+         * creation or resize to populate all 3 rotating slots cleanly, then
+         * report exact age 3 so HWUI renders partial dirty-rect damage. */
+        static int disable_age = -1;
+        int force_zero = __atomic_load_n(&disable_age, __ATOMIC_RELAXED);
+        if (__builtin_expect(force_zero < 0, 0)) {
+            const char *env = getenv("SAILDROID_DISABLE_BUFFER_AGE");
+            force_zero = (env && env[0] == '1') ? 1 : 0;
+            __atomic_store_n(&disable_age, force_zero, __ATOMIC_RELAXED);
+        }
         pthread_mutex_lock(&frames_lock);
         for (struct surface_queue *queue = surface_queues; queue; queue = queue->next) {
             if (queue->surface == surface) {
-                *value = 0;
+                *value = (!force_zero && queue->swaps_since_reset >= 3) ? 3 : 0;
                 break;
             }
         }
@@ -303,7 +356,7 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay d,EGLConfig c,void *window,c
         unsupported(0x300b);return NULL;
     }
     EGLSurface result=sd_egl_host_create_window(d,c,native,attrs);
-    if (result && !remember_queue(result, id, gen)) {
+    if (result && !remember_queue(result, native, id, gen)) {
         sd_egl_host_destroy_surface(d, result);
         unsupported(0x3003);
         result = NULL;
@@ -410,6 +463,7 @@ OVERRIDE(eglCreatePlatformWindowSurface)
 OVERRIDE(eglCreateSync)
 OVERRIDE(eglCreateSyncKHR)
 OVERRIDE(eglCreateWindowSurface)
+OVERRIDE(eglDestroyContext)
 OVERRIDE(eglDestroySurface)
 OVERRIDE(eglDestroyImage)
 OVERRIDE(eglDestroyImageKHR)
@@ -423,10 +477,12 @@ OVERRIDE(eglGetError)
 OVERRIDE(eglGetNativeClientBufferANDROID)
 OVERRIDE(eglGetSyncAttrib)
 OVERRIDE(eglInitialize)
+OVERRIDE(eglMakeCurrent)
 OVERRIDE(eglPresentationTimeANDROID)
 OVERRIDE(eglQueryString)
 OVERRIDE(eglQueryStringImplementationANDROID)
 OVERRIDE(eglQuerySurface)
+OVERRIDE(eglReleaseThread)
 OVERRIDE(eglSetDamageRegionKHR)
 OVERRIDE(eglSwapBuffers)
 OVERRIDE(eglSwapInterval)

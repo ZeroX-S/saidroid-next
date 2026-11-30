@@ -4,6 +4,8 @@ import android.os.health.HealthStatsParceler;
 import android.os.health.HealthStatsWriter;
 import android.os.health.UidHealthStats;
 import com.android.internal.app.IBatteryStats;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
@@ -12,7 +14,14 @@ import java.util.*;
 
 /** Read-only Android battery queries backed by the Linux power-supply device. */
 public final class SdBattery implements InvocationHandler {
-    private static volatile Path powerSupplyRoot = Paths.get("/sys/class/power_supply");
+    private static final Path DEFAULT_POWER_SUPPLY_ROOT = Paths.get("/sys/class/power_supply");
+    private static volatile Path powerSupplyRoot = DEFAULT_POWER_SUPPLY_ROOT;
+    private static volatile Path cachedRoot;
+    private static volatile Path cachedBatteryDir;
+    private static volatile Path[] cachedOtherSupplies;
+    private static final ThreadLocal<byte[]> SMALL_BUF = new ThreadLocal<byte[]>() {
+        @Override protected byte[] initialValue() { return new byte[128]; }
+    };
     private final Binder binder = new Binder();
     private final Object service;
     private static final SdBattery stats = new SdBattery(IBatteryStats.class, "com.android.internal.app.IBatteryStats");
@@ -25,20 +34,56 @@ public final class SdBattery implements InvocationHandler {
 
     public static IBinder stats() { return stats.binder; }
     public static IBinder properties() { return properties.binder; }
-    static void setPowerSupplyRootForTest(Path root) { powerSupplyRoot = root; }
+    static void setPowerSupplyRootForTest(Path root) {
+        powerSupplyRoot = root;
+        cachedRoot = null;
+        cachedBatteryDir = null;
+        cachedOtherSupplies = null;
+    }
+
+    private static String readSmallFile(Path file) throws IOException {
+        File raw = file.toFile();
+        byte[] buf = SMALL_BUF.get();
+        int total = 0;
+        try (FileInputStream in = new FileInputStream(raw)) {
+            while (total < buf.length) {
+                int n = in.read(buf, total, buf.length - total);
+                if (n <= 0) break;
+                total += n;
+            }
+        }
+        int start = 0;
+        int end = total;
+        while (start < end && (buf[start] & 0xff) <= 32) start++;
+        while (end > start && (buf[end - 1] & 0xff) <= 32) end--;
+        return new String(buf, start, end - start, StandardCharsets.UTF_8);
+    }
 
     private static Path uniqueBatteryDir() throws IOException {
-        ArrayList<Path> candidates = new ArrayList<Path>();
-        try (DirectoryStream<Path> supplies = Files.newDirectoryStream(powerSupplyRoot)) {
+        Path root = powerSupplyRoot;
+        Path hit = cachedBatteryDir;
+        if (hit != null && root == cachedRoot && Files.isDirectory(hit)) {
+            return hit;
+        }
+        ArrayList<Path> batteries = new ArrayList<Path>();
+        ArrayList<Path> others = new ArrayList<Path>();
+        try (DirectoryStream<Path> supplies = Files.newDirectoryStream(root)) {
             for (Path path : supplies) {
                 Path typeFile = path.resolve("type");
                 if (!Files.isReadable(typeFile)) continue;
-                String kind = new String(Files.readAllBytes(typeFile), StandardCharsets.UTF_8).trim();
-                if ("Battery".equals(kind)) candidates.add(path);
+                String kind = readSmallFile(typeFile);
+                if ("Battery".equals(kind)) batteries.add(path);
+                else others.add(path);
             }
         }
-        if (candidates.size() != 1) throw new IOException("A unique host battery is unavailable");
-        return candidates.get(0);
+        if (batteries.size() != 1) throw new IOException("A unique host battery is unavailable");
+        Path resolved = batteries.get(0);
+        if (root == DEFAULT_POWER_SUPPLY_ROOT) {
+            cachedOtherSupplies = others.toArray(new Path[others.size()]);
+            cachedBatteryDir = resolved;
+            cachedRoot = root;
+        }
+        return resolved;
     }
 
     private static String read(String property) throws IOException {
@@ -46,14 +91,14 @@ public final class SdBattery implements InvocationHandler {
     }
 
     private static String readFrom(Path dir, String property) throws IOException {
-        return new String(Files.readAllBytes(dir.resolve(property)), StandardCharsets.UTF_8).trim();
+        return readSmallFile(dir.resolve(property));
     }
 
     private static String readOptional(Path dir, String property, String fallback) {
         try {
             Path p = dir.resolve(property);
             if (!Files.isReadable(p)) return fallback;
-            return new String(Files.readAllBytes(p), StandardCharsets.UTF_8).trim();
+            return readSmallFile(p);
         } catch (IOException unavailable) {
             return fallback;
         }
@@ -83,20 +128,35 @@ public final class SdBattery implements InvocationHandler {
         return BatteryManager.BATTERY_HEALTH_UNKNOWN;
     }
 
+    private static int classifyPluggedSupply(Path supply) {
+        if (!"1".equals(readOptional(supply, "online", "0"))) return 0;
+        String kind = readOptional(supply, "type", "");
+        if ("Mains".equals(kind) || "USB_DCP".equals(kind) || "USB_PD".equals(kind) || "USB_PD_DRP".equals(kind)) {
+            return BatteryManager.BATTERY_PLUGGED_AC;
+        }
+        if (kind.startsWith("USB")) {
+            return BatteryManager.BATTERY_PLUGGED_USB;
+        }
+        if ("Wireless".equals(kind)) {
+            return BatteryManager.BATTERY_PLUGGED_WIRELESS;
+        }
+        return 0;
+    }
+
     private static int pluggedState(Path batteryDir) {
         int plugged = 0;
-        try (DirectoryStream<Path> supplies = Files.newDirectoryStream(powerSupplyRoot)) {
+        Path root = powerSupplyRoot;
+        Path[] cached = cachedOtherSupplies;
+        if (cached != null && root == cachedRoot) {
+            for (Path supply : cached) {
+                plugged |= classifyPluggedSupply(supply);
+            }
+            return plugged;
+        }
+        try (DirectoryStream<Path> supplies = Files.newDirectoryStream(root)) {
             for (Path supply : supplies) {
                 if (supply.equals(batteryDir)) continue;
-                if (!"1".equals(readOptional(supply, "online", "0"))) continue;
-                String kind = readOptional(supply, "type", "");
-                if ("Mains".equals(kind) || "USB_DCP".equals(kind) || "USB_PD".equals(kind) || "USB_PD_DRP".equals(kind)) {
-                    plugged |= BatteryManager.BATTERY_PLUGGED_AC;
-                } else if (kind.startsWith("USB")) {
-                    plugged |= BatteryManager.BATTERY_PLUGGED_USB;
-                } else if ("Wireless".equals(kind)) {
-                    plugged |= BatteryManager.BATTERY_PLUGGED_WIRELESS;
-                }
+                plugged |= classifyPluggedSupply(supply);
             }
         } catch (IOException ignored) {}
         return plugged;
@@ -168,59 +228,63 @@ public final class SdBattery implements InvocationHandler {
 
     @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
         String name = method.getName();
-        if (name.equals("asBinder")) return binder;
-        if (name.equals("toString")) return "Host battery read-only service";
-        if (name.equals("hashCode")) return System.identityHashCode(proxy);
-        if (name.equals("equals")) return proxy == args[0];
-        if (name.equals("getProperty")) {
-            int id = (Integer) args[0];
-            BatteryProperty result = (BatteryProperty) args[1];
-            long value;
-            try {
-                switch (id) {
-                    case BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER: value = Long.parseLong(read("charge_counter")); break;
-                    case BatteryManager.BATTERY_PROPERTY_CURRENT_NOW: value = Long.parseLong(read("current_now")); break;
-                    case BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE: value = Long.parseLong(read("current_avg")); break;
-                    case BatteryManager.BATTERY_PROPERTY_CAPACITY:
-                        value = Long.parseLong(read("capacity"));
-                        if (value < 0 || value > 100) throw new IOException("Host battery capacity outside range");
-                        break;
-                    case BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER: value = Math.multiplyExact(Long.parseLong(read("energy_now")), 1000); break;
-                    case BatteryManager.BATTERY_PROPERTY_STATUS: value = status(); break;
-                    default: return -1;
-                }
-            } catch (IOException unavailable) { return -1; }
-            result.setLong(value);
-            System.err.println("SDBATTERY=property|id=" + id + "|source=power_supply");
-            return 0;
-        }
-        if (name.equals("isCharging")) {
-            int state = status();
-            return state == BatteryManager.BATTERY_STATUS_CHARGING || state == BatteryManager.BATTERY_STATUS_FULL;
-        }
-        if (name.equals("computeChargeTimeRemaining") || name.equals("computeBatteryTimeRemaining")) {
-            try {
-                return Math.multiplyExact(Long.parseLong(read(name.equals("computeChargeTimeRemaining") ? "time_to_full_now" : "time_to_empty_now")), 1000);
-            } catch (IOException unavailable) { return -1L; }
-        }
-        if (name.equals("takeUidSnapshot")) {
-            if ((Integer) args[0] != android.os.Process.myUid()) {
-                throw new SecurityException("Cross-UID battery health snapshot unavailable");
+        switch (name) {
+            case "asBinder": return binder;
+            case "toString": return "Host battery read-only service";
+            case "hashCode": return System.identityHashCode(proxy);
+            case "equals": return proxy == args[0];
+            case "getProperty": {
+                int id = (Integer) args[0];
+                BatteryProperty result = (BatteryProperty) args[1];
+                long value;
+                try {
+                    switch (id) {
+                        case BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER: value = Long.parseLong(read("charge_counter")); break;
+                        case BatteryManager.BATTERY_PROPERTY_CURRENT_NOW: value = Long.parseLong(read("current_now")); break;
+                        case BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE: value = Long.parseLong(read("current_avg")); break;
+                        case BatteryManager.BATTERY_PROPERTY_CAPACITY:
+                            value = Long.parseLong(read("capacity"));
+                            if (value < 0 || value > 100) throw new IOException("Host battery capacity outside range");
+                            break;
+                        case BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER: value = Math.multiplyExact(Long.parseLong(read("energy_now")), 1000); break;
+                        case BatteryManager.BATTERY_PROPERTY_STATUS: value = status(); break;
+                        default: return -1;
+                    }
+                } catch (IOException unavailable) { return -1; }
+                result.setLong(value);
+                System.err.println("SDBATTERY=property|id=" + id + "|source=power_supply");
+                return 0;
             }
-            return emptyUidHealthStats();
-        }
-        if (name.equals("takeUidSnapshots")) {
-            int[] uids = (int[]) args[0];
-            if (uids == null) throw new IllegalArgumentException("UID array required");
-            HealthStatsParceler[] out = new HealthStatsParceler[uids.length];
-            for (int i = 0; i < uids.length; i++) {
-                if (uids[i] != android.os.Process.myUid()) {
+            case "isCharging": {
+                int state = status();
+                return state == BatteryManager.BATTERY_STATUS_CHARGING || state == BatteryManager.BATTERY_STATUS_FULL;
+            }
+            case "computeChargeTimeRemaining":
+            case "computeBatteryTimeRemaining": {
+                try {
+                    return Math.multiplyExact(Long.parseLong(read("computeChargeTimeRemaining".equals(name) ? "time_to_full_now" : "time_to_empty_now")), 1000);
+                } catch (IOException unavailable) { return -1L; }
+            }
+            case "takeUidSnapshot": {
+                if ((Integer) args[0] != android.os.Process.myUid()) {
                     throw new SecurityException("Cross-UID battery health snapshot unavailable");
                 }
-                out[i] = emptyUidHealthStats();
+                return emptyUidHealthStats();
             }
-            return out;
+            case "takeUidSnapshots": {
+                int[] uids = (int[]) args[0];
+                if (uids == null) throw new IllegalArgumentException("UID array required");
+                HealthStatsParceler[] out = new HealthStatsParceler[uids.length];
+                for (int i = 0; i < uids.length; i++) {
+                    if (uids[i] != android.os.Process.myUid()) {
+                        throw new SecurityException("Cross-UID battery health snapshot unavailable");
+                    }
+                    out[i] = emptyUidHealthStats();
+                }
+                return out;
+            }
+            default:
+                throw SdRuntimeDiagnostics.unsupported("Host battery service", method);
         }
-        throw SdRuntimeDiagnostics.unsupported("Host battery service", method);
     }
 }

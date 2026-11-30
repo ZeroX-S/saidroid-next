@@ -1,137 +1,286 @@
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stddef.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 
-/* Process-private implementation of Android 10's fdsan ownership contract.
- * Host glibc closes retire the entry; Android closes also enforce its tag.
- * Track (st_dev, st_ino) so descriptors closed inside glibc (fclose/closedir)
- * and subsequently recycled by the kernel never trigger false mismatches.
- * No state is shared with Sailfish or with other application processes. */
-struct owned_fd {
-    int fd;
-    uint64_t tag;
-    dev_t dev;
-    ino_t ino;
-    int has_stat;
-    struct owned_fd *next;
+/* Lock-free, heap-allocation-free, fork-safe flat table implementation of
+ * Android 10's fdsan ownership contract (S4.1).
+ *
+ * - Untagged close() / bionic_close() executes a single relaxed atomic load
+ *   with zero locks, zero heap allocations, and zero fstat() syscalls.
+ * - Track (st_dev, st_ino) fingerprint lazily on tagged descriptors so FDs
+ *   closed inside glibc (fclose/closedir) and recycled by the kernel never
+ *   trigger false mismatches.
+ * - Pure atomic array state survives fork() cleanly via COW without needing
+ *   pthread_atfork locks or risking priority inversion across slow SYS_close. */
+
+#define SD_FDSAN_INLINE_COUNT 256
+#define SD_FDSAN_CHUNK_SHIFT  10
+#define SD_FDSAN_CHUNK_SIZE   (1 << SD_FDSAN_CHUNK_SHIFT) /* 1024 */
+#define SD_FDSAN_CHUNK_MASK   (SD_FDSAN_CHUNK_SIZE - 1)
+#define SD_FDSAN_MAX_CHUNKS   64                          /* Up to FD 65791 */
+
+struct sd_fd_slot {
+    _Atomic uint64_t tag;
+    _Atomic uint64_t dev_ino;
 };
-static struct owned_fd *buckets[257];
-static pthread_mutex_t fd_lock=PTHREAD_MUTEX_INITIALIZER;
-static _Atomic int error_level=1;
-static void fork_prepare(void){pthread_mutex_lock(&fd_lock);}
-static void fork_finished(void){pthread_mutex_unlock(&fd_lock);}
-__attribute__((constructor)) static void register_fork_handlers(void){
-    int result=pthread_atfork(fork_prepare,fork_finished,fork_finished);
-    if(result){fputs("fdsan: cannot install process fork handlers\n",stderr);abort();}
+
+static struct sd_fd_slot g_fds_inline[SD_FDSAN_INLINE_COUNT];
+static _Atomic(struct sd_fd_slot *) g_fds_chunks[SD_FDSAN_MAX_CHUNKS];
+static _Atomic int error_level = 1;
+
+static inline uint64_t sd_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return x;
 }
-static struct owned_fd **entry(int fd){struct owned_fd **p=&buckets[(unsigned)fd%257];while(*p&&(*p)->fd!=fd)p=&(*p)->next;return p;}
-static int set_tag_locked(int fd,uint64_t tag){
-    struct owned_fd **p=entry(fd);
-    if(!tag){if(*p){struct owned_fd *old=*p;*p=old->next;free(old);}return 0;}
-    if(!*p){*p=calloc(1,sizeof(**p));if(!*p)return -1;(*p)->fd=fd;}
-    (*p)->tag=tag;
+
+static uint64_t sd_fd_stat_fingerprint(int fd, int *out_ok) {
     struct stat st;
-    int saved=errno;
-    if(fstat(fd,&st)==0){(*p)->dev=st.st_dev;(*p)->ino=st.st_ino;(*p)->has_stat=1;}
-    else (*p)->has_stat=0;
-    errno=saved;
-    return 0;
-}
-static uint64_t current_tag_locked(int fd){
-    struct owned_fd *value=*entry(fd);
-    if(!value)return 0;
-    int saved=errno;
-    struct stat st;
-    if(fstat(fd,&st)!=0){
-        set_tag_locked(fd,0);
-        errno=saved;
+    int saved = errno;
+    if (fstat(fd, &st) != 0) {
+        errno = saved;
+        if (out_ok) *out_ok = 0;
         return 0;
     }
-    if(value->has_stat&&(st.st_dev!=value->dev||st.st_ino!=value->ino)){
-        /* Recycled fd number after an unintercepted host glibc close. */
-        set_tag_locked(fd,0);
-        errno=saved;
+    errno = saved;
+    if (out_ok) *out_ok = 1;
+    uint64_t h = sd_mix64((uint64_t)st.st_dev) ^ sd_mix64((uint64_t)st.st_ino + UINT64_C(0x9e3779b97f4a7c15));
+    return h | UINT64_C(1); /* Non-zero sentinel marks valid stat fingerprint */
+}
+
+static inline struct sd_fd_slot *sd_fd_get_existing(int fd) {
+    if (fd < 0) return NULL;
+    if (__builtin_expect(fd < SD_FDSAN_INLINE_COUNT, 1)) {
+        return &g_fds_inline[fd];
+    }
+    int rem = fd - SD_FDSAN_INLINE_COUNT;
+    int chunk_id = rem >> SD_FDSAN_CHUNK_SHIFT;
+    if (__builtin_expect(chunk_id >= SD_FDSAN_MAX_CHUNKS, 0)) return NULL;
+    struct sd_fd_slot *chunk = atomic_load_explicit(&g_fds_chunks[chunk_id], memory_order_acquire);
+    return chunk ? &chunk[rem & SD_FDSAN_CHUNK_MASK] : NULL;
+}
+
+static struct sd_fd_slot *sd_fd_get_or_alloc(int fd) {
+    if (fd < 0) return NULL;
+    if (__builtin_expect(fd < SD_FDSAN_INLINE_COUNT, 1)) {
+        return &g_fds_inline[fd];
+    }
+    int rem = fd - SD_FDSAN_INLINE_COUNT;
+    int chunk_id = rem >> SD_FDSAN_CHUNK_SHIFT;
+    if (__builtin_expect(chunk_id >= SD_FDSAN_MAX_CHUNKS, 0)) return NULL;
+    struct sd_fd_slot *chunk = atomic_load_explicit(&g_fds_chunks[chunk_id], memory_order_acquire);
+    if (!chunk) {
+        size_t bytes = SD_FDSAN_CHUNK_SIZE * sizeof(struct sd_fd_slot);
+        void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                         MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (mem == MAP_FAILED) return NULL;
+        struct sd_fd_slot *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_fds_chunks[chunk_id], &expected, (struct sd_fd_slot *)mem,
+                memory_order_release, memory_order_acquire)) {
+            chunk = (struct sd_fd_slot *)mem;
+        } else {
+            munmap(mem, bytes);
+            chunk = expected;
+        }
+    }
+    return &chunk[rem & SD_FDSAN_CHUNK_MASK];
+}
+
+static uint64_t sd_fd_verified_tag(struct sd_fd_slot *slot, int fd, uint64_t *cached_fp, int *fp_probed) {
+    if (!slot) return 0;
+    uint64_t cur = atomic_load_explicit(&slot->tag, memory_order_acquire);
+    if (cur == 0) return 0;
+
+    int ok = 0;
+    uint64_t fp = sd_fd_stat_fingerprint(fd, &ok);
+    if (fp_probed) *fp_probed = 1;
+    if (cached_fp) *cached_fp = fp;
+
+    if (!ok) {
+        (void)atomic_compare_exchange_strong_explicit(
+            &slot->tag, &cur, 0, memory_order_acq_rel, memory_order_relaxed);
         return 0;
     }
-    errno=saved;
-    return value->tag;
+    uint64_t stored_fp = atomic_load_explicit(&slot->dev_ino, memory_order_acquire);
+    if (stored_fp != 0 && stored_fp != fp) {
+        /* Recycled FD number after an unintercepted host glibc close. */
+        (void)atomic_compare_exchange_strong_explicit(
+            &slot->tag, &cur, 0, memory_order_acq_rel, memory_order_relaxed);
+        return 0;
+    }
+    return cur;
 }
-/* Decide under the registry lock; never log or abort while holding it.
- * ART's abort/logging paths may themselves close descriptors. */
-static int mismatch_action(uint64_t expected,uint64_t actual){
-    if(expected==actual)return 0;
-    int level=atomic_load(&error_level);
-    if(level==1&&!atomic_compare_exchange_strong(&error_level,&level,0))return level;
+
+static int mismatch_action(uint64_t expected, uint64_t actual) {
+    if (expected == actual) return 0;
+    int level = atomic_load_explicit(&error_level, memory_order_relaxed);
+    if (level == 1 && !atomic_compare_exchange_strong(&error_level, &level, 0))
+        return level;
     return level;
 }
-static void report_mismatch(int level,int fd,uint64_t expected,uint64_t actual){
-    if(!level)return;
-    fprintf(stderr,"fdsan: descriptor %d owner mismatch: expected %016llx, actual %016llx\n",fd,(unsigned long long)expected,(unsigned long long)actual);
-    if(level==3)abort();
+
+static void report_mismatch(int level, int fd, uint64_t expected, uint64_t actual) {
+    if (!level) return;
+    fprintf(stderr, "fdsan: descriptor %d owner mismatch: expected %016llx, actual %016llx\n",
+            fd, (unsigned long long)expected, (unsigned long long)actual);
+    if (level == 3) abort();
 }
-uint64_t bionic_android_fdsan_create_owner_tag(int type,uint64_t value){return value?((uint64_t)(uint8_t)type<<56)|(value&UINT64_C(0x00ffffffffffffff)):0;}
-uint64_t bionic_android_fdsan_get_tag_value(uint64_t tag){return tag&UINT64_C(0x00ffffffffffffff);}
-const char *bionic_android_fdsan_get_tag_type(uint64_t tag){
-    switch(tag>>56){
-        case 0:case 255:return "generic";case 1:return "FILE*";case 2:return "DIR*";
-        case 3:return "unique_fd";case 4:return "sqlite";case 5:return "FileInputStream";
-        case 6:return "FileOutputStream";case 7:return "RandomAccessFile";case 8:return "ParcelFileDescriptor";
-        case 9:return "ART FdFile";case 10:return "DatagramSocketImpl";case 11:return "SocketImpl";
-        case 12:return "ZipArchive";default:return "unknown";
+
+uint64_t bionic_android_fdsan_create_owner_tag(int type, uint64_t value) {
+    return value ? ((uint64_t)(uint8_t)type << 56) | (value & UINT64_C(0x00ffffffffffffff)) : 0;
+}
+
+uint64_t bionic_android_fdsan_get_tag_value(uint64_t tag) {
+    return tag & UINT64_C(0x00ffffffffffffff);
+}
+
+const char *bionic_android_fdsan_get_tag_type(uint64_t tag) {
+    switch (tag >> 56) {
+        case 0: case 255: return "generic";
+        case 1: return "FILE*";
+        case 2: return "DIR*";
+        case 3: return "unique_fd";
+        case 4: return "sqlite";
+        case 5: return "FileInputStream";
+        case 6: return "FileOutputStream";
+        case 7: return "RandomAccessFile";
+        case 8: return "ParcelFileDescriptor";
+        case 9: return "ART FdFile";
+        case 10: return "DatagramSocketImpl";
+        case 11: return "SocketImpl";
+        case 12: return "ZipArchive";
+        default: return "unknown";
     }
 }
-uint64_t bionic_android_fdsan_get_owner_tag(int fd){
-    if(fd<0)return 0;
-    pthread_mutex_lock(&fd_lock);
-    uint64_t tag=current_tag_locked(fd);
-    pthread_mutex_unlock(&fd_lock);
-    return tag;
+
+uint64_t bionic_android_fdsan_get_owner_tag(int fd) {
+    struct sd_fd_slot *slot = sd_fd_get_existing(fd);
+    return sd_fd_verified_tag(slot, fd, NULL, NULL);
 }
-void bionic_android_fdsan_exchange_owner_tag(int fd,uint64_t expected,uint64_t tag){
-    if(fd<0)return;
-    pthread_mutex_lock(&fd_lock);
-    uint64_t actual=current_tag_locked(fd);
-    int action=mismatch_action(expected,actual);
-    if(action==3){pthread_mutex_unlock(&fd_lock);report_mismatch(action,fd,expected,actual);return;}
-    int allocation_failed=set_tag_locked(fd,tag);
-    pthread_mutex_unlock(&fd_lock);
-    if(allocation_failed){fputs("fdsan: ownership allocation failed\n",stderr);abort();}
-    report_mismatch(action,fd,expected,actual);
+
+void bionic_android_fdsan_exchange_owner_tag(int fd, uint64_t expected, uint64_t tag) {
+    if (fd < 0) return;
+    struct sd_fd_slot *slot = tag ? sd_fd_get_or_alloc(fd) : sd_fd_get_existing(fd);
+    if (tag && !slot) {
+        fputs("fdsan: ownership allocation failed\n", stderr);
+        abort();
+    }
+    uint64_t fp = 0;
+    int probed = 0;
+    uint64_t actual = sd_fd_verified_tag(slot, fd, &fp, &probed);
+    int action = mismatch_action(expected, actual);
+    if (action == 3) {
+        report_mismatch(action, fd, expected, actual);
+        return;
+    }
+    if (slot) {
+        if (tag) {
+            if (!probed) {
+                int ok = 0;
+                fp = sd_fd_stat_fingerprint(fd, &ok);
+            }
+            atomic_store_explicit(&slot->dev_ino, fp, memory_order_release);
+            atomic_store_explicit(&slot->tag, tag, memory_order_release);
+        } else {
+            atomic_store_explicit(&slot->dev_ino, 0, memory_order_relaxed);
+            atomic_store_explicit(&slot->tag, 0, memory_order_release);
+        }
+    }
+    report_mismatch(action, fd, expected, actual);
 }
-int bionic_android_fdsan_close_with_tag(int fd,uint64_t tag){
-    if(fd<0)return (int)syscall(SYS_close,fd);
-    pthread_mutex_lock(&fd_lock);
-    uint64_t actual=current_tag_locked(fd);
-    int action=mismatch_action(tag,actual);
-    if(action==3){pthread_mutex_unlock(&fd_lock);report_mismatch(action,fd,tag,actual);return -1;}
-    set_tag_locked(fd,0);
-    int result=(int)syscall(SYS_close,fd);int saved_errno=errno;
-    pthread_mutex_unlock(&fd_lock);report_mismatch(action,fd,tag,actual);errno=saved_errno;return result;
+
+int bionic_android_fdsan_close_with_tag(int fd, uint64_t tag) {
+    if (fd < 0) return (int)syscall(SYS_close, fd);
+    struct sd_fd_slot *slot = sd_fd_get_existing(fd);
+    uint64_t cur = slot ? atomic_load_explicit(&slot->tag, memory_order_acquire) : 0;
+
+    /* Fast path: untagged close or exact matching owner tag — 0 locks, 0 fstat. */
+    if (__builtin_expect(cur == tag, 1)) {
+        if (cur != 0) {
+            atomic_store_explicit(&slot->dev_ino, 0, memory_order_relaxed);
+            atomic_store_explicit(&slot->tag, 0, memory_order_release);
+        }
+        return (int)syscall(SYS_close, fd);
+    }
+
+    uint64_t actual = sd_fd_verified_tag(slot, fd, NULL, NULL);
+    int action = mismatch_action(tag, actual);
+    if (action == 3) {
+        report_mismatch(action, fd, tag, actual);
+        return -1;
+    }
+    if (slot) {
+        atomic_store_explicit(&slot->dev_ino, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->tag, 0, memory_order_release);
+    }
+    int result = (int)syscall(SYS_close, fd);
+    int saved_errno = errno;
+    report_mismatch(action, fd, tag, actual);
+    errno = saved_errno;
+    return result;
 }
-int bionic_android_fdsan_get_error_level(void){return atomic_load(&error_level);}
-int bionic_android_fdsan_set_error_level(int level){if(level<0||level>3){errno=EINVAL;return atomic_load(&error_level);}return atomic_exchange(&error_level,level);}
-int bionic_close(int fd){return bionic_android_fdsan_close_with_tag(fd,0);}
-int bionic_dup2(int oldfd,int newfd){
-    if(newfd>=0&&oldfd!=newfd){pthread_mutex_lock(&fd_lock);set_tag_locked(newfd,0);pthread_mutex_unlock(&fd_lock);}
-    return dup2(oldfd,newfd);
+
+int bionic_android_fdsan_get_error_level(void) {
+    return atomic_load_explicit(&error_level, memory_order_relaxed);
 }
-int bionic_dup3(int oldfd,int newfd,int flags){
-    if(newfd>=0&&oldfd!=newfd){pthread_mutex_lock(&fd_lock);set_tag_locked(newfd,0);pthread_mutex_unlock(&fd_lock);}
-    return dup3(oldfd,newfd,flags);
+
+int bionic_android_fdsan_set_error_level(int level) {
+    if (level < 0 || level > 3) {
+        errno = EINVAL;
+        return atomic_load_explicit(&error_level, memory_order_relaxed);
+    }
+    return atomic_exchange(&error_level, level);
 }
-int close(int fd){
-    if(fd<0)return (int)syscall(SYS_close,fd);
-    pthread_mutex_lock(&fd_lock);set_tag_locked(fd,0);int result=(int)syscall(SYS_close,fd);pthread_mutex_unlock(&fd_lock);return result;
+
+int bionic_close(int fd) {
+    return bionic_android_fdsan_close_with_tag(fd, 0);
 }
+
+int bionic_dup2(int oldfd, int newfd) {
+    if (newfd >= 0 && oldfd != newfd) {
+        struct sd_fd_slot *slot = sd_fd_get_existing(newfd);
+        if (slot && atomic_load_explicit(&slot->tag, memory_order_relaxed) != 0) {
+            atomic_store_explicit(&slot->dev_ino, 0, memory_order_relaxed);
+            atomic_store_explicit(&slot->tag, 0, memory_order_release);
+        }
+    }
+    return dup2(oldfd, newfd);
+}
+
+int bionic_dup3(int oldfd, int newfd, int flags) {
+    if (newfd >= 0 && oldfd != newfd) {
+        struct sd_fd_slot *slot = sd_fd_get_existing(newfd);
+        if (slot && atomic_load_explicit(&slot->tag, memory_order_relaxed) != 0) {
+            atomic_store_explicit(&slot->dev_ino, 0, memory_order_relaxed);
+            atomic_store_explicit(&slot->tag, 0, memory_order_release);
+        }
+    }
+    return dup3(oldfd, newfd, flags);
+}
+
+int close(int fd) {
+    if (fd < 0) return (int)syscall(SYS_close, fd);
+    struct sd_fd_slot *slot = sd_fd_get_existing(fd);
+    if (slot && __builtin_expect(atomic_load_explicit(&slot->tag, memory_order_relaxed) != 0, 0)) {
+        atomic_store_explicit(&slot->dev_ino, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->tag, 0, memory_order_release);
+    }
+    return (int)syscall(SYS_close, fd);
+}
+
 #define ALIAS(name) __typeof__(bionic_##name) name __attribute__((alias("bionic_" #name)));
 ALIAS(android_fdsan_create_owner_tag)
 ALIAS(android_fdsan_get_tag_value)

@@ -1,6 +1,10 @@
 import android.content.pm.PermissionInfo;
 import android.content.res.AssetManager;
 import android.content.res.XmlResourceParser;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -10,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -25,24 +30,165 @@ public final class SdAppPermissions {
     private static final String ANDROID = "http://schemas.android.com/apk/res/android";
     private static final String READ_STORAGE = "android.permission.READ_EXTERNAL_STORAGE";
     private static final String WRITE_STORAGE = "android.permission.WRITE_EXTERNAL_STORAGE";
+    private static final int CACHE_MAGIC = 0x5344504D; // "SDPM"
+    private static final int CACHE_VERSION = 1;
     private static final Object DECISION_LOCK = new Object();
+    private static volatile String cachedFrameworkKey;
+    private static volatile Map<String, Integer> cachedFrameworkDeclarations;
+
     private final String owner;
     private final Map<String, Integer> declarations = new HashMap<String, Integer>();
     private final Map<String, Integer> platformDeclarations = new HashMap<String, Integer>();
     private final Set<String> requested = new HashSet<String>();
+    private Properties cachedDecisions;
+    private long cachedDecisionsMtime = Long.MIN_VALUE;
+    private long cachedDecisionsLength = -1L;
 
     public SdAppPermissions(String apk, String expectedPackage) throws Exception {
+        if (apk == null) throw new IllegalArgumentException("APK path is required");
         owner = expectedPackage;
-        readManifest(apk, expectedPackage, declarations, true);
-        // API28 PackageParser splits WRITE into READ for every supported target.
-        if (android.os.Build.VERSION.SDK_INT == 28 && requested.contains(WRITE_STORAGE)) {
-            requested.add(READ_STORAGE);
+        String fwApk = System.getenv("ANDROID_ROOT") + "/framework/framework-res.apk";
+        if (!tryLoadCompiledCache(apk, expectedPackage, fwApk)) {
+            readManifest(apk, expectedPackage, declarations, true);
+            // API28 PackageParser splits WRITE into READ for every supported target.
+            if (android.os.Build.VERSION.SDK_INT == 28 && requested.contains(WRITE_STORAGE)) {
+                requested.add(READ_STORAGE);
+            }
+            platformDeclarations.putAll(loadPlatformDeclarations(fwApk));
+            trySaveCompiledCache(apk, expectedPackage, fwApk);
         }
-        readManifest(System.getenv("ANDROID_ROOT")+"/framework/framework-res.apk", "android", platformDeclarations, false);
+    }
+
+    private static Map<String, Integer> loadPlatformDeclarations(String fwApk) throws Exception {
+        File fwFile = new File(fwApk);
+        String key = fwApk + "|" + fwFile.length() + "|" + fwFile.lastModified();
+        Map<String, Integer> existing = cachedFrameworkDeclarations;
+        if (existing != null && key.equals(cachedFrameworkKey)) {
+            return existing;
+        }
+        synchronized (SdAppPermissions.class) {
+            existing = cachedFrameworkDeclarations;
+            if (existing != null && key.equals(cachedFrameworkKey)) {
+                return existing;
+            }
+            Map<String, Integer> parsed = new HashMap<String, Integer>();
+            readManifestStatic(fwApk, "android", parsed, null);
+            Map<String, Integer> immutable = Collections.unmodifiableMap(parsed);
+            cachedFrameworkDeclarations = immutable;
+            cachedFrameworkKey = key;
+            return immutable;
+        }
+    }
+
+    private File compiledCacheFile() {
+        if (!SdApkPackage.NAME.equals(owner)) return null;
+        File dir = new File(SdApkPackage.DATA, "code_cache");
+        if (!dir.isDirectory() || Files.isSymbolicLink(dir.toPath())) return null;
+        return new File(dir, "compiled-permissions.bin");
+    }
+
+    private boolean tryLoadCompiledCache(String apk, String expectedPackage, String fwApk) {
+        try {
+            if (!SdApkPackage.NAME.equals(expectedPackage) || !apk.equals(SdApkPackage.APK)) return false;
+            File cache = compiledCacheFile();
+            if (cache == null) return false;
+            Path cachePath = cache.toPath();
+            if (!Files.exists(cachePath, LinkOption.NOFOLLOW_LINKS)
+                    || !Files.isRegularFile(cachePath, LinkOption.NOFOLLOW_LINKS)) {
+                return false;
+            }
+            File apkFile = new File(apk);
+            File fwFile = new File(fwApk);
+            if (!apkFile.isFile() || !fwFile.isFile()) return false;
+            try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(cache), 8192))) {
+                if (in.readInt() != CACHE_MAGIC || in.readInt() != CACHE_VERSION) return false;
+                if (in.readInt() != android.os.Build.VERSION.SDK_INT) return false;
+                if (!expectedPackage.equals(in.readUTF())) return false;
+                if (!apkFile.getCanonicalPath().equals(in.readUTF())) return false;
+                if (in.readLong() != apkFile.length() || in.readLong() != apkFile.lastModified()) return false;
+                if (in.readLong() != fwFile.length() || in.readLong() != fwFile.lastModified()) return false;
+
+                int declCount = in.readInt();
+                if (declCount < 0 || declCount > 4096) return false;
+                Map<String, Integer> loadedDecl = new HashMap<String, Integer>(declCount * 2 + 1);
+                for (int i = 0; i < declCount; i++) {
+                    loadedDecl.put(in.readUTF(), in.readInt());
+                }
+                int reqCount = in.readInt();
+                if (reqCount < 0 || reqCount > 4096) return false;
+                Set<String> loadedReq = new HashSet<String>(reqCount * 2 + 1);
+                for (int i = 0; i < reqCount; i++) {
+                    loadedReq.add(in.readUTF());
+                }
+                int platCount = in.readInt();
+                if (platCount <= 0 || platCount > 8192) return false;
+                Map<String, Integer> loadedPlat = new HashMap<String, Integer>(platCount * 2 + 1);
+                for (int i = 0; i < platCount; i++) {
+                    loadedPlat.put(in.readUTF(), in.readInt());
+                }
+                declarations.putAll(loadedDecl);
+                requested.addAll(loadedReq);
+                platformDeclarations.putAll(loadedPlat);
+                return true;
+            }
+        } catch (Throwable ignored) {
+            declarations.clear();
+            requested.clear();
+            platformDeclarations.clear();
+            return false;
+        }
+    }
+
+    private void trySaveCompiledCache(String apk, String expectedPackage, String fwApk) {
+        Path tmp = null;
+        try {
+            if (!SdApkPackage.NAME.equals(expectedPackage) || !apk.equals(SdApkPackage.APK)) return;
+            File cache = compiledCacheFile();
+            if (cache == null) return;
+            File apkFile = new File(apk);
+            File fwFile = new File(fwApk);
+            if (!apkFile.isFile() || !fwFile.isFile()) return;
+            tmp = Files.createTempFile(cache.getParentFile().toPath(), ".compiled-permissions-", ".tmp");
+            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp.toFile()), 8192))) {
+                out.writeInt(CACHE_MAGIC);
+                out.writeInt(CACHE_VERSION);
+                out.writeInt(android.os.Build.VERSION.SDK_INT);
+                out.writeUTF(expectedPackage);
+                out.writeUTF(apkFile.getCanonicalPath());
+                out.writeLong(apkFile.length());
+                out.writeLong(apkFile.lastModified());
+                out.writeLong(fwFile.length());
+                out.writeLong(fwFile.lastModified());
+                out.writeInt(declarations.size());
+                for (Map.Entry<String, Integer> e : declarations.entrySet()) {
+                    out.writeUTF(e.getKey());
+                    out.writeInt(e.getValue());
+                }
+                out.writeInt(requested.size());
+                for (String r : requested) {
+                    out.writeUTF(r);
+                }
+                out.writeInt(platformDeclarations.size());
+                for (Map.Entry<String, Integer> e : platformDeclarations.entrySet()) {
+                    out.writeUTF(e.getKey());
+                    out.writeInt(e.getValue());
+                }
+            }
+            Files.move(tmp, cache.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (Throwable ignored) {
+            if (tmp != null) {
+                try { Files.deleteIfExists(tmp); } catch (IOException ignored2) {}
+            }
+        }
     }
 
     private void readManifest(String apk, String expectedPackage, Map<String, Integer> target,
                               boolean collectRequested) throws Exception {
+        readManifestStatic(apk, expectedPackage, target, collectRequested ? requested : null);
+    }
+
+    private static void readManifestStatic(String apk, String expectedPackage, Map<String, Integer> target,
+                                           Set<String> requestedOut) throws Exception {
         if (apk == null) throw new IllegalArgumentException("APK path is required");
         AssetManager assets = new AssetManager();
         XmlResourceParser xml = null;
@@ -65,10 +211,10 @@ public final class SdAppPermissions {
                 if (name == null) continue;
                 if ("permission".equals(tag)) {
                     target.put(name, xml.getAttributeIntValue(ANDROID, "protectionLevel", 0));
-                } else if (collectRequested && ("uses-permission".equals(tag)
+                } else if (requestedOut != null && ("uses-permission".equals(tag)
                         || "uses-permission-sdk-23".equals(tag) || "uses-permission-sdk-m".equals(tag))) {
                     int maxSdk = xml.getAttributeIntValue(ANDROID, "maxSdkVersion", Integer.MAX_VALUE);
-                    if (maxSdk >= android.os.Build.VERSION.SDK_INT) requested.add(name);
+                    if (maxSdk >= android.os.Build.VERSION.SDK_INT) requestedOut.add(name);
                 }
             }
             if (!verified) throw new SecurityException("Missing manifest identity");
@@ -111,20 +257,42 @@ public final class SdAppPermissions {
         return new File(SdApkPackage.DATA, "saildroid-runtime-permissions.properties");
     }
 
-    private Properties decisions() {
-        Properties result = new Properties();
-        if (!SdApkPackage.NAME.equals(owner)) return result;
-        Path path = decisionFile().toPath();
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return result;
+    private synchronized Properties decisions() {
+        if (!SdApkPackage.NAME.equals(owner)) return new Properties();
+        File rawFile = decisionFile();
+        Path path = rawFile.toPath();
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            if (cachedDecisions == null || cachedDecisionsLength != 0L) {
+                cachedDecisions = new Properties();
+                cachedDecisionsLength = 0L;
+                cachedDecisionsMtime = 0L;
+            }
+            return cachedDecisions;
+        }
         if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalStateException("Runtime permission record must be a regular file");
         }
-        try (FileInputStream input = new FileInputStream(path.toFile())) {
+        long len = rawFile.length();
+        long mtime = rawFile.lastModified();
+        if (cachedDecisions != null && len == cachedDecisionsLength && mtime == cachedDecisionsMtime) {
+            return cachedDecisions;
+        }
+        Properties result = new Properties();
+        try (FileInputStream input = new FileInputStream(rawFile)) {
             result.load(input);
         } catch (IOException failure) {
             throw new IllegalStateException("Cannot read runtime grants", failure);
         }
+        cachedDecisions = result;
+        cachedDecisionsLength = len;
+        cachedDecisionsMtime = mtime;
         return result;
+    }
+
+    private synchronized void invalidateDecisionsCache() {
+        cachedDecisions = null;
+        cachedDecisionsLength = -1L;
+        cachedDecisionsMtime = Long.MIN_VALUE;
     }
 
     public boolean canRequest(String name) {
@@ -174,7 +342,17 @@ public final class SdAppPermissions {
             Path temporary = null;
             try (FileOutputStream lockOutput = new FileOutputStream(lockPath.toFile(), true);
                  FileLock lock = lockOutput.getChannel().lock()) {
-                Properties state = decisions();
+                invalidateDecisionsCache();
+                Properties state = new Properties();
+                Path destPath = destination.toPath();
+                if (Files.exists(destPath, LinkOption.NOFOLLOW_LINKS)) {
+                    if (!Files.isRegularFile(destPath, LinkOption.NOFOLLOW_LINKS)) {
+                        throw new IllegalStateException("Runtime permission record must be a regular file");
+                    }
+                    try (FileInputStream input = new FileInputStream(destination)) {
+                        state.load(input);
+                    }
+                }
                 for (Map.Entry<String, Boolean> choice : choices.entrySet()) {
                     state.setProperty(choice.getKey(), choice.getValue() ? "granted" : "denied");
                 }
@@ -185,6 +363,7 @@ public final class SdAppPermissions {
                 }
                 Files.move(temporary, destination.toPath(), StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING);
+                invalidateDecisionsCache();
             } catch (IOException failure) {
                 throw new IllegalStateException("Cannot save runtime permission decision", failure);
             } finally {

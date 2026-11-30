@@ -1,3 +1,5 @@
+import dalvik.annotation.optimization.FastNative;
+
 public class SdBridge {
     public static native boolean configurePrivateBinder(String path);
     public static native void startBinderPool();
@@ -13,5 +15,6 @@ public class SdBridge {
     public static native boolean installGraphicsEnvironment();
     public static native void installExitDiagnostics();
     public static native void publishNetworkIds(int[] networkIds);
+    @FastNative
     public static native long lastThawMonoMs();
 }

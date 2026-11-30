@@ -8,17 +8,107 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
+
+static int trusted_regular_or_dir(const char *path, int expect_dir) {
+  struct stat st;
+  if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode) || st.st_uid != 0 ||
+      (st.st_mode & 022) != 0)
+    return 0;
+  return expect_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode);
+}
+
+static int wants_art_preload(int argc, char **argv) {
+  int has_art_role = 0;
+  for (int i = 1; i < argc; ++i) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--session") || !strcmp(a, "--broker") ||
+        !strcmp(a, "--status") || !strcmp(a, "--is-running") ||
+        !strcmp(a, "--close") || !strcmp(a, "--dump-threads") ||
+        !strcmp(a, "--print-limits") || !strcmp(a, "--aot-idle"))
+      return 0;
+    if (!strcmp(a, "--package") || !strcmp(a, "--manager") ||
+        !strcmp(a, "--zygote"))
+      has_art_role = 1;
+  }
+  return has_art_role;
+}
+
+static void prepare_art_preload(const char *root) {
+  if (!trusted_regular_or_dir(root, 1))
+    return;
+  char tex[PATH_MAX], compat[PATH_MAX], dl_bio[PATH_MAX];
+  char pth_bio[PATH_MAX], math_so[PATH_MAX], icu_so[PATH_MAX], lib_path[PATH_MAX * 2];
+  if (snprintf(tex, sizeof(tex), "%s/lib/libsdtexture-host.so", root) >= (int)sizeof(tex) ||
+      snprintf(compat, sizeof(compat), "%s/lib/libsdcompat.so", root) >= (int)sizeof(compat) ||
+      snprintf(dl_bio, sizeof(dl_bio), "%s/lib/libdl_bio.so.0", root) >= (int)sizeof(dl_bio))
+    return;
+  if (!trusted_regular_or_dir(tex, 0) || !trusted_regular_or_dir(compat, 0) ||
+      !trusted_regular_or_dir(dl_bio, 0))
+    return;
+
+  char preload[PATH_MAX * 6];
+  size_t used = (size_t)snprintf(preload, sizeof(preload), "%s:%s:", tex, compat);
+  if (used >= sizeof(preload))
+    return;
+
+  if (snprintf(pth_bio, sizeof(pth_bio), "%s/lib/libpthread_bio.so.0", root) < (int)sizeof(pth_bio) &&
+      trusted_regular_or_dir(pth_bio, 0)) {
+    used += (size_t)snprintf(preload + used, sizeof(preload) - used, "%s:", pth_bio);
+    if (used >= sizeof(preload))
+      return;
+  }
+  if (snprintf(math_so, sizeof(math_so), "%s/lib/libsdstrictmath-fdlibm.so", root) < (int)sizeof(math_so) &&
+      trusted_regular_or_dir(math_so, 0)) {
+    used += (size_t)snprintf(preload + used, sizeof(preload) - used, "%s:", math_so);
+    if (used >= sizeof(preload))
+      return;
+  }
+  if (snprintf(icu_so, sizeof(icu_so), "%s/lib/libsdcharacter-icu63.so", root) < (int)sizeof(icu_so) &&
+      trusted_regular_or_dir(icu_so, 0)) {
+    used += (size_t)snprintf(preload + used, sizeof(preload) - used, "%s:", icu_so);
+    if (used >= sizeof(preload))
+      return;
+  }
+  used += (size_t)snprintf(preload + used, sizeof(preload) - used, "%s:libresolv.so.2", dl_bio);
+  if (used >= sizeof(preload))
+    return;
+
+  if (snprintf(lib_path, sizeof(lib_path), "%s/lib:/home/art/lib", root) < (int)sizeof(lib_path))
+    setenv("LD_LIBRARY_PATH", lib_path, 1);
+  setenv("LD_PRELOAD", preload, 1);
+
+  const char *tunables = getenv("GLIBC_TUNABLES");
+  if (!tunables || !tunables[0]) {
+    setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", 1);
+  } else if (!strstr(tunables, "glibc.pthread.rseq=")) {
+    char combined[1024];
+    if (snprintf(combined, sizeof(combined), "%s:glibc.pthread.rseq=0", tunables) < (int)sizeof(combined))
+      setenv("GLIBC_TUNABLES", combined, 1);
+  }
+  setenv("SAILDROID_PRELOAD_ROOT", root, 1);
+}
+
 /* Only this small entry has CAP_DAC_OVERRIDE and CAP_SYS_RESOURCE. It resets
  * its inherited OOM protection and scheduling limit, then execs the unprivileged
  * native host before any window exists, preserving the desktop caller PID.
- * A file-capability executable cannot safely self-exec to enable LD_PRELOAD:
- * glibc's secure-execution mode strips those variables again. */
+ * Setting LD_PRELOAD and GLIBC_TUNABLES after dropping capabilities lets the
+ * single exec into unprivileged saildroid-host load the runtime environment
+ * directly without a second self-exec round-trip. */
 int main(int argc, char **argv) {
-  (void)argc;
   if (!getuid() || geteuid() != getuid()) {
     fputs("Run SailDroid as the phone user\n", stderr);
     return 125;
+  }
+  if (!getenv("SAILDROID_LAUNCH_MONO_MS")) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+      char mono_buf[32];
+      long long ms = (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
+      snprintf(mono_buf, sizeof(mono_buf), "%lld", ms);
+      setenv("SAILDROID_LAUNCH_MONO_MS", mono_buf, 1);
+    }
   }
   /* Some vendor kernels expose this self-only control with mode 0400.
    * Clear the desktop service's protection before spawning any app children. */
@@ -28,9 +118,9 @@ int main(int argc, char **argv) {
     return 125;
   }
   int adjustment;
-  int read = fscanf(oom_score, "%d", &adjustment);
+  int read_cnt = fscanf(oom_score, "%d", &adjustment);
   int closed = fclose(oom_score);
-  if (read != 1 || closed == EOF) {
+  if (read_cnt != 1 || closed == EOF) {
     fputs("SailDroid OOM adjustment read failed\n", stderr);
     return 125;
   }
@@ -75,6 +165,14 @@ int main(int argc, char **argv) {
     return 125;
   if (sizeof(path) - (size_t)(last + 1 - path) < sizeof("saildroid-host"))
     return 125;
+  char root[PATH_MAX];
+  memcpy(root, path, (size_t)(last - path));
+  root[last - path] = 0;
+  char *root_sep = strrchr(root, '/');
+  if (root_sep && wants_art_preload(argc, argv)) {
+    *root_sep = 0;
+    prepare_art_preload(root);
+  }
   strcpy(last + 1, "saildroid-host");
   struct stat status;
   if (lstat(path, &status) || !S_ISREG(status.st_mode) || status.st_uid ||

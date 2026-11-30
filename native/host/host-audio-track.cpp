@@ -39,10 +39,13 @@ constexpr int kStatePaused = 2;
 constexpr jint kEventMarker = 3;
 constexpr jint kEventNewPos = 4;
 
+constexpr size_t kMaxRetainedScratchBytes = 256 * 1024;
+
 JavaVM *g_vm = nullptr;
 jclass g_audio_track_class = nullptr;
 jfieldID g_track_field = nullptr;
 jmethodID g_post_event = nullptr;
+jfieldID g_attr_usage_field = nullptr;
 
 jclass g_playback_params_class = nullptr;
 jmethodID g_pp_ctor = nullptr;
@@ -56,6 +59,21 @@ jclass g_persistable_bundle_class = nullptr;
 jmethodID g_persistable_bundle_ctor = nullptr;
 
 std::atomic<jint> g_fallback_session_id{10000};
+thread_local std::vector<uint8_t> g_tls_write_scratch;
+
+uint8_t *acquire_tls_scratch(size_t bytes) {
+    if (g_tls_write_scratch.size() < bytes) {
+        g_tls_write_scratch.resize(bytes);
+    }
+    return g_tls_write_scratch.data();
+}
+
+void trim_tls_scratch_if_huge() {
+    if (g_tls_write_scratch.capacity() > kMaxRetainedScratchBytes) {
+        std::vector<uint8_t> trimmed(kMaxRetainedScratchBytes);
+        g_tls_write_scratch.swap(trimmed);
+    }
+}
 
 pa_sample_format_t sample_format(jint encoding) {
     switch (encoding) {
@@ -144,8 +162,9 @@ struct Track {
     bool reset_head_on_start = false;
     bool stream_started_once = false;
 
-    // Static mode buffer.
+    // Static mode & gain scratch buffers (protected by loop lock).
     std::vector<uint8_t> static_data;
+    std::vector<uint8_t> gain_scratch_;
     size_t static_cursor = 0;
     jint static_loop_start = 0;
     jint static_loop_end = 0;
@@ -403,9 +422,13 @@ struct Track {
             lg = left_gain;
             rg = right_gain;
         }
-        std::vector<uint8_t> tmp(n);
-        apply_gain(static_data.data() + static_cursor, tmp.data(), n, lg, rg);
-        if (pa_stream_write(stream, tmp.data(), n, nullptr, 0, PA_SEEK_RELATIVE) == 0) {
+        const uint8_t *payload = static_data.data() + static_cursor;
+        if (lg < 0.9999f || rg < 0.9999f) {
+            if (gain_scratch_.size() < n) gain_scratch_.resize(n);
+            apply_gain(payload, gain_scratch_.data(), n, lg, rg);
+            payload = gain_scratch_.data();
+        }
+        if (pa_stream_write(stream, payload, n, nullptr, 0, PA_SEEK_RELATIVE) == 0) {
             static_cursor += n;
             frames_written += n / fsize;
         }
@@ -579,7 +602,6 @@ struct Track {
         }
 
         size_t written = 0;
-        std::vector<uint8_t> scaled;
 
         pa_threaded_mainloop_lock(loop);
         while (written < total_bytes) {
@@ -614,9 +636,9 @@ struct Track {
                 }
                 const uint8_t *payload = data + written;
                 if (lg < 0.9999f || rg < 0.9999f) {
-                    scaled.resize(chunk);
-                    apply_gain(payload, scaled.data(), chunk, lg, rg);
-                    payload = scaled.data();
+                    if (gain_scratch_.size() < chunk) gain_scratch_.resize(chunk);
+                    apply_gain(payload, gain_scratch_.data(), chunk, lg, rg);
+                    payload = gain_scratch_.data();
                 }
                 if (pa_stream_write(stream, payload, chunk, nullptr, 0, PA_SEEK_RELATIVE) < 0) {
                     pa_threaded_mainloop_unlock(loop);
@@ -749,19 +771,8 @@ jint native_setup(JNIEnv *env, jobject thiz, jobject weak_this, jobject attribut
     jint aligned_bytes = buff_size_bytes - (buff_size_bytes % static_cast<jint>(fsize));
 
     std::string role = "video";
-    if (attributes) {
-        jclass attr_cls = env->GetObjectClass(attributes);
-        if (attr_cls) {
-            jfieldID usage_fid = env->GetFieldID(attr_cls, "mUsage", "I");
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-                usage_fid = nullptr;
-            }
-            if (usage_fid) {
-                role = media_role_for_usage(env->GetIntField(attributes, usage_fid));
-            }
-            env->DeleteLocalRef(attr_cls);
-        }
+    if (attributes && g_attr_usage_field) {
+        role = media_role_for_usage(env->GetIntField(attributes, g_attr_usage_field));
     }
 
     if (session <= 0) {
@@ -834,10 +845,13 @@ jint native_write_byte(JNIEnv *env, jobject thiz, jbyteArray data, jint offset,
     auto track = find_track(env, thiz);
     if (!track) return kInvalidOperation;
     if (size_in_bytes == 0) return 0;
-    std::vector<uint8_t> buf(static_cast<size_t>(size_in_bytes));
-    env->GetByteArrayRegion(data, offset, size_in_bytes, reinterpret_cast<jbyte *>(buf.data()));
+    const size_t n = static_cast<size_t>(size_in_bytes);
+    uint8_t *buf = acquire_tls_scratch(n);
+    env->GetByteArrayRegion(data, offset, size_in_bytes, reinterpret_cast<jbyte *>(buf));
     if (env->ExceptionCheck()) return kBadValue;
-    return track->write_bytes(env, buf.data(), buf.size(), is_blocking == JNI_TRUE);
+    jint rc = track->write_bytes(env, buf, n, is_blocking == JNI_TRUE);
+    trim_tls_scratch_if_huge();
+    return rc;
 }
 
 jint native_write_short(JNIEnv *env, jobject thiz, jshortArray data, jint offset,
@@ -846,12 +860,12 @@ jint native_write_short(JNIEnv *env, jobject thiz, jshortArray data, jint offset
     auto track = find_track(env, thiz);
     if (!track) return kInvalidOperation;
     if (size_in_shorts == 0) return 0;
-    std::vector<jshort> buf(static_cast<size_t>(size_in_shorts));
-    env->GetShortArrayRegion(data, offset, size_in_shorts, buf.data());
+    const size_t n_bytes = static_cast<size_t>(size_in_shorts) * sizeof(jshort);
+    uint8_t *buf = acquire_tls_scratch(n_bytes);
+    env->GetShortArrayRegion(data, offset, size_in_shorts, reinterpret_cast<jshort *>(buf));
     if (env->ExceptionCheck()) return kBadValue;
-    jint written_bytes = track->write_bytes(
-        env, reinterpret_cast<const uint8_t *>(buf.data()),
-        buf.size() * sizeof(jshort), is_blocking == JNI_TRUE);
+    jint written_bytes = track->write_bytes(env, buf, n_bytes, is_blocking == JNI_TRUE);
+    trim_tls_scratch_if_huge();
     return written_bytes < 0 ? written_bytes : static_cast<jint>(written_bytes / sizeof(jshort));
 }
 
@@ -861,12 +875,12 @@ jint native_write_float(JNIEnv *env, jobject thiz, jfloatArray data, jint offset
     auto track = find_track(env, thiz);
     if (!track) return kInvalidOperation;
     if (size_in_floats == 0) return 0;
-    std::vector<jfloat> buf(static_cast<size_t>(size_in_floats));
-    env->GetFloatArrayRegion(data, offset, size_in_floats, buf.data());
+    const size_t n_bytes = static_cast<size_t>(size_in_floats) * sizeof(jfloat);
+    uint8_t *buf = acquire_tls_scratch(n_bytes);
+    env->GetFloatArrayRegion(data, offset, size_in_floats, reinterpret_cast<jfloat *>(buf));
     if (env->ExceptionCheck()) return kBadValue;
-    jint written_bytes = track->write_bytes(
-        env, reinterpret_cast<const uint8_t *>(buf.data()),
-        buf.size() * sizeof(jfloat), is_blocking == JNI_TRUE);
+    jint written_bytes = track->write_bytes(env, buf, n_bytes, is_blocking == JNI_TRUE);
+    trim_tls_scratch_if_huge();
     return written_bytes < 0 ? written_bytes : static_cast<jint>(written_bytes / sizeof(jfloat));
 }
 
@@ -1109,6 +1123,18 @@ extern "C" JNIEXPORT void JNICALL Java_SdAudioTrack_nativeInstall(JNIEnv *env, j
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         g_post_event = nullptr;
+    }
+
+    jclass local_attr = env->FindClass("android/media/AudioAttributes");
+    if (local_attr && !env->ExceptionCheck()) {
+        g_attr_usage_field = env->GetFieldID(local_attr, "mUsage", "I");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            g_attr_usage_field = nullptr;
+        }
+        env->DeleteLocalRef(local_attr);
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
     }
 
     jclass local_pp = env->FindClass("android/media/PlaybackParams");

@@ -12,6 +12,7 @@ public final class HostApi {
     public static native String audioSnapshot();
     public static native long awaitAudioRouteChange(long generation, long timeoutMs);
     public static native int ringerMode();
+    public static native String networkSnapshot();
     public static native int wifiEnabledState();
     public static native String wifiConnectionInfo(boolean includeName);
     public static native int wifiSupportedFeatures();

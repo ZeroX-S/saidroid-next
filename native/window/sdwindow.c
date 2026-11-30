@@ -17,6 +17,9 @@
 #include <time.h>
 #include <errno.h>
 #include <stdatomic.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include "native-display-events.h"
 #include "sdclipboard.h"
 #include "sdgpu-graveyard.h"
@@ -430,6 +433,8 @@ static void gpu_apply_layout(void) {
     if(hardware_mode()){
         for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->color_layer&&!p->retired&&p->color_pending){if(color_present(p)!=0){fprintf(stderr,"SDSURFACEVIEW=color_shm_failed|id=%d\n",p->id);_exit(125);}p->pending=1;}
         void (*resize)(void*,int,int,int,int)=NULL;
+        void (*notify_egl_resize)(void*)=NULL;
+        int notify_egl_checked=0;
         for(struct gpu_layer *p=gpu_layers;p;p=p->next){
             if(p->pending&&p->color_layer&&p->surface){
                 if(p->retired){
@@ -448,6 +453,7 @@ static void gpu_apply_layout(void) {
             for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
                 if(g->state>=SD_GPU_GEN_R1_DETACH)continue;
                 if(!layer_pending&&!g->pending)continue;
+                int size_changed=(g->width!=p->width||g->height!=p->height);
                 g->x=p->x;g->y=p->y;g->width=p->width;g->height=p->height;g->z=p->z;
                 g->visible=p->retired?0:p->visible;
                 if(p->retired){
@@ -458,9 +464,11 @@ static void gpu_apply_layout(void) {
                     }
                 }else{
                     if(g->subsurface)wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,g->visible?g->x:-4*source_w,g->visible?g->y:-4*source_h);
-                    if(g->egl_window&&g->state==SD_GPU_GEN_LIVE){
+                    if(size_changed&&g->egl_window&&g->state==SD_GPU_GEN_LIVE){
                         if(!resize)resize=dlsym(RTLD_DEFAULT,"wl_egl_window_resize");
                         if(resize)resize(g->egl_window,g->width,g->height,0,0);
+                        if(!notify_egl_checked){notify_egl_resize=dlsym(RTLD_DEFAULT,"sd_egl_notify_resize");notify_egl_checked=1;}
+                        if(notify_egl_resize)notify_egl_resize(g->egl_window);
                     }
                 }
                 g->pending=0;
@@ -708,11 +716,24 @@ static inline uint32_t swizzle_argb(uint32_t pixel){
 static inline uint32_t swizzle_if_needed(uint32_t pixel){
     return abgr_buffers()?swizzle_argb(pixel):pixel;
 }
+static inline void swizzle_row_argb(uint32_t *dst, const uint32_t *src, size_t count) {
+    size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; i + 16 <= count; i += 16) {
+        uint8x16x4_t px = vld4q_u8((const uint8_t *)(src + i));
+        uint8x16_t tmp = px.val[0];
+        px.val[0] = px.val[2];
+        px.val[2] = tmp;
+        vst4q_u8((uint8_t *)(dst + i), px);
+    }
+#endif
+    for (; i < count; i++) dst[i] = swizzle_argb(src[i]);
+}
 static void copy_scaled(uint32_t*dst,const uint32_t*src,int sw,int sh,int dw,int dh){
     const int swizzle=abgr_buffers();
     if(sw==dw&&sh==dh){
         if(!swizzle){memcpy(dst,src,(size_t)dw*dh*4);return;}
-        for(size_t i=0;i<(size_t)dw*dh;i++)dst[i]=swizzle_argb(src[i]);
+        swizzle_row_argb(dst,src,(size_t)dw*dh);
         return;
     }
     if(dw==sw*2&&dh==sh*2){
@@ -720,10 +741,33 @@ static void copy_scaled(uint32_t*dst,const uint32_t*src,int sw,int sh,int dw,int
             const uint32_t *srow=src+(size_t)sy*sw;
             uint32_t *drow0=dst+(size_t)(sy*2)*dw;
             uint32_t *drow1=drow0+dw;
+            int x=0;
             if(!swizzle){
-                for(int x=0;x<sw;x++){uint32_t v=srow[x];drow0[x*2]=v;drow0[x*2+1]=v;}
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                for(;x+4<=sw;x+=4){
+                    uint32x4_t v=vld1q_u32(srow+x);
+                    uint32x4_t lo=vzip1q_u32(v,v);
+                    uint32x4_t hi=vzip2q_u32(v,v);
+                    vst1q_u32(drow0+x*2,lo);
+                    vst1q_u32(drow0+x*2+4,hi);
+                }
+#endif
+                for(;x<sw;x++){uint32_t v=srow[x];drow0[x*2]=v;drow0[x*2+1]=v;}
             }else{
-                for(int x=0;x<sw;x++){uint32_t v=swizzle_argb(srow[x]);drow0[x*2]=v;drow0[x*2+1]=v;}
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                for(;x+16<=sw;x+=16){
+                    uint8x16x4_t px=vld4q_u8((const uint8_t *)(srow+x));
+                    uint8x16_t tmp=px.val[0];px.val[0]=px.val[2];px.val[2]=tmp;
+                    uint32_t swz[16];
+                    vst4q_u8((uint8_t *)swz,px);
+                    for(int k=0;k<16;k+=4){
+                        uint32x4_t v=vld1q_u32(swz+k);
+                        vst1q_u32(drow0+(x+k)*2,vzip1q_u32(v,v));
+                        vst1q_u32(drow0+(x+k)*2+4,vzip2q_u32(v,v));
+                    }
+                }
+#endif
+                for(;x<sw;x++){uint32_t v=swizzle_argb(srow[x]);drow0[x*2]=v;drow0[x*2+1]=v;}
             }
             memcpy(drow1,drow0,(size_t)dw*4);
         }
@@ -751,22 +795,6 @@ static int64_t monotonic_ns(void){struct timespec t;clock_gettime(CLOCK_MONOTONI
  * Enabled only by the environment (SAILDROID_PERF=1) so the normal product
  * path is unchanged. Records are appended in memory and written out once when
  * the window thread stops; nothing is logged per frame.
- *
- * Timeline per committed frame (all CLOCK_MONOTONIC nanoseconds):
- *   lock     - first Surface.lockCanvas after the previous vsync
- *   unlock   - Canvas.UnlockCanvasAndPost entered (View.draw/Canvas finished)
- *   present  - SdWindowHost.present entered (Java compose + getPixels done)
- *   pdone    - int[] -> native copy finished
- *   memcpy   - int[] -> wl_shm memcpy duration measured in publish()
- *   commit   - wl_surface_commit returned
- *   release  - wl_buffer.release for that buffer (compositor consumed it)
- *   vsync    - last wl frame callback before this frame's draw started
- *   input    - most recent injected touch event before this present
- *
- * The timestamps crossing the JNI boundary are written by the Android/UI
- * thread and read by the Wayland thread. They are naturally aligned 64-bit
- * values, so a race can only mix two adjacent frames; it cannot corrupt the
- * structure of a record.
  * --------------------------------------------------------------------- */
 #define PERF_MAX_SAMPLES 20000
 struct perf_sample{
@@ -785,11 +813,6 @@ static jfieldID perf_compose_field,perf_erase_field,perf_draw_field,perf_pixels_
 static jfieldID perf_direct_copies_field,perf_direct_misses_field,perf_direct_drops_field,perf_recoveries_field;
 static jfieldID perf_creq_field,perf_cfall_field,perf_fast_field,perf_layers_field,perf_layer_alpha_field,perf_layer_full_field,perf_layer_ident_field;
 static int perf_fields_ok=1;
-/* native 侧用 GetStaticFieldID 按名字+签名取 Java 静态字段。名字/类型一旦对不上，
-   GetStaticFieldID 返回 NULL 并留下 pending NoSuchFieldError；ART 会在下一个 JNI 调用
-   处以 "No pending exception expected" 直接 abort 整个进程（2026-10-26 真机事故：
-   lastLayerCount 在 Java 侧是 int、这里是 J，QQ 启动即 SIGSEGV）。所以这里统一检查、
-   清异常、打一行能 grep 的诊断，并把采样关掉，绝不让一个计时字段打死应用。 */
 static void sd_perf_fields_guard(JNIEnv*e){
   struct{const char*n;jfieldID v;} fs[]={
     {"composes",perf_compose_field},{"composeEraseNs",perf_erase_field},
@@ -815,18 +838,9 @@ static int perf_draws;
 static int64_t perf_start_ns,perf_ready_ns,perf_alloc_ns;
 static int64_t perf_dropped;
 static int64_t perf_touch_events;
-/* Vsync plumbing counters. The question they answer: does the app ask for a
-   vsync at all, does the ask reach the window thread, does the compositor answer,
-   and are we committing frames to make that answer possible? Counted without
-   atomics (a lost increment on a rare race is irrelevant to a ratio); they only
-   exist when SAILDROID_PERF is set. */
 static int64_t perf_display_init_calls,perf_display_schedule_calls,perf_request_frame_calls,perf_frame_callbacks,perf_frame_commits,perf_empty_commits;
 static int64_t perf_init_ns;
 static FILE*perf_stream;
-/* Frames are appended as they commit, not buffered until the window thread
-   stops: a client that dies from System.exit() (QQ does) must still leave the
-   samples that were already taken. Lines are flushed per frame; the cost is one
-   small write per commit and it only exists when SAILDROID_PERF is set. */
 static void perf_open_stream(void){
     const char*path=getenv("SAILDROID_PERF_FILE");
     if(perf_stream||!path)return;
@@ -852,8 +866,6 @@ static void perf_record_commit(struct buffer*b){
     s->unlock_ns=perf_unlock_ns;s->present_ns=perf_present_ns;s->present_done_ns=perf_present_done_ns;
     s->mutex_wait_ns=perf_mutex_wait_ns;s->memcpy_ns=perf_memcpy_ns;s->commit_ns=monotonic_ns();
     s->input_ns=perf_last_input_ns;s->draw_ns=perf_draw_ns;s->draws=perf_draws;
-    /* UI-thread time spent inside one compose/present cycle: Java lock bookkeeping,
-       View.draw, compose + getPixels, and the JNI copy (including mutex wait). */
     if(perf_present_done_ns&&perf_draw_start)s->ui_total_ns=perf_present_done_ns-perf_draw_start;
     s->vsync_gap_ns=perf_frame_gap_ns;
     s->commits_in_vsync=++perf_commits_since_vsync;
@@ -916,7 +928,10 @@ static int callbacks_available(void){
  if(!thread_env&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&thread_env,NULL)!=JNI_OK)return 0;
  return 1;
 }
-static void drop_pending_cover_locked(void){free(cover_pixels);cover_pixels=NULL;cover_pending=0;}
+static void drop_pending_cover_locked(void){
+    free(cover_pixels);cover_pixels=NULL;cover_pending=0;
+    for(unsigned i=0;i<2;i++)cover_buffers[i].ready=0;
+}
 static void check_callback(void){if((*thread_env)->ExceptionCheck(thread_env)){(*thread_env)->ExceptionDescribe(thread_env);(*thread_env)->ExceptionClear(thread_env);}}
 static void emit_focus(int value){int clear_cover=0;if(value){pthread_mutex_lock(&lock);drop_pending_cover_locked();if(cover_ready_reported){cover_ready_reported=0;clear_cover=1;}pthread_mutex_unlock(&lock);if(clear_cover)host_window_event("cover-ready",0);wake_host();}sd_clipboard_note_window_focus(value);if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
 static void emit_input(int action,int id,float x,float y){if(!callbacks_available())return;perf_mark_input();(*thread_env)->CallStaticVoidMethod(thread_env,host_class,input_event,action,id,x*(float)source_w/width,y*(float)source_h/height,(jlong)monotonic_ns());check_callback();}
@@ -945,9 +960,6 @@ static int request_close(void){
     fprintf(stderr,"SDWINDOW=close_requested\n");
     if(!atomic_load(&callbacks_ready)){fprintf(stderr,"SDHOST=closed_before_art_ready\n");fflush(stderr);_exit(0);}
     if(hardware_mode()){
-        /* RenderThread may be swapping on a different Wayland event queue.
-         * Ask the application main loop to destroy Activities before process
-         * exit; disconnecting this display here races an in-flight GPU swap. */
         if(!atomic_exchange(&close_requested,1)){
             JNIEnv *env=NULL;int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
             if(attached&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
@@ -959,7 +971,7 @@ static int request_close(void){
     return active;
 }
 static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_t visible){(void)data;(void)ext;fprintf(stderr,"SDWINDOW=visibility|value=%d\n",visible);if(visible==0||visible==3){emit_focus(0);}if(cached_visibility!=visible)host_window_event("visibility",visible);cached_visibility=visible;if(visible!=0&&visible!=3)wake_host();if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}}
-static void generic_property(void *data,struct qt_extended_surface *ext,const char *name,struct wl_array *value){(void)data;(void)ext;(void)name;(void)value;/* No Qt QVariant property is advertised by this native client. */}
+static void generic_property(void *data,struct qt_extended_surface *ext,const char *name,struct wl_array *value){(void)data;(void)ext;(void)name;(void)value;}
 static void extended_close(void *data,struct qt_extended_surface *ext){(void)data;(void)ext;request_close();}
 static const struct qt_extended_surface_listener extended_listener={visibility_changed,generic_property,extended_close};
 static void ping(void*d,struct xdg_wm_base*s,uint32_t serial){(void)d;xdg_wm_base_pong(s,serial);}
@@ -1002,7 +1014,6 @@ static int prepare_display(void) {
         snprintf(failure, sizeof(failure), "Display allocation failed");
         return -1;
     }
-    // ART starts after bootstrap returns. Java reads the same content dimensions.
     char pixels[32];
     snprintf(pixels, sizeof(pixels), "%d", source_w);
     if (setenv("SAILDROID_DISPLAY_WIDTH", pixels, 1) != 0) return -1;
@@ -1035,8 +1046,6 @@ static const struct wl_shell_surface_listener native_shell_listener = {
     .popup_done = native_shell_popup_done
 };
 static void create_window_role(void) {
-    // Lipstick's native wrapper fills the display. Its desktop XDG wrapper
-    // adds corner/cutout avoidance and applies the desktop window scale.
     if (surface_extension && native_shell) {
         native_shell_surface = wl_shell_get_shell_surface(native_shell, surface);
         wl_shell_surface_add_listener(native_shell_surface, &native_shell_listener, NULL);
@@ -1057,9 +1066,6 @@ static void create_window_role(void) {
         fprintf(stderr, "SDWINDOW=role|shell=xdg_shell|fullscreen_requested=true\n");
     }
 }
-/* 输入链路取证（同 `<clinit>` 一样属于"不许靠猜"的地方）：Wayland 触摸到底有没有被
-   合成器投递到我们这个表面？以前只有代码路径没有证据，点了没反应只能靠推断。
-   这行打在 su!=surface 的早退之前，所以"匹配失败"和"根本没收到"能被区分开。 */
 struct touch_origin {int id;float x,y;int active;};
 static struct touch_origin touch_origins[32];
 static void gpu_surface_origin(struct wl_surface *target,float *x,float *y) {
@@ -1108,8 +1114,6 @@ static void pointer_motion(void*d,struct wl_pointer*p,uint32_t tm,wl_fixed_t x,w
 static void pointer_button(void*d,struct wl_pointer*p,uint32_t serial,uint32_t tm,uint32_t button,uint32_t state){(void)d;(void)p;(void)tm;sd_clipboard_note_serial(serial,state!=0);fprintf(stderr,"SDINPUT=pointer_button|button=%u|state=%u|x=%d|y=%d\n",button,state,wl_fixed_to_int(pointer_x),wl_fixed_to_int(pointer_y));fflush(stderr);if(button==272){pointer_button_down=state!=0;if(state){emit_focus(1);}emit_input(state?0:1,-100,pointer_x,pointer_y);}}
 static void pointer_axis(void*d,struct wl_pointer*p,uint32_t tm,uint32_t a,wl_fixed_t v){(void)d;(void)p;(void)tm;(void)a;(void)v;}
 static const struct wl_pointer_listener pointer_listener={pointer_enter,pointer_leave,pointer_motion,pointer_button,pointer_axis};
-/* Sailfish can deliver keyboard focus without xdg-shell's activated state.
- * wl_keyboard enter/leave is the authoritative seat focus once observed. */
 static void keyboard_keymap(void *data,struct wl_keyboard *key,uint32_t format,int fd,uint32_t size){(void)data;(void)key;(void)format;(void)size;close(fd);}
 static void keyboard_enter(void *data,struct wl_keyboard *key,uint32_t serial,struct wl_surface *target,struct wl_array *keys){
     (void)data;(void)key;(void)keys;if(target!=surface)return;keyboard_focus_known=1;
@@ -1121,7 +1125,7 @@ static void keyboard_leave(void *data,struct wl_keyboard *key,uint32_t serial,st
     sd_clipboard_note_focus(serial,0);
     emit_focus(0);fprintf(stderr,"SDWINDOW=seat_focus|active=false\n");
 }
-static void keyboard_key(void *data,struct wl_keyboard *key,uint32_t serial,uint32_t time,uint32_t code,uint32_t state){(void)data;(void)key;(void)time;(void)code;(void)state;sd_clipboard_note_serial(serial,0);/* Text input uses the Maliit InputConnection session. */}
+static void keyboard_key(void *data,struct wl_keyboard *key,uint32_t serial,uint32_t time,uint32_t code,uint32_t state){(void)data;(void)key;(void)time;(void)code;(void)state;sd_clipboard_note_serial(serial,0);}
 static void keyboard_modifiers(void *data,struct wl_keyboard *key,uint32_t serial,uint32_t depressed,uint32_t latched,uint32_t locked,uint32_t group){(void)data;(void)key;(void)serial;(void)depressed;(void)latched;(void)locked;(void)group;}
 static const struct wl_keyboard_listener keyboard_listener={.keymap=keyboard_keymap,.enter=keyboard_enter,.leave=keyboard_leave,.key=keyboard_key,.modifiers=keyboard_modifiers};
 static void seat_caps(void*d,struct wl_seat*s,uint32_t caps){(void)d;fprintf(stderr,"SDINPUT=seat_caps|caps=%u|touch=%d|pointer=%d\n",caps,(caps&WL_SEAT_CAPABILITY_TOUCH)?1:0,(caps&WL_SEAT_CAPABILITY_POINTER)?1:0);fflush(stderr);if(caps&WL_SEAT_CAPABILITY_TOUCH){struct wl_touch*t=wl_seat_get_touch(s);wl_touch_add_listener(t,&touch_listener,NULL);}if(caps&WL_SEAT_CAPABILITY_POINTER){struct wl_pointer*p=wl_seat_get_pointer(s);wl_pointer_add_listener(p,&pointer_listener,NULL);}if((caps&WL_SEAT_CAPABILITY_KEYBOARD)&&!keyboard){keyboard=wl_seat_get_keyboard(s);wl_keyboard_add_listener(keyboard,&keyboard_listener,NULL);}else if(!(caps&WL_SEAT_CAPABILITY_KEYBOARD)&&keyboard){wl_keyboard_destroy(keyboard);keyboard=NULL;keyboard_focus_known=0;}sd_clipboard_ensure_device(display,s,(caps&WL_SEAT_CAPABILITY_KEYBOARD)!=0);}
@@ -1248,17 +1252,29 @@ static void publish(void){
   * child wl_subsurfaces. Commit one app-render-tree snapshot to double-buffered
   * wl_shm on background transitions, with zero per-frame foreground readback. */
  if(cover_pending){
-  struct buffer *target=NULL;
-  for(unsigned i=0;i<2;i++)if(!cover_buffers[i].busy){target=&cover_buffers[i];break;}
-  if(target){
-   if(!target->object&&allocate_buffer(target)!=0){fprintf(stderr,"SDCOVER=failed|reason=shm-allocation\n");drop_pending_cover_locked();}
-   else{
-    copy_scaled(target->pixels,cover_pixels,cover_width,cover_height,width,height);
-    target->busy=1;wl_surface_attach(surface,target->object,0,0);wl_surface_damage(surface,0,0,width,height);wl_surface_commit(surface);
-    fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cover_width,cover_height,(long)(target-cover_buffers));
-    drop_pending_cover_locked();
-    cover_ready_reported=1;
-    emit_cover_ready=1;
+  struct buffer *direct_cover=NULL;
+  for(unsigned i=0;i<2;i++)if(cover_buffers[i].ready&&!cover_buffers[i].busy&&!cover_buffers[i].reserved){direct_cover=&cover_buffers[i];break;}
+  if(direct_cover){
+   int cw=direct_cover->src_w,ch=direct_cover->src_h;
+   direct_cover->ready=0;direct_cover->busy=1;
+   wl_surface_attach(surface,direct_cover->object,0,0);wl_surface_damage(surface,0,0,width,height);wl_surface_commit(surface);
+   fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cw,ch,(long)(direct_cover-cover_buffers));
+   drop_pending_cover_locked();
+   cover_ready_reported=1;
+   emit_cover_ready=1;
+  }else if(cover_pixels){
+   struct buffer *target=NULL;
+   for(unsigned i=0;i<2;i++)if(!cover_buffers[i].busy&&!cover_buffers[i].reserved){target=&cover_buffers[i];break;}
+   if(target){
+    if(!target->object&&allocate_buffer(target)!=0){fprintf(stderr,"SDCOVER=failed|reason=shm-allocation\n");drop_pending_cover_locked();}
+    else{
+     copy_scaled(target->pixels,cover_pixels,cover_width,cover_height,width,height);
+     target->busy=1;wl_surface_attach(surface,target->object,0,0);wl_surface_damage(surface,0,0,width,height);wl_surface_commit(surface);
+     fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cover_width,cover_height,(long)(target-cover_buffers));
+     drop_pending_cover_locked();
+     cover_ready_reported=1;
+     emit_cover_ready=1;
+    }
    }
   }
  }
@@ -1267,10 +1283,6 @@ static void publish(void){
  int frame=want_frame,has_frame=0,bootstrap=0;struct buffer*b=NULL;
  int is_bg=(cached_visibility==0||cached_visibility==3)&&cached_focus!=1&&(gpu_parent_mapped||software_first_frame);
  int64_t now_vsync=monotonic_ns();
- /* Do not pump 60Hz Wayland frame commits while minimized to a Home Cover or
-  * hidden behind a secondary process window. Drain pending Choreographer sync
-  * barriers via a bounded synthetic VSync without committing to Wayland, and
-  * retire any compositor frame callback stalled across occlusion. */
  if(is_bg){
   frame=0;
   if(frame_callback){
@@ -1293,22 +1305,14 @@ static void publish(void){
   bootstrap=1;
   bootstrap_next_ns=now_vsync+16666667LL;
  }
- /* A new unmapped parent cannot receive Wayland frame callbacks. Android's
-    display vsync exists independently of window mapping, so provide a bounded
-    16ms bootstrap clock until the first real HWUI buffer can map this parent.
-    Never count these callbacks as presented frames. */
  if(hardware_mode()&&!gpu_parent_mapped&&frame){
   frame=0;
   if(now_vsync>=bootstrap_next_ns){want_frame=0;bootstrap=1;bootstrap_next_ns=now_vsync+16666667LL;}
  }
- /* A buffer filled directly by the UI thread (SAILDROID_DIRECT_COPY) is marked
-    ready by nativeDirectCommit; publish it before the staging path, which only
-    runs when the UI thread handed us an int[] instead. */
  int ready_buffer=-1;
  for(int i=0;i<buffer_count;i++)if(buffers[i].ready&&!buffers[i].busy){ready_buffer=i;break;}
  if(ready_buffer>=0){b=&buffers[ready_buffer];has_frame=1;}
  else if(direct_shm){
-  /* no ready buffer: nothing to publish */
   has_frame=0;
  }else{
   int changed=dirty;
@@ -1586,11 +1590,43 @@ JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeStart(JNIEnv*e,jclass c,jstri
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jintArray data,jint w,jint h){
  (void)c;
  if(!data||!hardware_mode()||w<1||h<1||w>2160||h>4096||(*e)->GetArrayLength(e,data)!=w*h){(*e)->ThrowNew(e,(*e)->FindClass(e,"java/lang/IllegalArgumentException"),"Invalid cover frame");return;}
+ struct buffer *direct=NULL;
+ int dst_w=0,dst_h=0,emit_clear=0;
+ pthread_mutex_lock(&lock);
+ if(width>0&&height>0){
+  for(unsigned i=0;i<2;i++){
+   if(cover_buffers[i].object&&!cover_buffers[i].busy&&!cover_buffers[i].reserved){
+    direct=&cover_buffers[i];direct->reserved=1;direct->ready=0;dst_w=width;dst_h=height;break;
+   }
+  }
+ }
+ pthread_mutex_unlock(&lock);
+ if(direct){
+  void *java_pixels=(*e)->GetPrimitiveArrayCritical(e,data,NULL);
+  if(java_pixels){
+   copy_scaled(direct->pixels,(const uint32_t *)java_pixels,w,h,dst_w,dst_h);
+   (*e)->ReleasePrimitiveArrayCritical(e,data,java_pixels,JNI_ABORT);
+   pthread_mutex_lock(&lock);
+   free(cover_pixels);cover_pixels=NULL;
+   for(unsigned i=0;i<2;i++)if(&cover_buffers[i]!=direct)cover_buffers[i].ready=0;
+   direct->src_w=w;direct->src_h=h;direct->reserved=0;direct->ready=1;
+   cover_width=w;cover_height=h;cover_pending=1;
+   if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}
+   pthread_mutex_unlock(&lock);
+   if(emit_clear)host_window_event("cover-ready",0);
+   wake_host();
+   return;
+  }
+  pthread_mutex_lock(&lock);direct->reserved=0;pthread_mutex_unlock(&lock);
+ }
  uint32_t *pixels=malloc((size_t)w*h*4);if(!pixels)return;
  (*e)->GetIntArrayRegion(e,data,0,w*h,(jint*)pixels);
  if((*e)->ExceptionCheck(e)){free(pixels);return;}
- int emit_clear=0;
- pthread_mutex_lock(&lock);free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}pthread_mutex_unlock(&lock);
+ pthread_mutex_lock(&lock);
+ for(unsigned i=0;i<2;i++)cover_buffers[i].ready=0;
+ free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;
+ if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}
+ pthread_mutex_unlock(&lock);
  if(emit_clear)host_window_event("cover-ready",0);
  wake_host();
 }
@@ -1614,9 +1650,6 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativePresent(JNIEnv*e,jclass c,jintArr
         if(perf_on)perf_present_done_ns=monotonic_ns();
         dirty=1;pthread_mutex_unlock(&lock);wake_host();return;
     }
-    /* Reserve the spare buffer, copy straight into it outside the lock (a full-screen
-       copy under the frame mutex is what the staging path costs the UI thread), then
-       publish the reservation. */
     struct buffer*target=NULL;
     pthread_mutex_lock(&lock);
     if(perf_on){perf_mutex_wait_ns=monotonic_ns()-perf_present_ns;perf_presents++;}
@@ -1636,11 +1669,6 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativePresent(JNIEnv*e,jclass c,jintArr
     pthread_mutex_unlock(&lock);
     wake_host();
 }
-/* Hand Java a direct ByteBuffer over the spare shm buffer so Bitmap pixels can be
-   copied straight into the mapped surface with one copy instead of
-   getPixels -> int[] -> GetIntArrayRegion -> memcpy. Returns NULL when the direct
-   path is disabled, the compositor does not accept ABGR8888, or both buffers are
-   still busy; the caller then uses the staging path. */
 JNIEXPORT jobject JNICALL Java_SdWindowHost_nativeDirectAcquire(JNIEnv*e,jclass c){
     (void)c;
     if(!abgr_buffers())return NULL;
@@ -1662,13 +1690,7 @@ JNIEXPORT jobject JNICALL Java_SdWindowHost_nativeDirectAcquire(JNIEnv*e,jclass 
 }
 JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeDirectCommit(JNIEnv*e,jclass c){
     (void)e;(void)c;
-    /* The pixel copy already happened in Java, straight into the mapped buffer, so
-       the JNI-array-copy stage is empty here and the Java copy is timed in
-       composePixelsNs instead. */
     if(perf_on){
-        /* The copy happened in Java into the mapped buffer; there is no native
-           memcpy and no JNI array transfer in this frame, so those stages are zero
-           rather than a stale value from an earlier staging frame. */
         perf_memcpy_ns=0;
         perf_present_ns=monotonic_ns();perf_presents++;perf_present_done_ns=perf_present_ns;
     }
@@ -1706,10 +1728,6 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeStop(JNIEnv*e,jclass c){
     (void)e;(void)c;
     stop_window_sync(500);
 }
-/* Headless Wayland protocol test hook (S16): exercises the production graveyard
- * state machine with real wl_shm buffers on subsurfaces so WAYLAND_DEBUG=client
- * can assert wl_surface.attach(nil)+commit + >=3 parent frame callbacks before
- * every wl_buffer.destroy. */
 static unsigned test_destroy_shm_buf(void *dpy, void *buf) {
     (void)dpy;
     if (buf) wl_buffer_destroy((struct wl_buffer *)buf);
@@ -1742,7 +1760,6 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
     }
     struct gpu_layer *p = gpu_layer(1);
     p->width = 160; p->height = 240; p->visible = 1;
-    /* Generation 1 with real wl_shm buffer standing in for libhybris wl_buffer */
     struct sd_gpu_gen *g1 = calloc(1, sizeof(*g1));
     g1->id = 1; g1->gen = ++gpu_next_gen; g1->bound_egl = 1; g1->state = SD_GPU_GEN_LIVE;
     g1->surface = wl_compositor_create_surface(compositor);
@@ -1758,7 +1775,6 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
     g1->frames_presented = 1;
     g1->layer_next = p->gens; p->gens = g1; p->current = g1;
 
-    /* Generation 2 (successor on same layer id=1) */
     struct sd_gpu_gen *g2 = calloc(1, sizeof(*g2));
     g2->id = 1; g2->gen = ++gpu_next_gen; g2->bound_egl = 1; g2->state = SD_GPU_GEN_LIVE;
     g2->surface = wl_compositor_create_surface(compositor);
@@ -1771,11 +1787,9 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
     wl_display_flush(display);
     pthread_mutex_unlock(&lock);
 
-    /* Release gen1 while gen2 has frames_presented == 0 (R0 keep). */
     sd_window_gpu_release(1, g1->gen, (void *)0x1, b1, test_destroy_shm_buf);
     usleep(40000);
 
-    /* Now gen2 presents -> gen1 advances R0 -> R1 detach -> R2 3 frames -> R3 reap! */
     pthread_mutex_lock(&lock);
     wl_surface_attach((struct wl_surface *)g2->surface, b2, 0, 0);
     wl_surface_damage((struct wl_surface *)g2->surface, 0, 0, 160, 240);
@@ -1785,7 +1799,6 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
     pthread_mutex_unlock(&lock);
     sd_window_gpu_presented_gen(1, g2->gen);
 
-    /* Wait up to 2s for gen1 to be reaped via 3 parent frame callbacks. */
     for (int i = 0; i < 100; i++) {
         pthread_mutex_lock(&lock);
         uint64_t reaped = gpu_graveyard.reaped_count;
@@ -1794,7 +1807,6 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
         usleep(20000);
     }
 
-    /* Release gen2 and test safe teardown via stop_window_sync. */
     sd_window_gpu_release(1, g2->gen, (void *)0x1, b2, test_destroy_shm_buf);
     stop_window_sync(500);
     return gpu_graveyard.reaped_count >= 2 ? 0 : -3;
@@ -1959,8 +1971,5 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeInstall(JNIEnv *e, jclass c) {
     sd_clipboard_install(e);
 }
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*v,void*r){(void)r;vm=v;return JNI_VERSION_1_6;}
-/* The native per-application host loads this library before ART so it can
- * create the persistent Wayland surface. ART may later find the library
- * already resident, therefore JNI_OnLoad is not a sufficient hand-off. */
 void sd_window_bind_vm(JavaVM *value){vm=value;}
 JNIEXPORT jint JNICALL Java_SdWindowHost_nativeClientHeight(JNIEnv *env,jclass cls){(void)env;(void)cls;return height>0?height:source_h;}

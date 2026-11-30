@@ -40,11 +40,12 @@ struct Env {
  ~Env(){if(attached)vm->DetachCurrentThread();}
 };
 struct Player {
- long id; jobject weak=nullptr,java_source=nullptr;jmethodID source_read=nullptr,source_size=nullptr,source_close=nullptr; GstElement*pipe=nullptr,*sink=nullptr,*audio=nullptr;GstBus*bus=nullptr;
+ long id; jobject weak=nullptr,java_source=nullptr;jbyteArray source_buf=nullptr;jsize source_buf_cap=0;
+ jmethodID source_read=nullptr,source_size=nullptr,source_close=nullptr; GstElement*pipe=nullptr,*sink=nullptr,*audio=nullptr;GstElement*video_conv=nullptr;GstBus*bus=nullptr;
  std::thread worker;std::atomic<bool>quit{false},prepared{false},playing{false},loop{false};
  std::atomic<int64_t>notify_us{-1};
  std::atomic<int>width{0},height{0};std::atomic<uint64_t>frames{0};
- std::mutex surface_mutex,source_mutex;void*window=nullptr;int fd=-1;int64_t offset=0,length=0,cursor=0;
+ std::mutex surface_mutex,source_mutex;void*window=nullptr;int last_geom_w=0,last_geom_h=0;int fd=-1;int64_t offset=0,length=0,cursor=0;
  int stream=3,session=0;float left=1,right=1;bool async_prepare=false;bool configured=false;std::atomic<bool>pending_seek{false},completed{false},prepare_queued{false},error_sent{false};
  Player(long n):id(n){}
  void event(int what,int a=0,int b=0){
@@ -58,11 +59,14 @@ struct Player {
   quit=true;
   if(pipe)gst_element_set_state(pipe,GST_STATE_NULL);
   if(worker.joinable())worker.join();
-  {std::lock_guard<std::mutex>g(surface_mutex);if(window){window_release(window);window=nullptr;}}
+  {std::lock_guard<std::mutex>g(surface_mutex);if(window){window_release(window);window=nullptr;last_geom_w=0;last_geom_h=0;}}
   if(bus){gst_object_unref(bus);bus=nullptr;}
   if(pipe){gst_object_unref(pipe);pipe=nullptr;sink=nullptr;}
   if(fd>=0){close(fd);fd=-1;}
-  Env env;if(java_source&&env.e){env.e->CallVoidMethod(java_source,source_close);if(env.e->ExceptionCheck()){env.e->ExceptionDescribe();env.e->ExceptionClear();}env.e->DeleteGlobalRef(java_source);java_source=nullptr;}if(weak&&env.e){env.e->DeleteGlobalRef(weak);weak=nullptr;}
+  Env env;
+  if(source_buf&&env.e){env.e->DeleteGlobalRef(source_buf);source_buf=nullptr;source_buf_cap=0;}
+  if(java_source&&env.e){env.e->CallVoidMethod(java_source,source_close);if(env.e->ExceptionCheck()){env.e->ExceptionDescribe();env.e->ExceptionClear();}env.e->DeleteGlobalRef(java_source);java_source=nullptr;}
+  if(weak&&env.e){env.e->DeleteGlobalRef(weak);weak=nullptr;}
  }
  ~Player(){shutdown();}
  void bus_loop(){
@@ -94,7 +98,28 @@ static void read_data(GstAppSrc*src,guint requested,gpointer data){
  GstBuffer*b=gst_buffer_new_allocate(nullptr,n,nullptr);GstMapInfo map;
  if(!gst_buffer_map(b,&map,GST_MAP_WRITE)){gst_buffer_unref(b);return;}
  ssize_t got=-1;
- if(p->java_source){Env env;if(env.e){jbyteArray bytes=env.e->NewByteArray(n);if(bytes){got=env.e->CallIntMethod(p->java_source,p->source_read,(jlong)p->cursor,bytes,0,(jint)n);if(!env.e->ExceptionCheck()&&got>0&&got<=(ssize_t)n)env.e->GetByteArrayRegion(bytes,0,got,(jbyte*)map.data);env.e->DeleteLocalRef(bytes);}if(env.e->ExceptionCheck()){env.e->ExceptionDescribe();env.e->ExceptionClear();got=-2;}}}
+ if(p->java_source){
+  Env env;
+  if(env.e){
+   if(!p->source_buf||p->source_buf_cap<(jsize)n){
+    if(p->source_buf){env.e->DeleteGlobalRef(p->source_buf);p->source_buf=nullptr;p->source_buf_cap=0;}
+    jsize alloc_sz=std::max<jsize>((jsize)n,65536);
+    jbyteArray local=env.e->NewByteArray(alloc_sz);
+    if(local){
+     p->source_buf=(jbyteArray)env.e->NewGlobalRef(local);
+     p->source_buf_cap=alloc_sz;
+     env.e->DeleteLocalRef(local);
+    }
+   }
+   if(p->source_buf){
+    got=env.e->CallIntMethod(p->java_source,p->source_read,(jlong)p->cursor,p->source_buf,0,(jint)n);
+    if(!env.e->ExceptionCheck()&&got>0&&got<=(ssize_t)n){
+     env.e->GetByteArrayRegion(p->source_buf,0,got,(jbyte*)map.data);
+    }
+   }
+   if(env.e->ExceptionCheck()){env.e->ExceptionDescribe();env.e->ExceptionClear();got=-2;}
+  }
+ }
  else {got=pread(p->fd,map.data,n,p->offset+p->cursor);if(got==0)got=-1;else if(got<0)got=-2;}
  gst_buffer_unmap(b,&map);
  if(got<=0||got>(ssize_t)n){gst_buffer_unref(b);if(got==-1)gst_app_src_end_of_stream(src);else GST_ELEMENT_ERROR(src,RESOURCE,READ,("MediaPlayer source read failed"),("result=%lld errno=%d",(long long)got,errno));return;}
@@ -109,10 +134,35 @@ static GstFlowReturn render(GstAppSink*sink,void*data,bool preroll){
  if(!gst_video_info_from_caps(&info,caps)||!gst_video_frame_map(&frame,&info,buffer,GST_MAP_READ)){gst_sample_unref(sample);return GST_FLOW_ERROR;}
  int w=GST_VIDEO_INFO_WIDTH(&info),h=GST_VIDEO_INFO_HEIGHT(&info);bool changed=p->width.exchange(w)!=w;changed=(p->height.exchange(h)!=h)||changed;if(changed)p->event(5,w,h);
  bool posted=false;uint64_t hash=1469598103934665603ULL;
+ const uint64_t next_n=p->frames.load(std::memory_order_relaxed)+1;
+ const bool want_hash=(next_n==1||next_n%30==0);
  {std::lock_guard<std::mutex>g(p->surface_mutex);if(p->window&&!p->quit){
-  if(window_geometry(p->window,w,h,1)==0){WindowBuffer out{};int rc=window_lock(p->window,&out,nullptr);
-   if(rc==0){int rows=std::min(h,out.height),cols=std::min(w,out.width);for(int y=0;y<rows;y++){const unsigned char*src=(const unsigned char*)GST_VIDEO_FRAME_PLANE_DATA(&frame,0)+y*GST_VIDEO_FRAME_PLANE_STRIDE(&frame,0);memcpy((char*)out.bits+y*out.stride*4,src,cols*4);for(int x=0;x<cols*4;x+=127)hash=(hash^src[x])*1099511628211ULL;}posted=window_post(p->window)==0;}
-   else fprintf(stderr,"SDMEDIA=surface_lock_error|id=%ld|code=%d\n",p->id,rc);
+  bool geom_ok=(p->last_geom_w==w&&p->last_geom_h==h);
+  if(!geom_ok&&window_geometry(p->window,w,h,1)==0){p->last_geom_w=w;p->last_geom_h=h;geom_ok=true;}
+  if(geom_ok){
+   WindowBuffer out{};int rc=window_lock(p->window,&out,nullptr);
+   if(rc==0){
+    const int rows=std::min(h,out.height),cols=std::min(w,out.width);
+    const unsigned char*src_base=(const unsigned char*)GST_VIDEO_FRAME_PLANE_DATA(&frame,0);
+    const int src_stride=GST_VIDEO_FRAME_PLANE_STRIDE(&frame,0);
+    const int dst_stride=out.stride*4;
+    if(rows>0&&cols>0){
+     if(src_stride==dst_stride&&cols==out.stride){
+      memcpy(out.bits,src_base,size_t(rows)*size_t(src_stride));
+     }else{
+      for(int y=0;y<rows;y++){
+       memcpy((char*)out.bits+size_t(y)*size_t(dst_stride),src_base+size_t(y)*size_t(src_stride),size_t(cols)*4);
+      }
+     }
+     if(want_hash){
+      for(int y=0;y<rows;y++){
+       const unsigned char*srow=src_base+size_t(y)*size_t(src_stride);
+       for(int x=0;x<cols*4;x+=127)hash=(hash^srow[x])*1099511628211ULL;
+      }
+     }
+    }
+    posted=window_post(p->window)==0;
+   }else fprintf(stderr,"SDMEDIA=surface_lock_error|id=%ld|code=%d\n",p->id,rc);
   }
  }}
  if(posted){uint64_t n=++p->frames;if(n==1){p->event(200,3);fprintf(stderr,"SDMEDIA=first_frame|id=%ld|size=%dx%d|queue=android-native-window\n",p->id,w,h);}if(n==1||n%30==0)fprintf(stderr,"SDMEDIA=frame|id=%ld|n=%llu|pts_ns=%llu|hash=%016llx|preroll=%d\n",p->id,(unsigned long long)n,(unsigned long long)GST_BUFFER_PTS(buffer),(unsigned long long)hash,preroll);}
@@ -148,7 +198,7 @@ static bool configure(JNIEnv*e,std::shared_ptr<Player>p,const char*uri,bool retr
 static void setup(JNIEnv*e,jobject self,jobject weak){long id=next_id++;auto p=std::make_shared<Player>(id);p->weak=e->NewGlobalRef(weak);{std::lock_guard<std::mutex>g(registry_lock);registry[id]=p;}e->SetLongField(self,context_field,id);fprintf(stderr,"SDMEDIA=setup|id=%ld|backend=gstreamer|android_media_server=unused\n",id);}
 static void release(JNIEnv*e,jobject self){long id=e->GetLongField(self,context_field);std::shared_ptr<Player>p;{std::lock_guard<std::mutex>g(registry_lock);auto it=registry.find(id);if(it!=registry.end()){p=it->second;registry.erase(it);}}e->SetLongField(self,context_field,0);if(p){p->shutdown();fprintf(stderr,"SDMEDIA=released|id=%ld|frames=%llu\n",id,(unsigned long long)p->frames.load());}}
 static void reset(JNIEnv*e,jobject self){auto p=get(e,self);if(!p)return;jobject weak=e->NewLocalRef(p->weak);release(e,self);setup(e,self,weak);e->DeleteLocalRef(weak);}
-static void set_surface(JNIEnv*e,jobject self,jobject surface){auto p=get(e,self);if(!p)return;void*w=surface?from_surface(e,surface):nullptr;if(surface&&!w){fail(e,"java/lang/IllegalArgumentException","Invalid Surface");return;}std::lock_guard<std::mutex>g(p->surface_mutex);if(p->window)window_release(p->window);p->window=w;fprintf(stderr,"SDMEDIA=surface|id=%ld|attached=%d\n",p->id,w!=nullptr);}
+static void set_surface(JNIEnv*e,jobject self,jobject surface){auto p=get(e,self);if(!p)return;void*w=surface?from_surface(e,surface):nullptr;if(surface&&!w){fail(e,"java/lang/IllegalArgumentException","Invalid Surface");return;}std::lock_guard<std::mutex>g(p->surface_mutex);if(p->window)window_release(p->window);p->window=w;p->last_geom_w=0;p->last_geom_h=0;fprintf(stderr,"SDMEDIA=surface|id=%ld|attached=%d\n",p->id,w!=nullptr);}
 static void source_fd(JNIEnv*e,jobject self,jobject fd,jlong offset,jlong length){auto p=get(e,self);if(!p)return;if(p->configured){fail(e,"java/lang/IllegalStateException","Data source already set");return;}int n=e->GetIntField(fd,e->GetFieldID(e->GetObjectClass(fd),"descriptor","I"));struct stat st{};if(offset<0||length<0||fstat(n,&st)||!S_ISREG(st.st_mode)||offset>st.st_size){fail(e,"java/io/IOException","MediaPlayer needs a valid seekable fd range");return;}p->fd=dup(n);p->offset=offset;p->length=std::min<int64_t>(length,st.st_size-offset);if(p->fd<0){fail(e,"java/io/IOException","dup failed");return;}configure(e,p,"appsrc://");}
 static void source_callback(JNIEnv*e,jobject self,jobject source){auto p=get(e,self);if(!p)return;if(p->configured){fail(e,"java/lang/IllegalStateException","Data source already set");return;}if(!source){fail(e,"java/lang/IllegalArgumentException","Null MediaDataSource");return;}jclass cls=e->GetObjectClass(source);p->source_read=e->GetMethodID(cls,"readAt","(J[BII)I");p->source_size=e->GetMethodID(cls,"getSize","()J");p->source_close=e->GetMethodID(cls,"close","()V");if(e->ExceptionCheck())return;p->java_source=e->NewGlobalRef(source);p->length=-1;configure(e,p,"appsrc://");}
 static void source_uri(JNIEnv*e,jobject self,jobject,jstring uri,jobjectArray keys,jobjectArray values){
@@ -184,8 +234,6 @@ static jint filter(JNIEnv*,jobject,jobject){return -38;}
 static void no_init(JNIEnv*,jclass){}
 static jint list_product_strategies(JNIEnv*e,jclass,jobject list){
  if(!list){fail(e,"java/lang/IllegalArgumentException","Null audio product strategy list");return -22;}
- // The host has PulseAudio routes but no Android AudioPolicy product strategy
- // inventory. Report ENOSYS; AudioAttributes then uses its legacy stream map.
  fprintf(stderr,"SDAUDIO=product_strategies|status=-38|reason=android-policy-unavailable|host_routes=unchanged\n");return -38;
 }
 static void notify(JNIEnv*e,jobject s,jlong us){auto p=get(e,s);if(p)p->notify_us=us;}

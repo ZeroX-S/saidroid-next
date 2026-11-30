@@ -344,13 +344,36 @@ static void notify_state_changed(const std::string &key) {
                                 "StateChanged", g_variant_new("(s)", key.c_str()),
                                 nullptr);
 }
-static void publish(const std::string &key) {
-  save_json(runtime_dir() / (key + ".json"), entries.at(key).record);
+static void publish(const std::string &key, bool sync = true) {
+  save_json(runtime_dir() / (key + ".json"), entries.at(key).record, sync);
   notify_state_changed(key);
 }
 static bool valid_package(const std::string &s) {
-  return std::regex_match(
-      s, std::regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+"));
+  return valid_package_ident(s);
+}
+static bool valid_process_name(const char *s) {
+  if (!s || !*s)
+    return false;
+  auto valid_part = [](const char *p, size_t len) {
+    if (len == 0)
+      return false;
+    for (size_t i = 0; i < len; ++i) {
+      unsigned char ch = static_cast<unsigned char>(p[i]);
+      if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '.'))
+        return false;
+    }
+    return true;
+  };
+  const char *colon = strchr(s, ':');
+  if (!colon)
+    return valid_part(s, strlen(s));
+  return valid_part(s, static_cast<size_t>(colon - s)) &&
+         valid_part(colon + 1, strlen(colon + 1));
+}
+static bool zygote_enabled() {
+  const char *v = getenv("SAILDROID_USE_ZYGOTE");
+  return v && !strcmp(v, "1");
 }
 static void launch(std::vector<std::string> args) {
   std::vector<char *> av;
@@ -366,6 +389,63 @@ static void launch(std::vector<std::string> args) {
     g_clear_error(&e);
     throw std::runtime_error(s);
   }
+}
+static void ensure_zygote() {
+  if (!zygote_enabled())
+    return;
+  fs::path sock_path = runtime_dir() / "zygote.sock";
+  struct stat st{};
+  if (lstat(sock_path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) &&
+      st.st_uid == getuid())
+    return;
+  static gint64 last_spawn_us = 0;
+  gint64 now = g_get_monotonic_time();
+  if (now - last_spawn_us < 2000000)
+    return;
+  last_spawn_us = now;
+  try {
+    launch({"--zygote"});
+  } catch (...) {
+  }
+}
+static bool try_zygote_launch(const std::vector<std::string> &args) {
+  if (!zygote_enabled())
+    return false;
+  fs::path sock_path = runtime_dir() / "zygote.sock";
+  if (sock_path.string().size() >= sizeof(sockaddr_un::sun_path))
+    return false;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return false;
+  timeval timeout{1, 0};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  strcpy(addr.sun_path, sock_path.c_str());
+  if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+    close(fd);
+    ensure_zygote();
+    return false;
+  }
+  ucred peer{};
+  socklen_t len = sizeof(peer);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 ||
+      peer.uid != getuid() || peer.pid <= 1 ||
+      fs::canonical("/proc/" + std::to_string(peer.pid) + "/exe") !=
+          component / "libexec/saildroid-host") {
+    close(fd);
+    return false;
+  }
+  Json payload = {{"args", args}, {"component", component.string()}};
+  std::string line = payload.dump() + "\n";
+  ssize_t sent = send(fd, line.data(), line.size(), MSG_NOSIGNAL);
+  char reply[32]{};
+  ssize_t got = (sent == static_cast<ssize_t>(line.size()))
+                    ? read(fd, reply, sizeof(reply) - 1)
+                    : -1;
+  close(fd);
+  return got > 0 && strncmp(reply, "ok", 2) == 0;
 }
 struct RetiringFamily {
   Json owner;
@@ -527,7 +607,7 @@ static void retire_entry(const std::string &key) {
   r["exit_reason"] = "process-ended";
   r["exit_code"] = nullptr;
   r["frozen"] = false;
-  publish(key);
+  publish(key, true);
   retiring.push_back({r, g_get_monotonic_time() + 1500000});
   reap_helpers();
   ensure_retiring_timer();
@@ -593,7 +673,7 @@ static void thaw_family(const std::string &package, const char *reason,
       e.frozen = false;
       e.record["frozen"] = false;
       e.temp_thaw_until_us = now + cooldown;
-      publish(key);
+      publish(key, false);
       any_thawed = true;
     } else if (had_timer || !strcmp(reason, "wayland-event")) {
       e.temp_thaw_until_us = std::max(e.temp_thaw_until_us, now + cooldown);
@@ -713,7 +793,7 @@ static void evaluate_freeze(const std::string &package) {
           new WatchToken{key, e.record.value("launch_id", "")},
           delete_watch_token);
     }
-    publish(key);
+    publish(key, false);
     ++frozen_count;
   }
   if (frozen_count > 0) {
@@ -794,7 +874,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           thaw_family(package, "register-dup", true);
           latest_activation = key;
           entries[key].record["activation_serial"] = ++activation_serial;
-          publish(key);
+          publish(key, false);
         }
         std::string existing = entries[key].record.dump();
         g_dbus_method_invocation_return_value(
@@ -855,7 +935,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         apply_family_tier(package, TIER_FOREGROUND_UI);
       else if (!r.value("activity_component", "").empty())
         sd_sched_apply_tier_with_topology(pid, TIER_FOREGROUND_UI, true, host_topology);
-      publish(key);
+      publish(key, true);
       std::string result = entries.at(key).record.dump();
       g_dbus_method_invocation_return_value(
           reply, g_variant_new("(bs)", true, result.c_str()));
@@ -874,11 +954,12 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (!valid_package(a) || std::string(a).rfind("org.saildroid.", 0) == 0)
         throw std::runtime_error("Invalid application");
       thaw_family(a, "open-app", true);
-      launch({"--package", a});
+      std::vector<std::string> req = {"--package", a};
+      if (!try_zygote_launch(req))
+        launch(std::move(req));
     } else if (m == "StartService" || m == "StartActivityProcess" || m == "StartProviderProcess" || m == "StartReceiverProcess") {
       g_variant_get(params, "(&s&s&s)", &a, &b, &c);
-      if (!valid_package(a) || !valid_component(b) ||
-          !std::regex_match(c, std::regex("[A-Za-z0-9_.]+(:[A-Za-z0-9_.]+)?")))
+      if (!valid_package(a) || !valid_component(b) || !valid_process_name(c))
         throw std::runtime_error("Invalid service identity");
       auto it = entries.find(a);
       if (it == entries.end() || !alive(it->second.record))
@@ -895,9 +976,22 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             "Service caller differs from application family");
       thaw_family(a, "start-child", m == "StartActivityProcess");
       pending_child_until_us[a] = g_get_monotonic_time() + 3000000;
-      launch({"--package", a, m == "StartService" ? "--service" : m == "StartActivityProcess" ? "--activity-process" : m == "StartReceiverProcess" ? "--receiver-process" : "--provider-process", b, "--process", c, "--owner-launch",
-              it->second.record.at("launch_id"), "--component",
-              it->second.record.at("component")});
+      std::vector<std::string> req = {
+          "--package",
+          a,
+          m == "StartService"           ? "--service"
+          : m == "StartActivityProcess" ? "--activity-process"
+          : m == "StartReceiverProcess" ? "--receiver-process"
+                                        : "--provider-process",
+          b,
+          "--process",
+          c,
+          "--owner-launch",
+          it->second.record.at("launch_id"),
+          "--component",
+          it->second.record.at("component")};
+      if (!try_zygote_launch(req))
+        launch(std::move(req));
     } else {
       int number = 0;
       gint32 fd_index = -1;
@@ -953,18 +1047,18 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         }
         latest_activation=selected->first;
         selected->second.record["activation_serial"]=++activation_serial;
-        publish(selected->first);control(selected->second.record,"activate");
+        publish(selected->first, false);control(selected->second.record,"activate");
       } else if (m == "Activate") {
         thaw_family(host.record.value("package", ""), "activate", true);
         latest_activation = a;
         host.record["activation_serial"] = ++activation_serial;
-        publish(a);
+        publish(a, false);
         control(host.record, "activate");
       } else if (m == "Close") {
         thaw_family(host.record.value("package", ""), "close", false);
         host.record["close_requested"] = true;
         host.record["state"] = "closing";
-        publish(a);
+        publish(a, true);
         try {
           control(host.record, "close");
         } catch (...) {
@@ -1017,7 +1111,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           } else {
             throw std::runtime_error("Invalid process flag");
           }
-          publish(a);
+          publish(a, false);
           if (active)
             thaw_family(pkg, flag.c_str(), false);
           else
@@ -1076,7 +1170,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             host.background_since_us = 0;
             thaw_family(pkg, "focus", true);
           }
-          publish(a);
+          publish(a, false);
           if (now_bg)
             defer_evaluate_freeze(pkg);
         } else if (m == "SetState") {
@@ -1085,7 +1179,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
               s != "art-running" && s != "closing" && s != "exited")
             throw std::runtime_error("Invalid lifecycle state");
           host.record["state"] = s;
-          publish(a);
+          publish(a, s == "art-running" || s == "closing" || s == "exited");
           if (s == "art-running")
             defer_evaluate_freeze(pkg);
           else if (s == "closing")
@@ -1206,7 +1300,8 @@ int sd_manager_main(const fs::path &root) {
                  {"start_ticks", start_ticks(getpid())},
                  {"boot", boot_id()},
                  {"component", component.string()},
-                 {"role", "session"}});
+                 {"role", "session"}},
+            true);
   // Re-adopt only matching host identities from this component after a manager
   // restart.
   for (auto &p : fs::directory_iterator(runtime_dir()))
@@ -1227,6 +1322,7 @@ int sd_manager_main(const fs::path &root) {
       }
   sd_host_props::init(connection);
   ensure_orphan_timer();
+  ensure_zygote();
   std::cerr << "SDHOST_MANAGER=ready|pid=" << getpid()
             << "|cpu_source=" << host_topology.capacity_source
             << "|cpus=" << host_topology.online_count

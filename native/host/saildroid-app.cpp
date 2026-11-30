@@ -1,5 +1,5 @@
 /* Stable per-application host. It owns the desktop PID, maps the Wayland
- * parent before ART, then creates ART in this same process. */
+ * parent before ART (or post-fork in Zygote mode), then runs ART in-process. */
 #define SD_HOST_THREAD_IDENTITY_INTERPOSE
 #if defined(__aarch64__)
 /* Reserve [tpidr_el0 + 16 .. 63] in the main executable's initial-exec PT_TLS
@@ -10,6 +10,7 @@ __thread void *__sd_bionic_tls_guard[6]
     __attribute__((tls_model("initial-exec"), used));
 }
 #endif
+#include "host-common.hpp"
 #include "host-thread-identity.hpp"
 #include "jni.h"
 #include "nativehelper/JniInvocation.h"
@@ -19,12 +20,21 @@ __thread void *__sd_bionic_tls_guard[6]
 #include <cstring>
 #include <dlfcn.h>
 #include <memory>
+#include <poll.h>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 typedef int (*Bootstrap)(const char *, const char *, int, int);
 typedef void (*BindVm)(JavaVM *);
+
+int sd_host_post_fork_setup(
+    const fs::path &root, const std::vector<std::string> &req_args,
+    std::vector<std::pair<std::string, std::string>> &java_props,
+    bool &out_debuggable);
+extern "C" void sd_host_notify_exited();
+
 static int invoke(JNIEnv *env, char **argv) {
   int count = 0;
   while (argv[count + 1])
@@ -78,13 +88,9 @@ extern "C" void sd_host_window_event(const char *, int);
 extern "C" void sd_host_watch_wayland_fd(int);
 extern "C" void sd_host_java_ready();
 extern "C" void sd_host_phase(const char *);
-int sd_art_main(int argc, char **argv) {
-  setvbuf(stdout, nullptr, _IONBF, 0);
-  if (argc < 2) {
-    fprintf(stderr, "usage: saildroid-app [ART options] class args...\n");
-    return 2;
-  }
-  std::string library = window_library(argc, argv);
+
+static int bootstrap_window_and_prepare(const std::string &library,
+                                        BindVm *out_bind) {
   void *handle = dlopen(library.c_str(), RTLD_NOW | RTLD_GLOBAL);
   Bootstrap bootstrap =
       handle ? (Bootstrap)dlsym(handle, "sd_window_bootstrap") : nullptr;
@@ -108,7 +114,6 @@ int sd_art_main(int argc, char **argv) {
   const char *id = getenv("SAILDROID_DESKTOP_ID");
   if (!id || !*id)
     id = title;
-  // Zero asks the window backend to use the compositor's initial dimensions.
   int width = 0, height = 0;
   const char *w = getenv("SAILDROID_DISPLAY_WIDTH"),
              *h = getenv("SAILDROID_DISPLAY_HEIGHT");
@@ -129,7 +134,19 @@ int sd_art_main(int argc, char **argv) {
     }
   }
   sd_host_phase("window_bootstrapped");
-  int prepare = sd_host_prepare_art();
+  *out_bind = bind;
+  return sd_host_prepare_art();
+}
+
+int sd_art_main(int argc, char **argv) {
+  setvbuf(stdout, nullptr, _IONBF, 0);
+  if (argc < 2) {
+    fprintf(stderr, "usage: saildroid-app [ART options] class args...\n");
+    return 2;
+  }
+  std::string library = window_library(argc, argv);
+  BindVm bind = nullptr;
+  int prepare = bootstrap_window_and_prepare(library, &bind);
   if (prepare)
     return prepare;
   /* Match dalvikvm's option parser. The first non-option token is the Java
@@ -196,7 +213,7 @@ int sd_art_main(int argc, char **argv) {
   auto allow=art?reinterpret_cast<void(*)(bool)>(dlsym(art,"_ZN3art3Dbg14SetJdwpAllowedEb")):nullptr;
   if(!allow){fprintf(stderr,"SDHOST=debug_policy_unavailable\n");return 125;}
   allow(debuggable);
-  if(art)dlclose(art);
+  if(art && !selected_handle)dlclose(art);
   if (!selected_art.empty())
     fprintf(stderr, "SDHOST=art_library|path=%s|selection=explicit-component\n", selected_art.c_str());
   fprintf(stderr,"SDHOST=debug_policy|allowed=%s|scope=process|source=installed-manifest-record\n",debuggable?"true":"false");
@@ -205,4 +222,211 @@ int sd_art_main(int argc, char **argv) {
   int rc = invoke(env, &argv[class_index]);
   vm->DestroyJavaVM();
   return rc;
+}
+
+int sd_zygote_main(const fs::path &root, int argc, char **argv) {
+  setvbuf(stdout, nullptr, _IONBF, 0);
+  std::string library = window_library(argc, argv);
+  int class_index = 1;
+  bool extra = false;
+  for (; class_index < argc; class_index++) {
+    const char *a = argv[class_index];
+    if (a[0] != '-' && !extra)
+      break;
+    extra = false;
+    if (!strcmp(a, "-cp") || !strcmp(a, "-classpath"))
+      extra = true;
+  }
+  if (class_index >= argc)
+    return 2;
+
+  int options_count = class_index - 1;
+  std::unique_ptr<JavaVMOption[]> options(new JavaVMOption[options_count]());
+  for (int i = 1; i < class_index; i++)
+    options[i - 1].optionString = argv[i];
+
+  JniInvocation invocation;
+  const char *jni_lib = nullptr;
+  std::string selected_art;
+  for (int i = 1; i < class_index; i++) {
+    const char *prefix = "-Dsaidroid.art.library=";
+    if (!strncmp(argv[i], prefix, strlen(prefix)))
+      selected_art = argv[i] + strlen(prefix);
+  }
+  void *selected_handle = nullptr;
+  if (!selected_art.empty()) {
+    selected_handle = dlopen(selected_art.c_str(), RTLD_NOW | RTLD_NODELETE);
+    if (!selected_handle || !dlsym(selected_handle, "JNI_CreateJavaVM"))
+      return 125;
+    jni_lib = selected_art.c_str();
+  }
+  if (!invocation.Init(jni_lib))
+    return 125;
+
+  JavaVMInitArgs vm_args{};
+  vm_args.version = JNI_VERSION_1_6;
+  vm_args.options = options.get();
+  vm_args.nOptions = options_count;
+  vm_args.ignoreUnrecognized = JNI_FALSE;
+  JavaVM *vm = nullptr;
+  JNIEnv *env = nullptr;
+  if (JNI_CreateJavaVM(&vm, &env, &vm_args) != JNI_OK) {
+    fprintf(stderr, "SDZYGOTE=jvm_create_failed\n");
+    return 125;
+  }
+
+  void *art = selected_handle ? selected_handle
+                              : dlopen("libart.so", RTLD_NOW | RTLD_NOLOAD);
+  auto allow = art ? reinterpret_cast<void (*)(bool)>(
+                         dlsym(art, "_ZN3art3Dbg14SetJdwpAllowedEb"))
+                   : nullptr;
+  auto pre_fork = art ? reinterpret_cast<void (*)(void *)>(
+                            dlsym(art, "_ZN3art7Runtime13PreZygoteForkEv"))
+                      : nullptr;
+  auto runtime_instance_ptr =
+      art ? reinterpret_cast<void **>(dlsym(art, "_ZN3art7Runtime9instance_E"))
+          : nullptr;
+  if (!allow) {
+    fprintf(stderr, "SDZYGOTE=debug_policy_unavailable\n");
+    return 125;
+  }
+  allow(false);
+
+  jclass sys_cls = env->FindClass("java/lang/System");
+  jmethodID set_prop =
+      sys_cls ? env->GetStaticMethodID(
+                    sys_cls, "setProperty",
+                    "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+              : nullptr;
+  if (!sys_cls || !set_prop) {
+    fprintf(stderr, "SDZYGOTE=system_class_unavailable\n");
+    return 125;
+  }
+
+  fs::path sock_path = runtime_dir() / "zygote.sock";
+  if (sock_path.string().size() >= sizeof(sockaddr_un::sun_path))
+    return 125;
+  unlink(sock_path.c_str());
+  int listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (listen_fd < 0)
+    return 125;
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  strcpy(addr.sun_path, sock_path.c_str());
+  umask(0077);
+  if (bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+      chmod(sock_path.c_str(), 0600) != 0 || listen(listen_fd, 8) != 0) {
+    close(listen_fd);
+    unlink(sock_path.c_str());
+    return 125;
+  }
+  fprintf(stderr, "SDZYGOTE=ready|pid=%d|socket=%s\n", getpid(),
+          sock_path.c_str());
+
+  for (;;) {
+    int client = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (client < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    ucred peer{};
+    socklen_t peer_len = sizeof(peer);
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 ||
+        peer.uid != getuid()) {
+      close(client);
+      continue;
+    }
+    std::string buf;
+    char chunk[4096];
+    timeval tv{1, 0};
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    while (buf.size() < 65536) {
+      ssize_t n = read(client, chunk, sizeof(chunk));
+      if (n <= 0)
+        break;
+      buf.append(chunk, static_cast<size_t>(n));
+      if (buf.find('\n') != std::string::npos)
+        break;
+    }
+    std::vector<std::string> req_args;
+    try {
+      auto nl = buf.find('\n');
+      Json msg = Json::parse(nl == std::string::npos ? buf : buf.substr(0, nl));
+      if (fs::canonical(msg.at("component").get<std::string>()) != root) {
+        close(client);
+        continue;
+      }
+      req_args = msg.at("args").get<std::vector<std::string>>();
+    } catch (...) {
+      close(client);
+      continue;
+    }
+
+    if (pre_fork && runtime_instance_ptr && *runtime_instance_ptr)
+      pre_fork(*runtime_instance_ptr);
+
+    pid_t child = fork();
+    if (child < 0) {
+      const char *err_msg = "err\n";
+      (void)send(client, err_msg, 4, MSG_NOSIGNAL);
+      close(client);
+      continue;
+    }
+    if (child > 0) {
+      const char *ok_msg = "ok\n";
+      (void)send(client, ok_msg, 3, MSG_NOSIGNAL);
+      close(client);
+      continue;
+    }
+
+    // Child process: detach from Zygote listener immediately.
+    close(listen_fd);
+    close(client);
+    signal(SIGCHLD, SIG_DFL);
+
+    std::vector<std::pair<std::string, std::string>> java_props;
+    bool debuggable = false;
+    int setup_rc =
+        sd_host_post_fork_setup(root, req_args, java_props, debuggable);
+    if (setup_rc == 1)
+      _exit(0);
+    if (setup_rc != 0)
+      _exit(setup_rc);
+
+    allow(debuggable);
+    for (const auto &kv : java_props) {
+      jstring jk = env->NewStringUTF(kv.first.c_str());
+      jstring jv = env->NewStringUTF(kv.second.c_str());
+      if (jk && jv) {
+        jobject prev =
+            env->CallStaticObjectMethod(sys_cls, set_prop, jk, jv);
+        if (prev)
+          env->DeleteLocalRef(prev);
+      }
+      if (jk)
+        env->DeleteLocalRef(jk);
+      if (jv)
+        env->DeleteLocalRef(jv);
+      if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        _exit(125);
+      }
+    }
+
+    BindVm bind_fn = nullptr;
+    int prep = bootstrap_window_and_prepare(library, &bind_fn);
+    if (prep != 0)
+      _exit(prep);
+    bind_fn(vm);
+    sd_label_host_workers();
+    fprintf(stderr, "SDHOST=art_bound|pid=%d|same_pid=true|zygote=true\n",
+            getpid());
+    int rc = invoke(env, &argv[class_index]);
+    sd_host_notify_exited();
+    _exit(rc);
+  }
+  close(listen_fd);
+  unlink(sock_path.c_str());
+  return 0;
 }

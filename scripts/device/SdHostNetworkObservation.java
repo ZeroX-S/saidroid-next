@@ -6,6 +6,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -15,26 +16,28 @@ final class SdHostNetworkObservation {
     private static final long CACHE_TTL_MS = 2000L;
     private static final long FORCE_REFRESH_MS = 30000L;
     private static final long STALE_FALLBACK_MAX_MS = 30000L;
+    private static final boolean LEGACY_HELPER = "1".equals(System.getenv("SAILDROID_LEGACY_NETWORK_HELPER"));
+    private static volatile boolean nativeAvailable = !LEGACY_HELPER;
     private final SdConnectivitySnapshot.Identities identities = new SdConnectivitySnapshot.Identities();
     private final Object refreshLock = new Object();
+    private final byte[] fingerprintScratch = new byte[4096];
     private volatile SdConnectivitySnapshot cached;
     private volatile long sampledAt;
     private volatile long checkedAt;
     private String lastFingerprint;
     private boolean refreshRunning;
 
-    private static void appendSmallFile(StringBuilder out, String path) {
-        byte[] buf = new byte[4096];
+    private void appendSmallFile(StringBuilder out, String path) {
         try (FileInputStream in = new FileInputStream(path)) {
-            int n = in.read(buf);
-            if (n > 0) out.append(new String(buf, 0, n, "ISO-8859-1"));
+            int n = in.read(fingerprintScratch);
+            if (n > 0) out.append(new String(fingerprintScratch, 0, n, StandardCharsets.ISO_8859_1));
         } catch (IOException ignored) {
             out.append("missing");
         }
         out.append('|');
     }
 
-    private static String localNetworkFingerprint() {
+    private String localNetworkFingerprint() {
         StringBuilder sb = new StringBuilder(1024);
         appendSmallFile(sb, "/proc/net/route");
         appendSmallFile(sb, "/proc/net/if_inet6");
@@ -104,17 +107,25 @@ final class SdHostNetworkObservation {
             return cached;
         }
         String text = snapshot();
-        SdConnectivitySnapshot snapshot = SdConnectivitySnapshot.parse(text, identities);
+        if (text == null || text.length() > 262144) throw new IOException("Host snapshot size limit");
+        JSONObject root;
         try {
-            JSONObject services = new JSONObject(text).getJSONObject("services");
+            root = new JSONObject(text);
+        } catch (Exception failure) {
+            throw new IOException("Invalid host network snapshot", failure);
+        }
+        SdConnectivitySnapshot snapshot = SdConnectivitySnapshot.parse(root, identities);
+        try {
+            JSONObject services = root.getJSONObject("services");
             JSONArray values = services.getJSONArray("values");
+            boolean servicesRead = "read".equals(services.getString("status"));
             boolean resolverReady = "configured".equals(snapshot.resolverStatus);
             for (SdConnectivitySnapshot.Link observed : snapshot.links.values()) {
                 // Retain the existing Wi-Fi/ethernet metering policy when
                 // ConnMan provides no metering field.
                 if (!observed.meteredKnown && observed.type != ConnectivityManager.TYPE_MOBILE)
                     observed.capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
-                if (services.getString("status").equals("read")) {
+                if (servicesRead) {
                     int activeServices = 0;
                     boolean online = false;
                     for (int i = 0; i < values.length(); i++) {
@@ -143,6 +154,18 @@ final class SdHostNetworkObservation {
     }
 
     private static String snapshot() throws IOException {
+        if (nativeAvailable) {
+            try {
+                String text = org.saildroid.host.HostApi.networkSnapshot();
+                if (text != null) return text;
+            } catch (LinkageError unavailable) {
+                nativeAvailable = false;
+            }
+        }
+        return subprocessSnapshot();
+    }
+
+    private static String subprocessSnapshot() throws IOException {
         Process child = null;
         long deadline = System.nanoTime() + 1250000000L;
         ProcessBuilder builder = new ProcessBuilder(System.getenv("ANDROID_ROOT") + "/libexec/saildroid-network-snapshot");

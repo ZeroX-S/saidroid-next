@@ -41,6 +41,11 @@ static void fail(JNIEnv*e,const char*kind,const char*message){jclass c=e->FindCl
 struct Env{JNIEnv*e=nullptr;bool attached=false;Env(){if(vm->GetEnv((void**)&e,JNI_VERSION_1_6)==JNI_EDETACHED)attached=vm->AttachCurrentThreadAsDaemon((void**)&e,nullptr)==JNI_OK;}~Env(){if(attached)vm->DetachCurrentThread();}};
 #include "hwui-sink.h"
 struct Reply{Header h;std::vector<unsigned char>data;};
+static bool force_camera_cpu_yuv(){
+ static int v=-1;
+ if(v<0){const char*s=getenv("SAILDROID_CAMERA_CPU_YUV");v=(s&&!strcmp(s,"1"))?1:0;}
+ return v!=0;
+}
 struct Client{
  int fd=-1;pid_t child=-1;std::thread reader;std::atomic<bool>quit{false},previewing{false},callback{false},manual{false};
  std::atomic<int>rotation{0};std::atomic<uint64_t>frames{0},callbacks{0};long id=0;bool mirror=false;jobject weak=nullptr;std::unique_ptr<GpuSurface>gpu;
@@ -113,22 +118,30 @@ struct Client{
  void event(JNIEnv*e,int what,int a,int b,jobject data=nullptr){if(!weak||quit)return;e->CallStaticVoidMethod(camera_class,post_event,weak,what,a,b,data);if(e->ExceptionCheck()){e->ExceptionDescribe();e->ExceptionClear();}}
  void frame(JNIEnv*e,const Header&h,const std::vector<unsigned char>&data){
   if(h.a<=0||h.b<=0||h.a>4096||h.b>4096||h.a%2||h.b%2||h.c!=17||data.size()<size_t(h.a)*h.b*3/2)return;
-  uint64_t hash=1469598103934665603ULL;for(size_t i=0;i<data.size();i+=997)hash=(hash^data[i])*1099511628211ULL;bool posted=false;
+  bool posted=false;
   {std::lock_guard<std::mutex>g(surface_mutex);if(window&&!quit){
    int angle=rotation.load(),w=angle%180?h.b:h.a,height=angle%180?h.a:h.b;
    bool hardware=gpu_api().ready&&gpu_api().frames(window)>=0;
    if(hardware){
-    rgba_scratch.resize(size_t(w)*height*4);
-    convert_nv21_to_rgba(data.data(),h.a,h.b,rgba_scratch.data(),w,height,w,angle,mirror);
-     if(!gpu||gpu->window!=window)gpu.reset(new GpuSurface(window));
+    if(!gpu||gpu->window!=window)gpu.reset(new GpuSurface(window));
+    if(!force_camera_cpu_yuv())posted=gpu->nv21(data.data(),h.a,h.b,angle,mirror);
+    if(!posted){
+     rgba_scratch.resize(size_t(w)*height*4);
+     convert_nv21_to_rgba(data.data(),h.a,h.b,rgba_scratch.data(),w,height,w,angle,mirror);
      posted=gpu->pixels(rgba_scratch.data(),w,height);
+    }
    }else if(window_geometry(window,w,height,1)==0){WindowBuffer out{};if(window_lock(window,&out,nullptr)==0){
     int rows=std::min(height,out.height),cols=std::min(w,out.width);
     convert_nv21_to_rgba(data.data(),h.a,h.b,(unsigned char*)out.bits,out.stride,rows,cols,angle,mirror);
     posted=window_post(window)==0;
    }}
   }}
-  uint64_t n=++frames;if(n==1||n%30==0)fprintf(stderr,"SDCAMERA=preview_frame|id=%ld|n=%llu|size=%dx%d|format=nv21|hash=%016llx|posted=%d|rotation=%d\n",id,(unsigned long long)n,h.a,h.b,(unsigned long long)hash,posted,rotation.load());
+  uint64_t n=++frames;
+  if(n==1||n%30==0){
+   uint64_t hash=1469598103934665603ULL;
+   for(size_t i=0;i<data.size();i+=997)hash=(hash^data[i])*1099511628211ULL;
+   fprintf(stderr,"SDCAMERA=preview_frame|id=%ld|n=%llu|size=%dx%d|format=nv21|hash=%016llx|posted=%d|rotation=%d\n",id,(unsigned long long)n,h.a,h.b,(unsigned long long)hash,posted,rotation.load());
+  }
   jbyteArray array=nullptr;bool global_ref=false;
   {std::lock_guard<std::mutex>g(buffer_mutex);if(callback){if(manual){if(!buffers.empty()){array=buffers.front();buffers.pop_front();global_ref=true;if(e->GetArrayLength(array)<(jsize)data.size()){e->DeleteGlobalRef(array);array=nullptr;}}}else if(callback.exchange(false))array=e->NewByteArray(data.size());}}
   if(array){e->SetByteArrayRegion(array,0,data.size(),(const jbyte*)data.data());event(e,0x10,0,0,array);if(global_ref)e->DeleteGlobalRef(array);else e->DeleteLocalRef(array);uint64_t count=++callbacks;if(count==1||count%30==0)fprintf(stderr,"SDCAMERA=preview_callback|id=%ld|n=%llu|bytes=%zu\n",id,(unsigned long long)count,data.size());}

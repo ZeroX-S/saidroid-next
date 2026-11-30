@@ -63,14 +63,60 @@ final class SdConnectivitySnapshot {
     private static JSONArray bounded(JSONObject o,String key,int limit)throws Exception{
         JSONArray a=o.getJSONArray(key);if(a.length()>limit)throw new IOException("Host "+key+" limit");return a;
     }
+    private static boolean isValidNetns(String ns){
+        if(ns==null||ns.length()<7||!ns.startsWith("net:[")||ns.charAt(ns.length()-1)!=']')return false;
+        for(int i=5;i<ns.length()-1;i++){char c=ns.charAt(i);if(c<'0'||c>'9')return false;}
+        return true;
+    }
+    private static boolean isValidDomain(String d){
+        if(d==null||d.isEmpty()||d.length()>255)return false;
+        for(int i=0;i<d.length();i++){
+            char c=d.charAt(i);
+            if(!((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='.'||c=='-'))return false;
+        }
+        return true;
+    }
     private static final class Draft {
         int index,type,id;String key,name;boolean known,metered;LinkProperties lp=new LinkProperties();NetworkCapabilities caps=new NetworkCapabilities();
     }
+    private static final class ParsedRoute implements Comparable<ParsedRoute> {
+        final int family,table,type,oif,prefix,metric,sourcePrefix,tos;
+        final boolean multipath;
+        final String destination,gateway;
+        ParsedRoute(JSONObject r)throws JSONException{
+            family=r.getInt("family");
+            table=r.getInt("table");
+            type=r.getInt("type");
+            oif=r.getInt("oif");
+            prefix=r.getInt("prefix");
+            metric=r.getInt("metric");
+            sourcePrefix=r.getInt("sourcePrefix");
+            tos=r.getInt("tos");
+            multipath=r.getBoolean("multipath");
+            destination=r.getString("destination");
+            gateway=r.getString("gateway");
+        }
+        @Override public int compareTo(ParsedRoute o){
+            int c=Integer.compare(family,o.family);if(c!=0)return c;
+            c=Integer.compare(table,o.table);if(c!=0)return c;
+            c=Integer.compare(prefix,o.prefix);if(c!=0)return c;
+            c=Integer.compare(metric,o.metric);if(c!=0)return c;
+            c=Integer.compare(oif,o.oif);if(c!=0)return c;
+            c=Integer.compare(type,o.type);if(c!=0)return c;
+            c=destination.compareTo(o.destination);if(c!=0)return c;
+            return gateway.compareTo(o.gateway);
+        }
+    }
     static SdConnectivitySnapshot parse(String json,Identities identities)throws IOException{
         try{
-            if(json.length()>262144)throw new IOException("Host snapshot size limit");JSONObject root=new JSONObject(json);
+            if(json.length()>262144)throw new IOException("Host snapshot size limit");
+            return parse(new JSONObject(json),identities);
+        }catch(IOException e){throw e;}catch(Exception e){throw new IOException("Invalid host network snapshot",e);}
+    }
+    static SdConnectivitySnapshot parse(JSONObject root,Identities identities)throws IOException{
+        try{
             if(root.getInt("schema")!=1||!root.getBoolean("complete"))throw new IOException("Incomplete host network snapshot");
-            String namespace=root.getString("netns");if(!namespace.matches("net:\\[[0-9]+\\]"))throw new IOException("Host network namespace missing");
+            String namespace=root.getString("netns");if(!isValidNetns(namespace))throw new IOException("Host network namespace missing");
             JSONArray la=bounded(root,"links",256),aa=bounded(root,"addresses",1024),ra=bounded(root,"routes",4096),rules=bounded(root,"rules",256);
             Map<Integer,JSONObject> rawLinks=new TreeMap<Integer,JSONObject>();
             for(int i=0;i<la.length();i++){
@@ -98,6 +144,7 @@ final class SdConnectivitySnapshot {
                 List<JSONObject>v=addresses.get(index);if(v==null){v=new ArrayList<JSONObject>();addresses.put(index,v);}v.add(a);
             }
             JSONObject serviceRoot=root.getJSONObject("services");JSONArray services=bounded(serviceRoot,"values",128);
+            boolean servicesRead="read".equals(serviceRoot.getString("status"));
             Map<Integer,Draft>drafts=new TreeMap<Integer,Draft>();
             for(Map.Entry<Integer,JSONObject>entry:rawLinks.entrySet()){
                 int index=entry.getKey();JSONObject raw=entry.getValue();int flags=raw.getInt("flags");
@@ -107,7 +154,7 @@ final class SdConnectivitySnapshot {
                 List<String>addressValues=new ArrayList<String>();for(JSONObject a:addresses.get(index))addressValues.add(a.getString("address")+"/"+a.getInt("prefix"));Collections.sort(addressValues);
                 for(String value:addressValues){int slash=value.lastIndexOf('/');d.lp.addLinkAddress(new LinkAddress(numeric(value.substring(0,slash),index),Integer.parseInt(value.substring(slash+1))));}
                 JSONObject service=null;int matches=0;
-                if(serviceRoot.getString("status").equals("read"))for(int i=0;i<services.length();i++){
+                if(servicesRead)for(int i=0;i<services.length();i++){
                     JSONObject s=services.getJSONObject(i);String state=s.getString("state");if(s.getString("interface").equals(d.name)&&(state.equals("ready")||state.equals("online"))){service=s;matches++;}
                 }
                 if(matches!=1)service=null;
@@ -135,29 +182,30 @@ final class SdConnectivitySnapshot {
                     if(d.known&&!d.metered)d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
                     JSONArray dns=bounded(service,"nameservers",64);for(int j=0;j<dns.length();j++)d.lp.addDnsServer(numeric(dns.getString(j),index));
                     JSONArray domains=bounded(service,"domains",64);List<String>names=new ArrayList<String>();
-                    for(int j=0;j<domains.length();j++){String domain=domains.getString(j);if(!domain.matches("[A-Za-z0-9_.-]{1,255}"))throw new IOException("Unsupported DNS search domain");names.add(domain);}
+                    for(int j=0;j<domains.length();j++){String domain=domains.getString(j);if(!isValidDomain(domain))throw new IOException("Unsupported DNS search domain");names.add(domain);}
                     if(!names.isEmpty())d.lp.setDomains(String.join(" ",names));
                 }
                 drafts.put(index,d);
             }
             Map<Integer,Integer>defaultIndex=new HashMap<Integer,Integer>(),bestMetric=new HashMap<Integer,Integer>(),bestTable=new HashMap<Integer,Integer>();
             Set<Integer>anyDefaultInterfaces=new HashSet<Integer>();
-            List<JSONObject>orderedRoutes=new ArrayList<JSONObject>();for(int i=0;i<ra.length();i++)orderedRoutes.add(ra.getJSONObject(i));
-            Collections.sort(orderedRoutes,new Comparator<JSONObject>(){public int compare(JSONObject a,JSONObject b){return a.toString().compareTo(b.toString());}});
-            for(JSONObject r:orderedRoutes){
-                int family=r.getInt("family"),table=r.getInt("table");if(family!=2&&family!=10)continue;
-                if(table!=255&&r.getInt("prefix")==0&&r.getInt("type")==1)anyDefaultInterfaces.add(r.getInt("oif"));
+            ParsedRoute[] orderedRoutes=new ParsedRoute[ra.length()];
+            for(int i=0;i<ra.length();i++)orderedRoutes[i]=new ParsedRoute(ra.getJSONObject(i));
+            Arrays.sort(orderedRoutes);
+            for(ParsedRoute r:orderedRoutes){
+                int family=r.family,table=r.table;if(family!=2&&family!=10)continue;
+                if(table!=255&&r.prefix==0&&r.type==1)anyDefaultInterfaces.add(r.oif);
                 if(table!=254&&table!=253)continue;
-                if(r.getBoolean("multipath")||r.getInt("sourcePrefix")!=0||r.getInt("tos")!=0)throw new IOException("Unsupported host route selection");
-                int kind=r.getInt("type"),index=r.getInt("oif"),prefix=r.getInt("prefix");Draft d=drafts.get(index);
+                if(r.multipath||r.sourcePrefix!=0||r.tos!=0)throw new IOException("Unsupported host route selection");
+                int kind=r.type,index=r.oif,prefix=r.prefix;Draft d=drafts.get(index);
                 if(d!=null&&(kind==1||kind==7||kind==9)){
-                    String destination=r.getString("destination");if(destination.length()==0)destination=family==2?"0.0.0.0":"::";
-                    String gateway=r.getString("gateway");d.lp.addRoute(new RouteInfo(new IpPrefix(numeric(destination,index),prefix),gateway.length()==0?null:numeric(gateway,index),d.name,kind));
+                    String destination=r.destination.length()==0?(family==2?"0.0.0.0":"::"):r.destination;
+                    String gateway=r.gateway;d.lp.addRoute(new RouteInfo(new IpPrefix(numeric(destination,index),prefix),gateway.length()==0?null:numeric(gateway,index),d.name,kind));
                 }
                 if(prefix!=0)continue;
                 // Unsupported blocking/default forms prevent a guessed usable default.
                 if(kind!=1||!rawLinks.containsKey(index))throw new IOException("Unsupported or inconsistent host default route");
-                int rank=table==254?0:1,metric=r.getInt("metric");if(metric<0)throw new IOException("Unsupported route metric");
+                int rank=table==254?0:1,metric=r.metric;if(metric<0)throw new IOException("Unsupported route metric");
                 if(!bestTable.containsKey(family)||rank<bestTable.get(family)||(rank==bestTable.get(family)&&metric<bestMetric.get(family))){bestTable.put(family,rank);bestMetric.put(family,metric);defaultIndex.put(family,index);}
                 else if(rank==bestTable.get(family)&&metric==bestMetric.get(family)&&index!=defaultIndex.get(family))throw new IOException("Ambiguous equal-cost default routes");
             }

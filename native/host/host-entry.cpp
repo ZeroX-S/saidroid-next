@@ -16,7 +16,9 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <utility>
 int sd_art_main(int, char **);
+int sd_zygote_main(const fs::path &root, int argc, char **argv);
 int sd_manager_main(const fs::path &);
 static GDBusConnection *bus;
 static std::string instance;
@@ -338,6 +340,17 @@ static void env(const char *key, const std::string &value) {
   if (setenv(key, value.c_str(), 1))
     throw std::runtime_error("Cannot set runtime environment");
 }
+static bool runtime_preload_ready(const fs::path &root) {
+  const char *preload_root = getenv("SAILDROID_PRELOAD_ROOT");
+  if (!preload_root || fs::path(preload_root) != root)
+    return false;
+  const char *tunables = getenv("GLIBC_TUNABLES");
+  if (!tunables || !strstr(tunables, "glibc.pthread.rseq=0"))
+    return false;
+  if (!dlsym(RTLD_DEFAULT, "bionic_dlopen"))
+    return false;
+  return true;
+}
 static void environment(const fs::path &root) {
   auto account = getpwuid(getuid());
   if (!account)
@@ -380,7 +393,8 @@ static void environment(const fs::path &root) {
   }
   for (auto key : {"SAILDROID_HEADLESS", "SAILDROID_STARTUP_ICON",
                    "SAILDROID_CONTROL_SOCKET", "SAILDROID_APP_LAUNCH_ID",
-                   "SAILDROID_PACKAGE", "SAILDROID_DATA_DIR", "SAILDROID_DESKTOP_ID"})
+                   "SAILDROID_PACKAGE", "SAILDROID_DATA_DIR", "SAILDROID_DESKTOP_ID",
+                   "SAILDROID_PRELOAD_ROOT"})
     unsetenv(key);
   env("SAILDROID_HWUI", "1");
   env("EGL_PLATFORM", "wayland");
@@ -390,8 +404,23 @@ static void environment(const fs::path &root) {
   env("WAYLAND_DISPLAY", "../../display/wayland-0");
 }
 static bool valid(const std::string &s) {
-  return std::regex_match(
-      s, std::regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+"));
+  return valid_package_ident(s);
+}
+static std::string prepare_app_jit_profile(const std::string &package) {
+  try {
+    fs::path prof_dir = fs::path("/home/art/data/cur_profile") / package;
+    fs::create_directories(prof_dir);
+    chmod(prof_dir.c_str(), 0700);
+    fs::path prof_file = prof_dir / "primary.prof";
+    int pfd = open(prof_file.c_str(),
+                   O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (pfd >= 0) {
+      close(pfd);
+      return prof_file.string();
+    }
+  } catch (...) {
+  }
+  return {};
 }
 static Json app_record(const std::string &name) {
   if (!valid(name) || name == "android" || name.rfind("org.saildroid.", 0) == 0)
@@ -471,12 +500,341 @@ static void connect_manager(const fs::path &root) {
     throw std::runtime_error("Native manager did not become ready");
   sd_label_host_workers();
 }
+static void verify_native_preload_owners(const fs::path &root) {
+  if (fs::exists(root / "lib/libsdstrictmath-fdlibm.so")) {
+    Dl_info owner{};
+    void *entry = dlsym(RTLD_DEFAULT, "ieee_exp");
+    if (!entry || !dladdr(entry, &owner) || !owner.dli_fname ||
+        fs::canonical(owner.dli_fname) != root / "lib/libsdstrictmath-fdlibm.so")
+      throw std::runtime_error("StrictMath native implementation owner differs");
+    std::cerr << "SDHOST=native_math|backend=fdlibm|byte_order=little"
+                 "|owner=component-private|host_libc_math=unchanged\n";
+  }
+  if (fs::exists(root / "lib/libsdcharacter-icu63.so")) {
+    Dl_info owner{}, icu_owner{};
+    void *entry = dlsym(RTLD_DEFAULT, "_Z21Character_getTypeImplP7_JNIEnvP7_jclassi");
+    void *version_entry = dlsym(RTLD_DEFAULT, "u_getVersion_63");
+    void *unicode_entry = dlsym(RTLD_DEFAULT, "u_getUnicodeVersion_63");
+    if (!entry || !dladdr(entry, &owner) || !owner.dli_fname ||
+        fs::canonical(owner.dli_fname) != root / "lib/libsdcharacter-icu63.so" ||
+        !version_entry || !unicode_entry || !dladdr(version_entry, &icu_owner) ||
+        !icu_owner.dli_fname ||
+        fs::canonical(icu_owner.dli_fname) != root / "lib/libicuuc.so.63")
+      throw std::runtime_error("Character native implementation owner differs");
+    unsigned char version[4]{}, unicode[4]{};
+    reinterpret_cast<void (*)(unsigned char *)>(version_entry)(version);
+    reinterpret_cast<void (*)(unsigned char *)>(unicode_entry)(unicode);
+    if (version[0] != 63 || version[1] != 2 || unicode[0] != 11 || unicode[1] != 0)
+      throw std::runtime_error("Character native Unicode data version differs");
+    std::cerr << "SDHOST=native_character|backend=icu63|owner=component-private"
+              << "|unicode=" << unsigned(unicode[0]) << '.' << unsigned(unicode[1])
+              << "|jni_registration=original\n";
+  }
+}
+static void apply_app_sandbox(const fs::path &root, const Json &manifest) {
+  if (chdir("/") != 0)
+    throw std::runtime_error("Cannot establish Android application working directory");
+  std::cerr << "SDHOST=app_working_directory|cwd=/|scope=application-process\n";
+  if (manifest.contains("private_commands")) {
+    auto commands = manifest.at("private_commands");
+    if (commands.at("schema") != "saildroid-private-commands-v1")
+      throw std::runtime_error("Unsupported private application commands");
+    auto executable = fs::canonical(root / "bin/touch");
+    if (executable != root / "bin/touch")
+      throw std::runtime_error("Private application commands escaped component");
+    trusted(executable);
+    const char *inherited = getenv("PATH");
+    env("PATH", (root / "bin").string() + ":" +
+        (inherited ? inherited : "/usr/bin:/bin"));
+    std::cerr << "SDHOST=app_commands|backend=android10-toybox|owner=component-private"
+                 "|scope=application-process\n";
+  }
+  if (!sd_install_app_filesystem_policy())
+    throw std::runtime_error("Cannot enforce Android app hardlink restriction");
+  std::cerr << "SDHOST=app_filesystem_policy|hardlinks=denied|errno=EACCES"
+               "|existing_threads=synchronized|scope=application-process\n";
+}
+int sd_host_post_fork_setup(
+    const fs::path &root, const std::vector<std::string> &req_args,
+    std::vector<std::pair<std::string, std::string>> &java_props,
+    bool &out_debuggable) {
+  try {
+    launch_mono_ms = monotonic_ms();
+    bus = nullptr;
+    registered = false;
+    heavy_held.store(false, std::memory_order_relaxed);
+
+    std::string package, service, activity, provider, receiver, process, owner, desktop;
+    fs::path requested_root;
+    for (size_t i = 0; i < req_args.size(); ++i) {
+      const std::string &a = req_args[i];
+      auto value = [&]() -> const std::string & {
+        if (++i >= req_args.size())
+          throw std::runtime_error("Missing Zygote launch argument");
+        return req_args[i];
+      };
+      if (a == "--package")
+        package = value();
+      else if (a == "--service")
+        service = value();
+      else if (a == "--activity-process")
+        activity = value();
+      else if (a == "--provider-process")
+        provider = value();
+      else if (a == "--receiver-process")
+        receiver = value();
+      else if (a == "--process")
+        process = value();
+      else if (a == "--owner-launch")
+        owner = value();
+      else if (a == "--desktop-token")
+        desktop = value();
+      else if (a == "--component")
+        requested_root = value();
+      else
+        throw std::runtime_error("Unsupported Zygote launch option: " + a);
+    }
+    if (!requested_root.empty() && fs::canonical(requested_root) != root)
+      throw std::runtime_error("Component identity differs");
+    if (package.empty())
+      throw std::runtime_error("Missing package");
+
+    instance =
+        package +
+        (process.empty() ? "" : ".service." + sha(process).substr(0, 16));
+    connect_manager(root);
+    Json app = app_record(package);
+    std::string id = "org.saildroid.app.p" + sha(package).substr(0, 20),
+                launch = nonce(),
+                role = process.empty() ? "activity" : "service";
+    if (setsid() < 0 && getpgrp() != getpid())
+      throw std::runtime_error("Cannot establish host process group");
+    Json record = {{"package", package},
+                   {"role", role},
+                   {"service", service},
+                   {"activity_component", activity},
+                   {"provider_component", provider},
+                   {"receiver_component", receiver},
+                   {"process_name", process.empty() ? package : process},
+                   {"launch_id", launch},
+                   {"owner_launch_id", owner},
+                   {"component", root.string()},
+                   {"app_id", id},
+                   {"socket", (runtime_dir() /
+                               ("window-" + launch.substr(0, 20) + ".sock"))
+                                  .string()}};
+    fs::path logdir = "/home/art/data/logs/" + package;
+    fs::create_directories(logdir);
+    chmod(logdir.c_str(), 0700);
+    auto log = logdir / ("native-" + launch + ".log");
+    record["log"] = log.string();
+    if (app.contains("_record_sha256"))
+      record["app_record_sha256"] = app.at("_record_sha256");
+
+    auto v =
+        call(bus, "RegisterHost",
+             g_variant_new("(ss)", instance.c_str(), record.dump().c_str()));
+    gboolean accepted;
+    const char *text;
+    g_variant_get(v, "(b&s)", &accepted, &text);
+    Json result = Json::parse(text);
+    g_variant_unref(v);
+    if (!accepted) {
+      if (role == "activity") {
+        for (int i = 0; i < 100; i++) {
+          try {
+            auto activated = call(
+                bus, "ActivateApplication",
+                g_variant_new("(ss)", instance.c_str(),
+                              result.at("launch_id").get<std::string>().c_str()));
+            g_variant_unref(activated);
+            return 1; // Duplicate activation handled cleanly.
+          } catch (...) {
+          }
+          if (!alive(result))
+            break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+      }
+      return 1;
+    }
+    registered = true;
+    int fd = open(log.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0)
+      throw std::runtime_error("Cannot open host log");
+    dup2(fd, STDOUT_FILENO);
+    dup2(fd, STDERR_FILENO);
+    close(fd);
+    std::cerr << "SDHOST=registered|pid=" << getpid()
+              << "|start_ticks=" << start_ticks(getpid())
+              << "|component=" << root << "|launch=" << launch
+              << "|zygote=true\n";
+    std::cerr << "SDHOST=phase|name=launch|mono_ms=" << launch_mono_ms
+              << "|since_launch_ms=0\n";
+    sd_host_phase("registered");
+    verify_native_preload_owners(root);
+
+    fs::path data = app.at("data").get<std::string>();
+    fs::create_directories(data);
+    chmod(data.c_str(), 0700);
+    for (auto child : {"cache", "files", "code_cache", "device-protected"}) {
+      fs::create_directories(data / child);
+      chmod((data / child).c_str(), 0700);
+    }
+    for (auto key : {"SAILDROID_HEADLESS", "SAILDROID_STARTUP_ICON",
+                     "SAILDROID_DESKTOP_ID"})
+      unsetenv(key);
+    env("SAILDROID_PACKAGE", package);
+    env("SAILDROID_DATA_DIR", data);
+    env("SAILDROID_CONTROL_SOCKET", record.at("socket"));
+    env("SAILDROID_APP_LAUNCH_ID", process.empty() ? launch : owner);
+    env("SAILDROID_HOST_INSTANCE", instance);
+    env("SAILDROID_HOST_LAUNCH_ID", launch);
+    if (role == "activity") {
+      env("SAILDROID_DESKTOP_ID", id);
+      if (app.contains("icon"))
+        env("SAILDROID_STARTUP_ICON", app.at("icon"));
+    } else {
+      env("SAILDROID_HEADLESS", "1");
+    }
+
+    out_debuggable = app.value("debuggable", false);
+    java_props.clear();
+    java_props.emplace_back("saidroid.package", package);
+    java_props.emplace_back("saidroid.apk", app.at("apk").get<std::string>());
+    java_props.emplace_back("saidroid.native", app.at("native").get<std::string>());
+    java_props.emplace_back("saidroid.data", data.string());
+    java_props.emplace_back("saidroid.package.debuggable",
+                            out_debuggable ? "true" : "false");
+    std::string prof = prepare_app_jit_profile(package);
+    if (!prof.empty())
+      java_props.emplace_back("saidroid.profile", prof);
+    if (!service.empty()) {
+      java_props.emplace_back("saidroid.service", service);
+      java_props.emplace_back("saidroid.process", process);
+    }
+    if (!activity.empty()) {
+      java_props.emplace_back("saidroid.activity", activity);
+      java_props.emplace_back("saidroid.process", process);
+    }
+    if (!provider.empty()) {
+      java_props.emplace_back("saidroid.provider", provider);
+      java_props.emplace_back("saidroid.process", process);
+    }
+    if (!receiver.empty()) {
+      java_props.emplace_back("saidroid.receiver", receiver);
+      java_props.emplace_back("saidroid.process", process);
+    }
+
+    Json manifest = read_json(root / "runtime.json");
+    apply_app_sandbox(root, manifest);
+    return 0;
+  } catch (const std::exception &e) {
+    std::cerr << "SDHOST=zygote_child_failed|" << e.what() << '\n';
+    return 125;
+  }
+}
+extern "C" void sd_host_notify_exited() {
+  if (registered && bus) {
+    try {
+      state("exited");
+    } catch (...) {
+    }
+  }
+}
 static void print_limits() {
   rlimit l;
   getrlimit(RLIMIT_NICE, &l);
   std::cout << "{\"uid\":" << getuid() << ",\"nice_limit\":" << l.rlim_cur
             << ",\"effective_capabilities\":0,\"no_new_privs\":"
             << prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) << "}\n";
+}
+static std::vector<std::string> build_common_art_args(const fs::path &root,
+                                                      const Json &manifest,
+                                                      bool app_heap_policy,
+                                                      size_t *hidden_api_slot) {
+  std::string boot, locations;
+  for (auto &j : manifest.at("boot_jars")) {
+    fs::path path = fs::canonical(root / j.get<std::string>());
+    auto relative = path.lexically_relative(root);
+    if (relative.empty() || *relative.begin() == "..")
+      throw std::runtime_error("Boot entry escaped");
+    trusted(path);
+    if (!boot.empty())
+      boot += ':';
+    boot += path.string();
+    if (!locations.empty())
+      locations += ':';
+    locations += std::string(kStableRoot) + "/" + j.get<std::string>();
+  }
+  auto hidden_api = manifest.value("hidden_api", Json::object());
+  if (!hidden_api.empty()) {
+    if (hidden_api.at("schema") != "saildroid-hiddenapi-v1" ||
+        hidden_api.at("policy") != "enabled" ||
+        !hidden_api.at("platform_runtime_boot").get<bool>())
+      throw std::runtime_error("Unsupported platform hidden API policy");
+    auto platform_runtime = fs::canonical(root / "lib/runtime.jar");
+    trusted(platform_runtime);
+    boot += ':' + platform_runtime.string();
+    locations += std::string(":") + kStableRoot + "/lib/runtime.jar";
+  }
+  std::vector<std::string> args = {
+      (root / "libexec/saildroid-app").string(),
+      "-Xnoimage-dex2oat",
+      "-Xbootclasspath:" + boot,
+      "-Xbootclasspath-locations:" + locations,
+      "-Djava.library.path=" + (root / "lib").string() + ":" +
+          (root / "android-libs").string() + ":/home/art/lib",
+      "-Dsaidroid.bridge.library=" + (root / "lib/libsdbridge.so").string(),
+      "-Dsaidroid.window.library=" + (root / "lib/libsdwindow.so").string(),
+      "-Dsaidroid.ime.library=" + (root / "lib/libsdmaliit.so").string(),
+      "-Dsaidroid.native.runtime=" + (root / "android-libs").string()};
+  if (app_heap_policy) {
+    int initial_mb = 32, min_free_mb = 8, max_free_mb = 48;
+    double target = 0.75;
+    const char *source = "default";
+    if (manifest.contains("art_heap_policy")) {
+      const auto &policy = manifest.at("art_heap_policy");
+      if (policy.at("schema") != "saidroid-art-heap-policy-v1")
+        throw std::runtime_error("Unsupported ART heap policy");
+      initial_mb = policy.at("initial_mb").get<int>();
+      min_free_mb = policy.at("min_free_mb").get<int>();
+      max_free_mb = policy.at("max_free_mb").get<int>();
+      target = policy.at("target_utilization").get<double>();
+      source = "runtime-json";
+    }
+    if (initial_mb < 2 || initial_mb > 64 || min_free_mb < 1 ||
+        max_free_mb < min_free_mb || max_free_mb > 64 || target < 0.1 ||
+        target > 0.95)
+      throw std::runtime_error("Unsupported ART heap policy values");
+    char utilization[32];
+    snprintf(utilization, sizeof(utilization), "%.2f", target);
+    args.push_back("-Xms" + std::to_string(initial_mb) + "m");
+    args.push_back("-XX:HeapMinFree=" + std::to_string(min_free_mb) + "m");
+    args.push_back("-XX:HeapMaxFree=" + std::to_string(max_free_mb) + "m");
+    args.push_back(std::string("-XX:HeapTargetUtilization=") + utilization);
+    args.push_back("-Xjitthreshold:2500");
+    args.push_back("-Xjitwarmupthreshold:1250");
+    args.push_back("-Xjitmaxsize:32m");
+    args.push_back("-Xjitsaveprofilinginfo");
+    std::cerr << "SDHOST=heap_policy|initial_mb=" << initial_mb
+              << "|min_free_mb=" << min_free_mb
+              << "|max_free_mb=" << max_free_mb << "|target=" << utilization
+              << "|max_heap=unchanged|source=" << source << '\n';
+  }
+  if (manifest.contains("private_art_agent")) {
+    auto art_library = fs::canonical(root / "lib/libart.so");
+    trusted(art_library);
+    args.push_back("-Dsaidroid.art.library=" + art_library.string());
+  }
+  if (hidden_api_slot)
+    *hidden_api_slot = args.size();
+  if (!hidden_api.empty())
+    args.push_back("-Xhidden-api-policy:enabled");
+  if (manifest.value("binder_device", Json()).is_string())
+    args.push_back("-Dsaidroid.binder.driver=" +
+                   manifest.at("binder_device").get<std::string>());
+  return args;
 }
 int main(int argc, char **argv) {
   // The launcher stage records its start; the re-executed runtime stage
@@ -506,7 +864,7 @@ int main(int argc, char **argv) {
     }
     auto root = own_root();
     std::string package, service, activity, provider, receiver, process, action, owner, install, desktop, instrumentation;
-    bool manager = false, broker = false, runtime = false, session = false;
+    bool manager = false, broker = false, runtime = false, session = false, zygote = false;
     fs::path requested_root;
     for (int i = 1; i < argc; i++) {
       std::string a = argv[i];
@@ -523,6 +881,8 @@ int main(int argc, char **argv) {
         manager = true;
       else if (a == "--broker")
         broker = true;
+      else if (a == "--zygote")
+        zygote = true;
       else if (a == "--service")
         service = value();
       else if (a == "--activity-process")
@@ -568,6 +928,47 @@ int main(int argc, char **argv) {
       dup2(fd, 2);
       close(fd);
       return sd_manager_main(root);
+    }
+    if (zygote) {
+      if (!runtime && runtime_preload_ready(root)) {
+        environment(root);
+        runtime = true;
+      }
+      if (!runtime) {
+        environment(root);
+        std::string host_exe = (root / "libexec/saildroid-host").string();
+        char *raw[] = {host_exe.data(), (char *)"--zygote", (char *)"--runtime",
+                       nullptr};
+        execv(raw[0], raw);
+        throw std::runtime_error("Zygote environment exec failed");
+      }
+      signal(SIGPIPE, SIG_IGN);
+      signal(SIGCHLD, SIG_IGN);
+      sigset_t art_sigset;
+      sigemptyset(&art_sigset);
+      sigaddset(&art_sigset, SIGQUIT);
+      sigaddset(&art_sigset, SIGUSR1);
+      pthread_sigmask(SIG_BLOCK, &art_sigset, nullptr);
+      int zlog = open((runtime_dir() / "zygote.log").c_str(),
+                      O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC | O_NOFOLLOW,
+                      0600);
+      if (zlog >= 0) {
+        dup2(zlog, STDOUT_FILENO);
+        dup2(zlog, STDERR_FILENO);
+        close(zlog);
+      }
+      Json manifest = read_json(root / "runtime.json");
+      std::vector<std::string> args =
+          build_common_art_args(root, manifest, true, nullptr);
+      args.push_back("-cp");
+      args.push_back((root / "lib/runtime.jar").string());
+      args.push_back("SdRuntime");
+      std::vector<char *> raw;
+      for (auto &s : args)
+        raw.push_back(s.data());
+      raw.push_back(nullptr);
+      unsetenv("LD_PRELOAD");
+      return sd_zygote_main(root, static_cast<int>(args.size()), raw.data());
     }
     if (requested_root.empty())
       requested_root = root;
@@ -708,20 +1109,24 @@ int main(int argc, char **argv) {
       _exit(125);
     }
     if (!runtime && action.empty()) {
-      connect_manager(root);
-      environment(root);
-      std::vector<std::string> args;
-      args.emplace_back((root / "libexec/saildroid-host").string());
-      for (int i = 1; i < argc; i++)
-        args.emplace_back(argv[i]);
-      args.emplace_back("--runtime");
-      std::vector<char *> raw;
-      for (auto &s : args)
-        raw.push_back(s.data());
-      raw.push_back(nullptr);
-      env("SAILDROID_LAUNCH_MONO_MS", std::to_string(launch_mono_ms));
-      execv(raw[0], raw.data());
-      throw std::runtime_error("Host environment exec failed");
+      if (runtime_preload_ready(root)) {
+        environment(root);
+        runtime = true;
+      } else {
+        environment(root);
+        std::vector<std::string> args;
+        args.emplace_back((root / "libexec/saildroid-host").string());
+        for (int i = 1; i < argc; i++)
+          args.emplace_back(argv[i]);
+        args.emplace_back("--runtime");
+        std::vector<char *> raw;
+        for (auto &s : args)
+          raw.push_back(s.data());
+        raw.push_back(nullptr);
+        env("SAILDROID_LAUNCH_MONO_MS", std::to_string(launch_mono_ms));
+        execv(raw[0], raw.data());
+        throw std::runtime_error("Host environment exec failed");
+      }
     }
     if (runtime && action.empty() && !broker && !session) {
       signal(SIGPIPE, SIG_IGN);
@@ -876,35 +1281,7 @@ int main(int argc, char **argv) {
     std::cerr << "SDHOST=phase|name=launch|mono_ms=" << launch_mono_ms
               << "|since_launch_ms=0\n";
     sd_host_phase("registered");
-    if (fs::exists(root / "lib/libsdstrictmath-fdlibm.so")) {
-      Dl_info owner{};
-      void *entry = dlsym(RTLD_DEFAULT, "ieee_exp");
-      if (!entry || !dladdr(entry, &owner) || !owner.dli_fname ||
-          fs::canonical(owner.dli_fname) != root / "lib/libsdstrictmath-fdlibm.so")
-        throw std::runtime_error("StrictMath native implementation owner differs");
-      std::cerr << "SDHOST=native_math|backend=fdlibm|byte_order=little"
-                   "|owner=component-private|host_libc_math=unchanged\n";
-    }
-    if (fs::exists(root / "lib/libsdcharacter-icu63.so")) {
-      Dl_info owner{}, icu_owner{};
-      void *entry = dlsym(RTLD_DEFAULT, "_Z21Character_getTypeImplP7_JNIEnvP7_jclassi");
-      void *version_entry = dlsym(RTLD_DEFAULT, "u_getVersion_63");
-      void *unicode_entry = dlsym(RTLD_DEFAULT, "u_getUnicodeVersion_63");
-      if (!entry || !dladdr(entry, &owner) || !owner.dli_fname ||
-          fs::canonical(owner.dli_fname) != root / "lib/libsdcharacter-icu63.so" ||
-          !version_entry || !unicode_entry || !dladdr(version_entry, &icu_owner) ||
-          !icu_owner.dli_fname ||
-          fs::canonical(icu_owner.dli_fname) != root / "lib/libicuuc.so.63")
-        throw std::runtime_error("Character native implementation owner differs");
-      unsigned char version[4]{}, unicode[4]{};
-      reinterpret_cast<void (*)(unsigned char *)>(version_entry)(version);
-      reinterpret_cast<void (*)(unsigned char *)>(unicode_entry)(unicode);
-      if (version[0] != 63 || version[1] != 2 || unicode[0] != 11 || unicode[1] != 0)
-        throw std::runtime_error("Character native Unicode data version differs");
-      std::cerr << "SDHOST=native_character|backend=icu63|owner=component-private"
-                << "|unicode=" << unsigned(unicode[0]) << '.' << unsigned(unicode[1])
-                << "|jni_registration=original\n";
-    }
+    verify_native_preload_owners(root);
     fs::path data = app.at("data").get<std::string>();
     fs::create_directories(data);
     chmod(data.c_str(), 0700);
@@ -927,96 +1304,22 @@ int main(int argc, char **argv) {
     if (broker)
       env("SAILDROID_READY_FILE", record.at("ready_file"));
     Json manifest = read_json(root / "runtime.json");
-    std::string boot, locations;
-    for (auto &j : manifest.at("boot_jars")) {
-      fs::path path = fs::canonical(root / j.get<std::string>());
-      auto relative = path.lexically_relative(root);
-      if (relative.empty() || *relative.begin() == "..")
-        throw std::runtime_error("Boot entry escaped");
-      trusted(path);
-      if (!boot.empty())
-        boot += ':';
-      boot += path.string();
-      if (!locations.empty())
-        locations += ':';
-      locations += std::string(kStableRoot) + "/" + j.get<std::string>();
-    }
     auto hidden_api = manifest.value("hidden_api", Json::object());
-    if (!hidden_api.empty()) {
-      if (hidden_api.at("schema") != "saildroid-hiddenapi-v1" ||
-          hidden_api.at("policy") != "enabled" ||
-          !hidden_api.at("platform_runtime_boot").get<bool>())
-        throw std::runtime_error("Unsupported platform hidden API policy");
-      auto platform_runtime = fs::canonical(root / "lib/runtime.jar");
-      trusted(platform_runtime);
-      // The platform host uses framework internals. Give only its fixed,
-      // root-owned DEX the boot domain; APK class loaders remain untrusted.
-      boot += ':' + platform_runtime.string();
-      locations += std::string(":") + kStableRoot + "/lib/runtime.jar";
-    }
-    std::vector<std::string> args = {
-        (root / "libexec/saildroid-app").string(),
-        "-Xnoimage-dex2oat",
-        "-Xbootclasspath:" + boot,
-        "-Xbootclasspath-locations:" + locations,
-        "-Djava.library.path=" + (root / "lib").string() + ":" +
-            (root / "android-libs").string() + ":/home/art/lib",
-        "-Dsaidroid.bridge.library=" + (root / "lib/libsdbridge.so").string(),
-        "-Dsaidroid.window.library=" + (root / "lib/libsdwindow.so").string(),
-        "-Dsaidroid.ime.library=" + (root / "lib/libsdmaliit.so").string(),
-        "-Dsaidroid.native.runtime=" + (root / "android-libs").string(),
-        "-Dsaidroid.package=" + package,
-        "-Dsaidroid.apk=" + app.at("apk").get<std::string>(),
-        "-Dsaidroid.native=" + app.at("native").get<std::string>(),
-        "-Dsaidroid.data=" + data.string()};
+    size_t hidden_api_option = 0;
+    std::vector<std::string> args =
+        build_common_art_args(root, manifest, !broker && !manager, &hidden_api_option);
+    args.push_back("-Dsaidroid.package=" + package);
+    args.push_back("-Dsaidroid.apk=" + app.at("apk").get<std::string>());
+    args.push_back("-Dsaidroid.native=" + app.at("native").get<std::string>());
+    args.push_back("-Dsaidroid.data=" + data.string());
     if (!broker && !manager) {
-      // Android-like application heap sizing. ART's library defaults (2 MiB
-      // initial heap, 512 KiB-2 MiB free) force dozens of GCs during startup,
-      // and a 16 MiB max-free cap causes constant CMS GC / HeapTrim thrashing
-      // on large modern apps with 70-120 MiB live heaps.
-      // The maximum heap size is unchanged.
-      int initial_mb = 32, min_free_mb = 8, max_free_mb = 48;
-      double target = 0.75;
-      const char *source = "default";
-      if (manifest.contains("art_heap_policy")) {
-        const auto &policy = manifest.at("art_heap_policy");
-        if (policy.at("schema") != "saidroid-art-heap-policy-v1")
-          throw std::runtime_error("Unsupported ART heap policy");
-        initial_mb = policy.at("initial_mb").get<int>();
-        min_free_mb = policy.at("min_free_mb").get<int>();
-        max_free_mb = policy.at("max_free_mb").get<int>();
-        target = policy.at("target_utilization").get<double>();
-        source = "runtime-json";
-      }
-      if (initial_mb < 2 || initial_mb > 64 || min_free_mb < 1 ||
-          max_free_mb < min_free_mb || max_free_mb > 64 || target < 0.1 ||
-          target > 0.95)
-        throw std::runtime_error("Unsupported ART heap policy values");
-      char utilization[32];
-      snprintf(utilization, sizeof(utilization), "%.2f", target);
-      args.push_back("-Xms" + std::to_string(initial_mb) + "m");
-      args.push_back("-XX:HeapMinFree=" + std::to_string(min_free_mb) + "m");
-      args.push_back("-XX:HeapMaxFree=" + std::to_string(max_free_mb) + "m");
-      args.push_back(std::string("-XX:HeapTargetUtilization=") + utilization);
-      std::cerr << "SDHOST=heap_policy|initial_mb=" << initial_mb
-                << "|min_free_mb=" << min_free_mb
-                << "|max_free_mb=" << max_free_mb << "|target=" << utilization
-                << "|max_heap=unchanged|source=" << source << '\n';
+      std::string prof = prepare_app_jit_profile(package);
+      if (!prof.empty())
+        args.push_back("-Dsaidroid.profile=" + prof);
     }
     bool debuggable=app.value("debuggable",false);
-    if (manifest.contains("private_art_agent")) {
-      auto art_library = fs::canonical(root / "lib/libart.so");
-      trusted(art_library);
-      args.push_back("-Dsaidroid.art.library=" + art_library.string());
-    }
-    size_t hidden_api_option=args.size();
-    if (!hidden_api.empty())
-      args.push_back("-Xhidden-api-policy:enabled");
     args.push_back(std::string("-Dsaidroid.package.debuggable=")+(debuggable?"true":"false"));
     if(debuggable){args.push_back("-Xcompiler-option");args.push_back("--debuggable");}
-    if (manifest.value("binder_device", Json()).is_string())
-      args.push_back("-Dsaidroid.binder.driver=" +
-                     manifest.at("binder_device").get<std::string>());
     if (!service.empty()) {
       args.push_back("-Dsaidroid.service=" + service);
       args.push_back("-Dsaidroid.process=" + process);
@@ -1076,29 +1379,7 @@ int main(int argc, char **argv) {
       raw.push_back(s.data());
     raw.push_back(nullptr);
     if (!broker && !manager) {
-      // Android application processes start at /. In particular, never inherit
-      // a trusted launcher's unsearchable working directory (for example /root).
-      if (chdir("/") != 0)
-        throw std::runtime_error("Cannot establish Android application working directory");
-      std::cerr << "SDHOST=app_working_directory|cwd=/|scope=application-process\n";
-      if (manifest.contains("private_commands")) {
-        auto commands = manifest.at("private_commands");
-        if (commands.at("schema") != "saildroid-private-commands-v1")
-          throw std::runtime_error("Unsupported private application commands");
-        auto executable = fs::canonical(root / "bin/touch");
-        if (executable != root / "bin/touch")
-          throw std::runtime_error("Private application commands escaped component");
-        trusted(executable);
-        const char *inherited = getenv("PATH");
-        env("PATH", (root / "bin").string() + ":" +
-            (inherited ? inherited : "/usr/bin:/bin"));
-        std::cerr << "SDHOST=app_commands|backend=android10-toybox|owner=component-private"
-                     "|scope=application-process\n";
-      }
-      if (!sd_install_app_filesystem_policy())
-        throw std::runtime_error("Cannot enforce Android app hardlink restriction");
-      std::cerr << "SDHOST=app_filesystem_policy|hardlinks=denied|errno=EACCES"
-                   "|existing_threads=synchronized|scope=application-process\n";
+      apply_app_sandbox(root, manifest);
     }
     unsetenv("LD_PRELOAD");
     int rc = sd_art_main(args.size(), raw.data());

@@ -175,7 +175,6 @@ static int sd_stack_from_proc_maps(uintptr_t sp_addr, void **out_base,
 
     for (;;) {
         if (used >= sizeof(buf) - 1) {
-            /* Line longer than 4KiB: drop oversized line cleanly. */
             char *nl = memchr(buf, '\n', used);
             if (nl) {
                 size_t drop = (size_t)(nl - buf + 1);
@@ -271,10 +270,6 @@ int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
     int saved_errno = errno;
     int self_call = pthread_equal(thread, pthread_self());
     int is_main_tid = self_call && ((long)syscall(SYS_gettid) == (long)getpid());
-    /* On the main thread, glibc's pthread_getattr_np invokes internal
-     * __getrlimit (__NR_prlimit64 = 261 on ARM64) without going through PLT,
-     * which triggers SIGSYS under Chromium's BaselinePolicyAndroid. Resolve
-     * main-thread self stack directly via openat(/proc/self/maps) + 163. */
     if (!is_main_tid) {
         sd_pthread_getattr_np_fn real_fn =
             atomic_load_explicit(&g_real_pthread_getattr_np, memory_order_acquire);
@@ -328,24 +323,27 @@ int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr) {
     return 0;
 }
 
-/* Android asks for another pthread's kernel TID, notably when registering
- * RenderThread. Delegate first to libpthread_bio.so.0's android_thread handle
- * table when loaded, falling back to glibc's pthread CPU clock ID in standalone
- * unit tests. */
+/* Delegate to libpthread_bio.so.0's zero-syscall Slab & handle registry first;
+ * fall back cleanly without mincore() when running standalone unit harnesses. */
+#define SD_DEFINE_NEXT_PROBE(fn_type, var_name, sym_name, self_fn) \
+    static _Atomic(fn_type) var_name; \
+    static _Atomic int var_name##_probed; \
+    static inline fn_type probe_##var_name(void) { \
+        if (__builtin_expect(!atomic_load_explicit(&var_name##_probed, memory_order_acquire), 0)) { \
+            fn_type fn = (fn_type)dlsym(RTLD_NEXT, sym_name); \
+            if (fn == (fn_type)(self_fn)) fn = NULL; \
+            atomic_store_explicit(&var_name, fn, memory_order_release); \
+            atomic_store_explicit(&var_name##_probed, 1, memory_order_release); \
+        } \
+        return atomic_load_explicit(&var_name, memory_order_acquire); \
+    }
+
 typedef int (*sd_bionic_gettid_fn)(uintptr_t);
-static _Atomic(sd_bionic_gettid_fn) g_next_gettid_np;
-static _Atomic int g_next_gettid_probed;
+int bionic_pthread_gettid_np(uintptr_t thread);
+SD_DEFINE_NEXT_PROBE(sd_bionic_gettid_fn, g_next_gettid_np, "bionic_pthread_gettid_np", bionic_pthread_gettid_np)
 
 int bionic_pthread_gettid_np(uintptr_t thread) {
-    if (!atomic_load_explicit(&g_next_gettid_probed, memory_order_acquire)) {
-        sd_bionic_gettid_fn fn =
-            (sd_bionic_gettid_fn)dlsym(RTLD_NEXT, "bionic_pthread_gettid_np");
-        if (fn == bionic_pthread_gettid_np) fn = NULL;
-        atomic_store_explicit(&g_next_gettid_np, fn, memory_order_release);
-        atomic_store_explicit(&g_next_gettid_probed, 1, memory_order_release);
-    }
-    sd_bionic_gettid_fn next_fn =
-        atomic_load_explicit(&g_next_gettid_np, memory_order_acquire);
+    sd_bionic_gettid_fn next_fn = probe_g_next_gettid_np();
     if (next_fn) return next_fn(thread);
 
     pthread_t host = (pthread_t)thread;
@@ -361,8 +359,6 @@ int bionic_pthread_gettid_np(uintptr_t thread) {
 typedef int (*sd_cond_clockwait_fn)(void *, void *, clockid_t, const struct timespec *);
 static _Atomic(sd_cond_clockwait_fn) g_bionic_cond_clockwait;
 
-/* Fix libpthread_bio.so.0's bionic_pthread_cond_timedwait_monotonic(_np), which
- * mistakenly treated abstime as a relative delta and waited on CLOCK_REALTIME. */
 int bionic_pthread_cond_timedwait_monotonic_np(void *cond, void *mutex,
                                                const struct timespec *abstime) {
     if (!cond || !mutex || !abstime) return EINVAL;
@@ -383,11 +379,18 @@ int bionic_pthread_cond_timedwait_monotonic(void *cond, void *mutex,
     return bionic_pthread_cond_timedwait_monotonic_np(cond, mutex, abstime);
 }
 
+typedef int (*sd_mutex_timedlock_fn)(void *, const struct timespec *);
+int bionic_pthread_mutex_timedlock(void *mutex, const struct timespec *abstime);
+SD_DEFINE_NEXT_PROBE(sd_mutex_timedlock_fn, g_next_mutex_timedlock, "bionic_pthread_mutex_timedlock", bionic_pthread_mutex_timedlock)
+
 typedef int (*sd_mutex_trylock_fn)(void *);
 static _Atomic(sd_mutex_trylock_fn) g_bionic_mutex_trylock;
 
 int bionic_pthread_mutex_timedlock(void *mutex, const struct timespec *abstime) {
     if (!mutex || !abstime) return EINVAL;
+    sd_mutex_timedlock_fn next_fn = probe_g_next_mutex_timedlock();
+    if (next_fn) return next_fn(mutex, abstime);
+
     sd_mutex_trylock_fn trylock_fn =
         atomic_load_explicit(&g_bionic_mutex_trylock, memory_order_acquire);
     if (!trylock_fn) {
@@ -399,39 +402,61 @@ int bionic_pthread_mutex_timedlock(void *mutex, const struct timespec *abstime) 
         int rc = trylock_fn(mutex);
         if (rc == 0 || rc != EBUSY) return rc;
     }
-    return pthread_mutex_timedlock(*(pthread_mutex_t **)mutex, abstime);
+    void *host = NULL;
+    memcpy(&host, mutex, sizeof(host));
+    return host ? pthread_mutex_timedlock((pthread_mutex_t *)host, abstime) : EINVAL;
 }
 
-static int sd_ptr_is_mapped(void *ptr, size_t sz) {
-    if (!ptr) return 0;
-    long ps = sysconf(_SC_PAGESIZE);
-    size_t page = (ps > 0) ? (size_t)ps : 4096u;
-    uintptr_t aligned = (uintptr_t)ptr & ~(page - 1u);
-    size_t span = ((uintptr_t)ptr - aligned) + sz;
-    size_t pages = (span + page - 1u) / page;
-    unsigned char vec[16];
-    if (pages > sizeof(vec)) return 1;
-    return mincore((void *)aligned, span, vec) == 0;
+static inline int sd_nonnull_aligned_ptr(const void *ptr) {
+    uintptr_t addr = (uintptr_t)ptr;
+    return addr >= 0x10000u && (addr & (sizeof(void *) - 1u)) == 0u;
 }
+
+typedef int (*sd_attr_setpshared_fn)(void *, int);
+typedef int (*sd_attr_getpshared_fn)(const void *, int *);
+typedef int (*sd_attr_setguard_fn)(void *, size_t);
+typedef int (*sd_attr_getguard_fn)(const void *, size_t *);
+
+int bionic_pthread_mutexattr_setpshared(void *attr, int pshared);
+int bionic_pthread_mutexattr_getpshared(const void *attr, int *pshared);
+int bionic_pthread_attr_setguardsize(void *attr, size_t guardsize);
+int bionic_pthread_attr_getguardsize(const void *attr, size_t *guardsize);
+
+SD_DEFINE_NEXT_PROBE(sd_attr_setpshared_fn, g_next_mtx_setpshared, "bionic_pthread_mutexattr_setpshared", bionic_pthread_mutexattr_setpshared)
+SD_DEFINE_NEXT_PROBE(sd_attr_getpshared_fn, g_next_mtx_getpshared, "bionic_pthread_mutexattr_getpshared", bionic_pthread_mutexattr_getpshared)
+SD_DEFINE_NEXT_PROBE(sd_attr_setguard_fn, g_next_attr_setguard, "bionic_pthread_attr_setguardsize", bionic_pthread_attr_setguardsize)
+SD_DEFINE_NEXT_PROBE(sd_attr_getguard_fn, g_next_attr_getguard, "bionic_pthread_attr_getguardsize", bionic_pthread_attr_getguardsize)
 
 int bionic_pthread_mutexattr_setpshared(void *attr, int pshared) {
-    if (!attr || !sd_ptr_is_mapped(*(void **)attr, sizeof(pthread_mutexattr_t))) return EINVAL;
-    return pthread_mutexattr_setpshared(*(pthread_mutexattr_t **)attr, pshared);
+    sd_attr_setpshared_fn next_fn = probe_g_next_mtx_setpshared();
+    if (next_fn) return next_fn(attr, pshared);
+    void *p = attr ? *(void **)attr : NULL;
+    if (!sd_nonnull_aligned_ptr(p)) return EINVAL;
+    return pthread_mutexattr_setpshared((pthread_mutexattr_t *)p, pshared);
 }
 
 int bionic_pthread_mutexattr_getpshared(const void *attr, int *pshared) {
-    if (!attr || !pshared || !sd_ptr_is_mapped(*(void *const *)attr, sizeof(pthread_mutexattr_t))) return EINVAL;
-    return pthread_mutexattr_getpshared(*(pthread_mutexattr_t *const *)attr, pshared);
+    sd_attr_getpshared_fn next_fn = probe_g_next_mtx_getpshared();
+    if (next_fn) return next_fn(attr, pshared);
+    const void *p = attr ? *(void *const *)attr : NULL;
+    if (!pshared || !sd_nonnull_aligned_ptr(p)) return EINVAL;
+    return pthread_mutexattr_getpshared((const pthread_mutexattr_t *)p, pshared);
 }
 
 int bionic_pthread_attr_setguardsize(void *attr, size_t guardsize) {
-    if (!attr || !sd_ptr_is_mapped(*(void **)attr, sizeof(pthread_attr_t))) return EINVAL;
-    return pthread_attr_setguardsize(*(pthread_attr_t **)attr, guardsize);
+    sd_attr_setguard_fn next_fn = probe_g_next_attr_setguard();
+    if (next_fn) return next_fn(attr, guardsize);
+    void *p = attr ? *(void **)attr : NULL;
+    if (!sd_nonnull_aligned_ptr(p)) return EINVAL;
+    return pthread_attr_setguardsize((pthread_attr_t *)p, guardsize);
 }
 
 int bionic_pthread_attr_getguardsize(const void *attr, size_t *guardsize) {
-    if (!attr || !guardsize || !sd_ptr_is_mapped(*(void *const *)attr, sizeof(pthread_attr_t))) return EINVAL;
-    return pthread_attr_getguardsize(*(pthread_attr_t *const *)attr, guardsize);
+    sd_attr_getguard_fn next_fn = probe_g_next_attr_getguard();
+    if (next_fn) return next_fn(attr, guardsize);
+    const void *p = attr ? *(void *const *)attr : NULL;
+    if (!guardsize || !sd_nonnull_aligned_ptr(p)) return EINVAL;
+    return pthread_attr_getguardsize((const pthread_attr_t *)p, guardsize);
 }
 
 int bionic_pthread_once(pthread_once_t *once_control, void (*init_routine)(void)) {
@@ -456,53 +481,90 @@ int bionic_pthread_setspecific(pthread_key_t key, const void *value) {
     return pthread_setspecific(key, value);
 }
 
+typedef int (*sd_rwlock_op_fn)(void *);
+typedef int (*sd_rwlock_timed_fn)(void *, const struct timespec *);
+typedef int (*sd_sem_getvalue_fn)(void *, int *);
+
+int bionic_pthread_rwlock_tryrdlock(void *rwlock);
+int bionic_pthread_rwlock_trywrlock(void *rwlock);
+int bionic_pthread_rwlock_timedrdlock(void *rwlock, const struct timespec *abstime);
+int bionic_pthread_rwlock_timedwrlock(void *rwlock, const struct timespec *abstime);
+int bionic_sem_getvalue(void *sem, int *sval);
+
+SD_DEFINE_NEXT_PROBE(sd_rwlock_op_fn, g_next_rw_tryrd, "bionic_pthread_rwlock_tryrdlock", bionic_pthread_rwlock_tryrdlock)
+SD_DEFINE_NEXT_PROBE(sd_rwlock_op_fn, g_next_rw_trywr, "bionic_pthread_rwlock_trywrlock", bionic_pthread_rwlock_trywrlock)
+SD_DEFINE_NEXT_PROBE(sd_rwlock_timed_fn, g_next_rw_timedrd, "bionic_pthread_rwlock_timedrdlock", bionic_pthread_rwlock_timedrdlock)
+SD_DEFINE_NEXT_PROBE(sd_rwlock_timed_fn, g_next_rw_timedwr, "bionic_pthread_rwlock_timedwrlock", bionic_pthread_rwlock_timedwrlock)
+SD_DEFINE_NEXT_PROBE(sd_sem_getvalue_fn, g_next_sem_getvalue, "bionic_sem_getvalue", bionic_sem_getvalue)
+
+/* Standalone fallback slab when libpthread_bio.so.0 is not preloaded in unit tests. */
+#define SD_FALLBACK_RW_MAGIC 0x53445257u
 static pthread_mutex_t g_rwlock_lazy_guard = PTHREAD_MUTEX_INITIALIZER;
-static pthread_rwlock_t *sd_ensure_rwlock(void *rwlock) {
-    if (!rwlock) return NULL;
+static pthread_rwlock_t *sd_fallback_rwlock(void *rwlock) {
+    if (!rwlock || ((uintptr_t)rwlock & 3u) != 0u) return NULL;
+    uint32_t *w = (uint32_t *)rwlock;
+    if (__atomic_load_n(&w[2], __ATOMIC_ACQUIRE) == SD_FALLBACK_RW_MAGIC) {
+        void *p = NULL;
+        memcpy(&p, rwlock, sizeof(p));
+        return (pthread_rwlock_t *)p;
+    }
     pthread_mutex_lock(&g_rwlock_lazy_guard);
-    pthread_rwlock_t *host = *(pthread_rwlock_t **)rwlock;
-    if (!sd_ptr_is_mapped(host, sizeof(void *))) {
-        host = mmap(NULL, sizeof(*host), PROT_READ | PROT_WRITE,
-                    MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (__atomic_load_n(&w[2], __ATOMIC_ACQUIRE) != SD_FALLBACK_RW_MAGIC) {
+        pthread_rwlock_t *host = mmap(NULL, sizeof(*host), PROT_READ | PROT_WRITE,
+                                      MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         if (host == MAP_FAILED) {
             pthread_mutex_unlock(&g_rwlock_lazy_guard);
             return NULL;
         }
-        memset(host, 0, sizeof(*host));
-        *(pthread_rwlock_t **)rwlock = host;
+        pthread_rwlock_init(host, NULL);
+        memcpy(rwlock, &host, sizeof(host));
+        __atomic_store_n(&w[2], SD_FALLBACK_RW_MAGIC, __ATOMIC_RELEASE);
     }
+    void *p = NULL;
+    memcpy(&p, rwlock, sizeof(p));
     pthread_mutex_unlock(&g_rwlock_lazy_guard);
-    return host;
+    return (pthread_rwlock_t *)p;
 }
 
 int bionic_pthread_rwlock_tryrdlock(void *rwlock) {
-    pthread_rwlock_t *host = sd_ensure_rwlock(rwlock);
+    sd_rwlock_op_fn next_fn = probe_g_next_rw_tryrd();
+    if (next_fn) return next_fn(rwlock);
+    pthread_rwlock_t *host = sd_fallback_rwlock(rwlock);
     return host ? pthread_rwlock_tryrdlock(host) : EINVAL;
 }
 
 int bionic_pthread_rwlock_trywrlock(void *rwlock) {
-    pthread_rwlock_t *host = sd_ensure_rwlock(rwlock);
+    sd_rwlock_op_fn next_fn = probe_g_next_rw_trywr();
+    if (next_fn) return next_fn(rwlock);
+    pthread_rwlock_t *host = sd_fallback_rwlock(rwlock);
     return host ? pthread_rwlock_trywrlock(host) : EINVAL;
 }
 
 int bionic_pthread_rwlock_timedrdlock(void *rwlock, const struct timespec *abstime) {
     if (!abstime) return EINVAL;
-    pthread_rwlock_t *host = sd_ensure_rwlock(rwlock);
+    sd_rwlock_timed_fn next_fn = probe_g_next_rw_timedrd();
+    if (next_fn) return next_fn(rwlock, abstime);
+    pthread_rwlock_t *host = sd_fallback_rwlock(rwlock);
     return host ? pthread_rwlock_timedrdlock(host, abstime) : EINVAL;
 }
 
 int bionic_pthread_rwlock_timedwrlock(void *rwlock, const struct timespec *abstime) {
     if (!abstime) return EINVAL;
-    pthread_rwlock_t *host = sd_ensure_rwlock(rwlock);
+    sd_rwlock_timed_fn next_fn = probe_g_next_rw_timedwr();
+    if (next_fn) return next_fn(rwlock, abstime);
+    pthread_rwlock_t *host = sd_fallback_rwlock(rwlock);
     return host ? pthread_rwlock_timedwrlock(host, abstime) : EINVAL;
 }
 
 int bionic_sem_getvalue(void *sem, int *sval) {
     if (!sem || !sval) { errno = EINVAL; return -1; }
-    sem_t *host = *(sem_t **)sem;
-    if (!sd_ptr_is_mapped(host, sizeof(void *))) {
+    sd_sem_getvalue_fn next_fn = probe_g_next_sem_getvalue();
+    if (next_fn) return next_fn(sem, sval);
+    void *host = NULL;
+    memcpy(&host, sem, sizeof(host));
+    if (!sd_nonnull_aligned_ptr(host)) {
         *sval = 0;
         return 0;
     }
-    return sem_getvalue(host, sval);
+    return sem_getvalue((sem_t *)host, sval);
 }

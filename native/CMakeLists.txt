@@ -92,7 +92,7 @@ set_target_properties(sdbridge_binder PROPERTIES
   POSITION_INDEPENDENT_CODE ON
 )
 target_include_directories(sdbridge_binder PRIVATE ${SD_JNI_INCLUDE_DIRS})
-target_compile_options(sdbridge_binder PRIVATE -O2 -Wall -fno-exceptions -fno-rtti)
+target_compile_options(sdbridge_binder PRIVATE -O2 -ftree-vectorize -Wall -fno-exceptions -fno-rtti)
 
 add_library(sdbridge_runtime_control OBJECT
   "${CMAKE_CURRENT_SOURCE_DIR}/window/sdactivate.c"
@@ -104,7 +104,7 @@ target_compile_definitions(sdbridge_runtime_control PRIVATE
   sd_activation_start=sd_runtime_control_start
   sd_activation_stop=sd_runtime_control_stop
 )
-target_compile_options(sdbridge_runtime_control PRIVATE -O2 -Wall)
+target_compile_options(sdbridge_runtime_control PRIVATE -O2 -ftree-vectorize -Wall)
 
 add_library(sdbridge SHARED
   "${SD_REPO_ROOT}/scripts/device/sdbridge.c"
@@ -121,7 +121,7 @@ set_target_properties(sdbridge PROPERTIES
   OUTPUT_NAME "sdbridge"
 )
 target_include_directories(sdbridge PRIVATE ${SD_JNI_INCLUDE_DIRS})
-target_compile_options(sdbridge PRIVATE -O2 -Wall)
+target_compile_options(sdbridge PRIVATE -O2 -ftree-vectorize -Wall)
 target_link_libraries(sdbridge PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
 # ---------------------------------------------------------------------------
@@ -181,7 +181,7 @@ target_include_directories(sdwindow PRIVATE
   "${SD_GENERATED_DIR}"
   ${SD_JNI_INCLUDE_DIRS}
 )
-target_compile_options(sdwindow PRIVATE -O2 -Wall)
+target_compile_options(sdwindow PRIVATE -O2 -ftree-vectorize -Wall)
 target_link_libraries(sdwindow PRIVATE
   PkgConfig::WAYLAND_CLIENT
   PkgConfig::LIBPNG
@@ -208,7 +208,7 @@ add_library(sdcompat SHARED
 )
 set_target_properties(sdcompat PROPERTIES OUTPUT_NAME "sdcompat")
 target_include_directories(sdcompat PRIVATE ${SD_JNI_INCLUDE_DIRS})
-target_compile_options(sdcompat PRIVATE -O2 -Wall)
+target_compile_options(sdcompat PRIVATE -O2 -ftree-vectorize -Wall)
 target_link_libraries(sdcompat PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
 # ---------------------------------------------------------------------------
@@ -288,7 +288,7 @@ set_target_properties(sdhostapi PROPERTIES
   OUTPUT_NAME "sdhostapi"
 )
 target_include_directories(sdhostapi PRIVATE ${SD_ART_INCLUDE_DIRS})
-target_compile_options(sdhostapi PRIVATE -O2 -Wall -Wextra)
+target_compile_options(sdhostapi PRIVATE -O2 -ftree-vectorize -Wall -Wextra)
 target_link_libraries(sdhostapi PRIVATE
   PkgConfig::GIO_UNIX
   PkgConfig::LIBPULSE
@@ -308,7 +308,7 @@ set_target_properties(sdvoip PROPERTIES
   OUTPUT_NAME "sdvoip"
 )
 target_include_directories(sdvoip PRIVATE ${SD_ART_INCLUDE_DIRS})
-target_compile_options(sdvoip PRIVATE -O2 -fwrapv -Wall -Wextra)
+target_compile_options(sdvoip PRIVATE -O2 -ftree-vectorize -fwrapv -Wall -Wextra)
 target_link_libraries(sdvoip PRIVATE
   PkgConfig::LIBPULSE
   ${CMAKE_DL_LIBS}
@@ -380,7 +380,7 @@ target_include_directories(saildroid-host PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/host"
   ${SD_ART_INCLUDE_DIRS}
 )
-target_compile_options(saildroid-host PRIVATE -Os -Wall -Wextra)
+target_compile_options(saildroid-host PRIVATE -O2 -ftree-vectorize -Wall -Wextra)
 target_link_options(saildroid-host PRIVATE -rdynamic)
 if(SD_NATIVEHELPER_LINK_DIRS)
   target_link_directories(saildroid-host PRIVATE "${SD_NATIVEHELPER_LINK_DIRS}")
@@ -416,7 +416,7 @@ set_target_properties(sdcamera-host PROPERTIES
   OUTPUT_NAME "sdcamera-host"
 )
 target_include_directories(sdcamera-host PRIVATE ${SD_JNI_INCLUDE_DIRS})
-target_compile_options(sdcamera-host PRIVATE -O2 -Wall -Wextra -Werror=return-type)
+target_compile_options(sdcamera-host PRIVATE -O2 -ftree-vectorize -Wall -Wextra -Werror=return-type)
 target_link_options(sdcamera-host PRIVATE -Wl,-z,defs)
 target_link_libraries(sdcamera-host PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
@@ -430,7 +430,7 @@ set_target_properties(sdmediaplayer-host PROPERTIES
   OUTPUT_NAME "sdmediaplayer-host"
 )
 target_include_directories(sdmediaplayer-host PRIVATE ${SD_JNI_INCLUDE_DIRS})
-target_compile_options(sdmediaplayer-host PRIVATE -O2 -Wall -Wextra -Werror=return-type)
+target_compile_options(sdmediaplayer-host PRIVATE -O2 -ftree-vectorize -Wall -Wextra -Werror=return-type)
 target_link_options(sdmediaplayer-host PRIVATE -Wl,-z,defs)
 target_link_libraries(sdmediaplayer-host PRIVATE
   PkgConfig::GSTREAMER
@@ -475,7 +475,7 @@ if(SD_BUILD_QT_HELPERS)
       POSITION_INDEPENDENT_CODE ON
     )
     target_include_directories(sdwebviewd PRIVATE "${SD_GENERATED_DIR}")
-    target_compile_options(sdwebviewd PRIVATE -O2 -Wall -Wextra -Wno-deprecated-copy)
+    target_compile_options(sdwebviewd PRIVATE -O2 -ftree-vectorize -Wall -Wextra -Wno-deprecated-copy)
     target_link_options(sdwebviewd PRIVATE -Wl,--allow-shlib-undefined)
     target_link_libraries(sdwebviewd PRIVATE PkgConfig::QT5_WEBVIEW)
   else()

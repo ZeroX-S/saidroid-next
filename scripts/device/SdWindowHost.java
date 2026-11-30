@@ -1,6 +1,7 @@
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import dalvik.annotation.optimization.FastNative;
 
 /** Process-owned Wayland host. Shell events never wait for Android lifecycle work. */
 public final class SdWindowHost {
@@ -8,6 +9,28 @@ public final class SdWindowHost {
     private static boolean installed,started;
     private static volatile long focusSerial;
     private static volatile boolean focused;
+    private static final int INPUT_POOL_SIZE = 64;
+    private static final Object INPUT_POOL_LOCK = new Object();
+    private static final InputTask[] INPUT_POOL = new InputTask[INPUT_POOL_SIZE];
+    private static int inputPoolCount;
+
+    private static final class InputTask implements Runnable {
+        int action, id;
+        float x, y;
+        long timestamp;
+        @Override public void run() {
+            int a = action, pointer = id;
+            float px = x, py = y;
+            long ts = timestamp;
+            synchronized (INPUT_POOL_LOCK) {
+                if (inputPoolCount < INPUT_POOL_SIZE) {
+                    INPUT_POOL[inputPoolCount++] = this;
+                }
+            }
+            SdWindowSession.input(a, pointer, px, py, ts);
+        }
+    }
+
     private static native void nativeInstall();
     private static native boolean nativeStart(String title,String appId,int width,int height);
     private static native void nativeRequestFrame();
@@ -16,6 +39,7 @@ public final class SdWindowHost {
     private static native void nativeCoverFrame(int[] pixels,int width,int height);
     private static native void nativeCoverCancel();
     private static native boolean nativeMoveTaskToBack();
+    @FastNative
     private static native int nativeClientHeight();
     private static native void nativeHardwareInitialize();
     public static native long nativeHardwareRetain(long pointer);
@@ -83,8 +107,18 @@ public final class SdWindowHost {
     }
     private static void postEvent(Runnable callback){Message event=Message.obtain(main,callback);event.setAsynchronous(true);main.sendMessage(event);}
     private static void onNativeFrame(long timestamp){SdDisplayFrames.onFrame(timestamp);}
-    private static void onNativeInput(final int action,final int id,final float x,final float y,final long timestamp){
-        postEvent(new Runnable(){@Override public void run(){SdWindowSession.input(action,id,x,y,timestamp);}});
+    private static void onNativeInput(int action,int id,float x,float y,long timestamp){
+        InputTask task;
+        synchronized (INPUT_POOL_LOCK) {
+            task = inputPoolCount > 0 ? INPUT_POOL[--inputPoolCount] : null;
+        }
+        if (task == null) task = new InputTask();
+        task.action = action;
+        task.id = id;
+        task.x = x;
+        task.y = y;
+        task.timestamp = timestamp;
+        postEvent(task);
     }
     private static void onNativeFocus(final boolean value){
         focused=value;final long serial=++focusSerial;

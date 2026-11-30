@@ -19,6 +19,7 @@
 #include <QFileInfo>
 #include <QLibrary>
 #include <memory>
+#include <vector>
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstring>
@@ -57,18 +58,76 @@ class WebHost : public QObject {
     std::unique_ptr<WebBoundary> boundary;
     std::unique_ptr<WebIme> ime;
     QQuickItem *root = nullptr;
+    QObject *cachedWebObject = nullptr;
+    void *cachedWpeBackend = nullptr;
     QSocketNotifier input, output;
     QTimer renderTimer, watchdog;
     QByteArray incoming, outgoing;
+    std::vector<unsigned char> readbackScratch;
+    std::vector<unsigned char> pipeScratch;
     int width, height;
     bool renderPending = true, frameDirty = false, awaitingAck = false, initialized = false, configured = false, terminationHooked = false, active = true;
     quint64 serial = 0, renders = 0, sentFrames = 0;
     QElapsedTimer lifetime;
-    bool touchActive=false;
-    int touchX=0,touchY=0;
-    int writeSlot=0;
-    unsigned char *shmBase=nullptr;
-    size_t shmSize=0;
+    bool touchActive = false;
+    int touchX = 0, touchY = 0;
+    int writeSlot = 0;
+    unsigned char *shmBase = nullptr;
+    size_t shmSize = 0;
+
+    QObject *webObject() {
+        if (!cachedWebObject && root) cachedWebObject = root->findChild<QObject *>("web");
+        return cachedWebObject;
+    }
+
+    void releaseUnusedShmTail(int activeFrameBytes) {
+        if (!shmBase || activeFrameBytes <= 0 || activeFrameBytes >= maxFrameBytes) return;
+        const size_t pageSize = size_t(::sysconf(_SC_PAGESIZE) > 0 ? ::sysconf(_SC_PAGESIZE) : 4096);
+        const size_t alignedUsed = (size_t(activeFrameBytes) + pageSize - 1) & ~(pageSize - 1);
+        if (alignedUsed >= size_t(maxFrameBytes)) return;
+        const size_t tailLen = (size_t(maxFrameBytes) - alignedUsed) & ~(pageSize - 1);
+        if (tailLen == 0) return;
+        for (int s = 0; s < shmSlotCount; ++s) {
+            ::madvise(shmBase + size_t(s) * size_t(maxFrameBytes) + alignedUsed, tailLen, MADV_DONTNEED);
+        }
+    }
+
+    static void flipAndUnpremultiplyRows(unsigned char *dstBase, const unsigned char *srcBase, int w, int h) {
+        const size_t stride = size_t(w) * 4;
+        for (int y = 0; y < h; ++y) {
+            const unsigned char *src = srcBase + size_t(h - 1 - y) * stride;
+            unsigned char *dst = dstBase + size_t(y) * stride;
+            // Fast scan: web viewports are almost always opaque (alpha == 255).
+            bool allOpaque = true;
+            for (size_t i = 3; i < stride; i += 4) {
+                if (src[i] != 255) {
+                    allOpaque = false;
+                    break;
+                }
+            }
+            if (allOpaque) {
+                std::memcpy(dst, src, stride);
+            } else {
+                for (size_t i = 0; i < stride; i += 4) {
+                    const unsigned char a = src[i + 3];
+                    if (a == 255 || a == 0) {
+                        dst[i] = src[i];
+                        dst[i + 1] = src[i + 1];
+                        dst[i + 2] = src[i + 2];
+                        dst[i + 3] = a;
+                    } else {
+                        const unsigned int r = (unsigned int(src[i]) * 255u + (a >> 1)) / a;
+                        const unsigned int g = (unsigned int(src[i + 1]) * 255u + (a >> 1)) / a;
+                        const unsigned int b = (unsigned int(src[i + 2]) * 255u + (a >> 1)) / a;
+                        dst[i] = static_cast<unsigned char>(r > 255u ? 255u : r);
+                        dst[i + 1] = static_cast<unsigned char>(g > 255u ? 255u : g);
+                        dst[i + 2] = static_cast<unsigned char>(b > 255u ? 255u : b);
+                        dst[i + 3] = a;
+                    }
+                }
+            }
+        }
+    }
 
     void packet(QJsonObject object, const QByteArray &payload = QByteArray()) {
         const QByteArray json = QJsonDocument(object).toJson(QJsonDocument::Compact);
@@ -113,12 +172,14 @@ class WebHost : public QObject {
                 packet(QJsonObject{{"event","error"},{"message","invalid viewport"}}); return;
             }
             if (w != width || h != height) {
+                const int oldBytes = width * height * 4;
                 width = w; height = h;
                 context.makeCurrent(&surface);
                 window.setGeometry(0,0,w,h); window.contentItem()->setSize(QSizeF(w,h));
                 root->setSize(QSizeF(w,h));
                 fbo.reset(new QOpenGLFramebufferObject(QSize(w,h),QOpenGLFramebufferObject::CombinedDepthStencil));
                 window.setRenderTarget(fbo.get()); frameDirty = false;
+                if (w * h * 4 < oldBytes) releaseUnusedShmTail(w * h * 4);
             }
             schedule(); return;
         }
@@ -131,7 +192,7 @@ class WebHost : public QObject {
             static Getter getter = reinterpret_cast<Getter>(QLibrary::resolve("/usr/lib64/libqtwpe.so","_ZNK9WPEQtView7webViewEv"));
             static SettingsGetter settingsGetter = reinterpret_cast<SettingsGetter>(QLibrary::resolve("/usr/lib64/libWPEWebKit-2.0.so.1","webkit_web_view_get_settings"));
             static ObjectSet objectSet = reinterpret_cast<ObjectSet>(QLibrary::resolve("/usr/lib64/libgobject-2.0.so.0","g_object_set"));
-            QObject *web = root->findChild<QObject *>("web");
+            QObject *web = webObject();
             void *view = getter && web ? getter(web) : nullptr;
             void *settings = view && settingsGetter ? settingsGetter(view) : nullptr;
             if (!settings || !objectSet) {
@@ -181,7 +242,7 @@ class WebHost : public QObject {
             }
             using Visibility = void (*)(void *,bool);
             static Visibility setVisible=reinterpret_cast<Visibility>(QLibrary::resolve("/usr/lib64/libqtwpe.so","_ZN9WPEQtView16setWebKitVisibleEb"));
-            QObject *web=root->findChild<QObject *>("web");
+            QObject *web=webObject();
             if (!setVisible || !web) {packet(QJsonObject{{"event","error"},{"message","visibility ABI unavailable"}});return;}
             setVisible(web,active);
             if(active){
@@ -201,11 +262,13 @@ class WebHost : public QObject {
             static GetObject getBackend=reinterpret_cast<GetObject>(QLibrary::resolve("/usr/lib64/libWPEWebKit-2.0.so.1","webkit_web_view_get_backend"));
             static GetObject getWpeBackend=reinterpret_cast<GetObject>(QLibrary::resolve("/usr/lib64/libWPEWebKit-2.0.so.1","webkit_web_view_backend_get_wpe_backend"));
             static Dispatch dispatchTouch=reinterpret_cast<Dispatch>(QLibrary::resolve("/usr/lib64/libwpe-1.0.so.1","wpe_view_backend_dispatch_touch_event"));
-            QObject *web=root->findChild<QObject *>("web");
-            void *view=getView&&web?getView(web):nullptr;
-            void *viewBackend=view&&getBackend?getBackend(view):nullptr;
-            void *backend=viewBackend&&getWpeBackend?getWpeBackend(viewBackend):nullptr;
-            if (!backend||!dispatchTouch) {packet(QJsonObject{{"event","error"},{"message","WPE input API unavailable"}});return;}
+            if (!cachedWpeBackend) {
+                QObject *web=webObject();
+                void *view=getView&&web?getView(web):nullptr;
+                void *viewBackend=view&&getBackend?getBackend(view):nullptr;
+                cachedWpeBackend=viewBackend&&getWpeBackend?getWpeBackend(viewBackend):nullptr;
+            }
+            if (!cachedWpeBackend||!dispatchTouch) {packet(QJsonObject{{"event","error"},{"message","WPE input API unavailable"}});return;}
             const int action=object.value("action").toInt();
             if (action<0||action>3) return;
             if (action==0) touchActive=true;
@@ -219,7 +282,7 @@ class WebHost : public QObject {
                 (action==2?wpe_input_touch_event_type_motion:wpe_input_touch_event_type_up);
             struct wpe_input_touch_event_raw point={type,time,0,touchX,touchY};
             struct wpe_input_touch_event event={&point,1,type,0,time,0};
-            dispatchTouch(backend,&event);
+            dispatchTouch(cachedWpeBackend,&event);
             if(action==1||action==3)touchActive=false;
             if(action!=2)packet(QJsonObject{{"event","touch"},{"action",action},{"accepted",true}});
             return;
@@ -277,19 +340,29 @@ class WebHost : public QObject {
         }
         if (frameDirty && !awaitingAck) {
             context.makeCurrent(&surface);
-            QImage image = fbo->toImage().convertToFormat(QImage::Format_RGBA8888);
-            if (image.isNull() || image.bytesPerLine() != width*4) { QCoreApplication::exit(17); return; }
+            if (!fbo || !fbo->isValid()) { QCoreApplication::exit(17); return; }
             const int frameBytes = width * height * 4;
+            if (readbackScratch.size() < size_t(frameBytes)) {
+                readbackScratch.resize(size_t(frameBytes));
+            }
+            fbo->bind();
+            QOpenGLFunctions *gl = context.functions();
+            gl->glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            gl->glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, readbackScratch.data());
+            if (gl->glGetError() != GL_NO_ERROR) { QCoreApplication::exit(17); return; }
             ++serial; ++sentFrames; awaitingAck = true; frameDirty = false;
             if (shmBase && size_t(frameBytes) <= size_t(maxFrameBytes)) {
                 const int slot = writeSlot;
-                std::memcpy(shmBase + size_t(slot) * size_t(maxFrameBytes), image.constBits(), size_t(frameBytes));
+                unsigned char *dst = shmBase + size_t(slot) * size_t(maxFrameBytes);
+                flipAndUnpremultiplyRows(dst, readbackScratch.data(), width, height);
                 packet(QJsonObject{{"event","frame"},{"seq",double(serial)},{"width",width},{"height",height},
                        {"bytes",frameBytes},{"format","shm_rgba8888"},{"slot",slot}});
             } else {
+                if (pipeScratch.size() < size_t(frameBytes)) pipeScratch.resize(size_t(frameBytes));
+                flipAndUnpremultiplyRows(pipeScratch.data(), readbackScratch.data(), width, height);
                 packet(QJsonObject{{"event","frame"},{"seq",double(serial)},{"width",width},{"height",height},
                        {"bytes",frameBytes},{"format","rgba8888"}},
-                       QByteArray(reinterpret_cast<const char *>(image.constBits()), frameBytes));
+                       QByteArray(reinterpret_cast<const char *>(pipeScratch.data()), frameBytes));
             }
             watchdog.start(15000); // A stalled/dead consumer cannot pin a renderer forever.
         }
@@ -347,7 +420,7 @@ public:
     }
     ~WebHost() override {
         renderTimer.stop();watchdog.stop();
-        ime.reset();boundary.reset();context.makeCurrent(&surface);delete root;root=nullptr;control.invalidate();fbo.reset();
+        ime.reset();boundary.reset();context.makeCurrent(&surface);delete root;root=nullptr;cachedWebObject=nullptr;cachedWpeBackend=nullptr;control.invalidate();fbo.reset();
         if (shmBase) { ::munmap(shmBase, shmSize); shmBase = nullptr; shmSize = 0; }
         qWarning("SDWEBHOST=closed|frames=%llu|renders=%llu|elapsed_ms=%lld",(unsigned long long)sentFrames,(unsigned long long)renders,(long long)lifetime.elapsed());
     }

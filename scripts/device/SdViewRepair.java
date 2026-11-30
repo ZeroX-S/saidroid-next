@@ -1,5 +1,7 @@
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import java.util.WeakHashMap;
 
 /**
  * Repair children whose {@link ViewGroup.LayoutParams} are null before a layout traversal
@@ -14,30 +16,36 @@ import android.view.ViewGroup;
  * android.view.ViewGroup$MarginLayoutParams.leftMargin' on a null object reference}, after which
  * the runtime exits with status 10 and QQ disappears.
  *
- * <p>The view dump taken at fatal time ({@code build/evidence/npe21/app.log}) shows exactly one
- * node with {@code params=null} out of 136, and it is that TBS WebView, so this is not a guess.
- * Nothing in our runtime adds that view; the app code does, through an add path that skips
- * {@code generateDefaultLayoutParams()}. We therefore repair it at the last moment we control
- * before the traversal: the frame callback.
- *
- * <p>The repair only fills in missing parameters from the parent's
- * {@code generateDefaultLayoutParams()}. It never rewrites parameters that already exist, so a
- * correctly built hierarchy is untouched and the walk is a no-op.
+ * <p>Steady-state optimization (S4.2): instead of walking 1,200 Views at 60Hz during pure scroll
+ * or animation frames, only traverse a window's DecorView when {@link View#isLayoutRequested()} is
+ * true, when a {@link ViewTreeObserver.OnGlobalLayoutListener} / new DecorView / dimension change
+ * marks the hierarchy dirty, or during the initial frames right after WebView enablement. Because
+ * {@code FrameLayout.onMeasure} inside {@code performTraversals()} cannot run unless root layout
+ * or resize was requested, steady-state rendering pays an O(1) check.
  */
 final class SdViewRepair{
     private static final int MAX_VIEWS=1200;
     private static volatile boolean enabled;
+    private static volatile int dirtyFrames;
     private static boolean reported;
     private static volatile Class<?> cachedClientClass;
     private static volatile java.lang.reflect.Field cachedAncestorField;
     private static volatile Class<?> cachedViewRootClass;
     private static volatile java.lang.reflect.Field cachedViewField;
     private static volatile java.lang.reflect.Method cachedDefaultParamsMethod;
+    private static final WeakHashMap<View, long[]> observedRoots = new WeakHashMap<View, long[]>();
 
     private SdViewRepair(){}
 
     /** Enabled as soon as an app WebView exists: that is the only path that produces the null. */
-    static void enable(){enabled=true;}
+    static void enable(){
+        enabled=true;
+        dirtyFrames=8;
+    }
+
+    static void markDirty(){
+        if(enabled)dirtyFrames=2;
+    }
 
     static boolean enabled(){return enabled;}
 
@@ -46,13 +54,50 @@ final class SdViewRepair{
         Object[] clients;
         try{clients=SdWindowSession.windowClients();}
         catch(Throwable failure){return;}
-        for(Object client:clients){
-            Object root;
-            try{root=decorView(client);}
+        if(clients==null||clients.length==0)return;
+        int forced=dirtyFrames;
+        if(forced>0)dirtyFrames=forced-1;
+        for(int i=0;i<clients.length;i++){
+            Object client=clients[i];
+            if(client==null)continue;
+            Object rootObj;
+            try{rootObj=decorView(client);}
             catch(Throwable failure){continue;}
-            if(!(root instanceof View))continue;
+            if(!(rootObj instanceof View))continue;
+            View root=(View)rootObj;
+            boolean needsWalk=(forced>0)||root.isLayoutRequested()||checkRootChanged(root);
+            if(!needsWalk)continue;
             int[] budget={MAX_VIEWS};
-            walk((View)root,budget);
+            walk(root,budget);
+        }
+    }
+
+    private static boolean checkRootChanged(final View root){
+        long packed=(((long)root.getWidth())<<32)|(root.getHeight()&0xffffffffL);
+        synchronized(observedRoots){
+            long[] state=observedRoots.get(root);
+            if(state==null){
+                state=new long[]{packed,1L};
+                observedRoots.put(root,state);
+                try{
+                    ViewTreeObserver vto=root.getViewTreeObserver();
+                    if(vto!=null&&vto.isAlive()){
+                        vto.addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener(){
+                            @Override public void onGlobalLayout(){
+                                synchronized(observedRoots){
+                                    long[] s=observedRoots.get(root);
+                                    if(s!=null)s[1]=1L;
+                                }
+                            }
+                        });
+                    }
+                }catch(Throwable ignored){}
+                return true;
+            }
+            boolean changed=(state[0]!=packed)||(state[1]!=0L);
+            state[0]=packed;
+            state[1]=0L;
+            return changed;
         }
     }
 

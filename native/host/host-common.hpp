@@ -1,5 +1,6 @@
 #pragma once
 #include "third_party/json.hpp"
+#include <cctype>
 #include <chrono>
 #include <fcntl.h>
 #include <filesystem>
@@ -18,9 +19,62 @@
 #include <unistd.h>
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
+static inline bool is_java_ident_start(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$';
+}
+static inline bool is_java_ident_part(unsigned char c) {
+  return is_java_ident_start(c) || (c >= '0' && c <= '9');
+}
 static inline bool valid_component(const std::string &name) {
-  return std::regex_match(
-      name, std::regex("[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)+"));
+  if (name.empty())
+    return false;
+  int segments = 0;
+  size_t i = 0, n = name.size();
+  while (i < n) {
+    if (!is_java_ident_start(static_cast<unsigned char>(name[i])))
+      return false;
+    ++i;
+    while (i < n && name[i] != '.') {
+      if (!is_java_ident_part(static_cast<unsigned char>(name[i])))
+        return false;
+      ++i;
+    }
+    ++segments;
+    if (i < n) {
+      ++i; // consume '.'
+      if (i == n)
+        return false;
+    }
+  }
+  return segments >= 2;
+}
+static inline bool valid_package_ident(const std::string &name) {
+  if (name.empty())
+    return false;
+  int segments = 0;
+  size_t i = 0, n = name.size();
+  while (i < n) {
+    unsigned char first = static_cast<unsigned char>(name[i]);
+    bool ok_first = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') ||
+                    (segments > 0 && first == '_');
+    if (!ok_first)
+      return false;
+    ++i;
+    while (i < n && name[i] != '.') {
+      unsigned char ch = static_cast<unsigned char>(name[i]);
+      if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '_'))
+        return false;
+      ++i;
+    }
+    ++segments;
+    if (i < n) {
+      ++i;
+      if (i == n)
+        return false;
+    }
+  }
+  return segments >= 2;
 }
 static const char *BUS = "org.saildroid.HostManager",
                   *OBJECT = "/org/saildroid/HostManager",
@@ -32,11 +86,14 @@ inline std::string read_text(const fs::path &p) {
   return std::string(std::istreambuf_iterator<char>(f), {});
 }
 inline Json read_json(const fs::path &p) { return Json::parse(read_text(p)); }
-inline std::string boot_id() {
-  auto s = read_text("/proc/sys/kernel/random/boot_id");
-  if (!s.empty() && s.back() == '\n')
-    s.pop_back();
-  return s;
+inline const std::string &boot_id() {
+  static const std::string cached = [] {
+    auto s = read_text("/proc/sys/kernel/random/boot_id");
+    if (!s.empty() && s.back() == '\n')
+      s.pop_back();
+    return s;
+  }();
+  return cached;
 }
 inline uint64_t start_ticks(pid_t pid) {
   std::string s = read_text("/proc/" + std::to_string(pid) + "/stat");
@@ -74,7 +131,7 @@ inline bool alive(const Json &r) {
     return false;
   }
 }
-inline void save_json(const fs::path &p, const Json &v) {
+inline void save_json(const fs::path &p, const Json &v, bool sync = true) {
   std::string temp = p.string() + ".tmp-" + std::to_string(getpid());
   int fd = open(temp.c_str(),
                 O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -91,7 +148,8 @@ inline void save_json(const fs::path &p, const Json &v) {
     }
     n += k;
   }
-  fsync(fd);
+  if (sync)
+    fsync(fd);
   close(fd);
   if (rename(temp.c_str(), p.c_str())) {
     unlink(temp.c_str());

@@ -2,14 +2,15 @@
 # Compile and atomically install API 28 per-app OAT/VDEX caches
 # (oat/arm64/{base.odex,base.vdex,saidroid-cache-manifest.json}) on-device
 # against the active API 28 release's boot.art so ART skips runtime DEX
-# extraction and DexFileVerifier, matching runtime ClassLoaderContext (S12).
+# extraction and DexFileVerifier, matching runtime ClassLoaderContext (S12)
+# and leveraging JIT profiles (speed-profile) or full ARM64 AOT (speed) (S4.5).
 #
 # Usage (run as root via devel-su AFTER prepare_api28_boot_image.sh):
 #   sh scripts/api28/rebuild_app_oat_caches.sh [/opt/saildroid/releases/<release>] [pkg1 pkg2 ...]
 #
 # Optional environment overrides:
 #   SD_STABLE_ROOT=/home/art/current   (default: /home/art/current)
-#   SD_AOT_FILTER=quicken              (default: quicken)
+#   SD_AOT_FILTER=auto                 (default: auto -> speed-profile if profile exists, speed if DEX < 12 MiB, else quicken)
 #   SD_AOT_JOBS=3                      (default: 3)
 #   SD_AOT_XMX=1280m                   (default: 1280m)
 set -eu
@@ -73,7 +74,7 @@ release = Path(sys.argv[1]).resolve()
 requested_pkgs = sys.argv[2:]
 
 stable_root = os.environ.get("SD_STABLE_ROOT", "/home/art/current").rstrip("/")
-aot_filter = os.environ.get("SD_AOT_FILTER", "quicken")
+requested_filter = os.environ.get("SD_AOT_FILTER", "auto")
 aot_jobs = os.environ.get("SD_AOT_JOBS", "3")
 aot_xmx = os.environ.get("SD_AOT_XMX", "1280m")
 
@@ -101,6 +102,14 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+def apk_total_dex_bytes(apk_path: Path) -> int:
+    total = 0
+    with zipfile.ZipFile(apk_path, "r") as zf:
+        for info in zf.infolist():
+            if info.filename.endswith(".dex"):
+                total += info.file_size
+    return total
 
 def boot_defines_atb_updater(root: Path, jars: list[str]) -> bool:
     for rel in jars:
@@ -148,11 +157,6 @@ lib_registry = load_shared_lib_registry(release)
 
 def resolve_manifest_shared_libraries(target_sdk: int, uses_libs: list[str], uses_opt_libs: list[str],
                                       registry: dict, atb_updater_present: bool):
-    # Exact mirror of AOSP PackageBackwardCompatibility + SdSharedLibraries.apply().
-    # When AndroidTestBaseUpdater is absent from boot_jars, AOSP's
-    # RemoveUnnecessaryAndroidTestBaseLibrary strips explicit android.test.base
-    # from usesLibraries/usesOptionalLibraries; targetSdk <= 28 or android.test.runner
-    # still retains android.test.base.
     runner = ("android.test.runner" in uses_libs) or ("android.test.runner" in uses_opt_libs)
     req_libs = list(uses_libs)
     opt_libs = list(uses_opt_libs)
@@ -341,6 +345,18 @@ def chown_recursive_defaultuser(p: Path):
         for child in p.iterdir():
             chown_recursive_defaultuser(child)
 
+def select_filter_and_profile(pkg: str, apk_path: Path, free_mb: int):
+    prof_path = Path("/home/art/data/cur_profile") / pkg / "primary.prof"
+    has_profile = prof_path.is_file() and not prof_path.is_symlink() and prof_path.stat().st_size >= 128
+    dex_bytes = apk_total_dex_bytes(apk_path)
+    if requested_filter != "auto":
+        return requested_filter, (prof_path if requested_filter == "speed-profile" and has_profile else None), dex_bytes
+    if has_profile:
+        return "speed-profile", prof_path, dex_bytes
+    if dex_bytes < 12 * 1024 * 1024 and free_mb >= 600:
+        return "speed", None, dex_bytes
+    return "quicken", None, dex_bytes
+
 compiled_summary = []
 for pkg in packages:
     rec_path = apps_root / pkg / "record.json"
@@ -381,8 +397,13 @@ for pkg in packages:
 
     clc = "PCL[" + ":".join(stored_paths) + "]" if stored_paths else "PCL[]"
     debuggable = bool(rec.get("debuggable", False))
+    aot_filter, profile_path, dex_bytes = select_filter_and_profile(pkg, apk_path, free_mb)
 
-    print(f"\n--- [{pkg}] targetSdk={target_sdk} filter={aot_filter} clc={clc} ---", flush=True)
+    print(
+        f"\n--- [{pkg}] targetSdk={target_sdk} dex={dex_bytes / (1024*1024):.1f}MiB "
+        f"filter={aot_filter} profile={profile_path is not None} clc={clc} ---",
+        flush=True,
+    )
     t0 = time.monotonic()
 
     with tempfile.TemporaryDirectory(prefix=f"sdaot-{pkg}-", dir="/tmp") as tmp_s:
@@ -392,24 +413,28 @@ for pkg in packages:
         vdex_tmp = tmp / "base.vdex"
         log_tmp = tmp / "dex2oat.log"
 
-        cmd = [
-            str(compiler),
-            "--host",
-            "--instruction-set=arm64",
-            f"--compiler-filter={aot_filter}",
-            f"-j{aot_jobs}",
-            "--runtime-arg", f"-Xmx{aot_xmx}",
-            f"--boot-image={boot_image}",
-            "--runtime-arg", f"-Xbootclasspath:{boot_cp}",
-            "--runtime-arg", f"-Xbootclasspath-locations:{boot_locs}",
-            f"--dex-file={apk_path}",
-            f"--dex-location={apk_path}",
-            f"--oat-file={odex_tmp}",
-            f"--class-loader-context={clc}",
-            f"--stored-class-loader-context={clc}",
-        ]
-        if debuggable:
-            cmd.append("--debuggable")
+        def build_cmd(flt: str, prof):
+            c = [
+                str(compiler),
+                "--host",
+                "--instruction-set=arm64",
+                f"--compiler-filter={flt}",
+                f"-j{aot_jobs}",
+                "--runtime-arg", f"-Xmx{aot_xmx}",
+                f"--boot-image={boot_image}",
+                "--runtime-arg", f"-Xbootclasspath:{boot_cp}",
+                "--runtime-arg", f"-Xbootclasspath-locations:{boot_locs}",
+                f"--dex-file={apk_path}",
+                f"--dex-location={apk_path}",
+                f"--oat-file={odex_tmp}",
+                f"--class-loader-context={clc}",
+                f"--stored-class-loader-context={clc}",
+            ]
+            if prof is not None:
+                c.append(f"--profile-file={prof}")
+            if debuggable:
+                c.append("--debuggable")
+            return c
 
         env = {
             "PATH": "/usr/bin:/bin",
@@ -420,9 +445,6 @@ for pkg in packages:
         }
 
         def apply_aot_idle_tier():
-            # Device-agnostic TIER_AOT_IDLE: pin to little cluster (or lower half
-            # on uniform SMP >= 4 cores), SCHED_IDLE (fallback SCHED_BATCH),
-            # nice +19, IOPRIO_CLASS_IDLE — all non-fatal.
             try:
                 allowed = sorted(os.sched_getaffinity(0))
             except OSError:
@@ -482,12 +504,23 @@ for pkg in packages:
                 arch = platform.machine()
                 nr = {"aarch64": 30, "x86_64": 251, "armv7l": 314, "riscv64": 30}.get(arch)
                 if nr is not None:
-                    libc.syscall(nr, 1, 0, 3 << 13)  # IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE
+                    libc.syscall(nr, 1, 0, 3 << 13)
             except Exception:
                 pass
 
+        cmd = build_cmd(aot_filter, profile_path)
         with log_tmp.open("wb") as lf:
             proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=900, preexec_fn=apply_aot_idle_tier)
+        if proc.returncode != 0 and requested_filter == "auto" and aot_filter == "speed-profile":
+            fallback_flt = "speed" if (dex_bytes < 12 * 1024 * 1024 and free_mb >= 600) else "quicken"
+            print(f"  [fallback] speed-profile failed for {pkg}; retrying with {fallback_flt}", flush=True)
+            aot_filter = fallback_flt
+            profile_path = None
+            odex_tmp.unlink(missing_ok=True)
+            vdex_tmp.unlink(missing_ok=True)
+            cmd = build_cmd(aot_filter, None)
+            with log_tmp.open("wb") as lf:
+                proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=900, preexec_fn=apply_aot_idle_tier)
         if proc.returncode != 0:
             tail = "\n".join(log_tmp.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
             raise SystemExit(f"ERROR: dex2oat failed for {pkg} (rc={proc.returncode}):\n{tail}")
@@ -579,10 +612,10 @@ for pkg in packages:
 
         dt = time.monotonic() - t0
         mb = (files_meta["base.odex"]["bytes"] + files_meta["base.vdex"]["bytes"]) / (1024 * 1024)
-        print(f"  [installed] {pkg}: {mb:.1f} MiB in {dt:.1f}s (emitted={emitted_clc})", flush=True)
-        compiled_summary.append((pkg, round(mb, 1), round(dt, 1), clc))
+        print(f"  [installed] {pkg} ({aot_filter}): {mb:.1f} MiB in {dt:.1f}s (emitted={emitted_clc})", flush=True)
+        compiled_summary.append((pkg, aot_filter, round(mb, 1), round(dt, 1), clc))
 
 print("\n=== APP_AOT_SUMMARY ===")
-for pkg, mb, sec, clc in compiled_summary:
-    print(f"  {pkg}: {mb} MiB in {sec}s | {clc}")
+for pkg, flt, mb, sec, clc in compiled_summary:
+    print(f"  {pkg} [{flt}]: {mb} MiB in {sec}s | {clc}")
 PY
