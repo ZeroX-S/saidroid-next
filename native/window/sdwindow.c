@@ -68,6 +68,7 @@ void sd_hwui_background_take_surface(void **out_display,void **out_surface,unsig
 int sd_hwui_background_present(void);
 int sd_hwui_background_startup(const char*,int,int);
 static int gpu_first_frame_pending,gpu_parent_mapped,gpu_startup_mapped;
+static _Atomic int gpu_steady_fastpath;
 static int ensure_parent_backdrop_locked(void);
 static void commit_parent_backdrop_locked(void);
 static atomic_uint_fast64_t gpu_present_count, gpu_clock_count, gpu_swap_start_count;
@@ -104,9 +105,39 @@ static void gpu_clock_event(const char *kind, int64_t timestamp) {
 static int64_t bootstrap_next_ns;
 static unsigned bootstrap_frames;
 static int software_first_frame;
+static void *(*cached_wl_egl_window_create(void))(struct wl_surface*,int,int) {
+    typedef void *(*fn_t)(struct wl_surface*,int,int);
+    static fn_t cached;
+    fn_t fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!fn,0)){
+        void *library=dlopen("libwayland-egl.so.1",RTLD_NOW|RTLD_GLOBAL);
+        fn=library?(fn_t)dlsym(library,"wl_egl_window_create"):NULL;
+        if(fn)__atomic_store_n(&cached,fn,__ATOMIC_RELEASE);
+    }
+    return fn;
+}
+static void (*cached_wl_egl_window_resize(void))(void*,int,int,int,int) {
+    typedef void (*fn_t)(void*,int,int,int,int);
+    static fn_t cached;
+    fn_t fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!fn,0)){
+        fn=(fn_t)dlsym(RTLD_DEFAULT,"wl_egl_window_resize");
+        if(fn)__atomic_store_n(&cached,fn,__ATOMIC_RELEASE);
+    }
+    return fn;
+}
+static void (*cached_sd_egl_notify_resize(void))(void*) {
+    typedef void (*fn_t)(void*);
+    static fn_t cached;
+    fn_t fn=__atomic_load_n(&cached,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!fn,0)){
+        fn=(fn_t)dlsym(RTLD_DEFAULT,"sd_egl_notify_resize");
+        if(fn)__atomic_store_n(&cached,fn,__ATOMIC_RELEASE);
+    }
+    return fn;
+}
 static int create_gpu_background(void) {
-    void *library=dlopen("libwayland-egl.so.1",RTLD_NOW|RTLD_GLOBAL);
-    void *(*create)(struct wl_surface*,int,int)=library?dlsym(library,"wl_egl_window_create"):NULL;
+    void *(*create)(struct wl_surface*,int,int)=cached_wl_egl_window_create();
     if(!create)return -1;
     gpu_background_window=create(surface,source_w,source_h);
     return gpu_background_window?sd_hwui_background_create(display,gpu_background_window):-1;
@@ -286,6 +317,22 @@ static void ensure_gpu_graveyard_locked(void){
     sd_gpu_graveyard_init(&gpu_graveyard,&ops,NULL);
     gpu_graveyard_ready=1;
 }
+static void refresh_gpu_steady_fastpath_locked(void){
+    if(!gpu_parent_mapped||cover_restore_requested||
+       (gpu_graveyard_ready&&sd_gpu_graveyard_has_pending(&gpu_graveyard))){
+        atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
+        return;
+    }
+    for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+        for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+            if(g->state==SD_GPU_GEN_LIVE&&g->frames_presented<2){
+                atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
+                return;
+            }
+        }
+    }
+    atomic_store_explicit(&gpu_steady_fastpath,1,memory_order_release);
+}
 static void gpu_enqueue_parent_locked(void){
     void *dpy=NULL,*esurf=NULL;
     sd_egl_destroy_fn destroy_fn=NULL;
@@ -307,6 +354,7 @@ static void gpu_enqueue_parent_locked(void){
     g->egl_display=dpy;
     g->egl_surface=esurf;
     g->destroy_egl=destroy_fn;
+    atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
 }
 void sd_window_gpu_release_parent(void *egl_display,void *egl_surface,sd_egl_destroy_fn destroy_fn){
@@ -320,6 +368,7 @@ void sd_window_gpu_release_parent(void *egl_display,void *egl_surface,sd_egl_des
         g->id=0;g->gen=++gpu_next_gen;g->is_parent=1;
         g->surface=surface;g->egl_window=win;
         g->egl_display=egl_display;g->egl_surface=egl_surface;g->destroy_egl=destroy_fn;
+        atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
         sd_gpu_graveyard_enqueue(&gpu_graveyard,g);
     }
     gpu_busy_emit=sync_gpu_busy_locked(&gpu_busy_val);
@@ -359,6 +408,9 @@ void sd_window_gpu_presented_gen(int id,uint64_t gen) {
                     (unsigned long long)gen,syscall(SYS_gettid));
         }
     }
+    if (__builtin_expect(atomic_load_explicit(&gpu_steady_fastpath, memory_order_acquire) != 0, 1)) {
+        return;
+    }
     pthread_mutex_lock(&lock);
     if(id>0){
         struct gpu_layer *p=find_gpu_layer(id);
@@ -380,6 +432,9 @@ void sd_window_gpu_presented_gen(int id,uint64_t gen) {
     if(!gpu_parent_mapped&&!gpu_first_frame_pending){
         gpu_first_frame_pending=1;
         wake=1;
+    }
+    if(!wake){
+        refresh_gpu_steady_fastpath_locked();
     }
     pthread_mutex_unlock(&lock);
     if(wake)wake_host();
@@ -408,6 +463,7 @@ void sd_window_gpu_release(int id,uint64_t gen,void *egl_display,void *egl_surfa
         target->egl_display=egl_display;
         target->egl_surface=egl_surface;
         target->destroy_egl=destroy_fn;
+        atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
         sd_gpu_graveyard_enqueue(&gpu_graveyard,target);
     }
     gpu_busy_emit=sync_gpu_busy_locked(&gpu_busy_val);
@@ -522,9 +578,9 @@ static void gpu_apply_layout(void) {
                 }else{
                     if(g->subsurface)wl_subsurface_set_position((struct wl_subsurface*)g->subsurface,g->visible?g->x:-4*source_w,g->visible?g->y:-4*source_h);
                     if(size_changed&&g->egl_window&&g->state==SD_GPU_GEN_LIVE){
-                        if(!resize)resize=dlsym(RTLD_DEFAULT,"wl_egl_window_resize");
+                        if(!resize)resize=cached_wl_egl_window_resize();
                         if(resize)resize(g->egl_window,g->width,g->height,0,0);
-                        if(!notify_egl_checked){notify_egl_resize=dlsym(RTLD_DEFAULT,"sd_egl_notify_resize");notify_egl_checked=1;}
+                        if(!notify_egl_checked){notify_egl_resize=cached_sd_egl_notify_resize();notify_egl_checked=1;}
                         if(notify_egl_resize)notify_egl_resize(g->egl_window);
                     }
                 }
@@ -610,6 +666,7 @@ static void gpu_apply_layout(void) {
 }
 static void gpu_safe_teardown(void){
     pthread_mutex_lock(&lock);
+    atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     ensure_gpu_graveyard_locked();
     gpu_enqueue_parent_locked();
     for(struct gpu_layer *p=gpu_layers;p;p=p->next){
@@ -694,8 +751,7 @@ void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
     g->state=SD_GPU_GEN_LIVE;
     g->x=p->x;g->y=p->y;g->width=p->width;g->height=p->height;g->z=p->z;
     g->visible=p->retired?0:p->visible;
-    void *library=dlopen("libwayland-egl.so.1",RTLD_NOW|RTLD_GLOBAL);
-    void *(*create)(struct wl_surface*,int,int)=library?dlsym(library,"wl_egl_window_create"):NULL;
+    void *(*create)(struct wl_surface*,int,int)=cached_wl_egl_window_create();
     if(subcompositor){
         g->surface=wl_compositor_create_surface(compositor);
         set_empty_input_region((struct wl_surface*)g->surface);
@@ -714,6 +770,7 @@ void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
     p->gens=g;
     p->current=g;
     p->pending=1;
+    atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     if(gen_out)*gen_out=g->gen;
     void *result=g->egl_window;
     fprintf(stderr,"SDHWUI=wayland_egl_window|id=%d|gen=%llu|size=%dx%d|window=%p\n",
@@ -1020,6 +1077,7 @@ static void cancel_cover(void){
         cover_restore_requested=1;
         cover_resume_frame=0;
         want_frame=1;
+        atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     }
     int clear_ready=cover_ready_reported;
     cover_ready_reported=0;
@@ -1665,6 +1723,7 @@ done:
     cover_attached=0;
     cover_restore_requested=0;
     cover_resume_frame=0;
+    atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     cover_lifecycle_complete=0;
     cover_ready_reported=0;
     requested = teardown_requested;

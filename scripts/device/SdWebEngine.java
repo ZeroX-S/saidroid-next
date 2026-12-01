@@ -34,6 +34,7 @@ public final class SdWebEngine {
         void failed(String reason);
     }
     private static final java.util.concurrent.atomic.AtomicLong nextShmId = new java.util.concurrent.atomic.AtomicLong();
+    private static final boolean WEBVIEW_DIAGNOSTICS = System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS") != null;
     private final Listener listener;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final LinkedBlockingDeque<JSONObject> commands = new LinkedBlockingDeque<JSONObject>(512);
@@ -48,6 +49,7 @@ public final class SdWebEngine {
     private File shmFile;
     private RandomAccessFile shmHandle;
     private java.nio.MappedByteBuffer[] shmSlots;
+    private ByteBuffer[] shmSlotViews;
     private int writeSlot = 0;
     private int latestReadySlot = -1;
     private int uiReadingSlot = -1;
@@ -75,12 +77,11 @@ public final class SdWebEngine {
                 count = latestBytes;
                 seq = latestSeq;
                 if (latestIsShm) {
-                    java.nio.MappedByteBuffer mapped = shmSlots != null && slot < shmSlots.length ? shmSlots[slot] : null;
-                    if (mapped == null) { uiReadingSlot = -1; fail("frame:SharedBufferUnavailable"); return; }
-                    ByteBuffer dup = mapped.duplicate();
-                    dup.position(0);
-                    dup.limit(count);
-                    frameSource = dup.slice();
+                    ByteBuffer view = shmSlotViews != null && slot < shmSlotViews.length ? shmSlotViews[slot] : null;
+                    if (view == null) { uiReadingSlot = -1; fail("frame:SharedBufferUnavailable"); return; }
+                    view.clear();
+                    view.limit(count);
+                    frameSource = view;
                 } else {
                     byte[] buf = pipeSlots[slot];
                     if (buf == null || buf.length < count) { uiReadingSlot = -1; fail("frame:PipeBufferUnavailable"); return; }
@@ -96,7 +97,7 @@ public final class SdWebEngine {
                     bitmaps[idx] = target;
                 }
                 target.copyPixelsFromBuffer(frameSource);
-                if (System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS") != null && seq <= 20) {
+                if (WEBVIEW_DIAGNOSTICS && seq <= 20) {
                     try (java.io.FileOutputStream dump = new java.io.FileOutputStream(profile + "/frame-" + seq + ".png")) {
                         target.compress(Bitmap.CompressFormat.PNG, 100, dump);
                     } catch (IOException diagnostic) {
@@ -158,15 +159,19 @@ public final class SdWebEngine {
             raf.setLength((long) SHM_SLOT_COUNT * MAX_FRAME_BYTES);
             java.nio.channels.FileChannel channel = raf.getChannel();
             java.nio.MappedByteBuffer[] mapped = new java.nio.MappedByteBuffer[SHM_SLOT_COUNT];
+            ByteBuffer[] views = new ByteBuffer[SHM_SLOT_COUNT];
             for (int i = 0; i < SHM_SLOT_COUNT; i++) {
                 mapped[i] = channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY,
                         (long) i * MAX_FRAME_BYTES, MAX_FRAME_BYTES);
+                views[i] = mapped[i].duplicate();
             }
             shmSlots = mapped;
+            shmSlotViews = views;
             shmFile = candidate;
             shmHandle = raf;
         } catch (Throwable unavailable) {
             shmSlots = null;
+            shmSlotViews = null;
             if (raf != null) try { raf.close(); } catch (IOException ignored) {}
             if (candidate != null) candidate.delete();
         }

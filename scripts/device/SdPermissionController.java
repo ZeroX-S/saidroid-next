@@ -83,13 +83,63 @@ public final class SdPermissionController {
                 && PACKAGE.equals(intent.getPackage()) && intent.getComponent() == null;
     }
 
+    private static boolean isAppSettingsAction(String action) {
+        return Settings.ACTION_APPLICATION_DETAILS_SETTINGS.equals(action)
+                || Settings.ACTION_APP_NOTIFICATION_SETTINGS.equals(action)
+                || Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS.equals(action)
+                || Settings.ACTION_MANAGE_OVERLAY_PERMISSION.equals(action)
+                || Settings.ACTION_MANAGE_WRITE_SETTINGS.equals(action)
+                || Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES.equals(action)
+                || Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS.equals(action)
+                || Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS.equals(action)
+                || Settings.ACTION_APPLICATION_SETTINGS.equals(action)
+                || Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS.equals(action)
+                || Settings.ACTION_MANAGE_ALL_APPLICATIONS_SETTINGS.equals(action);
+    }
+
     public static boolean acceptsSettings(Intent intent) {
-        if (!Settings.ACTION_APPLICATION_DETAILS_SETTINGS.equals(intent.getAction())) return false;
-        if (intent.getData() == null || !"package".equals(intent.getData().getScheme())
-                || !SdApkPackage.NAME.equals(intent.getData().getSchemeSpecificPart())) return false;
+        if (intent == null) return false;
         ComponentName component = intent.getComponent();
-        String target = component == null ? intent.getPackage() : component.getPackageName();
-        return target == null || PACKAGE.equals(target) || "com.android.settings".equals(target);
+        if (component != null) {
+            String pkg = component.getPackageName();
+            String cls = component.getClassName();
+            if (PACKAGE.equals(pkg) && SdPermissionController.class.getName().equals(cls)) {
+                return true;
+            }
+            if ("com.android.settings".equals(pkg)) {
+                String lower = cls == null ? "" : cls.toLowerCase(java.util.Locale.US);
+                if (lower.contains("installedappdetails") || lower.contains("applicationdetails")
+                        || lower.contains("appnotification") || lower.contains("managepermissions")) {
+                    if (intent.getData() != null && "package".equals(intent.getData().getScheme())) {
+                        return SdApkPackage.NAME.equals(intent.getData().getSchemeSpecificPart());
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+        String action = intent.getAction();
+        if (!isAppSettingsAction(action)) return false;
+        String target = intent.getPackage();
+        if (target != null && !PACKAGE.equals(target) && !"com.android.settings".equals(target)) {
+            return false;
+        }
+        if (intent.getData() != null) {
+            if (!"package".equals(intent.getData().getScheme())) return false;
+            return SdApkPackage.NAME.equals(intent.getData().getSchemeSpecificPart());
+        }
+        try {
+            String extraPkg = intent.getStringExtra(Settings.EXTRA_APP_PACKAGE);
+            if (extraPkg != null && !extraPkg.isEmpty()) {
+                return SdApkPackage.NAME.equals(extraPkg);
+            }
+            String legacyExtra = intent.getStringExtra("app_package");
+            if (legacyExtra != null && !legacyExtra.isEmpty()) {
+                return SdApkPackage.NAME.equals(legacyExtra);
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
     }
 
     public static ActivityInfo settingsActivityInfo() {

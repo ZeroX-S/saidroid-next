@@ -189,8 +189,14 @@ int bionic_android_getaddrinfofornet(const char *host,const char *service,
     if(!result){errno=EINVAL;return EAI_SYSTEM;}
     *result=NULL;
     if(mark||!sd_network_id_known(netid)){errno=ENONET;return EAI_SYSTEM;}
-    int (*resolve)(const char *,const char *,const struct bionic_addrinfo *,
-            struct bionic_addrinfo **)=dlsym(RTLD_DEFAULT,"bionic_getaddrinfo");
+    typedef int (*resolve_fn)(const char *,const char *,const struct bionic_addrinfo *,
+            struct bionic_addrinfo **);
+    static resolve_fn cached_resolve;
+    resolve_fn resolve=__atomic_load_n(&cached_resolve,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!resolve,0)){
+        resolve=(resolve_fn)dlsym(RTLD_DEFAULT,"bionic_getaddrinfo");
+        if(resolve)__atomic_store_n(&cached_resolve,resolve,__ATOMIC_RELEASE);
+    }
     if(!resolve){errno=ENOSYS;return EAI_SYSTEM;}
     return resolve(host,service,hints,result);
 }
@@ -199,15 +205,33 @@ int bionic_android_getaddrinfofornet(const char *host,const char *service,
  * Its own relocation must never bind that variable to this function. Our
  * translator resolves Android's function through this private override name. */
 int saildroid_bionic___system_properties_init(void) {
-    unsigned (*serial)(void)=dlsym(RTLD_DEFAULT,"bionic___system_property_area_serial");
+    typedef unsigned (*serial_fn)(void);
+    static serial_fn cached_serial;
+    serial_fn serial=__atomic_load_n(&cached_serial,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!serial,0)){
+        serial=(serial_fn)dlsym(RTLD_DEFAULT,"bionic___system_property_area_serial");
+        if(serial)__atomic_store_n(&cached_serial,serial,__ATOMIC_RELEASE);
+    }
     if (!serial) { errno=ENOSYS;return -1; }
     (void)serial(); /* Initializes the actual process-private property table. */
     return 0;
 }
 void bionic___system_property_read_callback(const void *property,
         void (*callback)(void *,const char *,const char *,uint32_t),void *cookie) {
-    int (*read_property)(const void *,char *,char *)=dlsym(RTLD_DEFAULT,"bionic___system_property_read");
-    unsigned (*serial)(const void *)=dlsym(RTLD_DEFAULT,"bionic___system_property_serial");
+    typedef int (*read_fn)(const void *,char *,char *);
+    typedef unsigned (*serial_fn)(const void *);
+    static read_fn cached_read;
+    static serial_fn cached_serial;
+    read_fn read_property=__atomic_load_n(&cached_read,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!read_property,0)){
+        read_property=(read_fn)dlsym(RTLD_DEFAULT,"bionic___system_property_read");
+        if(read_property)__atomic_store_n(&cached_read,read_property,__ATOMIC_RELEASE);
+    }
+    serial_fn serial=__atomic_load_n(&cached_serial,__ATOMIC_ACQUIRE);
+    if(__builtin_expect(!serial,0)){
+        serial=(serial_fn)dlsym(RTLD_DEFAULT,"bionic___system_property_serial");
+        if(serial)__atomic_store_n(&cached_serial,serial,__ATOMIC_RELEASE);
+    }
     if (!property||!callback||!read_property||!serial) { errno=EINVAL;return; }
     char name[256]={0},value[92]={0};
     read_property(property,name,value);callback(cookie,name,value,serial(property));

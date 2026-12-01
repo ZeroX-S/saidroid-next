@@ -39,6 +39,32 @@ Java_org_saildroid_host_HostApi_openApplication(JNIEnv *e, jclass,
     error(e, ex);
   }
 }
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_openExternalUrl(JNIEnv *e, jclass,
+                                                jstring value) {
+  try {
+    auto s = text(e, value);
+    auto c = session();
+    auto v = call(c, "OpenExternalUrl", g_variant_new("(s)", s.c_str()));
+    g_variant_unref(v);
+    g_object_unref(c);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_openHostSettings(JNIEnv *e, jclass,
+                                                 jstring value) {
+  try {
+    std::string s = value ? text(e, value) : std::string();
+    auto c = session();
+    auto v = call(c, "OpenHostSettings", g_variant_new("(s)", s.c_str()));
+    g_variant_unref(v);
+    g_object_unref(c);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
 extern "C" JNIEXPORT jint JNICALL
 Java_org_saildroid_host_HostApi_reclaimMemory(JNIEnv *e, jclass,
                                               jint target_free_mb) {

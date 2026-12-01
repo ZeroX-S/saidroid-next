@@ -120,12 +120,23 @@ public final class SdWindowSession implements InvocationHandler {
     public static void clearActivityExiting(IBinder activityToken){
         if(activityToken!=null)synchronized(instance){instance.exitingActivities.remove(activityToken);}
     }
+    private static volatile android.os.Handler mainHandler;
+    private static android.os.Handler mainQueue(){
+        android.os.Handler h=mainHandler;
+        if(h==null){
+            Looper looper=Looper.getMainLooper();
+            if(looper!=null){h=new android.os.Handler(looper);mainHandler=h;}
+        }
+        return h;
+    }
     /** One actual touch-mode state is shared by WindowManager and all local
      * window sessions; the host compositor remains outside this process scope. */
     public static void setInTouchMode(final boolean value){
         if(instance.touchMode==value)return;
         instance.touchMode=value;
-        new android.os.Handler(Looper.getMainLooper()).post(new Runnable(){public void run(){
+        android.os.Handler h=mainQueue();
+        if(h==null)return;
+        h.post(new Runnable(){public void run(){
             synchronized(instance){
                 try{for(Window window:instance.windows.values())window.client.windowFocusChanged(window.hasFocus,instance.touchMode);}
                 catch(android.os.RemoteException failure){throw new IllegalStateException("Touch mode window notification failed",failure);}
@@ -192,7 +203,7 @@ public final class SdWindowSession implements InvocationHandler {
             }
         });token.attachInterface(result,"android.view.IWindowId");return result;
     }
-    private int layerType(Window w){
+    private static int layerType(Window w){
         switch(w.attributes.type){
             case WindowManager.LayoutParams.TYPE_APPLICATION_MEDIA:return 0;
             case WindowManager.LayoutParams.TYPE_APPLICATION_MEDIA_OVERLAY:return 1;
@@ -201,10 +212,13 @@ public final class SdWindowSession implements InvocationHandler {
             default:return 4;
         }
     }
+    private static final java.util.Comparator<Window> WINDOW_ORDER_COMPARATOR=new java.util.Comparator<Window>(){
+        public int compare(Window a,Window b){int type=Integer.compare(layerType(a),layerType(b));return type!=0?type:Integer.compare(a.order,b.order);}
+    };
     private ArrayList<Window> orderedWindows(){
         if(cachedOrderedWindows!=null)return cachedOrderedWindows;
         ArrayList<Window> ordered=new ArrayList<Window>(windows.values());
-        java.util.Collections.sort(ordered,new java.util.Comparator<Window>(){public int compare(Window a,Window b){int type=Integer.compare(layerType(a),layerType(b));return type!=0?type:Integer.compare(a.order,b.order);}});
+        java.util.Collections.sort(ordered,WINDOW_ORDER_COMPARATOR);
         cachedOrderedWindows=ordered;
         return ordered;
     }
@@ -259,6 +273,42 @@ public final class SdWindowSession implements InvocationHandler {
             }
         });
     }
+    private static volatile int cachedStatusBarHeight=-1;
+    private static int statusBarHeightPx(){
+        int h=cachedStatusBarHeight;
+        if(h>=0)return h;
+        int computed=0;
+        try{
+            android.content.res.Resources sys=android.content.res.Resources.getSystem();
+            if(sys!=null){
+                int id=sys.getIdentifier("status_bar_height","dimen","android");
+                if(id!=0)computed=sys.getDimensionPixelSize(id);
+            }
+        }catch(Throwable ignored){}
+        if(computed<=0)computed=Math.round(24f*SdDisplayShim.DENSITY/160f);
+        cachedStatusBarHeight=computed;
+        return computed;
+    }
+    private static int computeTopStatusInset(Window w){
+        int type=w.attributes.type;
+        if(type!=WindowManager.LayoutParams.TYPE_BASE_APPLICATION
+                &&type!=WindowManager.LayoutParams.TYPE_APPLICATION){
+            return 0;
+        }
+        int flags=w.attributes.flags;
+        if((flags&(WindowManager.LayoutParams.FLAG_FULLSCREEN
+                |WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS))!=0){
+            return 0;
+        }
+        int vis=w.attributes.systemUiVisibility|w.attributes.subtreeSystemUiVisibility;
+        if((vis&View.SYSTEM_UI_FLAG_FULLSCREEN)!=0){
+            return 0;
+        }
+        int bar=statusBarHeightPx();
+        if(bar<=0)return 0;
+        if(w.frame.bottom>0&&w.frame.top>=bar)return 0;
+        return Math.max(0,bar-Math.max(0,w.frame.top));
+    }
     private int relayout(Object[] a)throws Exception{
         Window w=window(a[0]);int oldLayer=layerType(w);if(a[2]!=null)w.attributes.copyFrom((WindowManager.LayoutParams)a[2]);
         if(exitingActivities.contains(w.attributes.token))
@@ -278,6 +328,12 @@ public final class SdWindowSession implements InvocationHandler {
         displayBounds.set(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT);
         Gravity.apply(w.attributes.gravity,width,height,displayBounds,w.attributes.x,w.attributes.y,w.frame);
         ((Rect)a[8]).set(w.frame);for(int i=9;i<=14;i++)((Rect)a[i]).setEmpty();
+        int topInset=computeTopStatusInset(w);
+        if(topInset>0){
+            ((Rect)a[10]).top=topInset;
+            ((Rect)a[11]).top=topInset;
+            ((Rect)a[12]).top=topInset;
+        }
         int overlap=keyboardHeight>0?Math.max(0,w.frame.bottom-(SdDisplayShim.HEIGHT-keyboardHeight)):0;
         if((w.attributes.softInputMode&WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)==WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)((Rect)a[10]).bottom=overlap;
         ((Rect)a[11]).bottom=overlap;

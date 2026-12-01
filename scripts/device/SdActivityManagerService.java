@@ -325,14 +325,40 @@ public final class SdActivityManagerService implements InvocationHandler {
         return info;
     }
 
+    private static long parseLeadingLong(String line, int start) {
+        int len = line.length();
+        int i = start;
+        while (i < len && line.charAt(i) <= ' ') i++;
+        if (i >= len) return -1L;
+        long value = 0L;
+        int digits = 0;
+        while (i < len) {
+            char ch = line.charAt(i);
+            if (ch < '0' || ch > '9') break;
+            value = value * 10L + (ch - '0');
+            digits++;
+            i++;
+        }
+        return digits > 0 ? value : -1L;
+    }
+
     private synchronized boolean processOwned(int target){
         if(target==pid)return true;if(target<=0||packageName==null)return false;
         try{
-            java.nio.file.Path proc=java.nio.file.Paths.get("/proc/"+target);
-            String status=new String(java.nio.file.Files.readAllBytes(proc.resolve("status")),"UTF-8");boolean sameUid=false;
-            for(String line:status.split("\n"))if(line.startsWith("Uid:"))sameUid=Integer.parseInt(line.substring(4).trim().split("\\s+")[0])==uid;
-            String command=new String(java.nio.file.Files.readAllBytes(proc.resolve("cmdline")),"UTF-8");int end=command.indexOf('\0');if(end>=0)command=command.substring(0,end);
-            return sameUid&&(command.equals(packageName)||command.startsWith(packageName+":"));
+            boolean sameUid=false;
+            try(java.io.BufferedReader reader=new java.io.BufferedReader(new java.io.FileReader("/proc/"+target+"/status"))){
+                String line;
+                while((line=reader.readLine())!=null){
+                    if(line.startsWith("Uid:")){
+                        sameUid=parseLeadingLong(line,4)==uid;
+                        break;
+                    }
+                }
+            }
+            if(!sameUid)return false;
+            String command=new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("/proc/"+target+"/cmdline")),"UTF-8");
+            int end=command.indexOf('\0');if(end>=0)command=command.substring(0,end);
+            return command.equals(packageName)||command.startsWith(packageName+":");
         }catch(java.io.IOException gone){return false;}
     }
     private android.os.Debug.MemoryInfo[] processMemory(int[] targets){
@@ -348,15 +374,22 @@ public final class SdActivityManagerService implements InvocationHandler {
     }
     private static void memoryInfo(ActivityManager.MemoryInfo target) throws java.io.IOException {
         if (target == null) throw new IllegalArgumentException("MemoryInfo required");
-        java.util.Map<String,Long> values=new java.util.HashMap<String,Long>();
+        long memTotal = -1L, memAvailable = -1L, memFree = -1L, buffers = -1L, cached = -1L;
         try(java.io.BufferedReader input=new java.io.BufferedReader(new java.io.FileReader("/proc/meminfo"))){
-            String line;while((line=input.readLine())!=null){String[] fields=line.trim().split("\\s+");
-                if(fields.length>=2)values.put(fields[0],Long.parseLong(fields[1])*1024L);
+            String line;
+            while((line=input.readLine())!=null){
+                if(line.startsWith("MemTotal:")) memTotal = parseLeadingLong(line, 9);
+                else if(line.startsWith("MemAvailable:")) memAvailable = parseLeadingLong(line, 13);
+                else if(line.startsWith("MemFree:")) memFree = parseLeadingLong(line, 8);
+                else if(line.startsWith("Buffers:")) buffers = parseLeadingLong(line, 8);
+                else if(line.startsWith("Cached:")) cached = parseLeadingLong(line, 7);
+                if(memTotal >= 0L && memAvailable >= 0L) break;
             }
         }
-        target.totalMem=values.get("MemTotal:");
-        Long available=values.get("MemAvailable:");
-        target.availMem=available!=null?available:values.get("MemFree:")+values.get("Cached:")+values.get("Buffers:");
+        target.totalMem = Math.max(0L, memTotal) * 1024L;
+        target.availMem = (memAvailable >= 0L
+                ? memAvailable
+                : (Math.max(0L, memFree) + Math.max(0L, cached) + Math.max(0L, buffers))) * 1024L;
         // This runtime owns no Android low-memory killer. Its pressure boundary
         // follows Linux's actual minimum free-page policy, not invented RAM.
         try(java.io.BufferedReader input=new java.io.BufferedReader(new java.io.FileReader("/proc/sys/vm/min_free_kbytes"))){

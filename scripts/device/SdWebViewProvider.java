@@ -223,14 +223,22 @@ public final class SdWebViewProvider {
 
     // ------------------------------------------------------------ diagnostics
 
+    private static final java.util.regex.Pattern URL_REDACT =
+            java.util.regex.Pattern.compile("(?i)(https?|jsbridge|mqq|intent)://[^\\s|\"<>]+");
+    private static final String[] AUDIT_KEYS = {
+            "event","status","action","accepted","id","active","frames","renders","elapsed_ms","value"
+    };
+
     private static void log(String line) {
         // URLs in a login flow carry account IDs, tickets and session secrets.
-        line=line.replaceAll("(?i)(https?|jsbridge|mqq|intent)://[^\\s|\"<>]+","$1://[redacted]");
+        if (line.indexOf("://") >= 0) {
+            line = URL_REDACT.matcher(line).replaceAll("$1://[redacted]");
+        }
         System.err.println("SDWEBVIEW=" + line);
     }
     private static String eventAudit(JSONObject event){
         JSONObject safe=new JSONObject();
-        try{for(String key:new String[]{"event","status","action","accepted","id","active","frames","renders","elapsed_ms","value"})if(event.has(key))safe.put(key,event.get(key));}catch(Exception ignored){}
+        try{for(String key:AUDIT_KEYS)if(event.has(key))safe.put(key,event.get(key));}catch(Exception ignored){}
         return safe.toString();
     }
 

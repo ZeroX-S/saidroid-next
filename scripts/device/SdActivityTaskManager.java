@@ -6,12 +6,14 @@ import java.lang.reflect.*;
 public final class SdActivityTaskManager implements InvocationHandler {
     private static final SdActivityTaskManager instance=new SdActivityTaskManager();
     private static final java.util.Set<String> operations = new java.util.HashSet<String>(java.util.Arrays.asList(
-        "startActivity", "startActivityAsUser", "finishActivity", "finishSubActivity", "navigateUpTo",
+        "startActivity", "startActivityAsUser", "startActivities",
+        "finishActivity", "finishActivityAffinity", "finishSubActivity",
+        "navigateUpTo", "shouldUpRecreateTask",
         "moveActivityTaskToBack",
         "getDeviceConfigurationInfo", "isTopOfTask", "setRequestedOrientation",
         "getRequestedOrientation", "overridePendingTransition", "isInMultiWindowMode",
         "isInPictureInPictureMode", "getLaunchedFromUid", "getLaunchedFromPackage",
-        "getActivityClassForToken", "getCallingActivity", "getCallingPackage",
+        "getActivityClassForToken", "getPackageForToken", "getCallingActivity", "getCallingPackage",
         "convertFromTranslucent", "convertToTranslucent", "getAppTasks", "getRecentTasks",
         "getLockTaskModeState", "isInLockTaskMode", "setTurnScreenOn", "setShowWhenLocked",
         "releaseSomeActivities"));
@@ -26,9 +28,21 @@ public final class SdActivityTaskManager implements InvocationHandler {
             if(selected==null)throw new IllegalArgumentException("Activity Intent required");
             SdActivityHost.requestStart(selected,(IBinder)args[4],(String)args[5],(Integer)args[6]);return android.app.ActivityManager.START_SUCCESS;
         }
+        if(n.equals("startActivities")){
+            Intent[] intents=(Intent[])args[2];
+            if(intents==null||intents.length==0)throw new IllegalArgumentException("Activity Intents required");
+            IBinder resultTo=(IBinder)args[4];
+            for(Intent item:intents){
+                if(item==null)throw new IllegalArgumentException("Activity Intent required");
+                SdActivityHost.requestStart(new Intent(item),resultTo,null,-1);
+            }
+            return android.app.ActivityManager.START_SUCCESS;
+        }
         if(n.equals("finishActivity"))return SdActivityHost.requestFinish((IBinder)args[0],(Integer)args[1],(Intent)args[2]);
+        if(n.equals("finishActivityAffinity"))return SdActivityHost.requestFinishAffinity((IBinder)args[0]);
         if(n.equals("moveActivityTaskToBack"))return SdActivityHost.requestMoveTaskToBack((IBinder)args[0],(Boolean)args[1]);
         if(n.equals("navigateUpTo"))return SdActivityHost.requestNavigateUp((IBinder)args[0],(Intent)args[1],(Integer)args[2],(Intent)args[3]);
+        if(n.equals("shouldUpRecreateTask"))return SdActivityHost.shouldUpRecreateTask((IBinder)args[0],(String)args[1]);
         if(n.equals("finishSubActivity")){SdActivityHost.requestFinishSubActivities((IBinder)args[0],(String)args[1],(Integer)args[2]);return null;}
         if(n.equals("getDeviceConfigurationInfo")){
             android.content.res.Configuration current=SdActivityHost.displayConfiguration();
@@ -50,6 +64,7 @@ public final class SdActivityTaskManager implements InvocationHandler {
         if(n.equals("getLaunchedFromUid")){SdActivityHost.requireActivity((IBinder)args[0]);return android.os.Process.myUid();}
         if(n.equals("getLaunchedFromPackage")){SdActivityHost.requireActivity((IBinder)args[0]);return SdApkPackage.NAME;}
         if(n.equals("getActivityClassForToken"))return SdActivityHost.component((IBinder)args[0]);
+        if(n.equals("getPackageForToken"))return SdActivityHost.packageNameForToken((IBinder)args[0]);
         if(n.equals("getCallingActivity"))return SdActivityHost.callingActivity((IBinder)args[0]);
         if(n.equals("getCallingPackage"))return SdActivityHost.callingPackage((IBinder)args[0]);
         if(n.equals("convertFromTranslucent")||n.equals("convertToTranslucent")){SdActivityHost.requireActivity((IBinder)args[0]);return false;}

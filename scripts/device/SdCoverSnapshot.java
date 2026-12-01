@@ -9,6 +9,7 @@ import android.view.RenderNode;
 import android.view.ThreadedRenderer;
 import android.view.View;
 import android.view.WindowManager;
+import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -21,6 +22,44 @@ import java.util.Comparator;
  */
 final class SdCoverSnapshot {
     private static final int backdropColor = 0xff101820;
+    private static volatile Class<?> cachedClientClass;
+    private static volatile Field cachedAncestorField;
+    private static volatile Class<?> cachedViewRootClass;
+    private static volatile Field cachedViewField;
+    private static volatile Field cachedAttrsField;
+    private static volatile Field cachedWinFrameField;
+    private static Paint cachedDimPaint;
+    private static SoftReference<int[]> cachedPixels;
+
+    private static final Comparator<Layer> LAYER_COMPARATOR = new Comparator<Layer>() {
+        @Override
+        public int compare(Layer a, Layer b) {
+            int rank = Integer.compare(layerRank(a.attributes.type), layerRank(b.attributes.type));
+            if (rank != 0) return rank;
+            int type = Integer.compare(a.attributes.type, b.attributes.type);
+            return type != 0 ? type : Integer.compare(a.order, b.order);
+        }
+    };
+
+    private static Paint dimPaint() {
+        Paint paint = cachedDimPaint;
+        if (paint == null) {
+            paint = new Paint();
+            paint.setColor(Color.BLACK);
+            cachedDimPaint = paint;
+        }
+        return paint;
+    }
+
+    private static int[] acquirePixelBuffer(int length) {
+        SoftReference<int[]> ref = cachedPixels;
+        int[] buffer = ref != null ? ref.get() : null;
+        if (buffer == null || buffer.length != length) {
+            buffer = new int[length];
+            cachedPixels = new SoftReference<int[]>(buffer);
+        }
+        return buffer;
+    }
 
     static final class Frame {
         final int[] pixels;
@@ -78,19 +117,37 @@ final class SdCoverSnapshot {
     }
 
     private static Object root(Object client) throws ReflectiveOperationException {
-        Object viewRoot = null;
-        try {
-            Object holder = field(client.getClass(), "mViewAncestor").get(client);
-            viewRoot = holder instanceof WeakReference ? ((WeakReference<?>) holder).get() : holder;
-        } catch (NoSuchFieldException ignored) {
-        }
-        if (viewRoot == null) {
+        Class<?> clientClass = client.getClass();
+        Field ancestor = cachedAncestorField;
+        if (ancestor == null || cachedClientClass != clientClass) {
             try {
-                viewRoot = field(client.getClass(), "this$0").get(client);
+                ancestor = field(clientClass, "mViewAncestor");
             } catch (NoSuchFieldException ignored) {
+                try {
+                    ancestor = field(clientClass, "this$0");
+                } catch (NoSuchFieldException missing) {
+                    return null;
+                }
             }
+            cachedClientClass = clientClass;
+            cachedAncestorField = ancestor;
         }
-        return viewRoot;
+        Object holder = ancestor.get(client);
+        return holder instanceof WeakReference ? ((WeakReference<?>) holder).get() : holder;
+    }
+
+    private static void ensureRootFields(Class<?> rootClass) throws NoSuchFieldException {
+        if (cachedViewRootClass == rootClass && cachedViewField != null
+                && cachedAttrsField != null && cachedWinFrameField != null) {
+            return;
+        }
+        Field viewField = field(rootClass, "mView");
+        Field attrsField = field(rootClass, "mWindowAttributes");
+        Field frameField = field(rootClass, "mWinFrame");
+        cachedViewField = viewField;
+        cachedAttrsField = attrsField;
+        cachedWinFrameField = frameField;
+        cachedViewRootClass = rootClass;
     }
 
     private static boolean hasNonBackdropContent(int[] pixels) {
@@ -116,8 +173,7 @@ final class SdCoverSnapshot {
             try {
                 canvas.drawColor(backdropColor);
                 canvas.scale(width / (float) displayW, height / (float) displayH);
-                Paint dim = new Paint();
-                dim.setColor(Color.BLACK);
+                Paint dim = dimPaint();
                 for (Layer layer : layers) {
                     if ((layer.attributes.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0
                             && layer.attributes.dimAmount > 0f) {
@@ -150,7 +206,7 @@ final class SdCoverSnapshot {
             if (cpu == null) {
                 return null;
             }
-            int[] pixels = new int[width * height];
+            int[] pixels = acquirePixelBuffer(width * height);
             cpu.getPixels(pixels, 0, width, 0, 0, width, height);
             return pixels;
         } catch (Throwable failure) {
@@ -172,8 +228,7 @@ final class SdCoverSnapshot {
             Canvas canvas = new Canvas(bitmap);
             canvas.drawColor(backdropColor);
             canvas.scale(width / (float) displayW, height / (float) displayH);
-            Paint dim = new Paint();
-            dim.setColor(Color.BLACK);
+            Paint dim = dimPaint();
             for (Layer layer : layers) {
                 if ((layer.attributes.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0
                         && layer.attributes.dimAmount > 0f) {
@@ -187,7 +242,7 @@ final class SdCoverSnapshot {
                 layer.view.draw(canvas);
                 canvas.restoreToCount(save);
             }
-            int[] pixels = new int[width * height];
+            int[] pixels = acquirePixelBuffer(width * height);
             bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
             return pixels;
         } catch (Throwable failure) {
@@ -209,32 +264,25 @@ final class SdCoverSnapshot {
             for (Object client : SdWindowSession.windowClients()) {
                 Object root = root(client);
                 if (root == null) continue;
-                View view = (View) field(root.getClass(), "mView").get(root);
+                ensureRootFields(root.getClass());
+                View view = (View) cachedViewField.get(root);
                 if (view == null || view.getVisibility() != View.VISIBLE
                         || view.getWidth() < 1 || view.getHeight() < 1) {
                     continue;
                 }
                 WindowManager.LayoutParams attributes =
-                        (WindowManager.LayoutParams) field(root.getClass(), "mWindowAttributes").get(root);
+                        (WindowManager.LayoutParams) cachedAttrsField.get(root);
                 if ((attributes.flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {
                     System.err.println("SDCOVER=skipped|reason=secure-window");
                     return null;
                 }
-                Rect frame = new Rect((Rect) field(root.getClass(), "mWinFrame").get(root));
+                Rect frame = new Rect((Rect) cachedWinFrameField.get(root));
                 layers.add(new Layer(view, attributes, frame, layers.size()));
             }
             if (layers.isEmpty()) {
                 return null;
             }
-            Collections.sort(layers, new Comparator<Layer>() {
-                @Override
-                public int compare(Layer a, Layer b) {
-                    int rank = Integer.compare(layerRank(a.attributes.type), layerRank(b.attributes.type));
-                    if (rank != 0) return rank;
-                    int type = Integer.compare(a.attributes.type, b.attributes.type);
-                    return type != 0 ? type : Integer.compare(a.order, b.order);
-                }
-            });
+            Collections.sort(layers, LAYER_COMPARATOR);
             final int displayW = Math.max(1, SdDisplayShim.WIDTH);
             final int displayH = Math.max(1, SdDisplayShim.HEIGHT);
             final int width = Math.min(540, displayW);

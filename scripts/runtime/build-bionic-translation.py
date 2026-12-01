@@ -34,7 +34,11 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sd-bionic-build-') as tmp:
         build_dir = Path(tmp) / 'meson-build'
-        subprocess.run(['meson', 'setup', str(build_dir), str(BT_SOURCE)], check=True)
+        subprocess.run([
+            'meson', 'setup', '-Doptimization=2', '-Ddebug=false',
+            '-Dc_args=-U_FORTIFY_SOURCE',
+            str(build_dir), str(BT_SOURCE),
+        ], check=True)
         subprocess.run([
             'ninja', '-C', str(build_dir),
             'libdl_bio.so.0.0.1', 'libc_bio.so.0', 'libpthread_bio.so.0', 'libstdc++_bio.so.0',

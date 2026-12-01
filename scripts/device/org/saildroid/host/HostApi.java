@@ -17,6 +17,8 @@ public final class HostApi {
     public static native String wifiConnectionInfo(boolean includeName);
     public static native int wifiSupportedFeatures();
     public static native void openApplication(String packageName);
+    public static native void openExternalUrl(String url);
+    public static native void openHostSettings(String page);
     public static native void startService(String packageName,String service,String process);
     public static native void startActivityProcess(String packageName,String activity,String process);
     public static native void startProviderProcess(String packageName,String provider,String process);

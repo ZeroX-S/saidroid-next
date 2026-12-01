@@ -13,7 +13,9 @@ public final class SdAudio implements InvocationHandler {
     private static native void nativeInstall(Class<?> channelOwner);
     private SdAudio(){service=(IAudioService)Proxy.newProxyInstance(IAudioService.class.getClassLoader(),new Class<?>[]{IAudioService.class},this);binder.attachInterface(service,"android.media.IAudioService");}
     public static IBinder binder(){return instance.binder;}
-    public static void install(){
+    private static volatile boolean coreInstalled;
+    public static synchronized void installCore(){
+        if(coreInstalled)return;
         System.load(System.getenv("ANDROID_ROOT")+"/lib/libsdhostapi.so");
         try{
             // Android 9 moved this constant getter to AudioTrack. Resolve the
@@ -21,6 +23,10 @@ public final class SdAudio implements InvocationHandler {
             String owner=Build.VERSION.SDK_INT>=29?"android.media.AudioSystem":"android.media.AudioTrack";
             nativeInstall(Class.forName(owner,false,SdAudio.class.getClassLoader()));
         }catch(ClassNotFoundException failure){throw new IllegalStateException("Audio channel constant owner unavailable",failure);}
+        coreInstalled=true;
+    }
+    public static void install(){
+        installCore();
         SdCamera.install();
         SdAudioRecord.install();
         SdAudioTrack.install();

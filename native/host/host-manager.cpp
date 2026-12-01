@@ -352,6 +352,8 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='ReleaseHeavy'><arg type='s' direction='in'/></method>
  <method name='EnsureBroker'/>
  <method name='OpenApplication'><arg type='s' direction='in'/></method>
+ <method name='OpenExternalUrl'><arg type='s' direction='in'/></method>
+ <method name='OpenHostSettings'><arg type='s' direction='in'/></method>
  <method name='StartService'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='StartActivityProcess'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='StartProviderProcess'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
@@ -431,6 +433,134 @@ static bool valid_process_name(const char *s) {
 static bool zygote_enabled() {
   const char *v = getenv("SAILDROID_USE_ZYGOTE");
   return v && !strcmp(v, "1");
+}
+static bool valid_external_url(const std::string &url) {
+  if (url.empty() || url.size() > 4096)
+    return false;
+  for (unsigned char ch : url) {
+    if (ch < 0x20 || ch == 0x7f)
+      return false;
+  }
+  auto colon = url.find(':');
+  if (colon == std::string::npos || colon == 0 || colon > 8)
+    return false;
+  std::string scheme = url.substr(0, colon);
+  for (char &ch : scheme)
+    if (ch >= 'A' && ch <= 'Z')
+      ch = static_cast<char>(ch - 'A' + 'a');
+  if (scheme == "http" || scheme == "https")
+    return url.size() > colon + 3 && url[colon + 1] == '/' && url[colon + 2] == '/';
+  return scheme == "mailto" || scheme == "tel" || scheme == "sms" || scheme == "smsto";
+}
+static bool valid_settings_page(const std::string &page) {
+  if (page.size() > 128)
+    return false;
+  for (unsigned char ch : page) {
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+          ch == '_' || ch == '/'))
+      return false;
+  }
+  return true;
+}
+static void spawn_xdg_open(const std::string &url) {
+  std::string exe = "/usr/bin/xdg-open";
+  std::string arg = url;
+  char *av[] = {exe.data(), arg.data(), nullptr};
+  GError *e = nullptr;
+  if (!g_spawn_async(nullptr, av, nullptr, G_SPAWN_DEFAULT, nullptr, nullptr,
+                     nullptr, &e)) {
+    std::string msg = e ? e->message : "xdg-open launch failed";
+    g_clear_error(&e);
+    throw std::runtime_error(msg);
+  }
+}
+static void spawn_host_browser(const std::string &url) {
+  if (access("/usr/bin/sailfish-browser", X_OK) == 0) {
+    std::string exe = "/usr/bin/sailfish-browser";
+    std::string arg = url;
+    char *av[] = {exe.data(), arg.data(), nullptr};
+    GError *e = nullptr;
+    if (g_spawn_async(nullptr, av, nullptr, G_SPAWN_DEFAULT, nullptr, nullptr,
+                      nullptr, &e)) {
+      std::cerr << "SDHOST_MANAGER=external_url|backend=sailfish-browser-exec\n";
+      return;
+    }
+    g_clear_error(&e);
+  }
+  spawn_xdg_open(url);
+  std::cerr << "SDHOST_MANAGER=external_url|backend=xdg-open\n";
+}
+static void open_external_url_on_host(const std::string &url) {
+  if (!valid_external_url(url))
+    throw std::runtime_error("Unsupported or invalid external URL");
+  bool is_http = (url.size() >= 7 &&
+                  (strncasecmp(url.c_str(), "http://", 7) == 0 ||
+                   strncasecmp(url.c_str(), "https://", 8) == 0));
+  if (is_http) {
+    if (connection) {
+      GVariantBuilder builder;
+      g_variant_builder_init(&builder, G_VARIANT_TYPE("as"));
+      g_variant_builder_add(&builder, "s", url.c_str());
+      GError *e = nullptr;
+      // Avoid broken D-Bus prestart activation when sailfish-browser is not
+      // already running; use D-Bus when already owned, else spawn via sailjail.
+      GVariant *res = g_dbus_connection_call_sync(
+          connection, "org.sailfishos.browser.ui", "/ui",
+          "org.sailfishos.browser.ui", "openUrl",
+          g_variant_new("(as)", &builder), nullptr,
+          G_DBUS_CALL_FLAGS_NO_AUTO_START, 2500, nullptr, &e);
+      if (res) {
+        g_variant_unref(res);
+        std::cerr << "SDHOST_MANAGER=external_url|backend=sailfish-browser-dbus\n";
+        return;
+      }
+      g_clear_error(&e);
+    }
+    spawn_host_browser(url);
+    return;
+  }
+  spawn_xdg_open(url);
+  std::cerr << "SDHOST_MANAGER=external_url|backend=xdg-open\n";
+}
+static void open_host_settings_page(const std::string &page) {
+  if (!valid_settings_page(page))
+    throw std::runtime_error("Invalid host settings page");
+  if (!connection)
+    throw std::runtime_error("Session bus unavailable");
+  GError *e = nullptr;
+  GVariant *res = nullptr;
+  if (page.empty()) {
+    res = g_dbus_connection_call_sync(
+        connection, "com.jolla.settings", "/com/jolla/settings/ui",
+        "com.jolla.settings.ui", "showSettings", nullptr, nullptr,
+        G_DBUS_CALL_FLAGS_NONE, 2500, nullptr, &e);
+  } else if (page == "accounts") {
+    res = g_dbus_connection_call_sync(
+        connection, "com.jolla.settings", "/com/jolla/settings/ui",
+        "com.jolla.settings.ui", "showAccounts", nullptr, nullptr,
+        G_DBUS_CALL_FLAGS_NONE, 2500, nullptr, &e);
+  } else {
+    res = g_dbus_connection_call_sync(
+        connection, "com.jolla.settings", "/com/jolla/settings/ui",
+        "com.jolla.settings.ui", "showPage",
+        g_variant_new("(s)", page.c_str()), nullptr, G_DBUS_CALL_FLAGS_NONE,
+        2500, nullptr, &e);
+    if (!res) {
+      g_clear_error(&e);
+      res = g_dbus_connection_call_sync(
+          connection, "com.jolla.settings", "/com/jolla/settings/ui",
+          "com.jolla.settings.ui", "showSettings", nullptr, nullptr,
+          G_DBUS_CALL_FLAGS_NONE, 2500, nullptr, &e);
+    }
+  }
+  if (!res) {
+    std::string msg = e ? e->message : "Sailfish settings D-Bus failed";
+    g_clear_error(&e);
+    throw std::runtime_error(msg);
+  }
+  g_variant_unref(res);
+  std::cerr << "SDHOST_MANAGER=host_settings|page="
+            << (page.empty() ? "root" : page) << '\n';
 }
 static void launch(std::vector<std::string> args) {
   std::vector<char *> av;
@@ -1208,6 +1338,12 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       std::vector<std::string> req = {"--package", a};
       if (!try_zygote_launch(req))
         launch(std::move(req));
+    } else if (m == "OpenExternalUrl") {
+      g_variant_get(params, "(&s)", &a);
+      open_external_url_on_host(a);
+    } else if (m == "OpenHostSettings") {
+      g_variant_get(params, "(&s)", &a);
+      open_host_settings_page(a);
     } else if (m == "StartService" || m == "StartActivityProcess" || m == "StartProviderProcess" || m == "StartReceiverProcess") {
       g_variant_get(params, "(&s&s&s)", &a, &b, &c);
       if (!valid_package(a) || !valid_component(b) || !valid_process_name(c))

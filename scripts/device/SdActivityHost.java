@@ -141,14 +141,21 @@ public final class SdActivityHost {
         return callbacks;
     }
     private static void set(Object object,String name,Object value)throws Exception{Field f=object.getClass().getDeclaredField(name);f.setAccessible(true);f.set(object,value);}
-    private static Entry find(IBinder token){
+    private static Entry findOrNull(IBinder token){
+        if(token==null)return null;
         for(Entry e:stack)if(e.token==token)return e;
         for(Entry e:pendingDestroys)if(e.token==token)return e;
+        return null;
+    }
+    private static Entry find(IBinder token){
+        Entry e=findOrNull(token);
+        if(e!=null)return e;
         throw new IllegalArgumentException("Unknown Activity token");
     }
     public static void requireActivity(IBinder token){find(token);}
     public static boolean isTop(IBinder token){return !stack.isEmpty()&&stack.get(stack.size()-1).token==token;}
     public static ComponentName component(IBinder token){Entry e=find(token);return new ComponentName(e.info.packageName,e.info.name);}
+    public static String packageNameForToken(IBinder token){Entry e=findOrNull(token);return e==null?null:e.info.packageName;}
     public static ComponentName callingActivity(IBinder token){
         Entry e=find(token);
         if(e.remoteForResult&&e.remoteCaller!=null)return e.remoteCaller;
@@ -173,6 +180,10 @@ public final class SdActivityHost {
         Configuration c=new Configuration();c.setToDefaults();c.setLocale(Locale.getDefault());c.densityDpi=SdDisplayShim.DENSITY;
         float density=SdDisplayShim.DENSITY/160f;c.screenWidthDp=(int)(SdDisplayShim.WIDTH/density);c.screenHeightDp=(int)(SdDisplayShim.HEIGHT/density);c.smallestScreenWidthDp=Math.min(c.screenWidthDp,c.screenHeightDp);
         c.orientation=Configuration.ORIENTATION_PORTRAIT;c.screenLayout=Configuration.reduceScreenLayout(Configuration.resetScreenLayout(0),Math.max(c.screenWidthDp,c.screenHeightDp),c.smallestScreenWidthDp);
+        c.windowConfiguration.setBounds(new android.graphics.Rect(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT));
+        c.windowConfiguration.setAppBounds(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT);
+        c.windowConfiguration.setWindowingMode(android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN);
+        c.windowConfiguration.setActivityType(android.app.WindowConfiguration.ACTIVITY_TYPE_STANDARD);
         // ActivityThread treats an unset sequence as a new global configuration,
         // which can rebroadcast an unchanged display configuration at every launch.
         Configuration previous=currentDisplayConfiguration;
@@ -190,9 +201,15 @@ public final class SdActivityHost {
         Method changed=ActivityThread.class.getDeclaredMethod("handleConfigurationChanged",Configuration.class,CompatibilityInfo.class);changed.setAccessible(true);changed.invoke(thread,c,null);
         System.err.println("SDACTIVITY=display_configured|api=29|width_dp="+c.screenWidthDp);
     }
-    private static void post(Runnable runnable){Message message=Message.obtain(new Handler(Looper.getMainLooper()),runnable);message.setAsynchronous(true);message.getTarget().sendMessage(message);}
+    private static volatile Handler mainHandler;
+    private static Handler mainQueue(){
+        Handler h=mainHandler;
+        if(h==null){h=new Handler(Looper.getMainLooper());mainHandler=h;}
+        return h;
+    }
+    private static void post(Runnable runnable){Handler h=mainQueue();Message message=Message.obtain(h,runnable);message.setAsynchronous(true);h.sendMessage(message);}
     private static Handler transitionQueue(){
-        if(transitionHandler==null)transitionHandler=new Handler(Looper.getMainLooper());
+        if(transitionHandler==null)transitionHandler=mainQueue();
         return transitionHandler;
     }
     private static void scheduleTransitionTimeout(){
@@ -680,11 +697,19 @@ public final class SdActivityHost {
             ComponentName component=intent.getComponent();
             tracePhase("start_request",component==null?null:component.getClassName());
         }
-        if(SdPermissionController.accepts(intent)||SdPermissionController.acceptsSettings(intent)){
-            requestPermissions(intent,resultTo,resultWho,requestCode);return;
+        Intent unwrapped=SdExternalIntents.unwrapChooser(intent);
+        if(SdPermissionController.accepts(intent)||SdPermissionController.acceptsSettings(unwrapped)){
+            requestPermissions(unwrapped,resultTo,resultWho,requestCode);return;
         }
         List<ResolveInfo> candidates=SdApkPackage.resolveActivities(intent,intent.getType(),0);
-        if(candidates.isEmpty())throw new ActivityNotFoundException(intent.toString());
+        if(candidates.isEmpty()){
+            if(SdExternalIntents.dispatch(intent,resultTo,resultWho,requestCode))return;
+            throw new ActivityNotFoundException(intent.toString());
+        }
+        if(SdExternalIntents.PACKAGE.equals(candidates.get(0).activityInfo.packageName)){
+            if(SdExternalIntents.dispatch(intent,resultTo,resultWho,requestCode))return;
+            throw new ActivityNotFoundException(intent.toString());
+        }
         final String resolved=timing?candidates.get(0).activityInfo.name:null;
         if(timing)tracePhase("start_resolved",resolved);
         final Entry caller=resultTo!=null||requestCode>=0?find(resultTo):null;
@@ -714,8 +739,11 @@ public final class SdActivityHost {
     }
     private static void requestPermissions(Intent intent,final IBinder token,final String who,final int requestCode){
         final boolean settings=SdPermissionController.acceptsSettings(intent);
-        final Entry caller=token!=null?find(token):settings&&!stack.isEmpty()?stack.get(stack.size()-1):null;
-        if(caller==null)throw new SecurityException("Permission dialog requires a hosted Activity");
+        final Entry caller=token!=null?findOrNull(token):settings&&!stack.isEmpty()?stack.get(stack.size()-1):null;
+        if(caller==null){
+            if(settings){SdExternalIntents.dispatch(new Intent(android.provider.Settings.ACTION_SETTINGS),null,null,-1);return;}
+            throw new SecurityException("Permission dialog requires a hosted Activity");
+        }
         if(!settings&&(requestCode<0||who==null||!who.startsWith("@android:requestPermissions:")))throw new SecurityException("Permission request requires an Activity result owner");
         final Intent snapshot=new Intent(intent);
         post(new Runnable(){public void run(){
@@ -726,6 +754,16 @@ public final class SdActivityHost {
             if(target==null||target.isFinishing())return;
             if(settings){pause(caller);SdPermissionController.showSettings(target,caller.token,who,requestCode);}
             else SdPermissionController.request(target,caller.token,snapshot,who,requestCode);
+        }});
+    }
+    public static void deliverExternalResult(final IBinder token,final String who,final int requestCode,final int resultCode){
+        if(token==null||requestCode<0)return;
+        post(new Runnable(){public void run(){
+            Entry caller=findOrNull(token);
+            if(caller==null||caller.activity==null||caller.activity.isFinishing())return;
+            ArrayList<ResultInfo> results=new ArrayList<ResultInfo>();
+            results.add(new ResultInfo(who,requestCode,resultCode,null));
+            ActivityThread.currentActivityThread().handleSendResult(token,results,"SailDroid external intent completed");
         }});
     }
     public static void permissionSettingsClosed(IBinder token,String who,int requestCode){
@@ -759,6 +797,38 @@ public final class SdActivityHost {
             for(Entry child:matched)requestFinish(child.token,Activity.RESULT_CANCELED,null);
         }});
     }
+    private static String taskAffinityOf(Entry entry){
+        if(entry==null||entry.info==null)return null;
+        String affinity=entry.info.taskAffinity;
+        return (affinity!=null&&!affinity.isEmpty())?affinity:entry.info.packageName;
+    }
+    public static boolean shouldUpRecreateTask(IBinder token,String destAffinity){
+        Entry source=findOrNull(token);
+        if(source==null)return false;
+        if(destAffinity==null||destAffinity.isEmpty())return false;
+        Entry root=stack.isEmpty()?source:stack.get(0);
+        String rootAffinity=taskAffinityOf(root);
+        return rootAffinity!=null&&!rootAffinity.equals(destAffinity);
+    }
+    public static boolean requestFinishAffinity(IBinder token){
+        Entry source=findOrNull(token);
+        if(source==null)return false;
+        int startIndex=stack.indexOf(source);
+        if(startIndex<0)return false;
+        String affinity=taskAffinityOf(source);
+        ArrayList<Entry> targets=new ArrayList<Entry>();
+        for(int i=startIndex;i>=0;i--){
+            Entry entry=stack.get(i);
+            if(affinity!=null&&!affinity.equals(taskAffinityOf(entry)))break;
+            targets.add(entry);
+        }
+        if(targets.isEmpty())return false;
+        for(int i=0;i<targets.size();i++){
+            Entry target=targets.get(i);
+            requestFinish(target.token,Activity.RESULT_CANCELED,null,i==targets.size()-1);
+        }
+        return true;
+    }
     public static boolean requestNavigateUp(IBinder token,Intent destination,final int resultCode,Intent result){
         final Entry source=find(token);
         final Intent intent=new Intent(Objects.requireNonNull(destination));
@@ -782,8 +852,10 @@ public final class SdActivityHost {
         post(new Runnable(){public void run(){
             if(!stack.contains(source)||!stack.contains(parent))return;
             pause(stack.get(stack.size()-1));
-            if(reuseParent)ActivityThread.currentActivityThread().getInstrumentation().callActivityOnNewIntent(parent.activity,intent);
-            else try{launch(intent,source.token,null,-1);}catch(Exception failure){throw new IllegalStateException("Up Activity launch failed",failure);}
+            if(reuseParent){
+                intent.setExtrasClassLoader(parent.activity.getClassLoader());
+                ActivityThread.currentActivityThread().getInstrumentation().callActivityOnNewIntent(parent.activity,intent);
+            }else try{launch(intent,source.token,null,-1);}catch(Exception failure){throw new IllegalStateException("Up Activity launch failed",failure);}
             Entry last=children.get(children.size()-1);
             for(Entry child:children){
                 if(!stack.contains(child))continue;

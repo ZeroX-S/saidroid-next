@@ -213,7 +213,6 @@ extern "C" int sd_host_prepare_art() {
   try {
     state("window-ready");
     if (instance != "org.saildroid.binder") {
-      StateWakeup wakeup(bus);
       // Only request the private Binder registry here. Its own ART boot runs
       // in its own process while this application creates its VM and
       // initializes the framework; Java waits for readiness through
@@ -222,10 +221,11 @@ extern "C" int sd_host_prepare_art() {
       g_variant_unref(v);
       sd_host_phase("broker_requested");
       bool acquired = false;
+      std::unique_ptr<StateWakeup> wakeup;
       auto admission_deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(30);
       while (std::chrono::steady_clock::now() < admission_deadline) {
-        uint64_t seen = wakeup.current();
+        uint64_t seen = wakeup ? wakeup->current() : 0;
         auto r = call(bus, "TryAcquireHeavy",
                       g_variant_new("(s)", instance.c_str()));
         gboolean ok;
@@ -236,7 +236,11 @@ extern "C" int sd_host_prepare_art() {
           heavy_held.store(true, std::memory_order_release);
           break;
         }
-        wakeup.wait_up_to_ms(seen, 50);
+        if (!wakeup) {
+          wakeup = std::make_unique<StateWakeup>(bus);
+          continue;
+        }
+        wakeup->wait_up_to_ms(seen, 50);
       }
       if (!acquired)
         throw std::runtime_error("ART startup admission deadline expired");
@@ -262,17 +266,17 @@ extern "C" int sd_host_wait_broker() {
     return 0;
   try {
     sd_host_phase("broker_wait_start");
-    StateWakeup wakeup(bus);
     // Re-request once: the registry may have exited since prepare.
     auto v = call(bus, "EnsureBroker", nullptr);
     g_variant_unref(v);
     bool ready = false;
+    std::unique_ptr<StateWakeup> wakeup;
     auto broker_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(20);
     static constexpr int kPollMs[] = {1, 2, 5, 15, 50};
     size_t poll_idx = 0;
     while (std::chrono::steady_clock::now() < broker_deadline) {
-      uint64_t seen = wakeup.current();
+      uint64_t seen = wakeup ? wakeup->current() : 0;
       auto r =
           call(bus, "GetState", g_variant_new("(s)", "org.saildroid.binder"));
       const char *t;
@@ -289,10 +293,14 @@ extern "C" int sd_host_wait_broker() {
         }
       } catch (...) {
       }
+      if (!wakeup) {
+        wakeup = std::make_unique<StateWakeup>(bus);
+        continue;
+      }
       int wait_ms = kPollMs[poll_idx < (sizeof(kPollMs) / sizeof(kPollMs[0]) - 1)
                                 ? poll_idx++
                                 : (sizeof(kPollMs) / sizeof(kPollMs[0]) - 1)];
-      wakeup.wait_up_to_ms(seen, wait_ms);
+      wakeup->wait_up_to_ms(seen, wait_ms);
     }
     if (!ready)
       throw std::runtime_error("Binder startup deadline expired");

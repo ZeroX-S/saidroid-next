@@ -148,6 +148,7 @@ public final class SdRuntime {
             boolean headlessBackground=serviceProcess&&System.getProperty("saidroid.activity")==null&&!SdInstrumentation.requested();
             SdStartup.phase("framework_start");initializeFramework(true,headlessBackground);SdStartup.phase("framework_ready");
             if(!headlessBackground)SdAudio.install();
+            else SdAudio.installCore();
             SdServices.installAll();Looper.prepareMainLooper();SdStartup.phase("services_ready");
             SdStartup.phase("apk_metadata_start");
             ApplicationInfo initialApp=SdApkPackage.applicationInfo();

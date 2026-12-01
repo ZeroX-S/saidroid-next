@@ -4,7 +4,6 @@ import android.os.MessageQueue;
 import android.os.Message;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
-import java.util.ArrayList;
 import java.util.HashMap;
 
 /** Display callbacks are delivered from actual Wayland frame acknowledgements. */
@@ -12,6 +11,8 @@ public final class SdDisplayFrames {
     private static final HashMap<Long, Receiver> receivers = new HashMap<Long, Receiver>();
     private static long next = 1;
     private static long schedules,callbacks;
+    private static long lastRepairedTimestamp = Long.MIN_VALUE;
+    private static Receiver[] cachedBatch = new Receiver[4];
     public static synchronized void dumpState(){int pending=0;for(Receiver receiver:receivers.values())if(receiver.pending)pending++;System.err.println("SDDIAGNOSTICS=display|receivers="+receivers.size()+"|pending="+pending+"|scheduled="+schedules+"|callbacks="+callbacks);}
     private static final Method dispatch;
     static {
@@ -35,11 +36,17 @@ public final class SdDisplayFrames {
             synchronized(SdDisplayFrames.class){if(receivers.get(id)!=this)return;}
             Object targetRef=target.get();
             if(targetRef==null){dispose(id);return;}
-            try{dispatch.invoke(targetRef,timestamp,SdDisplayShim.DISPLAY_ID,++frame);}
+            long ts=timestamp;
+            /* Run LayoutParams repair on the UI thread right before Choreographer
+               dispatches VSync/layout traversal (never from the Wayland thread). */
+            if(SdViewRepair.enabled()&&Looper.myLooper()==Looper.getMainLooper()&&lastRepairedTimestamp!=ts){
+                lastRepairedTimestamp=ts;
+                SdViewRepair.repair();
+            }
+            try{dispatch.invoke(targetRef,ts,SdDisplayShim.DISPLAY_ID,++frame);}
             catch(Exception failure){throw new IllegalStateException("Wayland frame callback failed",failure);}
         }
     }
-    private static final ArrayList<Receiver> dispatchScratch = new ArrayList<Receiver>(4);
     public static synchronized long initialize(WeakReference<?> target, MessageQueue queue) {
         if (Looper.myLooper()==null || queue!=Looper.myQueue()) {
             throw new IllegalStateException("Display receiver must belong to this thread's MessageQueue");
@@ -57,34 +64,52 @@ public final class SdDisplayFrames {
         SdWindowHost.requestFrame();
     }
     public static void onFrame(final long timestamp) {
-        /* 遍历之前把 null 的 LayoutParams 补上：应用若在 addView 路径上漏了参数，
-           measure 阶段会 NPE 并把整个进程带走（见 SdViewRepair 的注释与真机证据）。 */
-        SdViewRepair.repair();
         Receiver[] batch = null;
         int count = 0;
         synchronized(SdDisplayFrames.class) {
             callbacks++;
-            dispatchScratch.clear();
-            for(Receiver receiver:receivers.values()){
-                if(receiver.pending){
-                    receiver.pending=false;
-                    receiver.timestamp=timestamp;
-                    dispatchScratch.add(receiver);
+            int size = receivers.size();
+            if (size > 0) {
+                batch = cachedBatch;
+                cachedBatch = null;
+                if (batch == null || batch.length < size) {
+                    batch = new Receiver[Math.max(4, size)];
+                }
+                for (Receiver receiver : receivers.values()) {
+                    if (receiver.pending) {
+                        receiver.pending = false;
+                        receiver.timestamp = timestamp;
+                        if (count == batch.length) {
+                            Receiver[] grown = new Receiver[batch.length * 2];
+                            System.arraycopy(batch, 0, grown, 0, count);
+                            batch = grown;
+                        }
+                        batch[count++] = receiver;
+                    }
+                }
+                if (count == 0) {
+                    if (cachedBatch == null || cachedBatch.length < batch.length) {
+                        cachedBatch = batch;
+                    }
+                    batch = null;
                 }
             }
-            count = dispatchScratch.size();
-            if (count > 0) {
-                batch = dispatchScratch.toArray(new Receiver[count]);
-                dispatchScratch.clear();
-            }
         }
-        for(int i = 0; i < count; i++){
-          Receiver receiver = batch[i];
-          Message message=Message.obtain(receiver.handler, receiver);
-          // A ViewRoot traversal inserts a synchronization barrier. Native
-          // display callbacks are asynchronous events and must cross it.
-          message.setAsynchronous(true);
-          receiver.handler.sendMessage(message);
+        if (batch != null) {
+            for (int i = 0; i < count; i++) {
+                Receiver receiver = batch[i];
+                batch[i] = null;
+                Message message = Message.obtain(receiver.handler, receiver);
+                // A ViewRoot traversal inserts a synchronization barrier. Native
+                // display callbacks are asynchronous events and must cross it.
+                message.setAsynchronous(true);
+                receiver.handler.sendMessage(message);
+            }
+            synchronized (SdDisplayFrames.class) {
+                if (cachedBatch == null || cachedBatch.length < batch.length) {
+                    cachedBatch = batch;
+                }
+            }
         }
         /* Opt-in compose coalescing: SdSurfaceStore only uses this when
            SAILDROID_COMPOSE_ON_VSYNC is set, otherwise it is a no-op. */

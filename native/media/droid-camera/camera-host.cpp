@@ -22,6 +22,9 @@
 #include <cstdio>
 #include <cerrno>
 #include <algorithm>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 using namespace sd_camera;
 extern char**environ;
 static JavaVM*vm;
@@ -46,6 +49,43 @@ static bool force_camera_cpu_yuv(){
  if(v<0){const char*s=getenv("SAILDROID_CAMERA_CPU_YUV");v=(s&&!strcmp(s,"1"))?1:0;}
  return v!=0;
 }
+static bool camera_diag_enabled(){
+ static int v=-1;
+ if(v<0){const char*s=getenv("SAILDROID_CAMERA_DIAG");v=(s&&!strcmp(s,"1"))?1:0;}
+ return v!=0;
+}
+static jclass face_class,rect_class,point_class;
+static jmethodID face_ctor,rect_ctor,point_ctor;
+static jfieldID face_rect_field,face_score_field,face_id_field,face_eye_fields[3];
+static std::once_flag face_jni_once;
+static bool ensure_face_jni(JNIEnv*e){
+ std::call_once(face_jni_once,[e](){
+  jclass fc=e->FindClass("android/hardware/Camera$Face");
+  jclass rc=e->FindClass("android/graphics/Rect");
+  jclass pc=e->FindClass("android/graphics/Point");
+  if(fc&&rc&&pc){
+   face_class=(jclass)e->NewGlobalRef(fc);
+   rect_class=(jclass)e->NewGlobalRef(rc);
+   point_class=(jclass)e->NewGlobalRef(pc);
+   face_ctor=e->GetMethodID(face_class,"<init>","()V");
+   rect_ctor=e->GetMethodID(rect_class,"<init>","(IIII)V");
+   point_ctor=e->GetMethodID(point_class,"<init>","(II)V");
+   face_rect_field=e->GetFieldID(face_class,"rect","Landroid/graphics/Rect;");
+   face_score_field=e->GetFieldID(face_class,"score","I");
+   face_id_field=e->GetFieldID(face_class,"id","I");
+   face_eye_fields[0]=e->GetFieldID(face_class,"leftEye","Landroid/graphics/Point;");
+   face_eye_fields[1]=e->GetFieldID(face_class,"rightEye","Landroid/graphics/Point;");
+   face_eye_fields[2]=e->GetFieldID(face_class,"mouth","Landroid/graphics/Point;");
+  }
+  if(fc)e->DeleteLocalRef(fc);
+  if(rc)e->DeleteLocalRef(rc);
+  if(pc)e->DeleteLocalRef(pc);
+  if(e->ExceptionCheck())e->ExceptionClear();
+ });
+ return face_class&&rect_class&&point_class&&face_ctor&&rect_ctor&&point_ctor&&
+        face_rect_field&&face_score_field&&face_id_field&&
+        face_eye_fields[0]&&face_eye_fields[1]&&face_eye_fields[2];
+}
 struct Client{
  int fd=-1;pid_t child=-1;std::thread reader;std::atomic<bool>quit{false},previewing{false},callback{false},manual{false};
  std::atomic<int>rotation{0};std::atomic<uint64_t>frames{0},callbacks{0};long id=0;bool mirror=false;jobject weak=nullptr;std::unique_ptr<GpuSurface>gpu;
@@ -63,11 +103,47 @@ struct Client{
   const unsigned char*uv_plane=src+size_t(src_w)*src_h;
   const int full_w=angle%180?src_h:src_w;
   if(angle==0&&!mirrored){
+#if defined(__aarch64__) && defined(__ARM_NEON)
+   const int16x8_t v16=vdupq_n_s16(16);
+   const int16x8_t v128=vdupq_n_s16(128);
+   const int32x4_t vround=vdupq_n_s32(128);
+   const uint8x8_t valpha=vdup_n_u8(255);
+#endif
    for(int y=0;y<rows;y++){
     const unsigned char*y_row=src+size_t(y)*src_w;
     const unsigned char*uv_row=uv_plane+size_t(y>>1)*src_w;
     unsigned char*dst=dst_base+size_t(y)*dst_stride*4;
-    for(int x=0;x<cols;x++,dst+=4){
+    int x=0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for(;x+8<=cols;x+=8,dst+=32){
+     uint8x8_t y_u8=vld1_u8(y_row+x);
+     uint8x8_t vu_u8=vld1_u8(uv_row+x);
+     uint8x8x2_t vu_uzp=vuzp_u8(vu_u8,vu_u8);
+     uint8x8x2_t v_dup=vzip_u8(vu_uzp.val[0],vu_uzp.val[0]);
+     uint8x8x2_t u_dup=vzip_u8(vu_uzp.val[1],vu_uzp.val[1]);
+     int16x8_t yy=vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y_u8)),v16);
+     int16x8_t uu=vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u_dup.val[0])),v128);
+     int16x8_t vv=vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v_dup.val[0])),v128);
+     int16x4_t yl=vget_low_s16(yy),yh=vget_high_s16(yy);
+     int16x4_t ul=vget_low_s16(uu),uh=vget_high_s16(uu);
+     int16x4_t vl=vget_low_s16(vv),vh=vget_high_s16(vv);
+     int32x4_t ysl=vmlal_n_s16(vround,yl,298);
+     int32x4_t ysh=vmlal_n_s16(vround,yh,298);
+     int32x4_t rl=vshrq_n_s32(vmlal_n_s16(ysl,vl,409),8);
+     int32x4_t rh=vshrq_n_s32(vmlal_n_s16(ysh,vh,409),8);
+     int32x4_t gl=vshrq_n_s32(vmlal_n_s16(vmlal_n_s16(ysl,ul,-100),vl,-208),8);
+     int32x4_t gh=vshrq_n_s32(vmlal_n_s16(vmlal_n_s16(ysh,uh,-100),vh,-208),8);
+     int32x4_t bl=vshrq_n_s32(vmlal_n_s16(ysl,ul,516),8);
+     int32x4_t bh=vshrq_n_s32(vmlal_n_s16(ysh,uh,516),8);
+     uint8x8x4_t rgba;
+     rgba.val[0]=vqmovn_u16(vcombine_u16(vqmovun_s32(rl),vqmovun_s32(rh)));
+     rgba.val[1]=vqmovn_u16(vcombine_u16(vqmovun_s32(gl),vqmovun_s32(gh)));
+     rgba.val[2]=vqmovn_u16(vcombine_u16(vqmovun_s32(bl),vqmovun_s32(bh)));
+     rgba.val[3]=valpha;
+     vst4_u8(dst,rgba);
+    }
+#endif
+    for(;x<cols;x++,dst+=4){
      int yy=int(y_row[x])-16;const unsigned char*uv=uv_row+(x&~1);
      write_nv21_pixel(dst,yy,int(uv[1])-128,int(uv[0])-128);
     }
@@ -137,24 +213,24 @@ struct Client{
    }}
   }}
   uint64_t n=++frames;
-  if(n==1||n%30==0){
+  if(n==1||(n%30==0&&camera_diag_enabled())){
    uint64_t hash=1469598103934665603ULL;
    for(size_t i=0;i<data.size();i+=997)hash=(hash^data[i])*1099511628211ULL;
    fprintf(stderr,"SDCAMERA=preview_frame|id=%ld|n=%llu|size=%dx%d|format=nv21|hash=%016llx|posted=%d|rotation=%d\n",id,(unsigned long long)n,h.a,h.b,(unsigned long long)hash,posted,rotation.load());
   }
   jbyteArray array=nullptr;bool global_ref=false;
   {std::lock_guard<std::mutex>g(buffer_mutex);if(callback){if(manual){if(!buffers.empty()){array=buffers.front();buffers.pop_front();global_ref=true;if(e->GetArrayLength(array)<(jsize)data.size()){e->DeleteGlobalRef(array);array=nullptr;}}}else if(callback.exchange(false))array=e->NewByteArray(data.size());}}
-  if(array){e->SetByteArrayRegion(array,0,data.size(),(const jbyte*)data.data());event(e,0x10,0,0,array);if(global_ref)e->DeleteGlobalRef(array);else e->DeleteLocalRef(array);uint64_t count=++callbacks;if(count==1||count%30==0)fprintf(stderr,"SDCAMERA=preview_callback|id=%ld|n=%llu|bytes=%zu\n",id,(unsigned long long)count,data.size());}
+  if(array){e->SetByteArrayRegion(array,0,data.size(),(const jbyte*)data.data());event(e,0x10,0,0,array);if(global_ref)e->DeleteGlobalRef(array);else e->DeleteLocalRef(array);uint64_t count=++callbacks;if(count==1||(count%30==0&&camera_diag_enabled()))fprintf(stderr,"SDCAMERA=preview_callback|id=%ld|n=%llu|bytes=%zu\n",id,(unsigned long long)count,data.size());}
  }
  void faces(JNIEnv*e,const std::vector<unsigned char>&data){
   if(data.size()%sizeof(DroidMediaCameraFace)||data.size()/sizeof(DroidMediaCameraFace)>100)return;
-  jclass face=e->FindClass("android/hardware/Camera$Face"),rect=e->FindClass("android/graphics/Rect"),point=e->FindClass("android/graphics/Point");if(!face||!rect||!point)return;
-  jmethodID ctor=e->GetMethodID(face,"<init>","()V"),rc=e->GetMethodID(rect,"<init>","(IIII)V"),pc=e->GetMethodID(point,"<init>","(II)V");size_t count=data.size()/sizeof(DroidMediaCameraFace);jobjectArray array=e->NewObjectArray(count,face,nullptr);
-  for(size_t i=0;i<count;i++){DroidMediaCameraFace f;memcpy(&f,data.data()+i*sizeof(f),sizeof(f));jobject value=e->NewObject(face,ctor),bounds=e->NewObject(rect,rc,f.left,f.top,f.right,f.bottom);e->SetObjectField(value,e->GetFieldID(face,"rect","Landroid/graphics/Rect;"),bounds);e->DeleteLocalRef(bounds);e->SetIntField(value,e->GetFieldID(face,"score","I"),f.score);e->SetIntField(value,e->GetFieldID(face,"id","I"),f.id);
-   if(f.id>=0){const char*names[]={"leftEye","rightEye","mouth"};int32_t*positions[]={f.left_eye,f.right_eye,f.mouth};for(int k=0;k<3;k++){jobject coordinate=e->NewObject(point,pc,positions[k][0],positions[k][1]);e->SetObjectField(value,e->GetFieldID(face,names[k],"Landroid/graphics/Point;"),coordinate);e->DeleteLocalRef(coordinate);}}
+  if(!ensure_face_jni(e))return;
+  size_t count=data.size()/sizeof(DroidMediaCameraFace);jobjectArray array=e->NewObjectArray(count,face_class,nullptr);
+  for(size_t i=0;i<count;i++){DroidMediaCameraFace f;memcpy(&f,data.data()+i*sizeof(f),sizeof(f));jobject value=e->NewObject(face_class,face_ctor),bounds=e->NewObject(rect_class,rect_ctor,f.left,f.top,f.right,f.bottom);e->SetObjectField(value,face_rect_field,bounds);e->DeleteLocalRef(bounds);e->SetIntField(value,face_score_field,f.score);e->SetIntField(value,face_id_field,f.id);
+   if(f.id>=0){int32_t*positions[]={f.left_eye,f.right_eye,f.mouth};for(int k=0;k<3;k++){jobject coordinate=e->NewObject(point_class,point_ctor,positions[k][0],positions[k][1]);e->SetObjectField(value,face_eye_fields[k],coordinate);e->DeleteLocalRef(coordinate);}}
    e->SetObjectArrayElement(array,i,value);e->DeleteLocalRef(value);
   }
-  event(e,0x400,0,0,array);e->DeleteLocalRef(array);e->DeleteLocalRef(face);e->DeleteLocalRef(rect);e->DeleteLocalRef(point);
+  event(e,0x400,0,0,array);e->DeleteLocalRef(array);
  }
  void loop(){
   Env env;Header h;while(!quit&&exact(&h,sizeof(h))){if(h.magic!=magic||h.size>max_payload)break;

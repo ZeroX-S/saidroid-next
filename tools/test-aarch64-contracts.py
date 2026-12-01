@@ -38,6 +38,9 @@ AARCH64_HARNESS_TEMPLATE = r'''
 #if !defined(__aarch64__)
 #error "Expected AArch64 target architecture"
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 struct Nv21Holder {
 __NV21_HELPERS__

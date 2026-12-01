@@ -29,6 +29,9 @@
 #include <sys/uio.h>
 #include <signal.h>
 #include <errno.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #define __WPE_H_INSIDE__
 #define WPE_EXPORT
 #include "include/wpe-input.h"
@@ -68,7 +71,7 @@ class WebHost : public QObject {
     int width, height;
     bool renderPending = true, frameDirty = false, awaitingAck = false, initialized = false, configured = false, terminationHooked = false, active = true;
     quint64 serial = 0, renders = 0, sentFrames = 0;
-    QElapsedTimer lifetime;
+    QElapsedTimer lifetime, lastRenderTime;
     bool touchActive = false;
     int touchX = 0, touchY = 0;
     int writeSlot = 0;
@@ -98,16 +101,28 @@ class WebHost : public QObject {
         for (int y = 0; y < h; ++y) {
             const unsigned char *src = srcBase + size_t(h - 1 - y) * stride;
             unsigned char *dst = dstBase + size_t(y) * stride;
-            // Fast 64-bit scan (4 pixels / 16 bytes per iteration): web viewports are almost always opaque.
+            // Fast opacity scan: web viewports are almost always opaque.
             bool allOpaque = true;
             size_t i = 0;
-            for (; i + 16 <= stride; i += 16) {
-                quint64 w0 = 0, w1 = 0;
-                std::memcpy(&w0, src + i, sizeof(w0));
-                std::memcpy(&w1, src + i + 8, sizeof(w1));
-                if (((w0 & w1) & kAlphaMask64) != kAlphaMask64) {
-                    allOpaque = false;
-                    break;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            uint8x16_t minAlpha = vdupq_n_u8(255);
+            for (; i + 64 <= stride; i += 64) {
+                uint8x16x4_t px = vld4q_u8(src + i);
+                minAlpha = vandq_u8(minAlpha, px.val[3]);
+            }
+            if (vminvq_u8(minAlpha) != 255) {
+                allOpaque = false;
+            }
+#endif
+            if (allOpaque) {
+                for (; i + 16 <= stride; i += 16) {
+                    quint64 w0 = 0, w1 = 0;
+                    std::memcpy(&w0, src + i, sizeof(w0));
+                    std::memcpy(&w1, src + i + 8, sizeof(w1));
+                    if (((w0 & w1) & kAlphaMask64) != kAlphaMask64) {
+                        allOpaque = false;
+                        break;
+                    }
                 }
             }
             if (allOpaque) {
@@ -335,12 +350,20 @@ class WebHost : public QObject {
     }
     void schedule() {
         renderPending = true;
-        if (initialized && active && !renderTimer.isActive()) renderTimer.start(16);
+        if (initialized && active && !renderTimer.isActive()) {
+            int delay = 0;
+            if (lastRenderTime.isValid()) {
+                const qint64 elapsed = lastRenderTime.elapsed();
+                if (elapsed < 16) delay = int(16 - elapsed);
+            }
+            renderTimer.start(delay);
+        }
     }
     void render() {
         if (!initialized || !active) return;
         if (renderPending) {
             renderPending = false;
+            lastRenderTime.restart();
             context.makeCurrent(&surface);
             control.polishItems(); control.sync();
             // WPE texture import can temporarily switch the current surface.
@@ -405,8 +428,8 @@ public:
         connect(&input,&QSocketNotifier::activated,this,[this](QSocketDescriptor, QSocketNotifier::Type){readCommands();});
         connect(&output,&QSocketNotifier::activated,this,[this](QSocketDescriptor, QSocketNotifier::Type){flush();});
 #else
-        connect(&input,static_cast<void (QSocketNotifier::*)(int)>(&QSocketNotifier::activated),this,[this](int){readCommands();});
-        connect(&output,static_cast<void (QSocketNotifier::*)(int)>(&QSocketNotifier::activated),this,[this](int){flush();});
+        connect(&input,&QSocketNotifier::activated,this,[this](int){readCommands();});
+        connect(&output,&QSocketNotifier::activated,this,[this](int){flush();});
 #endif
         renderTimer.setSingleShot(true);
         connect(&renderTimer,&QTimer::timeout,this,[this]{render();});

@@ -91,6 +91,55 @@ public final class SdServiceHost {
         synchronized(lock){if(services.get(current.name)==current)services.remove(current.name);tokens.remove(current.token);current.created=false;current.foreground=false;updateForegroundFlagLocked();}
         System.err.println("SDSERVICE=destroyed|class="+current.info.name);
     }
+    private static void pruneDeadConnectionLocked(Connection connection){
+        connection.active=false;
+        connection.binding.clients.remove(connection);
+        IBinder key=connection.callback.asBinder();
+        ArrayList<Connection> group=connections.get(key);
+        if(group!=null){
+            group.remove(connection);
+            if(group.isEmpty())connections.remove(key);
+        }
+    }
+    private static boolean notifyConnected(Hosted owner,Connection connection,IBinder binder,boolean dead){
+        if(!connection.active)return false;
+        try{
+            connection.callback.connected(owner.name,binder,dead);
+            return true;
+        }catch(RemoteException clientDied){
+            synchronized(lock){pruneDeadConnectionLocked(connection);}
+            System.err.println("SDSERVICE=client_dead|class="+owner.info.name+"|type="+clientDied.getClass().getName());
+            destroyIfUnused(owner);
+            return false;
+        }
+    }
+    private static void activatePendingBindings(Hosted owner)throws Exception{
+        ArrayList<Binding> pending;
+        synchronized(lock){
+            if(!owner.created||owner.closing)return;
+            pending=new ArrayList<Binding>();
+            for(Binding b:owner.bindings.values()){
+                if(!b.requested&&!b.published&&!b.nullBound&&hasActiveClientsLocked(b)){
+                    b.requested=true;
+                    b.rebind=false;
+                    pending.add(b);
+                }
+            }
+        }
+        for(Binding binding:pending){
+            Object data=data("BindServiceData","token",owner.token,"intent",new Intent(binding.intent),"rebind",false);
+            invoke("handleBindService",data,data.getClass());
+            if(!binding.published){
+                ArrayList<Connection> targets;
+                synchronized(lock){binding.nullBound=true;targets=new ArrayList<Connection>(binding.clients);}
+                for(Connection c:targets)notifyConnected(owner,c,null,false);
+            }
+        }
+    }
+    private static boolean hasActiveClientsLocked(Binding binding){
+        for(Connection c:binding.clients)if(c.active)return true;
+        return false;
+    }
     private static boolean hasClients(Hosted current){for(Binding binding:current.bindings.values())for(Connection connection:binding.clients)if(connection.active)return true;return false;}
     public static ComponentName start(final Intent intent,String type,boolean foreground,String caller,int user){
         ownUser(user);if(!SdApkPackage.NAME.equals(caller))throw new SecurityException("Service caller mismatch");ServiceInfo info=resolve(intent,type);
@@ -98,7 +147,7 @@ public final class SdServiceHost {
         if(foreground)throw new UnsupportedOperationException("Foreground services require a host notification backend");
         final Hosted current;final int id;
         synchronized(lock){current=hosted(info);current.started=true;id=++current.startId;}
-        post(new Work(){public void run()throws Exception{create(current,intent);Object data=data("ServiceArgsData","token",current.token,"startId",id,"flags",0,"args",new Intent(intent));invoke("handleServiceArgs",data,data.getClass());System.err.println("SDSERVICE=started|class="+current.info.name+"|startId="+id);}});
+        post(new Work(){public void run()throws Exception{create(current,intent);Object data=data("ServiceArgsData","token",current.token,"startId",id,"flags",0,"args",new Intent(intent));invoke("handleServiceArgs",data,data.getClass());System.err.println("SDSERVICE=started|class="+current.info.name+"|startId="+id);activatePendingBindings(current);}});
         return current.name;
     }
     public static int stop(Intent intent,String type,int user){
@@ -110,39 +159,42 @@ public final class SdServiceHost {
         Hosted current;synchronized(lock){current=tokens.get(token);if(current==null||!current.name.equals(name)||!current.started||(startId>=0&&current.startId!=startId))return false;current.started=false;}
         destroyIfUnused(current);return true;
     }
-    public static int bind(final Intent intent,String type,IServiceConnection callback,int flags,String caller,int user){
+    public static int bind(final Intent intent,String type,IServiceConnection callback,final int flags,String caller,int user){
         ownUser(user);if(!SdApkPackage.NAME.equals(caller))throw new SecurityException("Service caller mismatch");if(callback==null)throw new NullPointerException("Service connection required");
         ServiceInfo info=resolve(intent,type);if(!available(info))return 0;
-        final Connection connection;final Hosted current;final Binding binding;
-        synchronized(lock){
-            ComponentName name=new ComponentName(info.packageName,info.name);current=services.get(name);
-            if(current==null&&(flags&Context.BIND_AUTO_CREATE)==0)return 0;
-        }
+        final boolean autoCreate=(flags&Context.BIND_AUTO_CREATE)!=0;
+        final Connection connection;final Binding binding;final boolean shouldBindNow;
         synchronized(lock){
             Hosted owner=hosted(info);Intent.FilterComparison key=new Intent.FilterComparison(intent);Binding item=owner.bindings.get(key);
             if(item==null){item=new Binding(owner,intent);owner.bindings.put(key,item);}binding=item;
             connection=new Connection(callback,binding);binding.clients.add(connection);IBinder token=callback.asBinder();ArrayList<Connection> group=connections.get(token);if(group==null){group=new ArrayList<Connection>();connections.put(token,group);}group.add(connection);
+            shouldBindNow=autoCreate||owner.created;
         }
+        if(!shouldBindNow)return 1;
         post(new Work(){public void run()throws Exception{
-            if(!connection.active)return;Hosted owner=binding.owner;create(owner,intent);
-            if((binding.published||binding.nullBound)&&!binding.rebind){connection.callback.connected(owner.name,binding.binder,false);return;}
+            if(!connection.active)return;Hosted owner=binding.owner;
+            if(autoCreate)create(owner,intent);
+            else synchronized(lock){if(!owner.created)return;}
+            if((binding.published||binding.nullBound)&&!binding.rebind){notifyConnected(owner,connection,binding.binder,false);return;}
             if(binding.requested&&!binding.rebind)return;
             boolean rebind=binding.rebind;binding.requested=true;binding.rebind=false;
             Object data=data("BindServiceData","token",owner.token,"intent",new Intent(binding.intent),"rebind",rebind);invoke("handleBindService",data,data.getClass());
             if(rebind){
                 ArrayList<Connection> targets;synchronized(lock){targets=new ArrayList<Connection>(binding.clients);}
-                for(Connection c:targets)if(c.active)c.callback.connected(owner.name,binding.binder,false);
+                for(Connection c:targets)notifyConnected(owner,c,binding.binder,false);
             }else if(!binding.published){
                 ArrayList<Connection> targets;synchronized(lock){binding.nullBound=true;targets=new ArrayList<Connection>(binding.clients);}
-                for(Connection c:targets)if(c.active)c.callback.connected(owner.name,null,false);
+                for(Connection c:targets)notifyConnected(owner,c,null,false);
             }
+            if(autoCreate)activatePendingBindings(owner);
         }});return 1;
     }
     public static void publish(IBinder token,Intent intent,IBinder binder)throws Exception{
         ArrayList<Connection> targets;Hosted owner;
         synchronized(lock){owner=token(token);Binding binding=owner.bindings.get(new Intent.FilterComparison(intent));if(binding==null)throw new IllegalArgumentException("Unknown service binding");binding.binder=binder;binding.published=true;binding.nullBound=binder==null;targets=new ArrayList<Connection>(binding.clients);}
-        for(Connection connection:targets)if(connection.active)connection.callback.connected(owner.name,binder,false);
-        System.err.println("SDSERVICE=bound|class="+owner.info.name+"|clients="+targets.size());
+        int delivered=0;
+        for(Connection connection:targets)if(notifyConnected(owner,connection,binder,false))delivered++;
+        System.err.println("SDSERVICE=bound|class="+owner.info.name+"|clients="+delivered);
     }
     public static boolean unbind(IServiceConnection callback){
         final ArrayList<Connection> group;synchronized(lock){group=connections.remove(callback.asBinder());if(group==null)return false;for(Connection connection:group)connection.active=false;}

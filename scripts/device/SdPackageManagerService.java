@@ -65,6 +65,35 @@ public final class SdPackageManagerService implements InvocationHandler {
         for(PackageParser.Permission p:platform.permissions)if(name.equals(p.info.name)){PermissionInfo out=new PermissionInfo(p.info);if((flags&PackageManager.GET_META_DATA)!=0)out.metaData=p.metaData;return out;}
         return null;
     }
+    private static int[] readProcessGids()throws java.io.IOException{
+        try(java.io.BufferedReader reader=new java.io.BufferedReader(new java.io.FileReader("/proc/self/status"))){
+            String line;
+            while((line=reader.readLine())!=null){
+                if(!line.startsWith("Groups:"))continue;
+                int len=line.length(),i=7;
+                int count=0;
+                while(i<len){
+                    while(i<len&&line.charAt(i)<=' ')i++;
+                    if(i>=len)break;
+                    count++;
+                    while(i<len&&line.charAt(i)>' ')i++;
+                }
+                if(count==0)return new int[0];
+                int[] ids=new int[count];
+                int idx=0;
+                i=7;
+                while(i<len&&idx<count){
+                    while(i<len&&line.charAt(i)<=' ')i++;
+                    if(i>=len)break;
+                    int start=i;
+                    while(i<len&&line.charAt(i)>' ')i++;
+                    ids[idx++]=Integer.parseInt(line.substring(start,i));
+                }
+                return ids;
+            }
+        }
+        throw new IllegalStateException("Process group information unavailable");
+    }
     @Override public Object invoke(Object proxy,Method method,Object[] a)throws Throwable{
         String n=method.getName();if(n.equals("asBinder"))return binder;if(n.equals("toString"))return "SailDroid APK package service";if(n.equals("hashCode"))return System.identityHashCode(proxy);if(n.equals("equals"))return proxy==a[0];
         // This runtime starts installed APKs in normal mode and has no
@@ -82,7 +111,7 @@ public final class SdPackageManagerService implements InvocationHandler {
         if(n.equals("getPackageUid")){ApplicationInfo app=app((String)a[0]);return app==null?-1:app.uid;}
         if(n.equals("getPackagesForUid"))return (Integer)a[0]==Process.myUid()?new String[]{SdApkPackage.NAME}:(Integer)a[0]==Process.SYSTEM_UID?new String[]{"android"}:null;
         if(n.equals("getNameForUid"))return (Integer)a[0]==Process.myUid()?SdApkPackage.NAME:null;
-        if(n.equals("getPackageGids")){if(app((String)a[0])==null)return null;String groups=new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("/proc/self/status")),"UTF-8");for(String line:groups.split("\n"))if(line.startsWith("Groups:")){String value=line.substring(7).trim();if(value.isEmpty())return new int[0];String[] parts=value.split("\\s+");int[] ids=new int[parts.length];for(int i=0;i<parts.length;i++)ids[i]=Integer.parseInt(parts[i]);return ids;}throw new IllegalStateException("Process group information unavailable");}
+        if(n.equals("getPackageGids")){if(app((String)a[0])==null)return null;return readProcessGids();}
         if(n.equals("checkPermission"))return permission((String)a[0],(String)a[1]);
         if(n.equals("checkUidPermission"))return (Integer)a[1]==Process.myUid()?permission((String)a[0],SdApkPackage.NAME):PackageManager.PERMISSION_DENIED;
         if(n.equals("shouldShowRequestPermissionRationale")){
@@ -92,6 +121,10 @@ public final class SdPackageManagerService implements InvocationHandler {
             if(permissions==null)permissions=new SdAppPermissions(SdApkPackage.APK,SdApkPackage.NAME);
             boolean result=permissions.shouldShowRationale((String)a[0]);
             System.err.println("SDPERMISSION=rationale|permission="+a[0]+"|result="+result);return result;
+        }
+        if(n.equals("isPermissionRevokedByPolicy")){
+            if((Integer)a[2]!=Process.myUid()/100000)throw new SecurityException("Cross-user permission policy query unavailable");
+            return false;
         }
         if(n.equals("isPackageAvailable"))return app((String)a[0])!=null;
         if(n.equals("isInstantApp")){

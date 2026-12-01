@@ -142,6 +142,29 @@ static EGLBoolean unsupported(EGLint error){egl_error=error;return 0;}
         if (var##_raw) __atomic_store_n(&var##_cached, var##_raw, __ATOMIC_RELEASE); \
     } \
     __typeof__((type)0) var = (type)var##_raw
+/* For optional EGL 1.5 / extension entry points that may legitimately be NULL
+ * on the host driver, cache the negative probe too so fallback calls avoid
+ * repeated dlsym/eglGetProcAddress lookups. */
+#define CACHED_ENTRY_OPT(type, var, sym) \
+    static void *var##_cached; \
+    static int var##_probed; \
+    void *var##_raw = __atomic_load_n(&var##_cached, __ATOMIC_ACQUIRE); \
+    if (__builtin_expect(!var##_raw && !__atomic_load_n(&var##_probed, __ATOMIC_ACQUIRE), 0)) { \
+        var##_raw = entry(sym); \
+        if (var##_raw) __atomic_store_n(&var##_cached, var##_raw, __ATOMIC_RELEASE); \
+        __atomic_store_n(&var##_probed, 1, __ATOMIC_RELEASE); \
+    } \
+    __typeof__((type)0) var = (type)var##_raw
+/* For lazily-loaded process symbols (e.g. sd_texture_*), cache only non-NULL
+ * resolutions so late dlopen(RTLD_GLOBAL) still takes effect. */
+#define CACHED_DLSYM(type, var, sym) \
+    static void *var##_cached; \
+    void *var##_raw = __atomic_load_n(&var##_cached, __ATOMIC_ACQUIRE); \
+    if (__builtin_expect(!var##_raw, 0)) { \
+        var##_raw = dlsym(RTLD_DEFAULT, sym); \
+        if (var##_raw) __atomic_store_n(&var##_cached, var##_raw, __ATOMIC_RELEASE); \
+    } \
+    __typeof__((type)0) var = (type)var##_raw
 EGLint bionic_eglGetError(void){
     static int (*native_error_cached)(void);
     static int native_error_checked;
@@ -180,13 +203,13 @@ struct extension_string {char *text;struct extension_string *next;};
 static pthread_mutex_t strings_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct extension_string *strings;
 const char *bionic_eglQueryString(EGLDisplay display,EGLint name){
-    const char *(*fn)(EGLDisplay,EGLint)=entry("eglQueryString");if(!fn){unsupported(0x3001);return NULL;}
+    CACHED_ENTRY(const char *(*)(EGLDisplay,EGLint),fn,"eglQueryString");if(!fn){unsupported(0x3001);return NULL;}
     const char *original=fn(display,name);if(!original||name!=0x3055)return original;
     char *filtered=malloc(strlen(original)+1);if(!filtered){unsupported(0x3003);return NULL;}
     size_t used=0;const char *at=original;
     while(*at){while(*at==' ')at++;const char *end=strchr(at,' ');size_t size=end?(size_t)(end-at):strlen(at);
         int hidden=(size==strlen("EGL_ANDROID_image_native_buffer")&&!memcmp(at,"EGL_ANDROID_image_native_buffer",size))||(size==strlen("EGL_ANDROID_get_native_client_buffer")&&!memcmp(at,"EGL_ANDROID_get_native_client_buffer",size));
-        if(hidden&&dlsym(RTLD_DEFAULT,"sd_texture_native_image"))hidden=0;
+        if(hidden){CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");if(native_image)hidden=0;}
         if(size&&!hidden){if(used)filtered[used++]=' ';memcpy(filtered+used,at,size);used+=size;}at+=size;
     }filtered[used]=0;
     if(!strcmp(filtered,original)){free(filtered);return original;}
@@ -195,15 +218,15 @@ const char *bionic_eglQueryString(EGLDisplay display,EGLint name){
     saved->text=filtered;saved->next=strings;strings=saved;pthread_mutex_unlock(&strings_lock);return filtered;
 }
 const char *bionic_eglQueryStringImplementationANDROID(EGLDisplay display,EGLint name){return bionic_eglQueryString(display,name);}
-EGLBoolean bionic_eglGetConfigAttrib(EGLDisplay d,EGLConfig c,EGLint attr,EGLint *value){EGLBoolean(*fn)(EGLDisplay,EGLConfig,EGLint,EGLint*)=entry("eglGetConfigAttrib");return fn?fn(d,c,attr,value):unsupported(0x3001);}
-EGLBoolean bionic_eglGetConfigs(EGLDisplay d,EGLConfig *configs,EGLint size,EGLint *count){EGLBoolean(*fn)(EGLDisplay,EGLConfig*,EGLint,EGLint*)=entry("eglGetConfigs");return fn?fn(d,configs,size,count):unsupported(0x3001);}
-EGLBoolean bionic_eglChooseConfig(EGLDisplay d,const EGLint *attrs,EGLConfig *configs,EGLint size,EGLint *count){EGLBoolean(*fn)(EGLDisplay,const EGLint*,EGLConfig*,EGLint,EGLint*)=entry("eglChooseConfig");return fn?fn(d,attrs,configs,size,count):unsupported(0x3001);}
+EGLBoolean bionic_eglGetConfigAttrib(EGLDisplay d,EGLConfig c,EGLint attr,EGLint *value){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLConfig,EGLint,EGLint*),fn,"eglGetConfigAttrib");return fn?fn(d,c,attr,value):unsupported(0x3001);}
+EGLBoolean bionic_eglGetConfigs(EGLDisplay d,EGLConfig *configs,EGLint size,EGLint *count){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLConfig*,EGLint,EGLint*),fn,"eglGetConfigs");return fn?fn(d,configs,size,count):unsupported(0x3001);}
+EGLBoolean bionic_eglChooseConfig(EGLDisplay d,const EGLint *attrs,EGLConfig *configs,EGLint size,EGLint *count){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,const EGLint*,EGLConfig*,EGLint,EGLint*),fn,"eglChooseConfig");return fn?fn(d,attrs,configs,size,count):unsupported(0x3001);}
 struct display_state {EGLDisplay display;int initialized;struct display_state *next;};
 static pthread_mutex_t displays_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct display_state *displays;
 static void initialized(EGLDisplay display,int state){pthread_mutex_lock(&displays_lock);struct display_state *found=displays;while(found&&found->display!=display)found=found->next;if(!found){found=calloc(1,sizeof(*found));if(found){found->display=display;found->next=displays;displays=found;}}if(found)found->initialized=state;pthread_mutex_unlock(&displays_lock);}
-EGLBoolean bionic_eglInitialize(EGLDisplay d,EGLint *major,EGLint *minor){EGLBoolean(*fn)(EGLDisplay,EGLint*,EGLint*)=entry("eglInitialize");if(!fn)return unsupported(0x3001);wm_wrlock();EGLBoolean result=fn(d,major,minor);wm_wrunlock();if(result)initialized(d,1);return result;}
-EGLBoolean bionic_eglTerminate(EGLDisplay d){EGLBoolean(*fn)(EGLDisplay)=entry("eglTerminate");if(!fn)return unsupported(0x3001);wm_wrlock();EGLBoolean result=fn(d);wm_wrunlock();if(result){initialized(d,0);g_sd_bound_ctx=NULL;g_sd_ctx_tracked=0;}return result;}
+EGLBoolean bionic_eglInitialize(EGLDisplay d,EGLint *major,EGLint *minor){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLint*,EGLint*),fn,"eglInitialize");if(!fn)return unsupported(0x3001);wm_wrlock();EGLBoolean result=fn(d,major,minor);wm_wrunlock();if(result)initialized(d,1);return result;}
+EGLBoolean bionic_eglTerminate(EGLDisplay d){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay),fn,"eglTerminate");if(!fn)return unsupported(0x3001);wm_wrlock();EGLBoolean result=fn(d);wm_wrunlock();if(result){initialized(d,0);g_sd_bound_ctx=NULL;g_sd_ctx_tracked=0;}return result;}
 EGLBoolean bionic_eglMakeCurrent(EGLDisplay d,EGLSurface draw,EGLSurface read,EGLContext ctx){
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface,EGLSurface,EGLContext),fn,"eglMakeCurrent");
     if(!fn)return unsupported(0x3001);
@@ -236,7 +259,7 @@ int bionic__ZN7android18egl_get_init_countEPv(void *d){int result=0;pthread_mute
  * manage their own caches; never pass Android cache files into libhybris. */
 void bionic__ZN7android22egl_set_cache_filenameEPKc(const char *filename){(void)filename;fprintf(stderr,"SAILDROID_EGL_CACHE=host-managed|android-cache-file=unused\n");}
 EGLDisplay bionic_eglGetDisplay(void *native) {
-    EGLDisplay(*fn)(void*)=entry("eglGetDisplay");
+    CACHED_ENTRY(EGLDisplay(*)(void*),fn,"eglGetDisplay");
     if(!fn){unsupported(0x3001);return NULL;}
     if(!native){
         if(hwui_display)native=hwui_display();
@@ -261,6 +284,7 @@ struct surface_queue {EGLSurface surface;void *native_window;int id;uint64_t gen
 static pthread_mutex_t frames_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct queue_frames *queue_frames;
 static struct surface_queue *surface_queues;
+static int unzeroed_surface_count;
 static struct queue_frames *queue_frame(int id){for(struct queue_frames *q=queue_frames;q;q=q->next)if(q->id==id)return q;struct queue_frames *q=calloc(1,sizeof(*q));if(q){q->id=id;q->next=queue_frames;queue_frames=q;}return q;}
 static int remember_queue(EGLSurface surface, void *native_window, int id, uint64_t gen) {
     pthread_mutex_lock(&frames_lock);
@@ -274,6 +298,7 @@ static int remember_queue(EGLSurface surface, void *native_window, int id, uint6
         queue->interval_zeroed = 0;
         queue->next = surface_queues;
         surface_queues = queue;
+        __atomic_fetch_add(&unzeroed_surface_count, 1, __ATOMIC_RELEASE);
         queue_frame(id);
     }
     pthread_mutex_unlock(&frames_lock);
@@ -294,12 +319,14 @@ void sd_egl_notify_resize(void *native_window) {
  * libhybris Wayland swap interval once the surface is bound on RenderThread so
  * eglSwapBuffers can never block indefinitely on an occluded subsurface. */
 static void ensure_nonblocking_swap_interval(EGLDisplay d, EGLSurface surface) {
+    if (__builtin_expect(__atomic_load_n(&unzeroed_surface_count, __ATOMIC_ACQUIRE) == 0, 1)) return;
     int need_zero = 0;
     pthread_mutex_lock(&frames_lock);
     for (struct surface_queue *s = surface_queues; s; s = s->next) {
         if (s->surface == surface) {
             if (!s->interval_zeroed) {
                 s->interval_zeroed = 1;
+                __atomic_fetch_sub(&unzeroed_surface_count, 1, __ATOMIC_RELEASE);
                 need_zero = 1;
             }
             break;
@@ -307,7 +334,7 @@ static void ensure_nonblocking_swap_interval(EGLDisplay d, EGLSurface surface) {
     }
     pthread_mutex_unlock(&frames_lock);
     if (need_zero) {
-        EGLBoolean (*set_interval)(EGLDisplay, EGLint) = entry("eglSwapInterval");
+        CACHED_ENTRY(EGLBoolean (*)(EGLDisplay, EGLint), set_interval, "eglSwapInterval");
         if (set_interval) {
             wm_rdlock();
             (void)set_interval(d, 0);
@@ -363,7 +390,7 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
     return result;
 }
 EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface){
-    EGLBoolean(*fn)(EGLDisplay,EGLSurface)=entry("eglDestroySurface");
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface),fn,"eglDestroySurface");
     if(!fn)return unsupported(0x3001);
     wm_wrlock();
     EGLBoolean result=fn(display,surface);
@@ -379,6 +406,7 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display,EGLSurface surface){
         if((*at)->surface==surface){
             struct surface_queue *old=*at;
             *at=old->next;
+            if(!old->interval_zeroed)__atomic_fetch_sub(&unzeroed_surface_count,1,__ATOMIC_RELEASE);
             id=old->id;
             gen=old->gen;
             found=1;
@@ -403,7 +431,7 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay d,EGLConfig c,void *window,c
         else if(hwui_window)native=hwui_window(id);
     }
     if(!native){
-        void*(*texture_create)(void*,void*,void*,const int*)=dlsym(RTLD_DEFAULT,"sd_texture_egl_create_window");
+        CACHED_DLSYM(void*(*)(void*,void*,void*,const int*),texture_create,"sd_texture_egl_create_window");
         if(texture_create)return texture_create(d,c,window,attrs);
         unsupported(0x300b);return NULL;
     }
@@ -420,7 +448,7 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay d,EGLConfig c,void *window,c
 /* Raw native-window entry for the owned parent backdrop too. Keeping every
  * window mapping operation on this gate also covers its initial/last buffer. */
 EGLSurface sd_egl_host_create_window(EGLDisplay d,EGLConfig c,void *window,const EGLint *attrs){
-    EGLSurface(*fn)(EGLDisplay,EGLConfig,void*,const EGLint*)=entry("eglCreateWindowSurface");
+    CACHED_ENTRY(EGLSurface(*)(EGLDisplay,EGLConfig,void*,const EGLint*),fn,"eglCreateWindowSurface");
     if(!fn){unsupported(0x3001);return NULL;}
     wm_wrlock();EGLSurface result=fn(d,c,window,attrs);wm_wrunlock();return result;
 }
@@ -441,7 +469,14 @@ EGLBoolean bionic_eglSwapInterval(EGLDisplay d,EGLint interval){
                 int tracked=0;
                 pthread_mutex_lock(&frames_lock);
                 for(struct surface_queue *s=surface_queues;s;s=s->next){
-                    if(s->surface==current){tracked=1;s->interval_zeroed=1;break;}
+                    if(s->surface==current){
+                        tracked=1;
+                        if(!s->interval_zeroed){
+                            s->interval_zeroed=1;
+                            __atomic_fetch_sub(&unzeroed_surface_count,1,__ATOMIC_RELEASE);
+                        }
+                        break;
+                    }
                 }
                 pthread_mutex_unlock(&frames_lock);
                 if(tracked)interval=0;
@@ -451,9 +486,9 @@ EGLBoolean bionic_eglSwapInterval(EGLDisplay d,EGLint interval){
     wm_rdlock();EGLBoolean result=fn(d,interval);wm_rdunlock();return result;
 }
 EGLSurface bionic_eglCreatePlatformWindowSurface(EGLDisplay d,EGLConfig c,void *window,const EGLAttrib *attrs){(void)d;(void)c;(void)window;(void)attrs;unsupported(0x300b);return NULL;}
-EGLClientBuffer bionic_eglGetNativeClientBufferANDROID(const void *buffer){void*(*convert)(void*)=dlsym(RTLD_DEFAULT,"sd_texture_native_client_buffer");void*result=convert?convert((void*)buffer):NULL;if(!result)unsupported(0x300c);return result;}
+EGLClientBuffer bionic_eglGetNativeClientBufferANDROID(const void *buffer){CACHED_DLSYM(void*(*)(void*),convert,"sd_texture_native_client_buffer");void*result=convert?convert((void*)buffer):NULL;if(!result)unsupported(0x300c);return result;}
 
-#define EGL_FORWARD(result,name,decl,args,failure) result bionic_##name decl {CACHED_ENTRY(result(*)decl, fn, #name);if(!fn){unsupported(0x3009);return failure;}return fn args;}
+#define EGL_FORWARD(result,name,decl,args,failure) result bionic_##name decl {CACHED_ENTRY_OPT(result(*)decl, fn, #name);if(!fn){unsupported(0x3009);return failure;}return fn args;}
 EGL_FORWARD(EGLSync,eglCreateSyncKHR,(EGLDisplay d,EGLenum type,const EGLint *attrs),(d,type,attrs),NULL)
 EGL_FORWARD(EGLBoolean,eglDestroySyncKHR,(EGLDisplay d,EGLSync sync),(d,sync),0)
 EGL_FORWARD(EGLint,eglClientWaitSyncKHR,(EGLDisplay d,EGLSync sync,EGLint flags,EGLTime timeout),(d,sync,flags,timeout),0)
@@ -511,15 +546,15 @@ EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,co
 }
 EGLBoolean bionic_eglSwapBuffersWithDamageEXT(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count){return bionic_eglSwapBuffersWithDamageKHR(d,surface,rects,count);}
 EGL_FORWARD(EGLBoolean,eglPresentationTimeANDROID,(EGLDisplay d,EGLSurface surface,int64_t time),(d,surface,time),0)
-EGLImage bionic_eglCreateImageKHR(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLint *attrs){if(target==0x3140){int(*native_image)(void*)=dlsym(RTLD_DEFAULT,"sd_texture_native_image");if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}}EGLImage(*fn)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*)=entry("eglCreateImageKHR");if(!fn){unsupported(0x3009);return NULL;}return fn(d,context,target,buffer,attrs);}
+EGLImage bionic_eglCreateImageKHR(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLint *attrs){if(target==0x3140){CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}}CACHED_ENTRY_OPT(EGLImage(*)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*),fn,"eglCreateImageKHR");if(!fn){unsupported(0x3009);return NULL;}return fn(d,context,target,buffer,attrs);}
 static int narrow(const EGLAttrib *attrs,EGLint *out){if(!attrs){out[0]=0x3038;return 1;}for(size_t i=0;i<510;i+=2){if(attrs[i]==0x3038){out[i]=0x3038;return 1;}if(attrs[i]<INT_MIN||attrs[i]>INT_MAX||attrs[i+1]<INT_MIN||attrs[i+1]>INT_MAX){unsupported(0x3004);return 0;}out[i]=(EGLint)attrs[i];out[i+1]=(EGLint)attrs[i+1];}unsupported(0x3004);return 0;}
-EGLSync bionic_eglCreateSync(EGLDisplay d,EGLenum type,const EGLAttrib *attrs){EGLSync(*fn)(EGLDisplay,EGLenum,const EGLAttrib*)=entry("eglCreateSync");if(fn)return fn(d,type,attrs);EGLint copy[512];return narrow(attrs,copy)?bionic_eglCreateSyncKHR(d,type,copy):NULL;}
-EGLBoolean bionic_eglDestroySync(EGLDisplay d,EGLSync sync){EGLBoolean(*fn)(EGLDisplay,EGLSync)=entry("eglDestroySync");return fn?fn(d,sync):bionic_eglDestroySyncKHR(d,sync);}
-EGLint bionic_eglClientWaitSync(EGLDisplay d,EGLSync sync,EGLint flags,EGLTime timeout){EGLint(*fn)(EGLDisplay,EGLSync,EGLint,EGLTime)=entry("eglClientWaitSync");return fn?fn(d,sync,flags,timeout):bionic_eglClientWaitSyncKHR(d,sync,flags,timeout);}
-EGLBoolean bionic_eglWaitSync(EGLDisplay d,EGLSync sync,EGLint flags){EGLBoolean(*fn)(EGLDisplay,EGLSync,EGLint)=entry("eglWaitSync");return fn?fn(d,sync,flags):bionic_eglWaitSyncKHR(d,sync,flags);}
-EGLImage bionic_eglCreateImage(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLAttrib *attrs){if(target==0x3140){int(*native_image)(void*)=dlsym(RTLD_DEFAULT,"sd_texture_native_image");if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}}EGLImage(*fn)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLAttrib*)=entry("eglCreateImage");if(fn)return fn(d,context,target,buffer,attrs);EGLint copy[512];return narrow(attrs,copy)?bionic_eglCreateImageKHR(d,context,target,buffer,copy):NULL;}
-EGLBoolean bionic_eglDestroyImage(EGLDisplay d,EGLImage image){EGLBoolean(*fn)(EGLDisplay,EGLImage)=entry("eglDestroyImage");return fn?fn(d,image):bionic_eglDestroyImageKHR(d,image);}
-EGLBoolean bionic_eglGetSyncAttrib(EGLDisplay d,EGLSync sync,EGLint attr,EGLAttrib *value){EGLBoolean(*fn)(EGLDisplay,EGLSync,EGLint,EGLAttrib*)=entry("eglGetSyncAttrib");if(fn)return fn(d,sync,attr,value);EGLBoolean(*khr)(EGLDisplay,EGLSync,EGLint,EGLint*)=entry("eglGetSyncAttribKHR");if(!khr)return unsupported(0x3009);EGLint small;EGLBoolean result=khr(d,sync,attr,&small);if(result&&value)*value=small;return result;}
+EGLSync bionic_eglCreateSync(EGLDisplay d,EGLenum type,const EGLAttrib *attrs){CACHED_ENTRY_OPT(EGLSync(*)(EGLDisplay,EGLenum,const EGLAttrib*),fn,"eglCreateSync");if(fn)return fn(d,type,attrs);EGLint copy[512];return narrow(attrs,copy)?bionic_eglCreateSyncKHR(d,type,copy):NULL;}
+EGLBoolean bionic_eglDestroySync(EGLDisplay d,EGLSync sync){CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSync),fn,"eglDestroySync");return fn?fn(d,sync):bionic_eglDestroySyncKHR(d,sync);}
+EGLint bionic_eglClientWaitSync(EGLDisplay d,EGLSync sync,EGLint flags,EGLTime timeout){CACHED_ENTRY_OPT(EGLint(*)(EGLDisplay,EGLSync,EGLint,EGLTime),fn,"eglClientWaitSync");return fn?fn(d,sync,flags,timeout):bionic_eglClientWaitSyncKHR(d,sync,flags,timeout);}
+EGLBoolean bionic_eglWaitSync(EGLDisplay d,EGLSync sync,EGLint flags){CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSync,EGLint),fn,"eglWaitSync");return fn?fn(d,sync,flags):bionic_eglWaitSyncKHR(d,sync,flags);}
+EGLImage bionic_eglCreateImage(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLAttrib *attrs){if(target==0x3140){CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}}CACHED_ENTRY_OPT(EGLImage(*)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLAttrib*),fn,"eglCreateImage");if(fn)return fn(d,context,target,buffer,attrs);EGLint copy[512];return narrow(attrs,copy)?bionic_eglCreateImageKHR(d,context,target,buffer,copy):NULL;}
+EGLBoolean bionic_eglDestroyImage(EGLDisplay d,EGLImage image){CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLImage),fn,"eglDestroyImage");return fn?fn(d,image):bionic_eglDestroyImageKHR(d,image);}
+EGLBoolean bionic_eglGetSyncAttrib(EGLDisplay d,EGLSync sync,EGLint attr,EGLAttrib *value){CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSync,EGLint,EGLAttrib*),fn,"eglGetSyncAttrib");if(fn)return fn(d,sync,attr,value);CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSync,EGLint,EGLint*),khr,"eglGetSyncAttribKHR");if(!khr)return unsupported(0x3009);EGLint small;EGLBoolean result=khr(d,sync,attr,&small);if(result&&value)*value=small;return result;}
 
 #include "runtime-gles-guard.inc"
 

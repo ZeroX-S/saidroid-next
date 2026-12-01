@@ -366,10 +366,16 @@ public class Surface {
     'android/content/res/Resources.java': r'''
 package android.content.res;
 public class Resources {
+    private static final Resources SYSTEM = new Resources(null, null, new Configuration());
     private final Configuration config = new Configuration();
     public Resources(AssetManager assets, android.util.DisplayMetrics metrics, Configuration config) {
         if (config != null) this.config.setTo(config);
     }
+    public static Resources getSystem() { return SYSTEM; }
+    public int getIdentifier(String name, String defType, String defPackage) {
+        return "status_bar_height".equals(name) && "dimen".equals(defType) && "android".equals(defPackage) ? 1 : 0;
+    }
+    public int getDimensionPixelSize(int id) { return id == 1 ? 63 : 0; }
     public Configuration getConfiguration() { return config; }
 }
 ''',
@@ -645,6 +651,7 @@ public class ActivityThread {
     };
     public static ActivityThread currentActivityThread() { return INSTANCE; }
     public static Application currentApplication() { return APP; }
+    public static boolean isSystem() { return false; }
     public IApplicationThread getApplicationThread() { return null; }
     public Object getActivityClient(IBinder token) { return records.get(token); }
     public Activity getActivity(IBinder token) {
@@ -885,6 +892,11 @@ class SdPermissionController {
     public static void request(Activity a, IBinder t, Intent i, String w, int c) {}
     public static void cancel(IBinder t) {}
 }
+class SdExternalIntents {
+    public static final String PACKAGE = "org.saildroid.external";
+    public static Intent unwrapChooser(Intent i) { return i; }
+    public static boolean dispatch(Intent i, IBinder t, String w, int c) { return false; }
+}
 class SdInstrumentation {
     public static boolean requested() { return true; }
 }
@@ -960,6 +972,10 @@ public final class TransitionOrderRunner {
             Configuration first = SdActivityHost.displayConfiguration();
             Configuration repeat = SdActivityHost.displayConfiguration();
             require(first.seq > 0 && !first.isOtherSeqNewer(repeat), "Repeated display state looked newer");
+            require(first.windowConfiguration.getAppBounds() != null
+                    && first.windowConfiguration.getAppBounds().width() == SdDisplayShim.WIDTH
+                    && first.windowConfiguration.getAppBounds().height() == SdDisplayShim.HEIGHT,
+                    "displayConfiguration must populate windowConfiguration.appBounds for API 28 WindowMetrics");
             repeat.seq = 0;
             require(SdActivityHost.displayConfiguration().seq == first.seq, "Caller changed the stored sequence");
 
@@ -967,6 +983,9 @@ public final class TransitionOrderRunner {
             Configuration resized = SdActivityHost.displayConfiguration();
             require(first.isOtherSeqNewer(resized) && resized.screenWidthDp > first.screenWidthDp,
                     "Real display resize must publish a new configuration");
+            require(resized.windowConfiguration.getAppBounds() != null
+                    && resized.windowConfiguration.getAppBounds().width() == SdDisplayShim.WIDTH,
+                    "displayConfiguration resize must update windowConfiguration.appBounds");
 
             Locale previousLocale = Locale.getDefault();
             Locale nextLocale = Locale.JAPAN.equals(previousLocale) ? Locale.FRANCE : Locale.JAPAN;

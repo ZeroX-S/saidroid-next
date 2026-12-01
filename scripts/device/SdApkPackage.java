@@ -143,6 +143,10 @@ public final class SdApkPackage {
     public static ActivityInfo activityInfo(ComponentName component,int flags){
         if(component!=null&&NAME.equals(component.getPackageName())&&SdDocumentPicker.class.getName().equals(component.getClassName()))return SdDocumentPicker.activityInfo();
         if(component!=null&&SdPermissionController.PACKAGE.equals(component.getPackageName())&&SdPermissionController.class.getName().equals(component.getClassName()))return SdPermissionController.settingsActivityInfo();
+        if(component!=null&&SdExternalIntents.PACKAGE.equals(component.getPackageName())){
+            if(SdExternalIntents.URL_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.URL_CLASS,"Sailfish 浏览器");
+            if(SdExternalIntents.SETTINGS_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.SETTINGS_CLASS,"系统设置");
+        }
         if(component==null||!NAME.equals(component.getPackageName()))return null;
         parsed();
         PackageParser.Activity candidate=activityIndex.get(component.getClassName());
@@ -268,9 +272,20 @@ public final class SdApkPackage {
 
     public static List<ResolveInfo> resolveActivities(Intent intent,String type,int flags){
         List<ResolveInfo> result=new ArrayList<ResolveInfo>();
-        ResolveInfo settings=SdPermissionController.resolveSettings(intent);if(settings!=null){result.add(settings);return result;}
-        if(intent.getComponent()!=null){ActivityInfo info=activityInfo(intent.getComponent(),flags);if(info!=null){ResolveInfo resolved=new ResolveInfo();resolved.activityInfo=info;result.add(resolved);}return result;}
-        if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage()))return result;
+        Intent unwrapped=SdExternalIntents.unwrapChooser(intent);
+        ResolveInfo settings=SdPermissionController.resolveSettings(unwrapped);if(settings!=null){result.add(settings);return result;}
+        if(intent.getComponent()!=null){
+            ActivityInfo info=activityInfo(intent.getComponent(),flags);
+            if(info!=null){ResolveInfo resolved=new ResolveInfo();resolved.activityInfo=info;result.add(resolved);return result;}
+            ResolveInfo external=SdExternalIntents.resolve(intent,type);
+            if(external!=null)result.add(external);
+            return result;
+        }
+        if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage())){
+            ResolveInfo external=SdExternalIntents.resolve(intent,type);
+            if(external!=null)result.add(external);
+            return result;
+        }
         SdComponentState.Snapshot states=new SdComponentState.Snapshot();
         for(PackageParser.Activity candidate:parsed().activities){
             boolean enabled=states.enabled(candidate.info.name,candidate.info.enabled);
@@ -290,6 +305,7 @@ public final class SdApkPackage {
             }
         }
         if(result.isEmpty()){ResolveInfo document=SdDocumentPicker.resolve(intent,type);if(document!=null)result.add(document);}
+        if(result.isEmpty()){ResolveInfo external=SdExternalIntents.resolve(intent,type);if(external!=null)result.add(external);}
         return result;
     }
 
