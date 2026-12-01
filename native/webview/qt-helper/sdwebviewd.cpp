@@ -116,9 +116,9 @@ class WebHost : public QObject {
                         dst[i + 2] = src[i + 2];
                         dst[i + 3] = a;
                     } else {
-                        const unsigned int r = (unsigned int(src[i]) * 255u + (a >> 1)) / a;
-                        const unsigned int g = (unsigned int(src[i + 1]) * 255u + (a >> 1)) / a;
-                        const unsigned int b = (unsigned int(src[i + 2]) * 255u + (a >> 1)) / a;
+                        const unsigned int r = (static_cast<unsigned int>(src[i]) * 255u + (a >> 1)) / a;
+                        const unsigned int g = (static_cast<unsigned int>(src[i + 1]) * 255u + (a >> 1)) / a;
+                        const unsigned int b = (static_cast<unsigned int>(src[i + 2]) * 255u + (a >> 1)) / a;
                         dst[i] = static_cast<unsigned char>(r > 255u ? 255u : r);
                         dst[i + 1] = static_cast<unsigned char>(g > 255u ? 255u : g);
                         dst[i + 2] = static_cast<unsigned char>(b > 255u ? 255u : b);

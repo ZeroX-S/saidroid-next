@@ -82,7 +82,17 @@ public final class InstallerActivity extends Activity {
         busy=true;showCatalog();status.setText("正在读取安装包…");
         new Thread(new Runnable(){@Override public void run(){try{
             final JSONObject installed=SdAppRegistry.install(file,new SdAppRegistry.Progress(){@Override public void update(final String message){main.post(new Runnable(){@Override public void run(){status.setText(message);}});}});
-            main.post(new Runnable(){@Override public void run(){busy=false;showCatalog();status.setText(installed.optString("label")+" 安装完成");System.err.println("INSTALLER=installed|package="+installed.optString("package"));}});
+            main.post(new Runnable(){@Override public void run(){
+                busy=false;
+                showCatalog();
+                JSONObject aot=installed.optJSONObject("installAot");
+                String suffix="";
+                if(aot!=null&&"ready".equals(aot.optString("status"))) {
+                    suffix="speed".equals(aot.optString("filter")) ? " · 已在本机预编译" : " · 已生成本机启动缓存";
+                }
+                status.setText(installed.optString("label")+" 安装完成"+suffix);
+                System.err.println("INSTALLER=installed|package="+installed.optString("package"));
+            }});
         }catch(final Exception|LinkageError error){main.post(new Runnable(){@Override public void run(){busy=false;showCatalog();failure(error);}});}}},"SailDroid installer").start();
     }
     private void uninstall(final String name){

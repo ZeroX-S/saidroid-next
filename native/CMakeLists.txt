@@ -204,12 +204,15 @@ add_library(sdcompat SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-renderscript.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-native-loader.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-hardware-loader.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-redplayer.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-shared-dex.c"
 )
 set_target_properties(sdcompat PROPERTIES OUTPUT_NAME "sdcompat")
 target_include_directories(sdcompat PRIVATE ${SD_JNI_INCLUDE_DIRS})
 target_compile_options(sdcompat PRIVATE -O2 -ftree-vectorize -Wall)
 target_link_libraries(sdcompat PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+
+add_library(sdmediaresources SHARED "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-media-resources.c")
 
 # ---------------------------------------------------------------------------
 # 4. sdmaliit (libsdmaliit.so)

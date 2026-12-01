@@ -40,6 +40,9 @@ constexpr jint kEventMarker = 3;
 constexpr jint kEventNewPos = 4;
 
 constexpr size_t kMaxRetainedScratchBytes = 256 * 1024;
+constexpr const char kSailfishMediaRole[] = "x-maemo";
+constexpr pa_usec_t kMediaQueueTarget = 80 * PA_USEC_PER_MSEC;
+constexpr pa_usec_t kMediaPrebufferTarget = 30 * PA_USEC_PER_MSEC;
 
 JavaVM *g_vm = nullptr;
 jclass g_audio_track_class = nullptr;
@@ -114,7 +117,7 @@ const char *media_role_for_usage(jint usage) {
     case 14:  // USAGE_GAME
         return "game";
     default:
-        return "video";
+        return kSailfishMediaRole;
     }
 }
 
@@ -132,7 +135,7 @@ struct Track {
     jint buffer_capacity_frames = 0;
     jint session_id = 0;
     jint flags = 0;
-    std::string role = "video";
+    std::string role = kSailfishMediaRole;
 
     jobject weak_this = nullptr;
 
@@ -213,7 +216,12 @@ struct Track {
     static void stream_underflow_cb(pa_stream *, void *userdata) {
         auto *self = static_cast<Track *>(userdata);
         if (self->play_state.load(std::memory_order_relaxed) == kStatePlaying) {
-            self->underrun_count.fetch_add(1, std::memory_order_relaxed);
+            const unsigned count = 1u + static_cast<unsigned>(
+                self->underrun_count.fetch_add(1, std::memory_order_relaxed));
+            if (count != 0 && (count & (count - 1)) == 0) {
+                std::fprintf(stderr, "SDAUDIOTRACK=underrun|session=%d|count=%u|role=%s\n",
+                             self->session_id, count, self->role.c_str());
+            }
         }
         pa_threaded_mainloop_signal(self->loop, 0);
     }
@@ -283,11 +291,22 @@ struct Track {
         pa_stream_set_write_callback(stream, stream_write_cb, this);
         pa_stream_set_underflow_callback(stream, stream_underflow_cb, this);
 
-        uint32_t tlength = static_cast<uint32_t>(std::max<jint>(buffer_bytes, static_cast<jint>(pa_frame_size(&spec) * 256)));
+        const size_t frame_size = pa_frame_size(&spec);
+        const auto requested_bytes = static_cast<uint32_t>(buffer_bytes);
+        auto target_bytes = std::max(requested_bytes, static_cast<uint32_t>(frame_size * 256));
+        uint32_t prebuffer_bytes = 0;
+        if (mode == kModeStream && role == kSailfishMediaRole) {
+            // Keep streaming media on Sailfish's hardware-controlled volume
+            // group and rebuffer briefly after an underrun.
+            target_bytes = std::max(target_bytes, static_cast<uint32_t>(pa_usec_to_bytes(kMediaQueueTarget, &spec)));
+            prebuffer_bytes = std::min(requested_bytes,
+                static_cast<uint32_t>(pa_usec_to_bytes(kMediaPrebufferTarget, &spec)));
+            prebuffer_bytes -= prebuffer_bytes % frame_size;
+        }
         pa_buffer_attr attr {};
-        attr.maxlength = tlength * 2;
-        attr.tlength = tlength;
-        attr.prebuf = 0; // Start playback immediately upon uncorking even for short buffers.
+        attr.maxlength = target_bytes * 2;
+        attr.tlength = target_bytes;
+        attr.prebuf = prebuffer_bytes;
         attr.minreq = static_cast<uint32_t>(-1);
         attr.fragsize = static_cast<uint32_t>(-1);
 
@@ -315,8 +334,10 @@ struct Track {
         }
         const pa_buffer_attr *actual = pa_stream_get_buffer_attr(stream);
         if (actual && actual->tlength > 0) {
-            size_t fsize = pa_frame_size(&spec);
-            jint cap = static_cast<jint>(actual->tlength / fsize);
+            std::fprintf(stderr, "SDAUDIOTRACK=buffer_ready|session=%d|role=%s|rate=%u|frames=%zu|prebuffer_frames=%zu\n",
+                         session_id, role.c_str(), spec.rate, actual->tlength / frame_size,
+                         actual->prebuf / frame_size);
+            jint cap = static_cast<jint>(actual->tlength / frame_size);
             if (cap > buffer_capacity_frames) {
                 buffer_capacity_frames = cap;
                 buffer_frames = cap;
@@ -770,7 +791,7 @@ jint native_setup(JNIEnv *env, jobject thiz, jobject weak_this, jobject attribut
     if (buff_size_bytes < static_cast<jint>(fsize)) return kBadValue;
     jint aligned_bytes = buff_size_bytes - (buff_size_bytes % static_cast<jint>(fsize));
 
-    std::string role = "video";
+    std::string role = kSailfishMediaRole;
     if (attributes && g_attr_usage_field) {
         role = media_role_for_usage(env->GetIntField(attributes, g_attr_usage_field));
     }

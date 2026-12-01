@@ -24,6 +24,7 @@ public final class SdActivityHost {
     };
     private static boolean hostVisible=true;
     private static volatile boolean excludeFromRecents;
+    private static Configuration currentDisplayConfiguration;
     private static int ident;
     private static boolean closeWhenReady;
     private static final AtomicInteger pendingStarts=new AtomicInteger();
@@ -126,6 +127,7 @@ public final class SdActivityHost {
     }
     private static final class Entry {
         Binder token;Object record;ActivityInfo info;Intent intent;Activity activity;boolean resumed,stopped,idle;
+        Entry clearTopTarget;
         IBinder resultTo;String resultWho;int requestCode=-1;
         IBinder remoteResult;
         ComponentName remoteCaller;
@@ -166,10 +168,20 @@ public final class SdActivityHost {
         e.info.screenOrientation=requested;
         System.err.println("SDACTIVITY=orientation_requested|value="+requested+"|configuration=portrait|activity="+e.info.name);
     }
-    public static Configuration displayConfiguration(){
+    public static synchronized Configuration displayConfiguration(){
         Configuration c=new Configuration();c.setToDefaults();c.setLocale(Locale.getDefault());c.densityDpi=SdDisplayShim.DENSITY;
         float density=SdDisplayShim.DENSITY/160f;c.screenWidthDp=(int)(SdDisplayShim.WIDTH/density);c.screenHeightDp=(int)(SdDisplayShim.HEIGHT/density);c.smallestScreenWidthDp=Math.min(c.screenWidthDp,c.screenHeightDp);
         c.orientation=Configuration.ORIENTATION_PORTRAIT;c.screenLayout=Configuration.reduceScreenLayout(Configuration.resetScreenLayout(0),Math.max(c.screenWidthDp,c.screenHeightDp),c.smallestScreenWidthDp);
+        // ActivityThread treats an unset sequence as a new global configuration,
+        // which can rebroadcast an unchanged display configuration at every launch.
+        Configuration previous=currentDisplayConfiguration;
+        if(previous!=null&&c.equals(previous)){
+            c.seq=previous.seq;
+        }else{
+            int sequence=previous==null?1:previous.seq+1;
+            c.seq=sequence==0?1:sequence;
+            currentDisplayConfiguration=new Configuration(c);
+        }
         return c;
     }
     public static void applyDisplayConfiguration(ActivityThread thread)throws Exception{
@@ -202,15 +214,67 @@ public final class SdActivityHost {
             f.setBoolean(e.activity,true);
         }catch(Exception ignored){}
     }
-    private static void pause(Entry e){if(!e.resumed)return;ActivityThread.currentActivityThread().handlePauseActivity(e.token,false,false,0,new PendingTransactionActions(),"SailDroid host background");e.resumed=false;}
-    private static void stop(Entry e){if(e.stopped)return;ActivityThread.currentActivityThread().handleStopActivity(e.token,false,0,new PendingTransactionActions(),false,"SailDroid host background");e.stopped=true;}
+    private static void tracePhase(String phase, String activity) {
+        if (!SdWindowHost.activityTimingEnabled()) return;
+        SdRuntimeDiagnostics.write("SDACTIVITY_PHASE=" + phase + "|time_ns=" + System.nanoTime()
+                + "|tid=" + Process.myTid() + "|thread_cpu_ms=" + SystemClock.currentThreadTimeMillis()
+                + "|class=" + (activity == null ? "implicit" : activity));
+    }
+    /** The ApplicationThread here belongs to this process. Keep the stock
+        launch item so the ActivityThread still drives creation and lifecycle. */
+    private static final class LaunchPhaseMarker extends ClientTransactionItem {
+        private final String phase;
+        private final String activity;
+
+        LaunchPhaseMarker(String phase, String activity) {
+            this.phase=phase;
+            this.activity=activity;
+        }
+
+        @Override public void execute(ClientTransactionHandler client, IBinder token,
+                                      PendingTransactionActions actions) {
+            if ("client_enter".equals(phase) && SdWindowHost.activityTimingEnabled())
+                SdRuntimeDiagnostics.sampleNextActivityIfRequested(activity);
+            tracePhase(phase,activity);
+        }
+        @Override public void recycle() {}
+        @Override public void writeToParcel(Parcel parcel,int flags) {
+            throw new IllegalStateException("Local Activity timing marker cannot be marshalled");
+        }
+    }
+    private static boolean awaitingClearTopFinish(Entry e){
+        return e.clearTopTarget!=null&&stack.contains(e.clearTopTarget);
+    }
+    private static boolean hasSettledDraw(Entry e){
+        return e.idle&&!awaitingClearTopFinish(e)&&SdWindowSession.hasDrawnWindow(e.token);
+    }
+    private static void pause(Entry e){
+        if(!e.resumed)return;
+        tracePhase("pause_begin",e.info.name);
+        ActivityThread.currentActivityThread().handlePauseActivity(e.token,false,false,0,new PendingTransactionActions(),"SailDroid host background");
+        e.resumed=false;
+        tracePhase("pause_end",e.info.name);
+    }
+    private static void stop(Entry e){
+        if(e.stopped)return;
+        tracePhase("stop_begin",e.info.name);
+        ActivityThread.currentActivityThread().handleStopActivity(e.token,false,0,new PendingTransactionActions(),false,"SailDroid host background");
+        e.stopped=true;
+        tracePhase("stop_end",e.info.name);
+    }
     private static void resume(Entry e){
+        if(awaitingClearTopFinish(e)){
+            SdWindowSession.markActivityExiting(e.token);
+            return;
+        }
         pendingStops.remove(e);
         cancelTransitionTimeoutIfIdle();
         if(e.resumed)return;
         e.idle=false;
+        tracePhase("resume_begin",e.info.name);
         ActivityThread.currentActivityThread().handleResumeActivity(e.token,true,false,"SailDroid host foreground");
         e.resumed=true;e.stopped=false;
+        tracePhase("resume_end",e.info.name);
     }
     private static void deferStop(Entry e){
         if(e==null||e.stopped||!stack.contains(e)||isTop(e.token))return;
@@ -224,8 +288,10 @@ public final class SdActivityHost {
     private static void destroyNow(Entry e,String reason){
         try{
             if(e.activity!=null||ActivityThread.currentActivityThread().getActivityClient(e.token)!=null){
+                tracePhase("teardown_begin",e.info.name);
                 stop(e);
                 ActivityThread.currentActivityThread().handleDestroyActivity(e.token,true,0,false,reason);
+                tracePhase("teardown_end",e.info.name);
             }
         }finally{
             SdWindowSession.clearActivityExiting(e.token);
@@ -259,7 +325,8 @@ public final class SdActivityHost {
             pause(s);
             stop(s);
         }
-        boolean topDrawn=!stack.isEmpty()&&SdWindowSession.hasDrawnWindow(stack.get(stack.size()-1).token);
+        Entry top=stack.isEmpty()?null:stack.get(stack.size()-1);
+        boolean topDrawn=top!=null&&!awaitingClearTopFinish(top)&&SdWindowSession.hasDrawnWindow(top.token);
         boolean canDestroy=allowDestroyWhenUndrawn||topDrawn||!SdWindowSession.hasAnyDrawnWindow();
         int destroyedCount=0;
         Entry lastFinished=null;
@@ -283,15 +350,15 @@ public final class SdActivityHost {
         if(stack.isEmpty())return;
         Entry top=stack.get(stack.size()-1);
         if(top.token!=activityToken||pendingStarts.get()>0)return;
-        if(top.idle&&SdWindowSession.hasDrawnWindow(activityToken)){
+        if(hasSettledDraw(top)){
             flushPendingTransitions("window-drawn-and-idle",true);
         }
     }
     public static void onWindowDrawn(final IBinder activityToken){
         if(activityToken==null)return;
-        Runnable action=new Runnable(){public void run(){maybeFlushForTop(activityToken);}};
-        if(Looper.myLooper()==Looper.getMainLooper())action.run();
-        else post(action);
+        // finishDrawing still holds the WindowSession monitor. Deliver the
+        // outgoing Activity's lifecycle callbacks after that draw returns.
+        post(new Runnable(){public void run(){maybeFlushForTop(activityToken);}});
     }
     public static void onActivityIdle(final IBinder activityToken){
         if(activityToken==null)return;
@@ -315,19 +382,23 @@ public final class SdActivityHost {
             System.err.println("SDACTIVITY=host_visibility|foreground=true|activity="+e.info.name);
             return;
         }
-        SdCoverSnapshot.Frame cover=SdWindowHost.captureCover();
-        flushPendingTransitions("host-background");
-        if(stack.isEmpty()){
-            SdWindowHost.commitCover(cover);
-            return;
+        long started = android.os.SystemClock.uptimeMillis();
+        long coverGeneration = SdWindowHost.commitCover(SdWindowHost.captureCover());
+        long queued = android.os.SystemClock.uptimeMillis();
+        try {
+            flushPendingTransitions("host-background");
+            if(stack.isEmpty())return;
+            Entry e=stack.get(stack.size()-1);
+            if(e.activity!=null){
+                pause(e);if(!remoteLaunchPending())stop(e);
+            }
+            refreshTask();
+            System.err.println("SDACTIVITY=host_visibility|foreground=false|activity="+e.info.name
+                    +"|cover_queue_ms="+(queued-started)
+                    +"|lifecycle_ms="+(android.os.SystemClock.uptimeMillis()-queued));
+        } finally {
+            SdWindowHost.completeCoverLifecycle(coverGeneration);
         }
-        Entry e=stack.get(stack.size()-1);
-        if(e.activity!=null){
-            pause(e);if(!remoteLaunchPending())stop(e);
-        }
-        SdWindowHost.commitCover(cover);
-        refreshTask();
-        System.err.println("SDACTIVITY=host_visibility|foreground=false|activity="+e.info.name);
     }
     private static void launch(Intent request)throws Exception{launch(request,null,null,-1,null,null);}
     private static void launch(Intent request,IBinder resultTo,String resultWho,int requestCode)throws Exception{
@@ -342,6 +413,7 @@ public final class SdActivityHost {
         List<ResolveInfo> candidates=SdApkPackage.resolveActivities(request,request.getType(),0);
         if(candidates.isEmpty())throw new ActivityNotFoundException(request.toString());
         ActivityInfo info=candidates.get(0).activityInfo;
+        tracePhase("dispatch_resolved",info.name);
         if(info.processName!=null&&!info.processName.equals(SdApkPackage.processName())){
             if(!info.packageName.equals(SdApkPackage.NAME))throw new UnsupportedOperationException("Separate-process Activity: "+info.processName);
             if(remoteResult!=null)throw new SecurityException("Remote Activity reached the wrong process");
@@ -379,13 +451,19 @@ public final class SdActivityHost {
         SdServices.registerActivity(e.token,info,e.intent,SdDisplayShim.DISPLAY_ID);stack.add(e);refreshTask();
         if(previous!=null&&previous.activity!=null)deferStop(previous);
         else if(!pendingStops.isEmpty()||!pendingDestroys.isEmpty())scheduleTransitionTimeout();
-        ClientTransaction transaction=ClientTransaction.obtain(thread.getApplicationThread(),e.token);
+        IApplicationThread applicationThread=thread.getApplicationThread();
+        ClientTransaction transaction=ClientTransaction.obtain(applicationThread,e.token);
+        boolean traceLaunch=SdWindowHost.activityTimingEnabled()&&applicationThread.asBinder() instanceof Binder;
+        if(traceLaunch)transaction.addCallback(new LaunchPhaseMarker("client_enter",info.name));
         // Activity.getReferrer() falls back to the launch caller's package when
         // the Intent has no explicit referrer. Result callbacks are optional,
         // so ordinary startActivity calls must retain their caller too.
         transaction.addCallback(LaunchActivityItem.obtain(e.intent,++ident,info,displayConfiguration(),new Configuration(),CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO,referrer,null,hostVisible?ActivityManager.PROCESS_STATE_TOP:ActivityManager.PROCESS_STATE_IMPORTANT_BACKGROUND,null,null,null,null,true,null));
+        if(traceLaunch)transaction.addCallback(new LaunchPhaseMarker("client_create_return",info.name));
         transaction.setLifecycleStateRequest(ResumeActivityItem.obtain(true));
+        tracePhase("transaction_queue_begin",info.name);
         transaction.schedule();
+        tracePhase("transaction_queued",info.name);
         final Entry old=previous;
         System.err.println("SDACTIVITY=transaction_scheduled|class="+info.name+"|stack="+stack.size()+"|referrer="+referrer);
         verifyLaunch(thread,e,old,0);
@@ -421,7 +499,14 @@ public final class SdActivityHost {
             deliverNewIntent(target,delivered,referrer);
             target.intent=delivered;
             int children=stack.size()-index-1;
-            for(int child=stack.size()-1;child>index;child--)requestFinish(stack.get(child).token,Activity.RESULT_CANCELED,null);
+            for(int child=stack.size()-1;child>index;child--){
+                Entry closing=stack.get(child);
+                // An explicit finish can already be queued ahead of these
+                // requests. It should deliver its result without revealing a
+                // child that this clear-top will also finish.
+                closing.clearTopTarget=target;
+                requestFinish(closing.token,Activity.RESULT_CANCELED,null);
+            }
             refreshTask();
             System.err.println("SDACTIVITY=reused|class="+info.name+"|reason=clear-top-single-top|children="+children);
             return true;
@@ -448,13 +533,14 @@ public final class SdActivityHost {
             if(e.activity==null||e.record==null)throw new IllegalStateException("Activity transaction did not create the requested Activity|class="+e.info.name+"|attempts="+attempt);
             Method state=e.record.getClass().getMethod("getLifecycleState");state.setAccessible(true);int lifecycle=(Integer)state.invoke(e.record);
             e.resumed=lifecycle==ActivityLifecycleItem.ON_RESUME;e.stopped=lifecycle==ActivityLifecycleItem.ON_STOP;
+            tracePhase("launch_verified",e.info.name);
             if(!hostVisible){
                 flushPendingTransitions("host-background");
                 pause(e);stop(e);
                 if(old!=null&&stack.contains(old)){pause(old);stop(old);}
             }else{
                 if(old!=null&&stack.contains(old))deferStop(old);
-                if((!pendingStops.isEmpty()||!pendingDestroys.isEmpty())&&isTop(e.token)&&e.idle&&pendingStarts.get()==0&&SdWindowSession.hasDrawnWindow(e.token)){
+                if((!pendingStops.isEmpty()||!pendingDestroys.isEmpty())&&isTop(e.token)&&pendingStarts.get()==0&&hasSettledDraw(e)){
                     flushPendingTransitions("window-already-drawn",true);
                 }
             }
@@ -559,15 +645,24 @@ public final class SdActivityHost {
         requestStart(intent,null,null,-1);
     }
     public static void requestStart(final Intent intent,final IBinder resultTo,final String resultWho,final int requestCode){
+        final boolean timing=SdWindowHost.activityTimingEnabled();
+        if(timing){
+            ComponentName component=intent.getComponent();
+            tracePhase("start_request",component==null?null:component.getClassName());
+        }
         if(SdPermissionController.accepts(intent)||SdPermissionController.acceptsSettings(intent)){
             requestPermissions(intent,resultTo,resultWho,requestCode);return;
         }
-        if(SdApkPackage.resolveActivities(intent,intent.getType(),0).isEmpty())throw new ActivityNotFoundException(intent.toString());
+        List<ResolveInfo> candidates=SdApkPackage.resolveActivities(intent,intent.getType(),0);
+        if(candidates.isEmpty())throw new ActivityNotFoundException(intent.toString());
+        final String resolved=timing?candidates.get(0).activityInfo.name:null;
+        if(timing)tracePhase("start_resolved",resolved);
         final Entry caller=resultTo!=null||requestCode>=0?find(resultTo):null;
         final String referrer=caller==null?SdApkPackage.NAME:caller.info.packageName;
         final Intent snapshot=new Intent(intent);
         pendingStarts.incrementAndGet();
         post(new Runnable(){public void run(){try{
+            if(timing)tracePhase("start_dispatch",resolved);
             // The caller can finish between accepting this request and dispatch.
             // Retain its referrer, but detach results from a destroyed Activity.
             boolean callerAlive=caller!=null&&stack.contains(caller);
@@ -580,7 +675,7 @@ public final class SdActivityHost {
                     flushPendingTransitions("no-local-successor",true);
                 }else if(!stack.isEmpty()&&(!pendingStops.isEmpty()||!pendingDestroys.isEmpty())){
                     Entry top=stack.get(stack.size()-1);
-                    if(top.idle&&SdWindowSession.hasDrawnWindow(top.token)){
+                    if(hasSettledDraw(top)){
                         flushPendingTransitions("window-already-drawn",true);
                     }
                 }
@@ -675,9 +770,11 @@ public final class SdActivityHost {
     }
     private static boolean requestFinish(final IBinder token,final int resultCode,final Intent result,final boolean revealPrevious){
         final Entry e=find(token);
+        tracePhase("finish_request",e.info.name);
         if(System.getenv("SAILDROID_ANDROID_LOG_STDERR")!=null)new Throwable("SDACTIVITY=finish_requested|class="+e.info.name).printStackTrace();
         post(new Runnable(){public void run(){
             if(!stack.contains(e))return;
+            tracePhase("finish_dispatch",e.info.name);
             boolean top=isTop(token);SdPermissionController.cancel(token);
             markFinishing(e);
             pause(e);
@@ -692,7 +789,9 @@ public final class SdActivityHost {
                 if(target!=null&&target.activity!=null&&!target.activity.isFinishing()){
                     ArrayList<ResultInfo> results=new ArrayList<ResultInfo>();
                     results.add(new ResultInfo(e.resultWho,e.requestCode,resultCode,result==null?null:new Intent(result)));
+                    tracePhase("finish_result_begin",target.info.name);
                     ActivityThread.currentActivityThread().handleSendResult(target.token,results,"SailDroid child Activity finished");
+                    tracePhase("finish_result_end",target.info.name);
                     System.err.println("SDACTIVITY=result_delivered|request_code="+e.requestCode+"|result_code="+resultCode+"|target="+target.info.name);
                 }
             }
@@ -703,8 +802,7 @@ public final class SdActivityHost {
             refreshTask();
             boolean hasLocalSuccessor=!stack.isEmpty()||pendingStarts.get()>0;
             boolean topAlreadyDrawn=pendingStarts.get()==0&&!stack.isEmpty()
-                    &&stack.get(stack.size()-1).idle
-                    &&SdWindowSession.hasDrawnWindow(stack.get(stack.size()-1).token);
+                    &&hasSettledDraw(stack.get(stack.size()-1));
             if(hostVisible&&hasLocalSuccessor&&e.activity!=null&&!topAlreadyDrawn){
                 SdWindowSession.markActivityExiting(token);
                 if(!pendingDestroys.contains(e))pendingDestroys.add(e);

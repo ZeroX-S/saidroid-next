@@ -30,6 +30,10 @@ def validate_strictmath(directory, repo):
     assert file.stat().st_size == manifest['bytes']
     header = subprocess.check_output(['readelf', '-h', str(file)], text=True)
     assert 'AArch64' in header and 'ELF64' in header and 'little endian' in header
+    programs = subprocess.check_output(['readelf', '-lW', str(file)], text=True, timeout=10)
+    dynamic_flags = [''.join(fields[6:-1]) for line in programs.splitlines()
+                     if (fields := line.split()) and fields[0] == 'DYNAMIC']
+    assert manifest['dynamic_segment'] == 'read-only' and dynamic_flags == ['R']
     symbols = sorted(line.split()[-1] for line in subprocess.check_output(
         ['nm', '-D', '--defined-only', str(file)], text=True).splitlines() if line.split())
     assert symbols == manifest['exported_symbols']

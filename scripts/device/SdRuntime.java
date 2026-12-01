@@ -16,9 +16,6 @@ public final class SdRuntime {
 
     private static synchronized void ensureUiBackends() {
         if (uiBackendsInstalled) return;
-        if (!SdBridge.installGraphicsEnvironment()) {
-            throw new IllegalStateException("Graphics configuration backend unavailable");
-        }
         SdMediaPlayer.installBackend();
         if (android.graphics.Typeface.DEFAULT == null) {
             throw new IllegalStateException("Android system font map unavailable");
@@ -42,6 +39,26 @@ public final class SdRuntime {
 
     private static void set(Object object,String name,Object value)throws Exception{Field field=object.getClass().getDeclaredField(name);field.setAccessible(true);field.set(object,value);}
 
+    private static void preloadJ2V8(ApplicationInfo app, ClassLoader loader) {
+        if (!"com.xingin.xhs".equals(app.packageName) || app.nativeLibraryDir == null ||
+                !new java.io.File(app.nativeLibraryDir, "libj2v8.so").isFile()) return;
+        try {
+            Class<?> v8 = Class.forName("com.eclipsesource.v8.V8", false, loader);
+            if (v8.getClassLoader() != loader) return;
+            Method flags = v8.getDeclaredMethod("_setFlags", String.class);
+            if (!java.lang.reflect.Modifier.isNative(flags.getModifiers())) return;
+            // This app's J2V8 loader can mark the library as loaded after a failed
+            // load. Give ART the bundled provider in the owner's namespace first.
+            Method load = Runtime.class.getDeclaredMethod("loadLibrary0", ClassLoader.class, String.class);
+            load.setAccessible(true);
+            load.invoke(Runtime.getRuntime(), v8.getClassLoader(), "j2v8");
+            System.err.println("SDAPP_NATIVE=ready|library=j2v8|owner=application-classloader");
+        } catch (ReflectiveOperationException | LinkageError failure) {
+            Throwable cause = failure.getCause() != null ? failure.getCause() : failure;
+            System.err.println("SDAPP_NATIVE=unavailable|library=j2v8|error=" + cause);
+        }
+    }
+
     public static void initializeFramework(boolean application)throws Exception{
         initializeFramework(application,false);
     }
@@ -60,6 +77,10 @@ public final class SdRuntime {
         if(application){
             if(!SdBridge.installClassLoaderNamespaces())throw new IllegalStateException("Application native namespace backend unavailable");
             SdClassLoaderNamespaces.installNativePathListener();
+            // ActivityThread binds the graphics JNI even in a headless process.
+            if (!SdBridge.installGraphicsEnvironment()) {
+                throw new IllegalStateException("Graphics configuration backend unavailable");
+            }
             if(!deferUiBackends){
                 ensureUiBackends();
             }
@@ -191,6 +212,7 @@ public final class SdRuntime {
                 load.invoke(Runtime.getRuntime(),mmkv.getClassLoader(),"mmkv");
             }
             SdStartup.phase("mmkv_ready");
+            preloadJ2V8(app, loader);
             Class<?> binding=Class.forName("android.app.ActivityThread$AppBindData");
             Constructor<?> constructor=binding.getDeclaredConstructor();constructor.setAccessible(true);Object data=constructor.newInstance();
             set(data,"appInfo",app);set(data,"info",loaded);set(data,"processName",SdApkPackage.processName());set(data,"compatInfo",CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO);

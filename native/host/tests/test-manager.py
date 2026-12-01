@@ -265,6 +265,7 @@ try:
     nowl, rnowl = start('org.example.nowl')
     assert request(nowl, 'SetState org.example.nowl art-running')['reply'] == '()'
     assert request(nowl, 'WindowEvent org.example.nowl mapped 1')['reply'] == '()'
+    assert request(nowl, 'WindowEvent org.example.nowl first-frame 1')['reply'] == '()'
     assert request(nowl, 'WindowEvent org.example.nowl focus 0')['reply'] == '()'
     assert request(nowl, 'WindowEvent org.example.nowl visibility 3')['reply'] == '()'
     assert request(nowl, 'WindowEvent org.example.nowl cover-ready 1')['reply'] == '()'
@@ -282,6 +283,7 @@ try:
     assert request(mgr_app, f'WatchWaylandPath {wl_sock_path}')['reply'] == '()'
     wl_conn_m, _ = wl_srv_b.accept()
     assert request(mgr_app, 'WindowEvent org.saildroid.manager mapped 1')['reply'] == '()'
+    assert request(mgr_app, 'WindowEvent org.saildroid.manager first-frame 1')['reply'] == '()'
     assert request(mgr_app, 'WindowEvent org.saildroid.manager focus 0')['reply'] == '()'
     assert request(mgr_app, 'WindowEvent org.saildroid.manager visibility 3')['reply'] == '()'
     assert request(mgr_app, 'WindowEvent org.saildroid.manager cover-ready 1')['reply'] == '()'
@@ -313,8 +315,17 @@ try:
     assert request(fz, 'WindowEvent org.example.freeze visibility 3')['reply'] == '()'
     assert request(fz, 'WindowEvent org.example.freeze cover-ready 1')['reply'] == '()'
 
+    # The native startup icon is already mapped, but Android has not drawn.
+    time.sleep(0.8)
+    assert all(proc_state(pid) != 'T' for pid in (fz.pid, fz_helper, fz_svc.pid)), (
+        'background startup was frozen before its first Android frame'
+    )
+    first_frame = time.monotonic()
+    assert request(fz, 'WindowEvent org.example.freeze first-frame 1')['reply'] == '()'
+
     # Wait for atomic SIGSTOP across activity + helper + service
     wait_state(fz.pid, ('T',))
+    assert time.monotonic() - first_frame >= 0.2, 'freeze cooldown did not restart at the first frame'
     wait_state(fz_helper, ('T',))
     wait_state(fz_svc.pid, ('T',))
     assert get_state_json('org.example.freeze').get('frozen') is True
@@ -439,7 +450,7 @@ try:
         'helper-group-cleanup,unrelated-survival,relaunch,dead-admission-release,'
         'manager-readoption,forged-executable-rejected,state-changed-signal,session-clipboard,'
         'host-props-mmap,timezone-changed-signal,'
-        'no-wl-guard,manager-unfreezable,family-sigstop-freeze,wayland-instant-wake-no-read,'
+        'no-wl-guard,manager-unfreezable,startup-first-frame-guard,family-sigstop-freeze,wayland-instant-wake-no-read,'
         'freeze-guards-4,activate-prethaw,close-prethaw,pidfd-fallback-zero-poll,'
         'pidfd-fallback-orphan-helper-reap'
     )

@@ -6762,3 +6762,17 @@ index 00000000..41b9f331
 +// ---------------------------------------------------------------------------
 +
 +#endif // ANDROID_VECTOR_IMPL_H
+diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
+--- a/art/runtime/class_linker.cc
++++ b/art/runtime/class_linker.cc
+@@ -1164,7 +1164,9 @@ static bool GetDexFileNames(ScopedObjectAccessUnchecked& soa,
+       return false;    // Stop the visit.
+     }
+     if (name != nullptr) {
+-      dex_files->push_front(name);
++      // The visitor walks dexElements in resolution order. Keep the library
++      // prefix ahead of the application dex files when checking an app image.
++      dex_files->push_back(name);
+     }
+     return true;  // Continue with the next Element.
+   };

@@ -1,0 +1,111 @@
+diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
+--- a/art/runtime/class_linker.cc
++++ b/art/runtime/class_linker.cc
+@@ -15,6 +15,8 @@
+  */
+ 
+ #include "class_linker.h"
++
++#include "saildroid_vdex_tries_index.h"
+ 
+ #include <unistd.h>
+ 
+@@ -4797,18 +4799,43 @@
+ }
+ 
+ void ClassLinker::ResolveClassExceptionHandlerTypes(Handle<mirror::Class> klass) {
++  const auto view = !saildroid_vdex_tries::HasBindings() ||
++      klass->IsProxyClass() || klass->GetDexCache() == nullptr
++      ? saildroid_vdex_tries::DexView()
++      : saildroid_vdex_tries::ForDex(klass->GetDexFile());
+   for (ArtMethod& method : klass->GetMethods(image_pointer_size_)) {
++    if (view.enabled && !method.IsRuntimeMethod() && !method.IsNative() &&
++        !method.IsAbstract() && !method.IsCopied() && !method.IsObsolete() &&
++        !method.IsProxyMethod() && method.GetDeclaringClass() == klass.Get() &&
++        method.GetDexFile() == &klass->GetDexFile() &&
++        view.Contains(method.GetDexMethodIndex(), method.GetCodeItemOffset())) {
++      if (view.audit) {
++        CodeItemDataAccessor stock(method.DexInstructionData());
++        CHECK(stock.HasCodeItem() && stock.TriesSize() == 0);
++        LOG(INFO) << "SD_VDEX_TRIES_AUDIT=zero|method=" << ArtMethod::PrettyMethod(&method);
++      }
++      saildroid_vdex_tries::ReportFirstSkip();
++      continue;
++    }
+     ResolveMethodExceptionHandlerTypes(&method);
+   }
+ }
+ 
+ void ClassLinker::ResolveMethodExceptionHandlerTypes(ArtMethod* method) {
+   // similar to DexVerifier::ScanTryCatchBlocks and dex2oat's ResolveExceptionsForMethod.
++  const bool audit = saildroid_vdex_tries::AuditEnabled() && !method->IsRuntimeMethod() &&
++      !method->IsProxyMethod() && saildroid_vdex_tries::ForDex(*method->GetDexFile()).audit;
+   CodeItemDataAccessor accessor(method->DexInstructionData());
+   if (!accessor.HasCodeItem()) {
++    if (audit) {
++      LOG(INFO) << "SD_VDEX_TRIES_AUDIT=no_code|method=" << ArtMethod::PrettyMethod(method);
++    }
+     return;  // native or abstract method
+   }
+   if (accessor.TriesSize() == 0) {
++    if (audit) {
++      LOG(INFO) << "SD_VDEX_TRIES_AUDIT=zero|method=" << ArtMethod::PrettyMethod(method);
++    }
+     return;  // nothing to process
+   }
+   const uint8_t* handlers_ptr = accessor.GetCatchHandlerData(0);
+@@ -4820,6 +4847,11 @@
+       // unresolved exception types will be ignored by exception delivery
+       if (iterator.GetHandlerTypeIndex().IsValid()) {
+         ObjPtr<mirror::Class> exception_type = ResolveType(iterator.GetHandlerTypeIndex(), method);
++        if (audit) {
++          LOG(INFO) << "SD_VDEX_TRIES_AUDIT=typed|method=" << ArtMethod::PrettyMethod(method)
++                    << "|type=" << iterator.GetHandlerTypeIndex().index_
++                    << "|resolved=" << (exception_type != nullptr);
++        }
+         if (exception_type == nullptr) {
+           DCHECK(Thread::Current()->IsExceptionPending());
+           Thread::Current()->ClearException();
+diff --git a/art/runtime/oat_file.cc b/art/runtime/oat_file.cc
+--- a/art/runtime/oat_file.cc
++++ b/art/runtime/oat_file.cc
+@@ -15,6 +15,8 @@
+  */
+ 
+ #include "oat_file.h"
++
++#include "saildroid_vdex_tries_index.h"
+ 
+ #include <dlfcn.h>
+ #ifndef __APPLE__
+@@ -270,6 +272,12 @@
+                            bool writable,
+                            bool low_4gb,
+                            std::string* error_msg) {
++  if (!writable && saildroid_vdex_tries::MatchesPath(vdex_filename)) {
++    std::unique_ptr<File> exact_fd(OS::OpenFileForReading(vdex_filename.c_str()));
++    if (exact_fd != nullptr && saildroid_vdex_tries::MatchesBacking(exact_fd->Fd())) {
++      return LoadVdex(exact_fd->Fd(), vdex_filename, writable, low_4gb, error_msg);
++    }
++  }
+   vdex_ = VdexFile::OpenAtAddress(vdex_begin_,
+                                   vdex_end_ - vdex_begin_,
+                                   /*mmap_reuse=*/ vdex_begin_ != nullptr,
+@@ -311,6 +319,9 @@
+       if (vdex_.get() == nullptr) {
+         *error_msg = "Failed opening vdex file.";
+         return false;
++      }
++      if (!writable && saildroid_vdex_tries::MatchesPath(vdex_filename)) {
++        saildroid_vdex_tries::Bind(this, vdex_fd);
+       }
+     }
+   }
+@@ -1733,6 +1744,7 @@
+ }
+ 
+ OatFile::~OatFile() {
++  saildroid_vdex_tries::Unbind(this);
+   STLDeleteElements(&oat_dex_files_storage_);
+ }
+ 

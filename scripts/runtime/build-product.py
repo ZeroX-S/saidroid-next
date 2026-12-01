@@ -62,6 +62,7 @@ sources=[repo/'scripts/device'/(name+'.java')for name in names]+sorted((repo/'sc
 sources.append(repo/'scripts/device/SdSharedLibraries.java')
 sources.append(repo/'scripts/device/SdInstrumentationFiles.java')
 sources.append(repo/'scripts/device/SdWifi.java')
+sources.append(repo/'scripts/device/SdQqListPrefetch.java')
 sources.append(repo/'scripts/device/SdTls.java')
 sources.append(repo/'scripts/device/SdDownloadsProvider.java')
 sources.append(repo/'native/media/gstreamer-player/SdMediaDataSource.java')
@@ -117,7 +118,7 @@ if (args.output / 'sdwebviewd').is_file() and (args.output / 'sdwebview-host').i
     shutil.copyfile(repo / 'native/webview/qt-helper/runtime-env.sailfish52.json', webview_host_dir / 'webview-host-env.json')
 else:
     subprocess.run(['bash', str(repo / 'native/webview/qt-helper/build-host-vm.sh'), str(webview_host_dir)], check=True)
-record=dict(api=api,native_nice_limit=40,native_bootstrap=dict(schema='saildroid-native-bootstrap-v1',capabilities='cap_dac_override,cap_sys_resource=ep'),sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest()for f in sources},files={n:hashlib.sha256((args.output/n).read_bytes()).hexdigest()for n in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmaliit.so','saildroid-app','saildroid-host','saildroid-binder-broker','libsdhostapi.so','libsdvoip.so']})
+record=dict(api=api,native_nice_limit=40,native_bootstrap=dict(schema='saildroid-native-bootstrap-v1',capabilities='cap_dac_override,cap_sys_resource=ep'),sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest()for f in sources},files={n:hashlib.sha256((args.output/n).read_bytes()).hexdigest()for n in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','saildroid-app','saildroid-host','saildroid-binder-broker','libsdhostapi.so','libsdvoip.so']})
 record['compatibility_preflight'] = dict(result='compatibility/result.json',
     sha256=hashlib.sha256((args.output / 'compatibility/result.json').read_bytes()).hexdigest())
 record['webview_host']=dict(files={name:hashlib.sha256((webview_host_dir/name).read_bytes()).hexdigest() for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']},sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((repo/'native/webview/qt-helper').rglob('*')) if f.is_file() and f.suffix in ['.cpp','.h','.qml','.sh','.md','.json']})

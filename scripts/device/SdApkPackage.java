@@ -115,26 +115,26 @@ public final class SdApkPackage {
         return declaredClassNames.contains(cls);
     }
 
-    private static ActivityInfo activity(PackageParser.Activity source,ApplicationInfo sharedAppInfo){
+    private static ActivityInfo activity(PackageParser.Activity source,ApplicationInfo sharedAppInfo,boolean enabled){
         ActivityInfo result=new ActivityInfo(source.info);
-        result.enabled=SdComponentState.enabled(new ComponentName(NAME,source.info.name),source.info.enabled);
+        result.enabled=enabled;
         result.applicationInfo=sharedAppInfo!=null?sharedAppInfo:applicationInfo();
         if(result.processName==null)result.processName=NAME;
         result.metaData=source.metaData;
         return result;
     }
 
-    private static ServiceInfo service(PackageParser.Service source,ApplicationInfo sharedAppInfo){
+    private static ServiceInfo service(PackageParser.Service source,ApplicationInfo sharedAppInfo,boolean enabled){
         ServiceInfo result=new ServiceInfo(source.info);
-        result.enabled=SdComponentState.enabled(new ComponentName(NAME,source.info.name),source.info.enabled);
+        result.enabled=enabled;
         result.applicationInfo=sharedAppInfo!=null?sharedAppInfo:applicationInfo();
         result.metaData=source.metaData;
         return result;
     }
 
-    private static ProviderInfo provider(PackageParser.Provider source,ApplicationInfo sharedAppInfo){
+    private static ProviderInfo provider(PackageParser.Provider source,ApplicationInfo sharedAppInfo,boolean enabled){
         ProviderInfo result=new ProviderInfo(source.info);
-        result.enabled=SdComponentState.enabled(new ComponentName(NAME,source.info.name),source.info.enabled);
+        result.enabled=enabled;
         result.applicationInfo=sharedAppInfo!=null?sharedAppInfo:applicationInfo();
         result.metaData=source.metaData;
         return result;
@@ -148,7 +148,7 @@ public final class SdApkPackage {
         PackageParser.Activity candidate=activityIndex.get(component.getClassName());
         if(candidate!=null){
             boolean enabled=SdComponentState.enabled(component,candidate.info.enabled);
-            return enabled||includeDisabled(flags)?activity(candidate,null):null;
+            return enabled||includeDisabled(flags)?activity(candidate,null,enabled):null;
         }
         return null;
     }
@@ -159,7 +159,7 @@ public final class SdApkPackage {
         PackageParser.Service source=serviceIndex.get(component.getClassName());
         if(source!=null){
             boolean enabled=SdComponentState.enabled(component,source.info.enabled);
-            return enabled||includeDisabled(flags)?service(source,null):null;
+            return enabled||includeDisabled(flags)?service(source,null,enabled):null;
         }
         return null;
     }
@@ -168,10 +168,22 @@ public final class SdApkPackage {
         ArrayList<ResolveInfo> result=new ArrayList<ResolveInfo>();
         if(intent.getComponent()!=null){ServiceInfo info=serviceInfo(intent.getComponent(),flags);if(info!=null){ResolveInfo item=new ResolveInfo();item.serviceInfo=info;result.add(item);}return result;}
         if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage()))return result;
+        SdComponentState.Snapshot states=new SdComponentState.Snapshot();
         for(PackageParser.Service source:parsed().services){
-            ComponentName cn=new ComponentName(NAME,source.info.name);
-            if(!SdComponentState.enabled(cn,source.info.enabled)&&!includeDisabled(flags))continue;
-            for(PackageParser.ServiceIntentInfo filter:source.intents){int match=filter.match(intent.getAction(),type,intent.getScheme(),intent.getData(),intent.getCategories(),"SailDroidService");if(match>=0){ResolveInfo item=new ResolveInfo();item.serviceInfo=service(source,null);item.filter=filter;item.match=match;item.priority=filter.getPriority();result.add(item);break;}}
+            boolean enabled=states.enabled(source.info.name,source.info.enabled);
+            if(!enabled&&!includeDisabled(flags))continue;
+            for(PackageParser.ServiceIntentInfo filter:source.intents){
+                int match=filter.match(intent.getAction(),type,intent.getScheme(),intent.getData(),intent.getCategories(),"SailDroidService");
+                if(match>=0){
+                    ResolveInfo item=new ResolveInfo();
+                    item.serviceInfo=service(source,null,enabled);
+                    item.filter=filter;
+                    item.match=match;
+                    item.priority=filter.getPriority();
+                    result.add(item);
+                    break;
+                }
+            }
         }
         return result;
     }
@@ -182,7 +194,7 @@ public final class SdApkPackage {
         PackageParser.Activity source=receiverIndex.get(component.getClassName());
         if(source!=null){
             boolean enabled=SdComponentState.enabled(component,source.info.enabled);
-            return enabled||includeDisabled(flags)?activity(source,null):null;
+            return enabled||includeDisabled(flags)?activity(source,null,enabled):null;
         }
         return null;
     }
@@ -195,12 +207,21 @@ public final class SdApkPackage {
             return result;
         }
         if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage()))return result;
+        SdComponentState.Snapshot states=new SdComponentState.Snapshot();
         for(PackageParser.Activity source:parsed().receivers){
-            ComponentName cn=new ComponentName(NAME,source.info.name);
-            if(!SdComponentState.enabled(cn,source.info.enabled)&&!includeDisabled(flags))continue;
+            boolean enabled=states.enabled(source.info.name,source.info.enabled);
+            if(!enabled&&!includeDisabled(flags))continue;
             for(PackageParser.ActivityIntentInfo filter:source.intents){
                 int match=filter.match(intent.getAction(),type,intent.getScheme(),intent.getData(),intent.getCategories(),"SailDroidReceiver");
-                if(match>=0){ResolveInfo item=new ResolveInfo();item.activityInfo=activity(source,null);item.filter=filter;item.match=match;item.priority=filter.getPriority();result.add(item);break;}
+                if(match>=0){
+                    ResolveInfo item=new ResolveInfo();
+                    item.activityInfo=activity(source,null,enabled);
+                    item.filter=filter;
+                    item.match=match;
+                    item.priority=filter.getPriority();
+                    result.add(item);
+                    break;
+                }
             }
         }
         return result;
@@ -212,7 +233,7 @@ public final class SdApkPackage {
         PackageParser.Provider source=providerIndex.get(component.getClassName());
         if(source!=null){
             boolean enabled=SdComponentState.enabled(component,source.info.enabled);
-            return enabled||includeDisabled(flags)?provider(source,null):null;
+            return enabled||includeDisabled(flags)?provider(source,null,enabled):null;
         }
         return null;
     }
@@ -225,12 +246,21 @@ public final class SdApkPackage {
             return result;
         }
         if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage()))return result;
+        SdComponentState.Snapshot states=new SdComponentState.Snapshot();
         for(PackageParser.Provider source:parsed().providers){
-            ComponentName cn=new ComponentName(NAME,source.info.name);
-            if(!SdComponentState.enabled(cn,source.info.enabled)&&!includeDisabled(flags))continue;
+            boolean enabled=states.enabled(source.info.name,source.info.enabled);
+            if(!enabled&&!includeDisabled(flags))continue;
             for(PackageParser.ProviderIntentInfo filter:source.intents){
                 int match=filter.match(intent.getAction(),type,intent.getScheme(),intent.getData(),intent.getCategories(),"SailDroidProvider");
-                if(match>=0){ResolveInfo item=new ResolveInfo();item.providerInfo=provider(source,null);item.filter=filter;item.match=match;item.priority=filter.getPriority();result.add(item);break;}
+                if(match>=0){
+                    ResolveInfo item=new ResolveInfo();
+                    item.providerInfo=provider(source,null,enabled);
+                    item.filter=filter;
+                    item.match=match;
+                    item.priority=filter.getPriority();
+                    result.add(item);
+                    break;
+                }
             }
         }
         return result;
@@ -241,13 +271,22 @@ public final class SdApkPackage {
         ResolveInfo settings=SdPermissionController.resolveSettings(intent);if(settings!=null){result.add(settings);return result;}
         if(intent.getComponent()!=null){ActivityInfo info=activityInfo(intent.getComponent(),flags);if(info!=null){ResolveInfo resolved=new ResolveInfo();resolved.activityInfo=info;result.add(resolved);}return result;}
         if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage()))return result;
+        SdComponentState.Snapshot states=new SdComponentState.Snapshot();
         for(PackageParser.Activity candidate:parsed().activities){
-            ComponentName cn=new ComponentName(NAME,candidate.info.name);
-            if(!SdComponentState.enabled(cn,candidate.info.enabled)&&!includeDisabled(flags))continue;
+            boolean enabled=states.enabled(candidate.info.name,candidate.info.enabled);
+            if(!enabled&&!includeDisabled(flags))continue;
             for(PackageParser.ActivityIntentInfo filter:candidate.intents){
                 if((flags&PackageManager.MATCH_DEFAULT_ONLY)!=0&&!filter.hasCategory(Intent.CATEGORY_DEFAULT))continue;
                 int match=filter.match(intent.getAction(),type,intent.getScheme(),intent.getData(),intent.getCategories(),"SailDroidIntent");
-                if(match>=0){ResolveInfo resolved=new ResolveInfo();resolved.activityInfo=activity(candidate,null);resolved.match=match;resolved.priority=filter.getPriority();resolved.filter=filter;result.add(resolved);break;}
+                if(match>=0){
+                    ResolveInfo resolved=new ResolveInfo();
+                    resolved.activityInfo=activity(candidate,null,enabled);
+                    resolved.match=match;
+                    resolved.priority=filter.getPriority();
+                    resolved.filter=filter;
+                    result.add(resolved);
+                    break;
+                }
             }
         }
         if(result.isEmpty()){ResolveInfo document=SdDocumentPicker.resolve(intent,type);if(document!=null)result.add(document);}
@@ -266,10 +305,40 @@ public final class SdApkPackage {
         PackageInfo result=new PackageInfo();
         result.packageName=NAME;result.versionCode=source.mVersionCode;result.versionName=source.mVersionName;result.applicationInfo=app;result.installLocation=source.installLocation;
         if((flags&PackageManager.GET_INSTRUMENTATION)!=0){java.util.ArrayList<android.content.pm.InstrumentationInfo> entries=new java.util.ArrayList<android.content.pm.InstrumentationInfo>();for(PackageParser.Instrumentation item:source.instrumentation)entries.add(SdInstrumentation.info(new ComponentName(NAME,item.info.name)));result.instrumentation=entries.toArray(new android.content.pm.InstrumentationInfo[entries.size()]);}
-        if((flags&PackageManager.GET_ACTIVITIES)!=0){ArrayList<ActivityInfo> entries=new ArrayList<ActivityInfo>(source.activities.size());for(PackageParser.Activity a:source.activities)if(SdComponentState.enabled(new ComponentName(NAME,a.info.name),a.info.enabled)||includeDisabled(flags))entries.add(activity(a,app));result.activities=entries.toArray(new ActivityInfo[entries.size()]);}
-        if((flags&PackageManager.GET_RECEIVERS)!=0){ArrayList<ActivityInfo> entries=new ArrayList<ActivityInfo>(source.receivers.size());for(PackageParser.Activity a:source.receivers)if(SdComponentState.enabled(new ComponentName(NAME,a.info.name),a.info.enabled)||includeDisabled(flags))entries.add(activity(a,app));result.receivers=entries.toArray(new ActivityInfo[entries.size()]);}
-        if((flags&PackageManager.GET_SERVICES)!=0){ArrayList<ServiceInfo> entries=new ArrayList<ServiceInfo>(source.services.size());for(PackageParser.Service a:source.services)if(SdComponentState.enabled(new ComponentName(NAME,a.info.name),a.info.enabled)||includeDisabled(flags))entries.add(service(a,app));result.services=entries.toArray(new ServiceInfo[entries.size()]);}
-        if((flags&PackageManager.GET_PROVIDERS)!=0){ArrayList<ProviderInfo> entries=new ArrayList<ProviderInfo>(source.providers.size());for(PackageParser.Provider a:source.providers)if(SdComponentState.enabled(new ComponentName(NAME,a.info.name),a.info.enabled)||includeDisabled(flags))entries.add(provider(a,app));result.providers=entries.toArray(new ProviderInfo[entries.size()]);}
+        SdComponentState.Snapshot states=new SdComponentState.Snapshot();
+        boolean includeDisabled=includeDisabled(flags);
+        if((flags&PackageManager.GET_ACTIVITIES)!=0){
+            ArrayList<ActivityInfo> entries=new ArrayList<ActivityInfo>(source.activities.size());
+            for(PackageParser.Activity entry:source.activities){
+                boolean enabled=states.enabled(entry.info.name,entry.info.enabled);
+                if(enabled||includeDisabled)entries.add(activity(entry,app,enabled));
+            }
+            result.activities=entries.toArray(new ActivityInfo[entries.size()]);
+        }
+        if((flags&PackageManager.GET_RECEIVERS)!=0){
+            ArrayList<ActivityInfo> entries=new ArrayList<ActivityInfo>(source.receivers.size());
+            for(PackageParser.Activity entry:source.receivers){
+                boolean enabled=states.enabled(entry.info.name,entry.info.enabled);
+                if(enabled||includeDisabled)entries.add(activity(entry,app,enabled));
+            }
+            result.receivers=entries.toArray(new ActivityInfo[entries.size()]);
+        }
+        if((flags&PackageManager.GET_SERVICES)!=0){
+            ArrayList<ServiceInfo> entries=new ArrayList<ServiceInfo>(source.services.size());
+            for(PackageParser.Service entry:source.services){
+                boolean enabled=states.enabled(entry.info.name,entry.info.enabled);
+                if(enabled||includeDisabled)entries.add(service(entry,app,enabled));
+            }
+            result.services=entries.toArray(new ServiceInfo[entries.size()]);
+        }
+        if((flags&PackageManager.GET_PROVIDERS)!=0){
+            ArrayList<ProviderInfo> entries=new ArrayList<ProviderInfo>(source.providers.size());
+            for(PackageParser.Provider entry:source.providers){
+                boolean enabled=states.enabled(entry.info.name,entry.info.enabled);
+                if(enabled||includeDisabled)entries.add(provider(entry,app,enabled));
+            }
+            result.providers=entries.toArray(new ProviderInfo[entries.size()]);
+        }
         if((flags&PackageManager.GET_PERMISSIONS)!=0){
             result.requestedPermissions=source.requestedPermissions.toArray(new String[source.requestedPermissions.size()]);
             result.requestedPermissionsFlags=new int[result.requestedPermissions.length];

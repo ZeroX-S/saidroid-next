@@ -36,6 +36,8 @@ import java.io.File;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class TrackBJavaProbe {
@@ -97,10 +99,25 @@ public class TrackBJavaProbe {
 
         // 2. S9 SdComponentState: own-package check + atomic persistence across reloads
         ComponentName ownComp = new ComponentName(SdApkPackage.NAME, SdDocumentPicker.class.getName());
+        String ownClass = ownComp.getClassName();
+        SdComponentState.Snapshot beforeChange = new SdComponentState.Snapshot();
+        require(beforeChange.enabled(ownClass, true), "Query snapshot starts at manifest default");
         require(SdComponentState.enabled(ownComp, true), "Default manifest enabled");
         SdComponentState.set(ownComp, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP, 0);
         require(!SdComponentState.enabled(ownComp, true), "Disabled state applied");
         require(SdComponentState.get(ownComp, 0) == PackageManager.COMPONENT_ENABLED_STATE_DISABLED, "Stored disabled setting");
+        require(beforeChange.enabled(ownClass, true), "Mid-query update changed the captured snapshot");
+        SdComponentState.Snapshot disabled = new SdComponentState.Snapshot();
+        require(!disabled.enabled(ownClass, true), "New query sees disabled state");
+        // Replace the inode without calling set(), as a separate app process would.
+        Path file = appData.toPath().resolve(".saildroid/component-state");
+        Path replacement = Files.createTempFile(file.getParent(), "component-state-test-", ".tmp");
+        Files.write(replacement,
+                (ownClass + "=" + PackageManager.COMPONENT_ENABLED_STATE_ENABLED + "\n")
+                        .getBytes(StandardCharsets.UTF_8));
+        Files.move(replacement, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        require(!disabled.enabled(ownClass, true), "An inode replacement changed an in-flight query");
+        require(new SdComponentState.Snapshot().enabled(ownClass, false), "Next query ignored a replaced state file");
         try {
             SdComponentState.set(new ComponentName("other.foreign.pkg", "X"),
                     PackageManager.COMPONENT_ENABLED_STATE_ENABLED, 0, 0);

@@ -26,8 +26,10 @@ static int(*window_lock)(void*,WindowBuffer*,void*);
 static int(*window_post)(void*);
 static JavaVM*vm;
 static jclass mp_class;
+static jclass http_source_class;
 static jfieldID context_field;
 static jmethodID post_event;
+static jmethodID http_source_constructor;
 static std::mutex registry_lock;
 static std::atomic<long> next_id{1};
 struct Player;
@@ -137,6 +139,10 @@ static GstFlowReturn render(GstAppSink*sink,void*data,bool preroll){
  const uint64_t next_n=p->frames.load(std::memory_order_relaxed)+1;
  const bool want_hash=(next_n==1||next_n%30==0);
  {std::lock_guard<std::mutex>g(p->surface_mutex);if(p->window&&!p->quit){
+  // Native-window producers may call Java while dequeuing or posting buffers.
+  // Attach once per streaming thread and detach before ART's TLS cleanup.
+  thread_local Env render_env;
+  if(!render_env.e){gst_video_frame_unmap(&frame);gst_sample_unref(sample);return GST_FLOW_ERROR;}
   bool geom_ok=(p->last_geom_w==w&&p->last_geom_h==h);
   if(!geom_ok&&window_geometry(p->window,w,h,1)==0){p->last_geom_w=w;p->last_geom_h=h;geom_ok=true;}
   if(geom_ok){
@@ -177,8 +183,18 @@ static bool ensure_gstreamer(JNIEnv*e){
  std::call_once(gstreamer_once,[]{
   GError*error=nullptr;
   if(!gst_init_check(nullptr,nullptr,&error)){fprintf(stderr,"SDMEDIA=init_error|message=%s\n",error?error->message:"");g_clear_error(&error);return;}
-  // Process-local preference avoids a second Android media-service dependency.
-  const char*decoders[]={"avdec_h264","avdec_hevc","avdec_mpeg4","avdec_aac",nullptr};for(int i=0;decoders[i];i++){GstPluginFeature*f=gst_registry_find_feature(gst_registry_get(),decoders[i],GST_TYPE_ELEMENT_FACTORY);if(f){gst_plugin_feature_set_rank(f,GST_RANK_PRIMARY+100);gst_object_unref(f);}}
+  auto rank_decoder=[](const char *name, guint rank) {
+   GstPluginFeature *feature=gst_registry_find_feature(gst_registry_get(),name,GST_TYPE_ELEMENT_FACTORY);
+   if(!feature)return;
+   gst_plugin_feature_set_rank(feature,rank);
+   gst_object_unref(feature);
+  };
+  // SailDroid runs without Sailfish's Droid codec service in the ART process.
+  // Its decoder can accept the stream caps and then fail during negotiation.
+  rank_decoder("droidvdec",GST_RANK_NONE);
+  const char *decoders[]={"avdec_h264","avdec_hevc","avdec_mpeg4","avdec_aac",
+                          "avdec_vp8","avdec_vp9","vp8dec","vp9dec"};
+  for(const auto *name:decoders)rank_decoder(name,GST_RANK_PRIMARY+100);
   gstreamer_ready=true;fprintf(stderr,"SDMEDIA=gstreamer_ready|initialization=first-use\n");
  });
  if(!gstreamer_ready)fail(e,"java/io/IOException","GStreamer media backend is unavailable");
@@ -203,8 +219,9 @@ static void source_fd(JNIEnv*e,jobject self,jobject fd,jlong offset,jlong length
 static void source_callback(JNIEnv*e,jobject self,jobject source){auto p=get(e,self);if(!p)return;if(p->configured){fail(e,"java/lang/IllegalStateException","Data source already set");return;}if(!source){fail(e,"java/lang/IllegalArgumentException","Null MediaDataSource");return;}jclass cls=e->GetObjectClass(source);p->source_read=e->GetMethodID(cls,"readAt","(J[BII)I");p->source_size=e->GetMethodID(cls,"getSize","()J");p->source_close=e->GetMethodID(cls,"close","()V");if(e->ExceptionCheck())return;p->java_source=e->NewGlobalRef(source);p->length=-1;configure(e,p,"appsrc://");}
 static void source_uri(JNIEnv*e,jobject self,jobject,jstring uri,jobjectArray keys,jobjectArray values){
  auto p=get(e,self);if(!p)return;if(!uri){fail(e,"java/lang/IllegalArgumentException","Null media URI");return;}
- const char*s=e->GetStringUTFChars(uri,nullptr);bool http=!strncmp(s,"http://",7)||!strncmp(s,"https://",8);gchar*u=nullptr;if(!http){if(strstr(s,"://"))u=g_strdup(s);else u=g_filename_to_uri(s,nullptr,nullptr);}e->ReleaseStringUTFChars(uri,s);
- if(http){jclass cls=e->FindClass("SdMediaDataSource");if(!cls)return;jmethodID ctor=e->GetMethodID(cls,"<init>","(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V");jobject source=e->NewObject(cls,ctor,uri,keys,values);if(source){source_callback(e,self,source);e->DeleteLocalRef(source);}return;}
+ const char*s=e->GetStringUTFChars(uri,nullptr);if(!s)return;
+ bool http=!strncmp(s,"http://",7)||!strncmp(s,"https://",8);gchar*u=nullptr;if(!http){if(strstr(s,"://"))u=g_strdup(s);else u=g_filename_to_uri(s,nullptr,nullptr);}e->ReleaseStringUTFChars(uri,s);
+ if(http){jobject source=e->NewObject(http_source_class,http_source_constructor,uri,keys,values);if(source){source_callback(e,self,source);e->DeleteLocalRef(source);}return;}
  if(!u){fail(e,"java/io/IOException","Invalid media URI");return;}configure(e,p,u);g_free(u);
 }
 
@@ -244,6 +261,14 @@ static void aux_level(JNIEnv*e,jobject,jfloat level){if(level!=0)unsupported(e,"
 #include "retriever-host.inc"
 extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jclass){
  e->GetJavaVM(&vm);jclass local=e->FindClass("android/media/MediaPlayer");if(!local)return;mp_class=(jclass)e->NewGlobalRef(local);context_field=e->GetFieldID(mp_class,"mNativeContext","J");post_event=e->GetStaticMethodID(mp_class,"postEventFromNative","(Ljava/lang/Object;IIILjava/lang/Object;)V");
+ // Installation runs in the runtime JAR's loader. Later MediaPlayer and
+ // retriever JNI calls run in the boot loader, which cannot find this class.
+ jclass source=e->FindClass("SdMediaDataSource");
+ if(!source)return;
+ http_source_constructor=e->GetMethodID(source,"<init>","(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V");
+ if(http_source_constructor)http_source_class=(jclass)e->NewGlobalRef(source);
+ e->DeleteLocalRef(source);
+ if(!http_source_class)return;
  void*linker=dlopen("libdl_bio.so.0",RTLD_NOW|RTLD_GLOBAL);auto open=linker?(void*(*)(const char*,int))dlsym(linker,"bionic_dlopen"):nullptr;auto symbol=linker?(void*(*)(void*,const char*))dlsym(linker,"bionic_dlsym"):nullptr;
  const char*root=getenv("ANDROID_ROOT");char path[1024];if(!open||!symbol||!root)goto failed;
  snprintf(path,sizeof(path),"%s/android-libs/libandroid.so",root);

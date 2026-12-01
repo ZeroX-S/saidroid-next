@@ -87,6 +87,15 @@ public final class SdViewDump {
         return field(viewRoot.getClass(),"mView").get(viewRoot);
     }
 
+    static View windowView(Object client) {
+        try {
+            Object view=decorView(client);
+            return view instanceof View?(View)view:null;
+        } catch(ReflectiveOperationException unavailable) {
+            return null;
+        }
+    }
+
     private static java.lang.reflect.Field field(Class<?> type,String name)throws NoSuchFieldException{
         for(Class<?> current=type;current!=null;current=current.getSuperclass()){
             try{

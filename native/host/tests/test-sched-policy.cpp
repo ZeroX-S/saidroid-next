@@ -1,3 +1,4 @@
+#include "../foreground-decoder-affinity.hpp"
 #include "../sched-policy.hpp"
 #include <cassert>
 #include <cstdio>
@@ -197,6 +198,31 @@ int main() {
                                                 toff.all_online),
                 {0, 1, 2, 3, 4, 5, 6, 7}, "online-full-fg-resolved");
 
+    // Some vendors expose cpufreq data only for online cores. Simulate
+    // discovery before CPU 6 provides its frequency, then bring it online.
+    for (int i = 0; i < 8; ++i)
+      fs::remove(sys_offline / ("cpu" + std::to_string(i)) / "cpu_capacity");
+    for (int i = 0; i < 3; ++i)
+      write_file(sys_offline / ("cpu" + std::to_string(i)) / "cpufreq/cpuinfo_max_freq",
+                 "1708800\n");
+    auto initial = sd_sched_detect_topology_from(sys_offline.string(), nullptr, "", false);
+    assert(initial.capacity_source == "cpuinfo_max_freq" && initial.online_count == 3);
+    cpu_set_t online_later = mask_of({0, 1, 2, 6});
+    expect_mask(sd_sched_effective_tier_mask(TIER_FOREGROUND_UI, initial.fg_mask,
+                                            online_later, initial),
+                {0, 1, 2, 6}, "foreground-enables-newly-online-cpu");
+    expect_mask(sd_sched_effective_tier_mask(TIER_AUDIO_RT, initial.audio_mask,
+                                            online_later, initial),
+                {0, 1, 2, 6}, "audio-enables-newly-online-cpu");
+    expect_mask(sd_sched_effective_tier_mask(TIER_BACKGROUND, initial.bg_mask,
+                                            online_later, initial),
+                {0, 1, 2}, "background-keeps-low-priority-mask");
+    cpu_set_t restricted = mask_of({0, 1, 2});
+    auto explicit_topology = sd_sched_detect_topology_from(sys_offline.string(), &restricted, "", false);
+    expect_mask(sd_sched_effective_tier_mask(TIER_FOREGROUND_UI, explicit_topology.fg_mask,
+                                            online_later, explicit_topology),
+                {0, 1, 2}, "foreground-honors-explicit-affinity");
+
     fs::remove_all(root);
   }
 
@@ -229,6 +255,23 @@ int main() {
     (void)setpriority(PRIO_PROCESS, 0, 0);
   }
 
-  std::cout << "SCHED_POLICY=PASS|cases=1core,4smp,near-smp,4+4,6+2,4+3+1,cpuset-clamp,freq-fallback,cache-0600,hotplug-fallback,live-tiers\n";
+  // A known software decoder may use the performance CPUs that are online now.
+  {
+    const auto topology = sd_sched_cluster_topology(
+        {{0, 1700}, {1, 1700}, {2, 1700}, {3, 1700}, {6, 1996}, {7, 1996}}, "fixture");
+    expect_mask(sd_decode_performance_mask(topology, mask_of({0, 1, 6})),
+                {6}, "decoder-prefers-online-performance-core");
+    expect_mask(sd_decode_performance_mask(topology, mask_of({0, 1, 7})),
+                {7}, "decoder-follows-performance-core-hotplug");
+    expect_mask(sd_decode_performance_mask(topology, mask_of({0, 1})),
+                {}, "decoder-keeps-normal-tier-without-performance-core");
+    auto sample = sd_decode_thread_sample(77,
+        "77 (videodec_video_) R 1 2 3 4 5 6 7 8 9 10 30 40 0 0 0 0 0 0 456", true);
+    assert(sample && sample->tid == 77 && sample->cpu_ticks == 70 && sample->start_ticks == 456);
+    assert(!sd_decode_thread_sample(77,
+        "77 (videorender_vid) R 1 2 3 4 5 6 7 8 9 10 30 40 0 0 0 0 0 0 456", true));
+    assert(!sd_decode_thread_sample(77, "77 (videodec_video_) R", true));
+  }
+  std::cout << "SCHED_POLICY=PASS|cases=1core,4smp,near-smp,4+4,6+2,4+3+1,cpuset-clamp,freq-fallback,cache-0600,hotplug-fallback,live-tiers,decoder-affinity\n";
   return 0;
 }

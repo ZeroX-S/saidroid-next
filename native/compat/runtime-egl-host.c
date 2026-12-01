@@ -41,11 +41,17 @@ static void (*hwui_presented)(void);
 static void *(*hwui_window_acquire)(int,uint64_t *);
 static void (*hwui_presented_gen)(int,uint64_t);
 static void (*hwui_release)(int,uint64_t,void *,void *,sd_egl_destroy_cb);
+static int (*hwui_swap_timing_enabled)(void);
+static void (*hwui_swap_started)(int,uint64_t);
 void sd_hwui_register_host(void *(*display)(void),void *(*window)(int),int (*identify)(void *),void (*presented)(void)) {
     hwui_display=display;hwui_window=window;hwui_identify=identify;hwui_presented=presented;
 }
 void sd_hwui_register_lifecycle(void *(*window_acquire)(int,uint64_t *),void (*presented_gen)(int,uint64_t),void (*release)(int,uint64_t,void *,void *,sd_egl_destroy_cb)) {
     hwui_window_acquire=window_acquire;hwui_presented_gen=presented_gen;hwui_release=release;
+}
+void sd_hwui_register_swap_timing(int (*enabled)(void),void (*started)(int,uint64_t)) {
+    hwui_swap_started=started;
+    hwui_swap_timing_enabled=enabled;
 }
 static void initialize(void){
     egl_library=dlopen("libEGL.so.1",RTLD_NOW|RTLD_LOCAL);
@@ -409,6 +415,23 @@ EGL_FORWARD(EGLBoolean,eglWaitSyncKHR,(EGLDisplay d,EGLSync sync,EGLint flags),(
 EGL_FORWARD(EGLBoolean,eglDestroyImageKHR,(EGLDisplay d,EGLImage image),(d,image),0)
 EGL_FORWARD(EGLint,eglDupNativeFenceFDANDROID,(EGLDisplay d,EGLSync sync),(d,sync),-1)
 EGL_FORWARD(EGLBoolean,eglSetDamageRegionKHR,(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count),(d,surface,rects,count),0)
+static void trace_swap_begin(EGLSurface surface) {
+    if (!hwui_swap_timing_enabled || !hwui_swap_timing_enabled()) return;
+
+    int id=0;
+    uint64_t generation=0;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *queue=surface_queues;queue;queue=queue->next) {
+        if (queue->surface==surface) {
+            id=queue->id;
+            generation=queue->gen;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    hwui_swap_started(id,generation);
+}
+
 static EGLBoolean hwui_swapped(EGLSurface surface,EGLBoolean result) {
     if(result){
         int id=0;uint64_t gen=0;
@@ -425,6 +448,7 @@ static EGLBoolean hwui_swapped(EGLSurface surface,EGLBoolean result) {
     return result;
 }
 EGLBoolean bionic_eglSwapBuffers(EGLDisplay d,EGLSurface surface) {
+    trace_swap_begin(surface);
     return hwui_swapped(surface,sd_egl_host_swap(d,surface));
 }
 EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count) {
@@ -434,6 +458,7 @@ EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,co
      * KHR contract through its platform-aware EXT wrapper. */
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface,const EGLint*,EGLint), fn, "eglSwapBuffersWithDamageEXT");
     if(!fn)return bionic_eglSwapBuffers(d,surface);
+    trace_swap_begin(surface);
     ensure_nonblocking_swap_interval(d,surface);
     pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,surface,rects,count);pthread_rwlock_unlock(&window_mappings);
     return hwui_swapped(surface,result);

@@ -1,12 +1,15 @@
 #include <jni.h>
+#include <dlfcn.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <linux/android/binder.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <unistd.h>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 
 extern "C" void *sd_lookup_android(const char *name);
 
@@ -20,6 +23,20 @@ static bool configured;
 static jobject context_manager;
 static void fail(JNIEnv *env,const char *message){env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),message);}
 extern "C" int sd_private_binder_active(void){return configured;}
+
+static void install_private_media_resource_policy() {
+    const char *root = std::getenv("ANDROID_ROOT");
+    if (!root || root[0] != '/') return;
+    char path[PATH_MAX];
+    int length = std::snprintf(path, sizeof(path), "%s/lib/libsdmediaresources.so", root);
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(path)) return;
+    struct stat info;
+    if (lstat(path, &info) || !S_ISREG(info.st_mode) || info.st_uid != 0 || (info.st_mode & 022))
+        return;
+    // Publish the Bionic hook before libmedia_jni or RedPlayer loads Stagefright.
+    if (!dlopen(path, RTLD_NOW | RTLD_GLOBAL))
+        std::fprintf(stderr, "SDMEDIA_RESOURCE=policy_unavailable|reason=%s\n", dlerror());
+}
 
 extern "C" JNIEXPORT jboolean JNICALL Java_SdBridge_configurePrivateBinder(JNIEnv *env,jclass,jstring value){
     if(configured)return JNI_TRUE;
@@ -39,6 +56,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_SdBridge_configurePrivateBinder(JNIEn
     NativeStrong result=initialize(path);env->ReleaseStringUTFChars(value,path);
     if(!result.pointer){fail(env,"Private Binder ProcessState creation failed");return JNI_FALSE;}
     process_state=result.pointer;configured=true;
+    install_private_media_resource_policy();
     std::fprintf(stderr,"SDBINDER=driver_configured|protocol=%d|pid=%d\n",version.protocol_version,getpid());return JNI_TRUE;
 }
 extern "C" JNIEXPORT void JNICALL Java_SdBridge_startBinderPool(JNIEnv *env,jclass){

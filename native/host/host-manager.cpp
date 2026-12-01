@@ -1,3 +1,4 @@
+#include "foreground-decoder-affinity.hpp"
 #include "host-common.hpp"
 #include "host-props.hpp"
 #include "sched-policy.hpp"
@@ -18,6 +19,9 @@
 static fs::path component;
 static GDBusConnection *connection;
 static SdCpuTopology host_topology;
+static SdCpuTopology decoder_topology;
+static cpu_set_t decoder_online{};
+static guint decoder_affinity_timer = 0;
 static int pidfd_probe_state = -1; // -1 unknown, 0 unsupported, 1 supported
 struct PeerCredentials {
   unsigned uid;
@@ -43,6 +47,7 @@ struct Entry {
   gint64 heavy_since_us = 0;
   gint64 background_since_us = 0;
   gint64 temp_thaw_until_us = 0;
+  SdForegroundDecoderAffinity decoder_affinity;
 };
 static std::map<std::string, Entry> entries;
 static std::map<std::string, gint64> pending_child_until_us;
@@ -110,15 +115,17 @@ static bool is_entry_backgrounded(const Entry &e) {
   }
   return false;
 }
+static bool is_window_entry(const Entry &e) {
+  return e.record.value("role", "") == "activity" ||
+         e.record.value("window_mapped", false) ||
+         !e.record.value("activity_component", "").empty();
+}
 static bool all_family_windows_backgrounded(const std::string &package) {
   bool has_win = false;
   for (const auto &[k, e] : entries) {
     if (e.cleaned || e.record.value("package", "") != package || !alive(e.record))
       continue;
-    bool is_win = (e.record.value("role", "") == "activity" ||
-                   e.record.value("window_mapped", false) ||
-                   !e.record.value("activity_component", "").empty());
-    if (is_win) {
+    if (is_window_entry(e)) {
       has_win = true;
       if (!is_entry_backgrounded(e))
         return false;
@@ -168,6 +175,51 @@ static void apply_family_tier(const std::string &package, SdSchedTier tier) {
     sd_sched_apply_tier_with_topology(e.record.at("pid").get<pid_t>(), tier,
                                       true, host_topology);
   }
+}
+static bool has_focused_app(const Entry &entry) {
+  return !entry.cleaned && !entry.frozen && is_window_entry(entry) &&
+         !is_unfreezable_package(entry.record.value("package", "")) &&
+         entry.record.value("focused", false);
+}
+static gboolean refresh_foreground_decoders(gpointer) {
+  const auto online = sd_sched_read_online_mask();
+  if (!CPU_EQUAL(&online, &decoder_online)) {
+    cpu_set_t eligible{}, unknown{};
+    CPU_AND(&eligible, &online, &host_topology.hotplug_allowed);
+    CPU_AND(&unknown, &eligible, &decoder_topology.all_online);
+    CPU_XOR(&unknown, &unknown, &eligible);
+    if (CPU_COUNT(&unknown)) {
+      auto current = sd_sched_detect_topology_from(
+          "/sys/devices/system/cpu", &host_topology.hotplug_allowed, "", false);
+      if (!current.uniform) decoder_topology = std::move(current);
+    }
+    decoder_online = online;
+  }
+  const auto now = static_cast<uint64_t>(g_get_monotonic_time());
+  bool watch = false;
+  for (auto &[key, entry] : entries) {
+    const bool focused = has_focused_app(entry);
+    if (!focused && !entry.decoder_affinity.tracking()) continue;
+    if (entry.cleaned || !alive(entry.record)) {
+      entry.decoder_affinity = {};
+      continue;
+    }
+    const auto pid = entry.record.at("pid").get<pid_t>();
+    if (focused) {
+      watch = true;
+      entry.decoder_affinity.refresh(pid, now, decoder_topology, online);
+    } else {
+      const auto tier = is_entry_backgrounded(entry) ? TIER_BACKGROUND : TIER_FOREGROUND_UI;
+      entry.decoder_affinity.clear(pid, host_topology, online, tier);
+    }
+  }
+  if (watch) return G_SOURCE_CONTINUE;
+  decoder_affinity_timer = 0;
+  return G_SOURCE_REMOVE;
+}
+static void watch_foreground_decoders() {
+  if (!decoder_affinity_timer)
+    decoder_affinity_timer = g_timeout_add(1000, refresh_foreground_decoders, nullptr);
 }
 static void detach_entry_watches(Entry &e) {
   if (e.pidfd_watch) {
@@ -730,10 +782,11 @@ static void evaluate_freeze(const std::string &package) {
       return;
     if (e.temp_thaw_until_us > now)
       wait_until_us = std::max(wait_until_us, e.temp_thaw_until_us);
-    bool is_window = (role == "activity" || e.record.value("window_mapped", false));
-    if (is_window) {
+    if (is_window_entry(e)) {
       has_window = true;
-      if (!is_entry_backgrounded(e) || e.background_since_us <= 0)
+      // The native startup icon can be mapped while Android is still drawing.
+      if (!e.record.value("first_frame_seen", false) ||
+          !is_entry_backgrounded(e) || e.background_since_us <= 0)
         return;
       if (e.record.value("window_mapped", false) && e.wayland_fd < 0)
         return;
@@ -1123,9 +1176,11 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             host.record["focused"] = number != 0;
           else if (event == "visibility")
             host.record["visibility"] = number;
-          else if (event == "first-frame")
+          else if (event == "first-frame") {
+            if (was_bg && !host.record.value("first_frame_seen", false))
+              host.background_since_us = g_get_monotonic_time();
             host.record["first_frame_seen"] = true;
-          else if (event == "task-background")
+          } else if (event == "task-background")
             host.record["task_background"] = number != 0;
           else if (event == "cover-ready") {
             host.cover_ready = number != 0;
@@ -1170,6 +1225,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             host.background_since_us = 0;
             thaw_family(pkg, "focus", true);
           }
+          if (has_focused_app(host)) watch_foreground_decoders();
           publish(a, false);
           if (now_bg)
             defer_evaluate_freeze(pkg);
@@ -1269,6 +1325,7 @@ static void on_name_owner_changed(GDBusConnection *, const gchar *,
 int sd_manager_main(const fs::path &root) {
   component = root;
   host_topology = sd_sched_detect_topology();
+  decoder_topology = host_topology;
   GError *e = nullptr;
   connection = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &e);
   if (!connection)
@@ -1321,6 +1378,8 @@ int sd_manager_main(const fs::path &root) {
       } catch (...) {
       }
   sd_host_props::init(connection);
+  if (std::any_of(entries.begin(), entries.end(), [](const auto &item) { return has_focused_app(item.second); }))
+    watch_foreground_decoders();
   ensure_orphan_timer();
   ensure_zygote();
   std::cerr << "SDHOST_MANAGER=ready|pid=" << getpid()

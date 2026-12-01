@@ -35,8 +35,8 @@ public final class SdAppRegistry {
         try{try(FileOutputStream out=new FileOutputStream(temp)){out.write(value);out.getFD().sync();}temp.setReadable(true,false);if(executable&&!temp.setExecutable(true,false))throw new IOException("无法启用应用启动入口");if(!temp.renameTo(file))throw new IOException("无法保存安装记录");saved=true;}finally{if(!saved)temp.delete();}
     }
     private static void write(File file,JSONObject value)throws Exception{atomic(file,value.toString(2).getBytes("UTF-8"));}
-    private static String hex(byte[] bytes){StringBuilder out=new StringBuilder();for(byte value:bytes)out.append(String.format(Locale.US,"%02x",value&255));return out.toString();}
-    private static String sha(File file)throws Exception{MessageDigest digest=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(file)){byte[] block=new byte[65536];int n;while((n=in.read(block))>0)digest.update(block,0,n);}return hex(digest.digest());}
+    static String hex(byte[] bytes){StringBuilder out=new StringBuilder();for(byte value:bytes)out.append(String.format(Locale.US,"%02x",value&255));return out.toString();}
+    static String sha(File file)throws Exception{MessageDigest digest=MessageDigest.getInstance("SHA-256");try(InputStream in=new FileInputStream(file)){byte[] block=new byte[65536];int n;while((n=in.read(block))>0)digest.update(block,0,n);}return hex(digest.digest());}
     private static void copy(InputStream in,File target)throws IOException{try(OutputStream out=new FileOutputStream(target)){byte[] block=new byte[65536];int n;while((n=in.read(block))>0)out.write(block,0,n);}}
     private static List<String> signers(Signature[] signatures)throws Exception{ArrayList<String> result=new ArrayList<String>();if(signatures!=null)for(Signature signature:signatures)result.add(hex(MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())));Collections.sort(result);return result;}
     public static JSONObject get(String name)throws Exception{JSONObject value=read(child(app(name),"record.json"));if(!name.equals(value.getString("package")))throw new IOException("安装记录不匹配");return value;}
@@ -84,6 +84,7 @@ public final class SdAppRegistry {
                 directory(app);File versions=child(app,"versions");directory(versions);File destination=child(versions,record.getString("apkSha256")+"-"+Long.toHexString(System.nanoTime()));
                 if(destination.exists()||!stage.renameTo(destination))throw new IOException("无法保存安装包");File data=child(app,"data");directory(data);
                 record.put("apk",new File(destination,"base.apk").getAbsolutePath());record.put("native",new File(destination,"lib").getAbsolutePath());record.put("icon",new File(destination,"icon.png").getAbsolutePath());record.put("data",data.getAbsolutePath());
+                record.put("installAot",InstallAot.build(metadata,destination,record,progress));
                 try{write(recordFile,record);writeDesktop(record);}catch(Exception failure){if(previous==null)recordFile.delete();else atomic(recordFile,previous);throw failure;}
                 progress.update("安装完成");return record;
             }
@@ -98,17 +99,17 @@ public final class SdAppRegistry {
     }
     private static void writeDesktop(JSONObject record)throws Exception{
         directory(DESKTOP);String name=record.getString("package");File desktop=new File(DESKTOP,desktopId(name)+".desktop");File legacy=new File(DESKTOP,"saildroid-"+name+".desktop");if(record.isNull("launchActivity")){if(desktop.exists()&&!desktop.delete())throw new IOException("无法移除无启动入口的图标");if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");File activation=legacyActivationFile(name);if(activation.exists()&&!activation.delete())throw new IOException("无法移除旧启动入口");return;}
-        // Sailfish scores Exec tokens against /proc cmdline. The exact Android
-        // process-name token lets its shell select the existing Cover directly.
+        // Sailfish can match another app's window against this shared launcher.
+        // Dispatch every activation to the package-aware host manager without a second launch card.
         // Launch through the stable active-runtime link. A versioned release
         // path breaks every icon after a runtime switch: the old release's
         // host is rejected by the active session manager.
         String launcher=STABLE_LAUNCHER;
         String service=desktopId(name);File oldActivation=legacyActivationFile(name);if(oldActivation.exists()&&!oldActivation.delete())throw new IOException("无法清理旧启动入口");
-        String text="[Desktop Entry]\nType=Application\nName="+desktopText(record.getString("label"))+"\nExec="+launcher+" --package "+name+" --desktop-token "+name+"\nIcon="+record.getString("icon")+"\nStartupNotify=true\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName="+service.substring("org.saildroid.app.".length())+"\n";atomic(desktop,text.getBytes("UTF-8"));if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");
+        String text="[Desktop Entry]\nType=Application\nName="+desktopText(record.getString("label"))+"\nExec="+launcher+" --package "+name+" --desktop-token "+name+"\nIcon="+record.getString("icon")+"\nStartupNotify=false\nX-Nemo-Single-Instance=no\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName="+service.substring("org.saildroid.app.".length())+"\n";atomic(desktop,text.getBytes("UTF-8"));if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");
     }
     public static synchronized void refreshLaunchers()throws Exception{for(JSONObject record:installed())writeDesktop(record);}
     public static synchronized void uninstall(String name)throws Exception{get(name);try(StopLock stopped=new StopLock(name)){File entry=new File(DESKTOP,desktopId(name)+".desktop");File legacy=new File(DESKTOP,"saildroid-"+name+".desktop");if(entry.exists()&&!entry.delete())throw new IOException("无法移除启动图标");if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");File activation=legacyActivationFile(name);if(activation.exists()&&!activation.delete())throw new IOException("无法移除启动入口");deleteTree(app(name));}}
-    private static void deleteTree(File file)throws IOException{if(file.isDirectory()&&new File(file.getParentFile().getCanonicalFile(),file.getName()).getAbsolutePath().equals(file.getCanonicalPath())){File[] children=file.listFiles();if(children==null)throw new IOException("无法读取卸载目录");for(File child:children)deleteTree(child);}if(file.exists()&&!file.delete())throw new IOException("无法移除文件 "+file.getName());}
+    static void deleteTree(File file)throws IOException{if(file.isDirectory()&&new File(file.getParentFile().getCanonicalFile(),file.getName()).getAbsolutePath().equals(file.getCanonicalPath())){File[] children=file.listFiles();if(children==null)throw new IOException("无法读取卸载目录");for(File child:children)deleteTree(child);}if(file.exists()&&!file.delete())throw new IOException("无法移除文件 "+file.getName());}
     public static void launch(String name)throws Exception{JSONObject record=get(name);if(record.isNull("launchActivity"))throw new IOException("此应用没有启动入口");NativeHost.open(name);}
 }

@@ -73,6 +73,21 @@ assert not any(s.startswith(('data/', 'apps/', 'home/')) for s in expected['file
 assert not any(s.endswith(('.service', '.desktop')) for s in expected['files'])
 assert 'libexec/saildroid-app' in expected['files']
 
+texture_host = root / 'lib/libsdtexture-host.so'
+if texture_host.is_file():
+    # The API 28 libui lock methods omit bytes-per-pixel/stride outputs.
+    # An API 29-only host falls back to an uninitialized Gralloc2 mapper.
+    required = {
+        'bionic__ZN7android19GraphicBufferMapper4lockEPK13native_handlejRKNS_4RectEPPv',
+        'bionic__ZN7android19GraphicBufferMapper9lockAsyncEPK13native_handlejRKNS_4RectEPPvi',
+        'bionic__ZN7android19GraphicBufferMapper9lockAsyncEPK13native_handlemmRKNS_4RectEPPvi',
+    }
+    texture_symbols = subprocess.check_output(['nm', '-D', '--defined-only', str(texture_host)], text=True)
+    exports = {line.split()[-1] for line in texture_symbols.splitlines() if line.strip()}
+    missing = required - exports
+    if missing:
+        raise ValueError('API 28 texture lock hooks missing: ' + ', '.join(sorted(missing)))
+
 # Android/Bionic DSOs must never generate host RPM requirements. Derive host
 # ABI requirements from glibc ELF version tables only, including the isolated
 # compiler, and suppress providers for all privately shipped libraries.
@@ -80,6 +95,7 @@ def private_names(prefix):
     return {Path(s).name for s in (*expected['files'], *expected['symlinks']) if s.startswith(prefix) and '/' not in s[len(prefix):]}
 provided_runtime = private_names('lib/')
 provided_compiler = private_names('compiler/lib/')
+provided_webview = provided_runtime | private_names('lib/webview/')
 requirements = {'glibc >= 2.38', 'libstdc++ >= 13.2'}
 if 'bin/saildroid-setup' in expected['files']:
     # Python's actual file provider is portable across python3/python3-base
@@ -119,7 +135,12 @@ for relative in expected['files']:
     if 'GLIBC_' not in version:
         continue
     host_elf.append(relative)
-    provided = provided_compiler if relative.startswith('compiler/') else provided_runtime
+    if relative.startswith('compiler/'):
+        provided = provided_compiler
+    elif relative.startswith('lib/webview/'):
+        provided = provided_webview
+    else:
+        provided = provided_runtime
     dynamic = subprocess.check_output(['readelf', '-dW', str(file)], text=True)
     for soname in re.findall(r'\(NEEDED\).*\[([^]]+)\]', dynamic):
         if soname not in provided:

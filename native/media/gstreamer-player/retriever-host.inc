@@ -174,12 +174,8 @@ static void source_uri(JNIEnv* env, jobject self, jobject, jstring uri, jobjectA
         g_free(local);
         return;
     }
-    jclass type = env->FindClass("SdMediaDataSource");
-    if (!type) return;
-    jmethodID constructor = env->GetMethodID(type, "<init>", "(Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V");
-    jobject source = env->NewObject(type, constructor, uri, keys, values);
+    jobject source = env->NewObject(http_source_class, http_source_constructor, uri, keys, values);
     if (source) { retriever::source_callback(env, self, source); env->DeleteLocalRef(source); }
-    env->DeleteLocalRef(type);
 }
 
 static jstring metadata(JNIEnv* env, jobject self, jint key) {

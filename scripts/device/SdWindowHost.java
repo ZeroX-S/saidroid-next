@@ -6,7 +6,8 @@ import dalvik.annotation.optimization.FastNative;
 /** Process-owned Wayland host. Shell events never wait for Android lifecycle work. */
 public final class SdWindowHost {
     private static Handler main;
-    private static boolean installed,started;
+    private static volatile boolean installed;
+    private static boolean started;
     private static volatile long focusSerial;
     private static volatile boolean focused;
     private static final int INPUT_POOL_SIZE = 64;
@@ -27,16 +28,32 @@ public final class SdWindowHost {
                     INPUT_POOL[inputPoolCount++] = this;
                 }
             }
-            SdWindowSession.input(a, pointer, px, py, ts);
+            boolean trace = (a == 0 || a == 1) && activityTimingEnabled();
+            if (trace) inputPhase("looper_begin", a, pointer);
+            try {
+                SdWindowSession.input(a, pointer, px, py, ts);
+            } finally {
+                if (trace) inputPhase("looper_end", a, pointer);
+            }
         }
     }
 
     private static native void nativeInstall();
+    @FastNative
+    private static native boolean nativeActivityTimingEnabled();
+    static boolean activityTimingEnabled() {
+        return installed && nativeActivityTimingEnabled();
+    }
+    private static void inputPhase(String phase, int action, int pointer) {
+        SdRuntimeDiagnostics.write("SDINPUT_PHASE=" + phase + "|action=" + (action == 0 ? "down" : "up")
+                + "|id=" + pointer + "|time_ns=" + System.nanoTime());
+    }
     private static native boolean nativeStart(String title,String appId,int width,int height);
     private static native void nativeRequestFrame();
     private static native void nativePresent(int[] pixels,int width,int height);
     private static native void nativeStop();
-    private static native void nativeCoverFrame(int[] pixels,int width,int height);
+    private static native long nativeCoverFrame(int[] pixels,int width,int height);
+    private static native void nativeCoverLifecycleComplete(long generation);
     private static native void nativeCoverCancel();
     private static native boolean nativeMoveTaskToBack();
     @FastNative
@@ -98,9 +115,12 @@ public final class SdWindowHost {
         if(!started||!hardware())return null;
         return SdCoverSnapshot.capture();
     }
-    static void commitCover(SdCoverSnapshot.Frame cover){
-        if(cover==null||!started||!hardware())return;
-        nativeCoverFrame(cover.pixels,cover.width,cover.height);
+    static long commitCover(SdCoverSnapshot.Frame cover){
+        if(cover==null||!started||!hardware())return -1;
+        return nativeCoverFrame(cover.pixels,cover.width,cover.height);
+    }
+    static void completeCoverLifecycle(long generation){
+        if(generation>=0&&started&&hardware())nativeCoverLifecycleComplete(generation);
     }
     static void cancelCover(){
         if(started&&hardware())nativeCoverCancel();

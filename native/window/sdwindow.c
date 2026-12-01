@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -66,9 +67,38 @@ void sd_hwui_background_take_surface(void **out_display,void **out_surface,unsig
 int sd_hwui_background_present(void);
 int sd_hwui_background_startup(const char*,int,int);
 static int gpu_first_frame_pending,gpu_parent_mapped,gpu_startup_mapped;
-static uint64_t gpu_present_count;
-static int gpu_timing_enabled(void){static int enabled=-1;if(enabled<0)enabled=getenv("SAILDROID_GPU_TIMING")!=NULL;return enabled;}
-static int64_t gpu_clock_ns(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (int64_t)t.tv_sec*1000000000+t.tv_nsec;}
+static int ensure_parent_backdrop_locked(void);
+static void commit_parent_backdrop_locked(void);
+static atomic_uint_fast64_t gpu_present_count, gpu_clock_count, gpu_swap_start_count;
+static atomic_int gpu_timing = -1;
+static int cover_restore_requested,cover_resume_frame;
+static int64_t monotonic_ns(void);
+
+void sd_window_set_gpu_timing(int enabled) {
+    atomic_store_explicit(&gpu_timing, enabled, memory_order_relaxed);
+}
+
+int sd_window_gpu_timing_enabled(void) {
+    int current = atomic_load_explicit(&gpu_timing, memory_order_relaxed);
+    if (current < 0) {
+        const char *value = getenv("SAILDROID_GPU_TIMING");
+        int from_env = value && strcmp(value, "1") == 0;
+        if (atomic_compare_exchange_strong_explicit(&gpu_timing, &current, from_env,
+                memory_order_relaxed, memory_order_relaxed)) current = from_env;
+    }
+    return current;
+}
+
+enum { FRAME_TRACE_LIMIT = 30000 };
+
+static void gpu_clock_event(const char *kind, int64_t timestamp) {
+    if (!sd_window_gpu_timing_enabled()) return;
+    uint64_t sequence = atomic_fetch_add_explicit(&gpu_clock_count, 1, memory_order_relaxed) + 1;
+    if (sequence <= FRAME_TRACE_LIMIT) {
+        fprintf(stderr, "SDGPU=clock|sequence=%llu|time_ns=%lld|kind=%s\n",
+                (unsigned long long)sequence, (long long)timestamp, kind);
+    }
+}
 
 static int64_t bootstrap_next_ns;
 static unsigned bootstrap_frames;
@@ -154,7 +184,7 @@ static void graveyard_sync_done(void *data,struct wl_callback *cb,uint32_t seria
 }
 static const struct wl_callback_listener graveyard_sync_listener={graveyard_sync_done};
 
-static int64_t gy_clock_ns(void *ctx){(void)ctx;return gpu_clock_ns();}
+static int64_t gy_clock_ns(void *ctx){(void)ctx;return monotonic_ns();}
 static int gy_has_unpresented_successor(void *ctx,struct sd_gpu_gen *g){
     (void)ctx;
     struct gpu_layer *p=find_gpu_layer(g->id);
@@ -306,19 +336,40 @@ void *sd_window_gpu_display(void){
  if(!display){display=wl_display_connect(NULL);if(display)fprintf(stderr,"SDHWUI=headless_display_reserved|toplevel=false\n");}
  void *result=display;pthread_mutex_unlock(&lock);return result;
 }
+void sd_window_gpu_swap_started(int id, uint64_t gen) {
+    uint64_t sequence = atomic_fetch_add_explicit(&gpu_swap_start_count, 1, memory_order_relaxed) + 1;
+    if (sequence <= FRAME_TRACE_LIMIT) {
+        fprintf(stderr,"SDGPU=swap_start|sequence=%llu|time_ns=%lld|queue=%d|generation=%llu|tid=%ld\n",
+                (unsigned long long)sequence,(long long)monotonic_ns(),id,
+                (unsigned long long)gen,syscall(SYS_gettid));
+    }
+}
+
 /* Keep a hidden layer's last GPU buffer. Detaching NULL loses its content,
  * and a resumed unchanged HWUI tree need not submit another frame. Moving the
  * subsurface outside the parent preserves that buffer for a correct reveal. */
 void sd_window_gpu_presented_gen(int id,uint64_t gen) {
     int wake=0;
+    if (sd_window_gpu_timing_enabled()) {
+        uint64_t sequence = atomic_fetch_add_explicit(&gpu_present_count, 1, memory_order_relaxed) + 1;
+        if (sequence <= FRAME_TRACE_LIMIT) {
+            fprintf(stderr,"SDGPU=swap_done|sequence=%llu|time_ns=%lld|queue=%d|generation=%llu|tid=%ld\n",
+                    (unsigned long long)sequence,(long long)monotonic_ns(),id,
+                    (unsigned long long)gen,syscall(SYS_gettid));
+        }
+    }
     pthread_mutex_lock(&lock);
-    if(gpu_timing_enabled()&&gpu_present_count<10000)fprintf(stderr,"SDGPU=swap_done|sequence=%llu|time_ns=%lld\n",(unsigned long long)++gpu_present_count,(long long)gpu_clock_ns());
     if(id>0){
         struct gpu_layer *p=find_gpu_layer(id);
         if(p){
             for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
                 if(gen==0||g->gen==gen){
                     g->frames_presented++;
+                    if(cover_restore_requested&&!cover_resume_frame&&p->visible&&!p->retired&&
+                       p->current==g&&g->state==SD_GPU_GEN_LIVE){
+                        cover_resume_frame=1;
+                        wake=1;
+                    }
                     if(g->frames_presented==1&&sd_gpu_graveyard_has_pending(&gpu_graveyard))wake=1;
                     if(gen!=0)break;
                 }
@@ -364,7 +415,12 @@ void sd_window_gpu_release(int id,uint64_t gen,void *egl_display,void *egl_surfa
     wake_host();
 }
 void sd_window_gpu_z(int id,int z){
- pthread_mutex_lock(&lock);struct gpu_layer *p=gpu_layer(id);if(p&&p->z!=z){p->z=z;p->pending=1;}pthread_mutex_unlock(&lock);wake_host();
+ pthread_mutex_lock(&lock);
+ struct gpu_layer *p=gpu_layer(id);
+ int changed=p&&p->z!=z;
+ if(changed){p->z=z;p->pending=1;}
+ pthread_mutex_unlock(&lock);
+ if(changed)wake_host();
 }
 /* A removed SurfaceControl can retain live producer references. Unmap its
  * compositor role now, keeping its wl_surface / EGL queue valid for those
@@ -478,7 +534,19 @@ static void gpu_apply_layout(void) {
         }
         if(gpu_first_frame_pending&&!gpu_parent_mapped){
             gpu_first_frame_pending=0;
-            if(gpu_startup_mapped||sd_hwui_background_present()==0){if(gpu_startup_mapped)wl_surface_commit(surface);gpu_parent_mapped=1;host_window_event("first-frame",1);fprintf(stderr,"SDHWUI=first_app_frame_presented|parent_mapped=true\n");}
+            const char *backdrop=NULL;
+            if(ensure_parent_backdrop_locked()==0){
+                commit_parent_backdrop_locked();
+                backdrop="shm";
+            }else if(sd_hwui_background_present()==0){
+                backdrop="egl";
+            }else fprintf(stderr,"SDHOST=startup_backdrop_failed\n");
+            if(backdrop){
+                if(gpu_startup_mapped)fprintf(stderr,"SDHOST=startup_backdrop_replaced|wayland=%s\n",backdrop);
+                gpu_parent_mapped=1;
+                host_window_event("first-frame",1);
+                fprintf(stderr,"SDHWUI=first_app_frame_presented|parent_mapped=true\n");
+            }
         }
         if(changed){
             size_t count=0;
@@ -557,11 +625,11 @@ static void gpu_safe_teardown(void){
         p->current=NULL;
     }
     if(surface)wl_surface_commit(surface);
-    int64_t deadline=gpu_clock_ns()+450LL*1000000LL;
+    int64_t deadline=monotonic_ns()+450LL*1000000LL;
     while(sd_gpu_graveyard_has_pending(&gpu_graveyard)&&display&&!wayland_io_broken){
         int wait_ms=sd_gpu_graveyard_step(&gpu_graveyard,1);
         if(!sd_gpu_graveyard_has_pending(&gpu_graveyard))break;
-        int64_t left_ns=deadline-gpu_clock_ns();
+        int64_t left_ns=deadline-monotonic_ns();
         if(left_ns<=0)break;
         int left_ms=(int)((left_ns+999999LL)/1000000LL);
         if(wait_ms<0||wait_ms>left_ms)wait_ms=left_ms;
@@ -592,10 +660,16 @@ static void gpu_safe_teardown(void){
     if(gpu_busy_emit)host_window_event("gpu-busy",gpu_busy_val);
 }
 void sd_window_gpu_layout(int id,int x,int y,int w,int h,int visible) {
-    pthread_mutex_lock(&lock);struct gpu_layer *p=gpu_layer(id);
-    if(p){if(p->color_layer&&(p->width!=w||p->height!=h))p->color_pending=1;p->x=x;p->y=y;p->width=w;p->height=h;p->visible=p->retired?0:visible;p->pending=1;}
+    pthread_mutex_lock(&lock);
+    struct gpu_layer *p=gpu_layer(id);
+    if(p&&p->retired)visible=0;
+    int changed=p&&(p->x!=x||p->y!=y||p->width!=w||p->height!=h||p->visible!=visible);
+    if(changed){
+        if(p->color_layer&&(p->width!=w||p->height!=h))p->color_pending=1;
+        p->x=x;p->y=y;p->width=w;p->height=h;p->visible=visible;p->pending=1;
+    }
     pthread_mutex_unlock(&lock);
-    wake_host();
+    if(changed)wake_host();
 }
 void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
     if(gen_out)*gen_out=0;
@@ -690,6 +764,10 @@ struct buffer{
 static struct buffer cover_buffers[2];
 static uint32_t *cover_pixels;
 static int cover_width,cover_height,cover_pending;
+static struct wl_buffer *parent_backdrop;
+static int parent_backdrop_width,parent_backdrop_height;
+static int cover_attached,cover_lifecycle_complete;
+static uint64_t cover_cancel_sequence;
 
 /* Direct-to-shm mode (SAILDROID_DIRECT_SHM=1): the UI thread copies the Java pixel
    array straight into the spare wl_shm buffer instead of into a staging array that
@@ -932,10 +1010,37 @@ static void drop_pending_cover_locked(void){
     free(cover_pixels);cover_pixels=NULL;cover_pending=0;
     for(unsigned i=0;i<2;i++)cover_buffers[i].ready=0;
 }
+static void cancel_cover(void){
+    pthread_mutex_lock(&lock);
+    ++cover_cancel_sequence;
+    cover_lifecycle_complete=0;
+    drop_pending_cover_locked();
+    if(cover_attached&&!cover_restore_requested){
+        cover_restore_requested=1;
+        cover_resume_frame=0;
+        want_frame=1;
+    }
+    int clear_ready=cover_ready_reported;
+    cover_ready_reported=0;
+    pthread_mutex_unlock(&lock);
+    if(clear_ready)host_window_event("cover-ready",0);
+    wake_host();
+}
 static void check_callback(void){if((*thread_env)->ExceptionCheck(thread_env)){(*thread_env)->ExceptionDescribe(thread_env);(*thread_env)->ExceptionClear(thread_env);}}
-static void emit_focus(int value){int clear_cover=0;if(value){pthread_mutex_lock(&lock);drop_pending_cover_locked();if(cover_ready_reported){cover_ready_reported=0;clear_cover=1;}pthread_mutex_unlock(&lock);if(clear_cover)host_window_event("cover-ready",0);wake_host();}sd_clipboard_note_window_focus(value);if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
-static void emit_input(int action,int id,float x,float y){if(!callbacks_available())return;perf_mark_input();(*thread_env)->CallStaticVoidMethod(thread_env,host_class,input_event,action,id,x*(float)source_w/width,y*(float)source_h/height,(jlong)monotonic_ns());check_callback();}
-static int request_activation(void){pthread_mutex_lock(&lock);int available=running&&extended_surface;if(available){drop_pending_cover_locked();want_raise=1;want_lower=0;}pthread_mutex_unlock(&lock);if(available){host_window_event("task-background",0);wake_host();}return available;}
+static void emit_focus(int value){if(value)cancel_cover();sd_clipboard_note_window_focus(value);if(cached_focus!=value)host_window_event("focus",value);cached_focus=value;if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)value);check_callback();}}
+static void emit_input(int action,int id,float x,float y){
+    if(!callbacks_available())return;
+    perf_mark_input();
+    int64_t now=monotonic_ns();
+    if((action==0||action==1)&&sd_window_gpu_timing_enabled()){
+        fprintf(stderr,"SDINPUT_PHASE=motion|action=%s|id=%d|time_ns=%lld\n",
+                action==0?"down":"up",id,(long long)now);
+    }
+    (*thread_env)->CallStaticVoidMethod(thread_env,host_class,input_event,action,id,
+            x*(float)source_w/width,y*(float)source_h/height,(jlong)now);
+    check_callback();
+}
+static int request_activation(void){pthread_mutex_lock(&lock);int available=running&&extended_surface;if(available){++cover_cancel_sequence;drop_pending_cover_locked();want_raise=1;want_lower=0;}pthread_mutex_unlock(&lock);if(available){host_window_event("task-background",0);wake_host();}return available;}
 static int request_dump(void){
     if(!atomic_load(&callbacks_ready))return 0;
     JNIEnv *env=NULL;if((*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
@@ -970,7 +1075,7 @@ static int request_close(void){
     }else{running=0;wake_host();}
     return active;
 }
-static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_t visible){(void)data;(void)ext;fprintf(stderr,"SDWINDOW=visibility|value=%d\n",visible);if(visible==0||visible==3){emit_focus(0);}if(cached_visibility!=visible)host_window_event("visibility",visible);cached_visibility=visible;if(visible!=0&&visible!=3)wake_host();if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}}
+static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_t visible){(void)data;(void)ext;fprintf(stderr,"SDWINDOW=visibility|value=%d\n",visible);if(visible==0||visible==3){emit_focus(0);}else if(cached_visibility!=visible){cancel_cover();}if(cached_visibility!=visible)host_window_event("visibility",visible);cached_visibility=visible;if(visible!=0&&visible!=3)wake_host();if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}}
 static void generic_property(void *data,struct qt_extended_surface *ext,const char *name,struct wl_array *value){(void)data;(void)ext;(void)name;(void)value;}
 static void extended_close(void *data,struct qt_extended_surface *ext){(void)data;(void)ext;request_close();}
 static const struct qt_extended_surface_listener extended_listener={visibility_changed,generic_property,extended_close};
@@ -1205,6 +1310,43 @@ static int allocate_buffer(struct buffer *b) {
     b->direct_view = NULL;
     return 0;
 }
+static int ensure_parent_backdrop_locked(void){
+    if(parent_backdrop&&parent_backdrop_width==width&&parent_backdrop_height==height)return 0;
+    if(width<1||height<1||(int64_t)width*height>INT32_MAX/4)return -1;
+    int fd=memfd_create("saildroid-parent-backdrop",MFD_CLOEXEC);
+    if(fd<0)return -1;
+    int size=width*height*4;
+    if(ftruncate(fd,size)<0){close(fd);return -1;}
+    struct wl_shm_pool *pool=wl_shm_create_pool(shm,fd,size);
+    close(fd);
+    if(!pool)return -1;
+    /* A zero-filled XRGB buffer is opaque black and needs no producer copy. */
+    struct wl_buffer *backdrop=wl_shm_pool_create_buffer(pool,0,width,height,width*4,WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    if(!backdrop)return -1;
+    if(parent_backdrop)wl_buffer_destroy(parent_backdrop);
+    parent_backdrop=backdrop;
+    parent_backdrop_width=width;
+    parent_backdrop_height=height;
+    return 0;
+}
+static void commit_parent_backdrop_locked(void){
+    wl_surface_attach(surface,parent_backdrop,0,0);
+    wl_surface_damage(surface,0,0,parent_backdrop_width,parent_backdrop_height);
+    wl_surface_commit(surface);
+}
+static void restore_cover_backdrop_locked(void){
+    if(!cover_restore_requested||(hardware_mode()&&!cover_resume_frame))return;
+    /* Focus can arrive while the resumed GPU child still has no usable
+     * buffer. Keep the last app frame on the parent until a visible child
+     * submits its replacement. The software handoff owns its own parent. */
+    commit_parent_backdrop_locked();
+    cover_attached=0;
+    cover_restore_requested=0;
+    fprintf(stderr,"SDCOVER=foreground-backdrop-restored|wayland=shm|cpu_copy=0|visible_frame=%d\n",
+            cover_resume_frame);
+    cover_resume_frame=0;
+}
 static int64_t frame_callback_armed_ns;
 static void frame_complete(void *d, struct wl_callback *callback, uint32_t time) {
     (void)d;
@@ -1217,6 +1359,7 @@ static void frame_complete(void *d, struct wl_callback *callback, uint32_t time)
     }
     pthread_mutex_unlock(&lock);
     int64_t now = monotonic_ns();
+    gpu_clock_event("wayland", now);
     if (perf_on) {
         perf_frame_callbacks++;
         perf_last_vsync_ns = now;
@@ -1246,11 +1389,17 @@ static void publish(void){
   pthread_cond_broadcast(&ready_condition);
   fprintf(stderr,"SDHOST=backend_handoff|target=software|same_surface=true\n");
  }
+ restore_cover_backdrop_locked();
  gpu_apply_layout();
  emit_gpu_busy=sync_gpu_busy_locked(&gpu_busy_val);
  /* Lipstick's WindowPixmapItem samples only the top-level wl_surface, never
   * child wl_subsurfaces. Commit one app-render-tree snapshot to double-buffered
   * wl_shm on background transitions, with zero per-frame foreground readback. */
+ if(cover_pending&&cached_focus==1&&cached_visibility>0&&cached_visibility!=3)drop_pending_cover_locked();
+ if(cover_pending&&ensure_parent_backdrop_locked()!=0){
+  fprintf(stderr,"SDCOVER=failed|reason=backdrop-allocation\n");
+  drop_pending_cover_locked();
+ }
  if(cover_pending){
   struct buffer *direct_cover=NULL;
   for(unsigned i=0;i<2;i++)if(cover_buffers[i].ready&&!cover_buffers[i].busy&&!cover_buffers[i].reserved){direct_cover=&cover_buffers[i];break;}
@@ -1258,10 +1407,11 @@ static void publish(void){
    int cw=direct_cover->src_w,ch=direct_cover->src_h;
    direct_cover->ready=0;direct_cover->busy=1;
    wl_surface_attach(surface,direct_cover->object,0,0);wl_surface_damage(surface,0,0,width,height);wl_surface_commit(surface);
+   cover_attached=1;
+   cover_restore_requested=0;
+   cover_resume_frame=0;
    fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cw,ch,(long)(direct_cover-cover_buffers));
    drop_pending_cover_locked();
-   cover_ready_reported=1;
-   emit_cover_ready=1;
   }else if(cover_pixels){
    struct buffer *target=NULL;
    for(unsigned i=0;i<2;i++)if(!cover_buffers[i].busy&&!cover_buffers[i].reserved){target=&cover_buffers[i];break;}
@@ -1270,20 +1420,29 @@ static void publish(void){
     else{
      copy_scaled(target->pixels,cover_pixels,cover_width,cover_height,width,height);
      target->busy=1;wl_surface_attach(surface,target->object,0,0);wl_surface_damage(surface,0,0,width,height);wl_surface_commit(surface);
+     cover_attached=1;
+     cover_restore_requested=0;
+     cover_resume_frame=0;
      fprintf(stderr,"SDCOVER=committed|source=hwui-rendernode|width=%d|height=%d|wayland=shm|buffer_slot=%ld|per_frame_readback=0\n",cover_width,cover_height,(long)(target-cover_buffers));
      drop_pending_cover_locked();
-     cover_ready_reported=1;
-     emit_cover_ready=1;
     }
    }
   }
  }
+ /* A visible Cover and Android's background lifecycle are separate.
+  * The manager can freeze this family once both have completed. */
+ if(cover_attached&&cover_lifecycle_complete&&!cover_ready_reported){
+  cover_ready_reported=1;
+  emit_cover_ready=1;
+ }
  if(want_lower&&extended_surface){qt_extended_surface_lower(extended_surface);want_lower=0;}
  if(want_raise&&extended_surface&&(!hardware_mode()||gpu_startup_mapped||gpu_parent_mapped)){qt_extended_surface_raise(extended_surface);want_raise=0;}
  int frame=want_frame,has_frame=0,bootstrap=0;struct buffer*b=NULL;
+ const char *synthetic_frame_source="startup";
  int is_bg=(cached_visibility==0||cached_visibility==3)&&cached_focus!=1&&(gpu_parent_mapped||software_first_frame);
  int64_t now_vsync=monotonic_ns();
  if(is_bg){
+  synthetic_frame_source="background";
   frame=0;
   if(frame_callback){
    wl_callback_destroy(frame_callback);
@@ -1297,6 +1456,7 @@ static void publish(void){
    if(now_vsync>=bootstrap_next_ns){want_frame=0;bootstrap=1;bootstrap_next_ns=now_vsync+33333333LL;}
   }
  }else if(frame_callback&&frame_callback_armed_ns>0&&now_vsync-frame_callback_armed_ns>=48000000LL){
+  synthetic_frame_source="wayland-timeout";
   wl_callback_destroy(frame_callback);
   frame_callback=NULL;
   frame_callback_armed_ns=0;
@@ -1325,7 +1485,13 @@ static void publish(void){
   }
   if(changed&&!b){perf_dropped++;perf_dropped_pending++;}
  }
- if(frame&&!frame_callback){frame_callback=wl_surface_frame(surface);frame_callback_armed_ns=now_vsync;wl_callback_add_listener(frame_callback,&frame_listener,NULL);want_frame=0;}
+ if(frame&&!frame_callback){
+    frame_callback=wl_surface_frame(surface);
+    frame_callback_armed_ns=now_vsync;
+    wl_callback_add_listener(frame_callback,&frame_listener,NULL);
+    want_frame=0;
+    gpu_clock_event("arm",now_vsync);
+ }
  force_commit_init();
  if(has_frame&&b){if(early_window&&!software_first_frame){software_first_frame=1;host_window_event("first-frame",1);}b->busy=1;b->ready=0;wl_surface_attach(surface,b->object,0,0);wl_surface_damage(surface,0,0,width,height);last_attached=b;}
  int commit_needed=has_frame||frame;
@@ -1340,6 +1506,7 @@ static void publish(void){
  if(bootstrap){
   if(++bootstrap_frames<=3)fprintf(stderr,"SDHWUI=unmapped_vsync_bootstrap|sequence=%u|presented=false\n",bootstrap_frames);
   int64_t timestamp=monotonic_ns();
+  gpu_clock_event(synthetic_frame_source, timestamp);
   sd_native_display_frame(timestamp);
   if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,frame_done,(jlong)timestamp);check_callback();}
  }
@@ -1476,6 +1643,7 @@ done:
     if (toplevel) { xdg_toplevel_destroy(toplevel); toplevel = NULL; }
     if (xdg_surface) { xdg_surface_destroy(xdg_surface); xdg_surface = NULL; }
     if (surface) { wl_surface_destroy(surface); surface = NULL; }
+    if (parent_backdrop) { wl_buffer_destroy(parent_backdrop); parent_backdrop = NULL; }
     sd_clipboard_shutdown();
     if (display) {
         wl_display_flush(display);
@@ -1484,6 +1652,13 @@ done:
     }
     int requested = 0;
     pthread_mutex_lock(&lock);
+    ++cover_cancel_sequence;
+    drop_pending_cover_locked();
+    cover_attached=0;
+    cover_restore_requested=0;
+    cover_resume_frame=0;
+    cover_lifecycle_complete=0;
+    cover_ready_reported=0;
     requested = teardown_requested;
     teardown_done = 1;
     running = 0;
@@ -1587,12 +1762,13 @@ JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeStart(JNIEnv*e,jclass c,jstri
  fprintf(stderr,"SDHOST=java_window_bound|pid=%d|surface=%p|reused=%d\n",getpid(),(void*)surface,early_window!=0);
  return success?JNI_TRUE:JNI_FALSE;
 }
-JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jintArray data,jint w,jint h){
+JNIEXPORT jlong JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jintArray data,jint w,jint h){
  (void)c;
- if(!data||!hardware_mode()||w<1||h<1||w>2160||h>4096||(*e)->GetArrayLength(e,data)!=w*h){(*e)->ThrowNew(e,(*e)->FindClass(e,"java/lang/IllegalArgumentException"),"Invalid cover frame");return;}
+ if(!data||!hardware_mode()||w<1||h<1||w>2160||h>4096||(*e)->GetArrayLength(e,data)!=w*h){(*e)->ThrowNew(e,(*e)->FindClass(e,"java/lang/IllegalArgumentException"),"Invalid cover frame");return -1;}
  struct buffer *direct=NULL;
  int dst_w=0,dst_h=0,emit_clear=0;
  pthread_mutex_lock(&lock);
+ uint64_t sequence=cover_cancel_sequence;
  if(width>0&&height>0){
   for(unsigned i=0;i<2;i++){
    if(cover_buffers[i].object&&!cover_buffers[i].busy&&!cover_buffers[i].reserved){
@@ -1607,38 +1783,60 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverFrame(JNIEnv*e,jclass c,jint
    copy_scaled(direct->pixels,(const uint32_t *)java_pixels,w,h,dst_w,dst_h);
    (*e)->ReleasePrimitiveArrayCritical(e,data,java_pixels,JNI_ABORT);
    pthread_mutex_lock(&lock);
+   direct->reserved=0;
+   if(sequence!=cover_cancel_sequence){pthread_mutex_unlock(&lock);return -1;}
    free(cover_pixels);cover_pixels=NULL;
    for(unsigned i=0;i<2;i++)if(&cover_buffers[i]!=direct)cover_buffers[i].ready=0;
-   direct->src_w=w;direct->src_h=h;direct->reserved=0;direct->ready=1;
-   cover_width=w;cover_height=h;cover_pending=1;
+   direct->src_w=w;direct->src_h=h;direct->ready=1;
+   cover_width=w;cover_height=h;cover_pending=1;cover_lifecycle_complete=0;
    if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}
    pthread_mutex_unlock(&lock);
    if(emit_clear)host_window_event("cover-ready",0);
    wake_host();
-   return;
+   return (jlong)sequence;
   }
   pthread_mutex_lock(&lock);direct->reserved=0;pthread_mutex_unlock(&lock);
  }
- uint32_t *pixels=malloc((size_t)w*h*4);if(!pixels)return;
+ uint32_t *pixels=malloc((size_t)w*h*4);if(!pixels)return -1;
  (*e)->GetIntArrayRegion(e,data,0,w*h,(jint*)pixels);
- if((*e)->ExceptionCheck(e)){free(pixels);return;}
+ if((*e)->ExceptionCheck(e)){free(pixels);return -1;}
  pthread_mutex_lock(&lock);
+ if(sequence!=cover_cancel_sequence){pthread_mutex_unlock(&lock);free(pixels);return -1;}
  for(unsigned i=0;i<2;i++)cover_buffers[i].ready=0;
- free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;
+ free(cover_pixels);cover_pixels=pixels;cover_width=w;cover_height=h;cover_pending=1;cover_lifecycle_complete=0;
  if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}
  pthread_mutex_unlock(&lock);
  if(emit_clear)host_window_event("cover-ready",0);
  wake_host();
+ return (jlong)sequence;
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverLifecycleComplete(JNIEnv*e,jclass c,jlong generation){
+ (void)e;(void)c;
+ pthread_mutex_lock(&lock);
+ int current=(uint64_t)generation==cover_cancel_sequence;
+ if(current)cover_lifecycle_complete=1;
+ pthread_mutex_unlock(&lock);
+ if(current)wake_host();
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeCoverCancel(JNIEnv*e,jclass c){
  (void)e;(void)c;
- int emit_clear=0;
- pthread_mutex_lock(&lock);drop_pending_cover_locked();if(cover_ready_reported){cover_ready_reported=0;emit_clear=1;}pthread_mutex_unlock(&lock);
- if(emit_clear)host_window_event("cover-ready",0);
+ cancel_cover();
 }
 int sd_window_display_available(void){return atomic_load(&running);}
-void sd_window_request_display_frame(void){pthread_mutex_lock(&lock);if(perf_on)perf_request_frame_calls++;want_frame=1;pthread_mutex_unlock(&lock);wake_host();}
+void sd_window_request_display_frame(void) {
+    pthread_mutex_lock(&lock);
+    if (perf_on) perf_request_frame_calls++;
+    int new_request = !want_frame;
+    want_frame = 1;
+    pthread_mutex_unlock(&lock);
+    if (new_request && sd_window_gpu_timing_enabled()) gpu_clock_event("request", monotonic_ns());
+    wake_host();
+}
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeRequestFrame(JNIEnv*e,jclass c){(void)e;(void)c;sd_window_request_display_frame();}
+JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeActivityTimingEnabled(JNIEnv *e,jclass c){
+    (void)e;(void)c;
+    return sd_window_gpu_timing_enabled()?JNI_TRUE:JNI_FALSE;
+}
 JNIEXPORT void JNICALL Java_SdWindowHost_nativePresent(JNIEnv*e,jclass c,jintArray data,jint w,jint h){
     (void)c;
     if(perf_on)perf_present_ns=monotonic_ns();
@@ -1758,6 +1956,18 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
         stop_window_sync(500);
         return -2;
     }
+    struct wl_buffer *startup = test_alloc_shm_buf(width, height, 0xffd02b19u);
+    if (!startup) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -4;
+    }
+    wl_surface_attach(surface, startup, 0, 0);
+    wl_surface_damage(surface, 0, 0, width, height);
+    wl_surface_commit(surface);
+    fprintf(stderr, "SDTEST=startup-parent|buffer=%u\n", wl_proxy_get_id((struct wl_proxy *)startup));
+    gpu_startup_mapped = 1;
+    atomic_store(&selected_hardware, 1);
     struct gpu_layer *p = gpu_layer(1);
     p->width = 160; p->height = 240; p->visible = 1;
     struct sd_gpu_gen *g1 = calloc(1, sizeof(*g1));
@@ -1787,10 +1997,33 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
     wl_display_flush(display);
     pthread_mutex_unlock(&lock);
 
+    sd_window_gpu_presented_gen(1, g1->gen);
+    usleep(40000);
+
+    pthread_mutex_lock(&lock);
+    struct wl_buffer *cover = test_alloc_shm_buf(width, height, 0xff224488u);
+    if (!cover || !parent_backdrop) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -5;
+    }
+    wl_surface_attach(surface, cover, 0, 0);
+    wl_surface_damage(surface, 0, 0, width, height);
+    wl_surface_commit(surface);
+    cover_attached = 1;
+    fprintf(stderr, "SDTEST=resume-cover|buffer=%u\n", wl_proxy_get_id((struct wl_proxy *)cover));
+    pthread_mutex_unlock(&lock);
+    cancel_cover();
     sd_window_gpu_release(1, g1->gen, (void *)0x1, b1, test_destroy_shm_buf);
     usleep(40000);
 
     pthread_mutex_lock(&lock);
+    if (!cover_attached || !cover_restore_requested) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -6;
+    }
+    fprintf(stderr, "SDTEST=cover-held-before-visible-frame\n");
     wl_surface_attach((struct wl_surface *)g2->surface, b2, 0, 0);
     wl_surface_damage((struct wl_surface *)g2->surface, 0, 0, 160, 240);
     wl_surface_commit((struct wl_surface *)g2->surface);
@@ -1807,6 +2040,10 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
         usleep(20000);
     }
 
+    pthread_mutex_lock(&lock);
+    wl_buffer_destroy(startup);
+    wl_buffer_destroy(cover);
+    pthread_mutex_unlock(&lock);
     sd_window_gpu_release(1, g2->gen, (void *)0x1, b2, test_destroy_shm_buf);
     stop_window_sync(500);
     return gpu_graveyard.reaped_count >= 2 ? 0 : -3;

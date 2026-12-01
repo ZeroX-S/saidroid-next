@@ -103,7 +103,20 @@ public final class SdComponentState {
         if (component == null || !SdApkPackage.NAME.equals(component.getPackageName())) {
             return manifestEnabled;
         }
-        Integer override = readCurrentStates().get(component.getClassName());
+        return applyOverride(readCurrentStates().get(component.getClassName()), manifestEnabled);
+    }
+
+    /** One immutable view of local overrides, taken when a query first needs it. */
+    static final class Snapshot {
+        private Map<String, Integer> states;
+
+        boolean enabled(String className, boolean manifestEnabled) {
+            if (states == null) states = readCurrentStates();
+            return applyOverride(states.get(className), manifestEnabled);
+        }
+    }
+
+    private static boolean applyOverride(Integer override, boolean manifestEnabled) {
         if (override == null || override == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT) {
             return manifestEnabled;
         }

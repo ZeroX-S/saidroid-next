@@ -202,6 +202,7 @@ public final class WaylandHeadlessProbe {
         Method nativeSelectHardware = SdWindowHost.class.getDeclaredMethod("nativeSelectHardware", boolean.class);
         Method nativeCoverFrame = SdWindowHost.class.getDeclaredMethod("nativeCoverFrame", int[].class, int.class, int.class);
         Method nativeCoverCancel = SdWindowHost.class.getDeclaredMethod("nativeCoverCancel");
+        Method nativeCoverLifecycleComplete = SdWindowHost.class.getDeclaredMethod("nativeCoverLifecycleComplete", long.class);
         Method nativeStop = SdWindowHost.class.getDeclaredMethod("nativeStop");
         Method nativeClientHeight = SdWindowHost.class.getDeclaredMethod("nativeClientHeight");
         nativeStart.setAccessible(true);
@@ -211,6 +212,7 @@ public final class WaylandHeadlessProbe {
         nativeSelectHardware.setAccessible(true);
         nativeCoverFrame.setAccessible(true);
         nativeCoverCancel.setAccessible(true);
+        nativeCoverLifecycleComplete.setAccessible(true);
         nativeStop.setAccessible(true);
         nativeClientHeight.setAccessible(true);
 
@@ -259,11 +261,16 @@ public final class WaylandHeadlessProbe {
         for (int cycle = 0; cycle < 3; cycle++) {
             int color = cycle == 0 ? 0xFFFF0000 : (cycle == 1 ? 0xFF00FF00 : 0xFF0000FF);
             java.util.Arrays.fill(coverPixels, color);
-            nativeCoverFrame.invoke(null, coverPixels, cw, ch);
+            long generation = (Long)nativeCoverFrame.invoke(null, coverPixels, cw, ch);
+            if (generation < 0) throw new AssertionError("Cover frame was not queued");
             Thread.sleep(35L);
+            nativeCoverLifecycleComplete.invoke(null, generation);
         }
         nativeCoverCancel.invoke(null);
+        nativeRequestFrame.invoke(null);
+        Thread.sleep(70L);
         nativeSelectHardware.invoke(null, false);
+        Thread.sleep(45L);
 
         nativeStop.invoke(null);
         Thread.sleep(80L);
@@ -1549,6 +1556,31 @@ def run_wayland_graveyard_protocol_suite(work: Path, runtime_dir: Path, weston: 
         assert 'SDHWUI=surface_reaped|id=1|' in res.stderr and 'fence_frames=3|' in res.stderr, (
             f'Missing SDHWUI=surface_reaped log:\n{res.stderr}'
         )
+        original = re.search(r'SDTEST=startup-parent\|buffer=(\d+)',res.stderr)
+        assert original and parent_surf is not None, res.stderr
+        first_app = next(i for i,line in enumerate(lines) if 'SDHWUI=first_app_frame_presented|' in line)
+        startup_replaced = next(i for i,line in enumerate(lines) if 'SDHOST=startup_backdrop_replaced|wayland=shm' in line)
+        assert startup_replaced < first_app, res.stderr
+        parent_attachments = [int(match.group(3)) for line in lines[:startup_replaced]
+                              if (match:=re_attach.search(line)) and int(match.group(1))==parent_surf and match.group(3)]
+        assert int(original[1]) in parent_attachments and parent_attachments[-1]!=int(original[1]),res.stderr
+        backdrop=parent_attachments[-1]
+        assert re.search(rf'create_buffer\(new id wl_buffer@{backdrop}, \d+, \d+, \d+, \d+, 1\)',res.stderr),res.stderr
+        assert not any((match:=re_attach.search(line)) and int(match.group(1))==parent_surf and match.group(3)==original[1]
+                       for line in lines[first_app:]), res.stderr
+
+        cover = re.search(r'SDTEST=resume-cover\|buffer=(\d+)', res.stderr)
+        assert cover, res.stderr
+        held = next(i for i, line in enumerate(lines) if 'SDTEST=cover-held-before-visible-frame' in line)
+        restored = next(i for i, line in enumerate(lines) if
+                        'SDCOVER=foreground-backdrop-restored|wayland=shm|cpu_copy=0|visible_frame=1' in line)
+        assert held < restored, res.stderr
+        after = [int(m.group(3)) for line in lines[first_app:held]
+                 if (m:=re_attach.search(line)) and int(m.group(1))==parent_surf and m.group(3)]
+        assert after and after[-1]==int(cover[1]), res.stderr
+        if not any((m:=re_attach.search(line)) and int(m.group(1))==parent_surf
+                   and m.group(3)==str(backdrop) for line in lines[held:restored]):
+            raise AssertionError(res.stderr)
     finally:
         if compositor.poll() is None:
             compositor.terminate()
@@ -1673,6 +1705,9 @@ def main() -> None:
             assert 'buffer_slot=0' in run.stderr and 'buffer_slot=1' in run.stderr, (
                 f'Expected Cover SHM ping-pong across slots 0 and 1:\n{run.stderr}'
             )
+            restored = 'SDCOVER=foreground-backdrop-restored|wayland=shm|cpu_copy=0'
+            assert run.stderr.count(restored) == 1, f'Expected a foreground parent replacement:\n{run.stderr}'
+            assert run.stderr.rfind('SDCOVER=committed|') < run.stderr.index(restored), run.stderr
             perf_text = perf_file.read_text(encoding='utf-8') if perf_file.is_file() else ''
             assert 'SDPERF=meta|api=5|' in perf_text, f'Missing SDPERF meta line in {perf_text!r}'
         finally:
@@ -1687,7 +1722,7 @@ def main() -> None:
         run_wayland_clipboard_suite(work, runtime_dir, java, full_cp, window_so)
         run_wayland_graveyard_protocol_suite(work, runtime_dir, weston, window_so)
         detail = run.stdout.strip().split('|', 1)[1]
-        print(f'WAYLAND_HEADLESS=PASS|{detail}|clipboard=utf8,html,uri,self_offer,900k_bidir,epipe,prefocus|graveyard_wire=ok')
+        print(f'WAYLAND_HEADLESS=PASS|{detail}|clipboard=utf8,html,uri,self_offer,900k_bidir,epipe,prefocus|graveyard_wire=ok|startup_backdrop_wire=ok|resume_cover_wire=ok')
 
 
 if __name__ == '__main__':

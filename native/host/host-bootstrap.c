@@ -35,11 +35,24 @@ static int wants_art_preload(int argc, char **argv) {
   return has_art_role;
 }
 
-static void prepare_art_preload(const char *root) {
+static const char *redplayer_codec_mode(int argc, char **argv) {
+  const char *mode = getenv("SAILDROID_REDPLAYER_CODEC");
+  if (!mode || (strcmp(mode, "trace") && strcmp(mode, "hardware"))) return NULL;
+  for (int i = 1; i + 1 < argc; ++i)
+    if (!strcmp(argv[i], "--package") && !strcmp(argv[i + 1], "com.xingin.xhs"))
+      return mode;
+  return NULL;
+}
+
+static void prepare_art_preload(const char *root, const char *codec_mode) {
   if (!trusted_regular_or_dir(root, 1))
     return;
   char tex[PATH_MAX], compat[PATH_MAX], dl_bio[PATH_MAX];
+  char linker_config[PATH_MAX];
   char pth_bio[PATH_MAX], math_so[PATH_MAX], icu_so[PATH_MAX], lib_path[PATH_MAX * 2];
+  if (snprintf(linker_config, sizeof(linker_config), "%s/linker-config", root) >= (int)sizeof(linker_config) ||
+      !trusted_regular_or_dir(linker_config, 1))
+    return;
   if (snprintf(tex, sizeof(tex), "%s/lib/libsdtexture-host.so", root) >= (int)sizeof(tex) ||
       snprintf(compat, sizeof(compat), "%s/lib/libsdcompat.so", root) >= (int)sizeof(compat) ||
       snprintf(dl_bio, sizeof(dl_bio), "%s/lib/libdl_bio.so.0", root) >= (int)sizeof(dl_bio))
@@ -47,6 +60,16 @@ static void prepare_art_preload(const char *root) {
   if (!trusted_regular_or_dir(tex, 0) || !trusted_regular_or_dir(compat, 0) ||
       !trusted_regular_or_dir(dl_bio, 0))
     return;
+  if (codec_mode) {
+    char directory[PATH_MAX], adapter[PATH_MAX];
+    int n = snprintf(directory, sizeof(directory), "%s/lib/redplayer", root);
+    int m = snprintf(adapter, sizeof(adapter), "%s/libdl_bio.so.0", directory);
+    if (n > 0 && n < (int)sizeof(directory) && m > 0 && m < (int)sizeof(adapter) &&
+        trusted_regular_or_dir(directory, 1) && trusted_regular_or_dir(adapter, 0)) {
+      memcpy(dl_bio, adapter, (size_t)m + 1);
+      fprintf(stderr, "SDHOST=redplayer_linker|mode=%s\n", codec_mode);
+    }
+  }
 
   char preload[PATH_MAX * 6];
   size_t used = (size_t)snprintf(preload, sizeof(preload), "%s:%s:", tex, compat);
@@ -77,6 +100,12 @@ static void prepare_art_preload(const char *root) {
 
   if (snprintf(lib_path, sizeof(lib_path), "%s/lib:/home/art/lib", root) < (int)sizeof(lib_path))
     setenv("LD_LIBRARY_PATH", lib_path, 1);
+  /* The Bionic loader reads its component mappings in its constructor.
+   * Publish them before the exec that loads libdl_bio. */
+  if (setenv("ANDROID_ROOT", root, 1) ||
+      setenv("BIONIC_TRANSLATION_CONFIG_DIR", linker_config, 1) ||
+      setenv("SAILDROID_STRICT_LINK", "1", 1))
+    return;
   setenv("LD_PRELOAD", preload, 1);
 
   const char *tunables = getenv("GLIBC_TUNABLES");
@@ -171,7 +200,7 @@ int main(int argc, char **argv) {
   char *root_sep = strrchr(root, '/');
   if (root_sep && wants_art_preload(argc, argv)) {
     *root_sep = 0;
-    prepare_art_preload(root);
+    prepare_art_preload(root, redplayer_codec_mode(argc, argv));
   }
   strcpy(last + 1, "saildroid-host");
   struct stat status;

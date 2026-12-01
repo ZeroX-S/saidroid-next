@@ -6,7 +6,7 @@
       "url": "https://gitlab.com/android_translation_layer/art_standalone.git",
       "revision": "a1edfc40e8cea3644d80e4e776d3fa7fc397a1c2",
       "patch": "patches/third-party/art-standalone.patch",
-      "patch_sha256": "67cac1f479cc9151680d9d5904cc33eb8876702090b05a690675d0b92ad1d288",
+      "patch_sha256": "520a17565a6be596086a33f0ba266d1826bd2b99a95191ba404c51b8bd27ce8d",
       "development_revision": "b88caba775b448ab4682c92374accda9868559ef",
       "patch_includes_local_commits_and_worktree": true
     },
@@ -15,7 +15,7 @@
       "url": "https://gitlab.com/android_translation_layer/bionic_translation.git",
       "revision": "6253dec7f24a57a94039a088cb436d880e92e3be",
       "patch": "patches/third-party/bionic_translation.patch",
-      "patch_sha256": "76c56b9755538408c79312f9c3562d6dc8430bfb6a78ff0466a96120630c8395",
+      "patch_sha256": "e8b7d0ef5e833514f680e82dff04bfb2795171625e96b35538e84f14da2b5780",
       "development_revision": "8ab395c794d4cb0e29f1bc58fcb850e2fa7e1357",
       "patch_includes_local_commits_and_worktree": true
     },

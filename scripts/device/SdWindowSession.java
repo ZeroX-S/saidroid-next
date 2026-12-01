@@ -4,6 +4,7 @@ import android.graphics.Region;
 import android.os.Binder;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.IWindow;
 import android.view.IWindowId;
@@ -15,7 +16,9 @@ import android.view.InputEventSender;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
+import android.view.WindowManagerGlobal;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -67,6 +70,9 @@ public final class SdWindowSession implements InvocationHandler {
         int touchableInsets;
         int lastWidth,lastHeight;
         boolean drawn;
+        boolean qqIdleChecked;
+        boolean traversalTraceArmed;
+        boolean drawRequested;
         boolean hasFocus;
         Window(IWindow client){this.client=client;}
     }
@@ -226,13 +232,43 @@ public final class SdWindowSession implements InvocationHandler {
             for(IWindowFocusObserver observer:w.observers){if(active)observer.focusGained(w.id.asBinder());else observer.focusLost(w.id.asBinder());}
         }
     }
+    private static void traceTraversal(String phase,Window window){
+        SdRuntimeDiagnostics.write("SDWINDOW_PHASE="+phase+"|time_ns="+System.nanoTime()
+                +"|tid="+android.os.Process.myTid()
+                +"|thread_cpu_ms="+SystemClock.currentThreadTimeMillis()
+                +"|queue="+window.surface+"|title="+window.attributes.getTitle());
+    }
+    private static void armTraversalTrace(final Window window){
+        if(window.traversalTraceArmed)return;
+        View root=SdViewDump.windowView(window.client);
+        if(root==null)return;
+        final ViewTreeObserver observer=root.getViewTreeObserver();
+        if(!observer.isAlive())return;
+        window.traversalTraceArmed=true;
+        observer.addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener(){
+            @Override public void onGlobalLayout(){
+                if(observer.isAlive())observer.removeOnGlobalLayoutListener(this);
+                if(SdWindowHost.activityTimingEnabled())traceTraversal("layout_complete",window);
+            }
+        });
+        observer.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener(){
+            @Override public boolean onPreDraw(){
+                if(observer.isAlive())observer.removeOnPreDrawListener(this);
+                if(SdWindowHost.activityTimingEnabled())traceTraversal("pre_draw",window);
+                return true;
+            }
+        });
+    }
     private int relayout(Object[] a)throws Exception{
         Window w=window(a[0]);int oldLayer=layerType(w);if(a[2]!=null)w.attributes.copyFrom((WindowManager.LayoutParams)a[2]);
         if(exitingActivities.contains(w.attributes.token))
             w.attributes.flags|=WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         if(layerType(w)!=oldLayer){cachedOrderedWindows=null;updateLayers();}
         int newVisibility=(Integer)a[5];
-        if(newVisibility!=View.VISIBLE||w.visibility!=View.VISIBLE)w.drawn=false;
+        if(newVisibility!=View.VISIBLE||w.visibility!=View.VISIBLE){
+            w.drawn=false;
+            w.drawRequested=false;
+        }
         w.visibility=newVisibility;
         int requestedW=(Integer)a[3],requestedH=(Integer)a[4];
         int width=w.attributes.width==WindowManager.LayoutParams.MATCH_PARENT?SdDisplayShim.WIDTH:Math.max(1,Math.min(SdDisplayShim.WIDTH,requestedW));
@@ -255,12 +291,24 @@ public final class SdWindowSession implements InvocationHandler {
         tempBufferFrame.right+=w.attributes.surfaceInsets.right;tempBufferFrame.bottom+=w.attributes.surfaceInsets.bottom;
         SdSurfaceStore.layout(w.surface,tempBufferFrame,w.visibility==View.VISIBLE);
         SdSurfaceStore.dim(w.surface,(w.attributes.flags&WindowManager.LayoutParams.FLAG_DIM_BEHIND)!=0?w.attributes.dimAmount:0);
-        SdSurfaceStore.attach((Surface)a[17],w.surface);
+        boolean surfaceChanged=SdSurfaceStore.attach((Surface)a[17],w.surface);
+        boolean firstDraw=newVisibility==View.VISIBLE&&(!w.drawRequested||surfaceChanged);
+        if(firstDraw){
+            w.drawRequested=true;
+            w.drawn=false;
+            if(SdWindowHost.activityTimingEnabled()){
+                traceTraversal("relayout",w);
+                armTraversalTrace(w);
+            }
+        }
         // Activity windows are commonly added GONE and become VISIBLE only
         // during relayout. Deliver focus after that visibility transition.
         updateFocus();
         if(resized)SdViewRepair.markDirty();
-        return 2|4|(resized?32:0)|(touchMode?1:0); // Newly supplied local surface and valid layout.
+        return (firstDraw?WindowManagerGlobal.RELAYOUT_RES_FIRST_TIME:0)
+                | (surfaceChanged?WindowManagerGlobal.RELAYOUT_RES_SURFACE_CHANGED:0)
+                | (resized?WindowManagerGlobal.RELAYOUT_RES_SURFACE_RESIZED:0)
+                | (touchMode?WindowManagerGlobal.RELAYOUT_RES_IN_TOUCH_MODE:0);
     }
     @Override public synchronized Object invoke(Object p,Method m,Object[] a)throws Throwable{
         String n=m.getName();
@@ -287,7 +335,15 @@ public final class SdWindowSession implements InvocationHandler {
             case "finishDrawing":{
                 Window w=windowOrNull(a[0]);if(w==null)return null;
                 w.drawn=true;
+                if (!w.qqIdleChecked && "com.tencent.mobileqq".equals(SdApkPackage.NAME)
+                        && "com.tencent.mobileqq/com.tencent.mobileqq.activity.SplashActivity".contentEquals(w.attributes.getTitle())) {
+                    w.qqIdleChecked = true;
+                    SdQqListPrefetch.afterDrawing(SdViewDump.windowView(w.client));
+                }
                 System.err.println("SDWINDOW_SESSION=drawn|title="+w.attributes.getTitle());
+                if(SdWindowHost.activityTimingEnabled()){
+                    traceTraversal("drawn",w);
+                }
                 if(w.visibility==View.VISIBLE&&w.attributes.token!=null&&!exitingActivities.contains(w.attributes.token)){
                     SdActivityHost.onWindowDrawn(w.attributes.token);
                 }

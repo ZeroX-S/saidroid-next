@@ -41,6 +41,7 @@ struct SdCpuInfo {
 
 struct SdCpuTopology {
   cpu_set_t all_online{};
+  cpu_set_t hotplug_allowed{};
   cpu_set_t little{};
   cpu_set_t mid{};
   cpu_set_t big{};
@@ -589,6 +590,11 @@ inline SdCpuTopology sd_sched_detect_topology_from(
   }
 
   SdCpuTopology topo = sd_sched_cluster_topology(std::move(infos), source);
+  topo.hotplug_allowed = discover;
+  // /proc exposes only the currently available affinity. When every online
+  // CPU was allowed, keep present CPUs eligible as they come online later.
+  if (inherited_allowed == nullptr && CPU_EQUAL(&discover_online, &online))
+    topo.hotplug_allowed = present;
   if (!cache_path.empty())
     (void)sd_sched_write_topology_cache(topo, cache_path);
   return topo;
@@ -605,6 +611,20 @@ inline SdCpuTopology sd_sched_detect_topology() {
   return sd_sched_detect_topology_from("/sys/devices/system/cpu", nullptr,
                                        sd_sched_detail::default_cache_path(),
                                        true);
+}
+
+inline cpu_set_t sd_sched_effective_tier_mask(
+    SdSchedTier tier, cpu_set_t target, cpu_set_t current_online,
+    const SdCpuTopology &topo) {
+  if ((tier == TIER_FOREGROUND_UI || tier == TIER_AUDIO_RT) &&
+      CPU_COUNT(&topo.hotplug_allowed) > 0) {
+    CPU_AND(&current_online, &current_online, &topo.hotplug_allowed);
+    cpu_set_t classified{}, newly_online{};
+    CPU_AND(&classified, &current_online, &topo.all_online);
+    CPU_XOR(&newly_online, &current_online, &classified);
+    CPU_OR(&target, &target, &newly_online);
+  }
+  return sd_sched_resolve_effective_mask(target, current_online, topo.all_online);
 }
 
 inline int sd_sched_apply_tier_with_topology(
@@ -654,7 +674,7 @@ inline int sd_sched_apply_tier_with_topology(
 
   cpu_set_t current_online = sd_sched_read_online_mask(sys_cpu_root);
   cpu_set_t effective =
-      sd_sched_resolve_effective_mask(target, current_online, topo.all_online);
+      sd_sched_effective_tier_mask(tier, target, current_online, topo);
 
   std::vector<pid_t> tids;
   if (include_tasks) {

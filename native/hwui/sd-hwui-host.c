@@ -13,6 +13,8 @@ extern void *sd_window_gpu_window(int id);
 extern void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out);
 extern void sd_window_gpu_presented(void);
 extern void sd_window_gpu_presented_gen(int id,uint64_t gen);
+extern int sd_window_gpu_timing_enabled(void);
+extern void sd_window_gpu_swap_started(int id,uint64_t gen);
 extern void sd_window_gpu_release(int id,uint64_t gen,void *egl_display,void *egl_surface,unsigned (*destroy_fn)(void*,void*));
 extern void sd_window_gpu_layout(int id,int x,int y,int width,int height,int visible);
 static void *(*new_surface)(int,int,int);
@@ -71,6 +73,9 @@ static int initialize(JNIEnv *env) {
     void (*register_lifecycle)(void*(*)(int,uint64_t*),void(*)(int,uint64_t),void(*)(int,uint64_t,void*,void*,unsigned(*)(void*,void*)))=
         dlsym(RTLD_DEFAULT,"sd_hwui_register_lifecycle");
     if(register_lifecycle)register_lifecycle(sd_window_gpu_window_acquire,sd_window_gpu_presented_gen,sd_window_gpu_release);
+    void (*register_swap_timing)(int (*)(void),void (*)(int,uint64_t))=
+        dlsym(RTLD_DEFAULT,"sd_hwui_register_swap_timing");
+    if(register_swap_timing)register_swap_timing(sd_window_gpu_timing_enabled,sd_window_gpu_swap_started);
     JNINativeMethod methods[]={
         {"nativeIsValid","(J)Z",surface_valid},
         {"nativeRelease","(J)V",Java_SdWindowHost_nativeHardwareRelease},

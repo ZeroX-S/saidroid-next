@@ -18,6 +18,7 @@ static int (*activate_window)(void);
 static int (*close_window)(void);
 static int (*open_uri)(const char *);
 static int (*dump_threads)(void);
+void sd_window_set_gpu_timing(int enabled);
 static void *serve(void *unused){
     (void)unused;
     while(listening){
@@ -31,6 +32,8 @@ static void *serve(void *unused){
         if(!strcmp(command,"activate\n"))reply=activate_window()?"requested\n":"unsupported\n";
         else if(!strcmp(command,"close\n"))reply=close_window()?"closing\n":"unsupported\n";
         else if(!strcmp(command,"dump\n"))reply=dump_threads&&dump_threads()?"requested\n":"unsupported\n";
+        else if(!strcmp(command,"frame-timing on\n")){sd_window_set_gpu_timing(1);reply="enabled\n";}
+        else if(!strcmp(command,"frame-timing off\n")){sd_window_set_gpu_timing(0);reply="disabled\n";}
         else if(used>6&&!strncmp(command,"open ",5)&&command[used-1]=='\n'&&!memchr(command,'\n',used-1)){
             command[used-1]=0;
             if(open_uri&&open_uri(command+5)){activate_window();reply="requested\n";}else reply="unsupported\n";

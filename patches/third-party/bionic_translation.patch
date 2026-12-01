@@ -1279,7 +1279,7 @@ index 0000000..ce0621a
 +                                  unsigned *new_serial, const struct timespec *timeout)
 +{ return __system_property_wait(pi, old_serial, new_serial, timeout); }
 diff --git a/linker/dlfcn.c b/linker/dlfcn.c
-index bdbdef0..96da094 100644
+index bdbdef0..1829bf8 100644
 --- a/linker/dlfcn.c
 +++ b/linker/dlfcn.c
 @@ -41,8 +41,10 @@
@@ -1358,7 +1358,23 @@ index bdbdef0..96da094 100644
  
  	/* technically for RTLD_NEXT / RTLD_DEFAULT we don't know, but it will be dealt with later */
  	bool is_this_our_handle = (handle == RTLD_NEXT || handle == RTLD_DEFAULT);
-@@ -229,14 +257,21 @@ int bionic_dladdr(const void *addr, Dl_info *info)
+@@ -186,6 +214,15 @@ void *bionic_dlsym(void *handle, const char *symbol)
+ 
+ 		if (likely((bind == STB_GLOBAL) && (sym->st_shndx != 0))) {
+ 			intptr_t ret = sym->st_value + found->base;
++			if (!strcmp(symbol, "JNI_OnLoad")) {
++				const char *name = strrchr(found->name, '/');
++				name = name ? name + 1 : found->name;
++				if (!strcmp(name, "libredplayer.so")) {
++					void *(*onload)(const char *, void *) =
++						dlsym(RTLD_DEFAULT, "sd_redplayer_jni_onload");
++					if (onload) ret = (intptr_t)onload(name, (void *)ret);
++				}
++			}
+ 			pthread_mutex_unlock(&apkenv_dl_lock);
+ 			return wrapper_create((char *)symbol, (void *)ret);
+ 		}
+@@ -229,14 +266,21 @@ int bionic_dladdr(const void *addr, Dl_info *info)
  	pthread_mutex_unlock(&apkenv_dl_lock);
  
  	/* don't use else because this shouldn't be inside the critical zone */
@@ -1382,7 +1398,7 @@ index bdbdef0..96da094 100644
  	if (!do_we_have_this_handle(handle))
  		return dlclose(handle);
  
-@@ -363,6 +398,10 @@ __attribute__((constructor)) void construct(void)
+@@ -363,6 +407,10 @@ __attribute__((constructor)) void construct(void)
  	memcpy(apkenv_libdl_symtab, symtab, sizeof(symtab));
  
  	// the config files contain overrides like libc.so -> libc_bio.so.0
@@ -1393,7 +1409,7 @@ index bdbdef0..96da094 100644
  	const char *xdg_data_dirs = getenv("XDG_DATA_DIRS") ?: "/usr/local/share:/usr/share";
  	char *cfg_path = malloc(strlen(xdg_data_dirs) + sizeof("/bionic_translation/cfg.d"));
  	while (*xdg_data_dirs) {
-@@ -375,6 +414,7 @@ __attribute__((constructor)) void construct(void)
+@@ -375,6 +423,7 @@ __attribute__((constructor)) void construct(void)
  	}
  	free(cfg_path);
  	read_cfg_dir(&lib_override_map, "/etc/bionic_translation/cfg.d");
@@ -1402,7 +1418,7 @@ index bdbdef0..96da094 100644
  
  	// since it seems to not be particularly trivial to figure out which
 diff --git a/linker/linker.c b/linker/linker.c
-index 7824cc1..34c59f2 100644
+index 7824cc1..8d603be 100644
 --- a/linker/linker.c
 +++ b/linker/linker.c
 @@ -80,11 +80,14 @@
@@ -1652,24 +1668,61 @@ index 7824cc1..34c59f2 100644
  	tmp_name = strdup(name);
  	path_normalized_name = realpath(dirname(tmp_name), NULL);
  	free(tmp_name);
-@@ -969,25 +1068,60 @@ apkenv_is_prelinked(int fd, const char *name)
-  *      -1 if no valid ELF object is found @ base.
-  */
+@@ -959,35 +1058,96 @@ apkenv_is_prelinked(int fd, const char *name)
+ 	return (unsigned long)info.mmap_addr;
+ }
+ 
+-/* apkenv_verify_elf_object
+- *      Verifies if the object @ base is a valid ELF object
+- *
+- * Args:
+- *
+- * Returns:
+- *       0 on success
+- *      -1 if no valid ELF object is found @ base.
+- */
++enum { ELF_HEADER_READ_BYTES = 4096, ELF_MAX_PROGRAM_HEADERS = 64 };
++
++struct apkenv_elf_headers {
++	ElfW(Ehdr) file;
++	ElfW(Phdr) programs[ELF_MAX_PROGRAM_HEADERS];
++};
++
  static int
 -apkenv_verify_elf_object(void *base, const char *name)
-+apkenv_verify_elf_object(void *base, size_t length, const char *name)
++apkenv_pread_exact(int fd, void *buffer, size_t length, off_t offset)
  {
 -	ElfW(Ehdr) *hdr = (ElfW(Ehdr) *)base;
--
++	unsigned char *bytes = buffer;
++	for (size_t done = 0; done < length;) {
++		ssize_t count = pread(fd, bytes + done, length - done, offset + (off_t)done);
++		if (count < 0 && errno == EINTR)
++			continue;
++		if (count <= 0)
++			return -1;
++		done += (size_t)count;
++	}
++	return 0;
++}
+ 
 -	if (hdr->e_ident[EI_MAG0] != ELFMAG0)
--		return -1;
--	if (hdr->e_ident[EI_MAG1] != ELFMAG1)
-+	if (length < sizeof(ElfW(Ehdr))) {
++static int
++apkenv_read_elf_headers(int fd, size_t length, const char *name, struct apkenv_elf_headers *headers)
++{
++	if (length < sizeof(headers->file)) {
 +		DL_ERR("Truncated ELF header in %s", name);
+ 		return -1;
+-	if (hdr->e_ident[EI_MAG1] != ELFMAG1)
++	}
++	unsigned char initial[ELF_HEADER_READ_BYTES];
++	size_t initial_length = length < sizeof(initial) ? length : sizeof(initial);
++	if (apkenv_pread_exact(fd, initial, initial_length, 0) < 0) {
++		DL_ERR("Incomplete ELF header read for %s", name);
  		return -1;
 -	if (hdr->e_ident[EI_MAG2] != ELFMAG2)
 +	}
-+	ElfW(Ehdr) *hdr = base;
++	memcpy(&headers->file, initial, sizeof(headers->file));
++	const ElfW(Ehdr) *hdr = &headers->file;
 +#if __SIZEOF_POINTER__ == 8
 +	const unsigned expected_class = ELFCLASS64;
 +#else
@@ -1696,9 +1749,8 @@ index 7824cc1..34c59f2 100644
  		return -1;
 -	if (hdr->e_ident[EI_MAG3] != ELFMAG3)
 +	}
-+	/* Validate before computing a pointer from an untrusted file offset.
-+	 * load_segments currently has a bounded 64-entry program-header copy. */
-+	if (!hdr->e_phnum || hdr->e_phnum > 64 ||
++	/* Validate the count and file offset before reading the program table. */
++	if (!hdr->e_phnum || hdr->e_phnum > ELF_MAX_PROGRAM_HEADERS ||
 +	    hdr->e_phentsize != sizeof(ElfW(Phdr)) ||
 +	    hdr->e_phoff < sizeof(*hdr) || hdr->e_phoff > length ||
 +	    hdr->e_phnum > (length - hdr->e_phoff) / sizeof(ElfW(Phdr))) {
@@ -1712,7 +1764,14 @@ index 7824cc1..34c59f2 100644
 -	    if (hdr->e_machine != EM_386) return -1;
 -	#endif*/
 +	}
-+	ElfW(Phdr) *phdr = (ElfW(Phdr) *)((unsigned char *)base + hdr->e_phoff);
++	size_t program_bytes = (size_t)hdr->e_phnum * sizeof(ElfW(Phdr));
++	if (hdr->e_phoff <= initial_length && program_bytes <= initial_length - hdr->e_phoff) {
++		memcpy(headers->programs, initial + hdr->e_phoff, program_bytes);
++	} else if (apkenv_pread_exact(fd, headers->programs, program_bytes, (off_t)hdr->e_phoff) < 0) {
++		DL_ERR("Incomplete ELF program-header read for %s", name);
++		return -1;
++	}
++	const ElfW(Phdr) *phdr = headers->programs;
 +	for (unsigned i = 0; i < hdr->e_phnum; i++) {
 +		if (phdr[i].p_type != PT_LOAD) continue;
 +		if (phdr[i].p_offset > length ||
@@ -1728,25 +1787,51 @@ index 7824cc1..34c59f2 100644
  	return 0;
  }
  
-@@ -1013,7 +1147,7 @@ apkenv_verify_elf_object(void *base, const char *name)
+@@ -998,7 +1158,7 @@ apkenv_verify_elf_object(void *base, const char *name)
+  * Args:
+  *      fd: Opened file descriptor for the library
+  *      name: The name of the library
+- *      _hdr: Pointer to the header page of the library
++ *      headers: Validated file and program headers
+  *      total_sz: Total size of the memory that should be allocated for
+  *                this library
+  *
+@@ -1013,22 +1173,16 @@ apkenv_verify_elf_object(void *base, const char *name)
   *         This indicates a pre-linked library.
   */
  static intptr_t
 -apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
-+apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t length, size_t *total_sz)
++apkenv_get_lib_extents(int fd, const char *name, const struct apkenv_elf_headers *headers, size_t *total_sz)
  {
  	intptr_t req_base;
  	intptr_t min_vaddr = 0xffffffff;
-@@ -1024,7 +1158,7 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
+ 	intptr_t max_vaddr = 0;
+-	unsigned char *_hdr = (unsigned char *)__hdr;
+-	ElfW(Ehdr) *ehdr = (ElfW(Ehdr) *)_hdr;
+-	ElfW(Phdr) * phdr;
++	const ElfW(Ehdr) *ehdr = &headers->file;
++	const ElfW(Phdr) *phdr = headers->programs;
  	int cnt;
  
  	TRACE("[ %5d Computing extents for '%s'. ]\n", apkenv_pid, name);
 -	if (apkenv_verify_elf_object(_hdr, name) < 0) {
-+	if (apkenv_verify_elf_object(_hdr, length, name) < 0) {
- 		DL_ERR("%5d - %s is not a valid ELF object", apkenv_pid, name);
- 		return (intptr_t)-1;
+-		DL_ERR("%5d - %s is not a valid ELF object", apkenv_pid, name);
+-		return (intptr_t)-1;
+-	}
+-
+ 	req_base = (intptr_t)apkenv_is_prelinked(fd, name);
+ 	if (req_base == (intptr_t)-1)
+ 		return -1;
+@@ -1039,8 +1193,6 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
+ 		TRACE("[ %5d - Non-prelinked library '%s' found. ]\n", apkenv_pid, name);
  	}
-@@ -1057,13 +1191,19 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
+ 
+-	phdr = (ElfW(Phdr) *)(_hdr + ehdr->e_phoff);
+-
+ 	/* find the min/max p_vaddrs from all the PT_LOAD segments so we can
+ 	 * get the range. */
+ 	for (cnt = 0; cnt < ehdr->e_phnum; ++cnt, ++phdr) {
+@@ -1057,13 +1209,19 @@ apkenv_get_lib_extents(int fd, const char *name, void *__hdr, size_t *total_sz)
  		return (intptr_t)-1;
  	}
  
@@ -1767,79 +1852,88 @@ index 7824cc1..34c59f2 100644
  	return (intptr_t)req_base;
  }
  
-@@ -1155,8 +1295,19 @@ err:
+@@ -1145,7 +1303,7 @@ err:
+  *
+  * Args:
+  *     fd: Open file descriptor to the library to load.
+- *     header: Pointer to a header page that contains the ELF header.
++ *     headers: Validated program headers stored outside the mappings.
+  *             This is needed since we haven't mapped in the real file yet.
+  *     si: ptr to soinfo struct describing the shared object.
+  *
+@@ -1153,10 +1311,10 @@ err:
+  *     0 on success, -1 on failure.
+  */
  static int
- apkenv_load_segments(int fd, void *header, soinfo *si)
+-apkenv_load_segments(int fd, void *header, soinfo *si)
++apkenv_load_segments(int fd, const struct apkenv_elf_headers *headers, soinfo *si)
  {
 -	ElfW(Ehdr) *ehdr = (ElfW(Ehdr) *)header;
 -	ElfW(Phdr) *phdr = (ElfW(Phdr) *)((unsigned char *)header + ehdr->e_phoff);
-+	/* 修复：库段会用 MAP_FIXED 映射到可能覆盖调用方堆缓冲区的地址范围，
-+	 * 头与 phdr 必须先复制到栈上，否则映射完成后解析全成垃圾。 */
-+	ElfW(Phdr) phdr_copy[64];
-+	ElfW(Ehdr) ehdr_copy = *(ElfW(Ehdr) *)header;
-+	{
-+		ElfW(Phdr) *src = (ElfW(Phdr) *)((unsigned char *)header + ehdr_copy.e_phoff);
-+		int ncopy = ehdr_copy.e_phnum;
-+		if (ncopy > 64) ncopy = 64;
-+		memcpy(phdr_copy, src, (size_t)ncopy * sizeof(ElfW(Phdr)));
-+		ehdr_copy.e_phnum = ncopy;
-+	}
-+	ElfW(Ehdr) *ehdr = &ehdr_copy;
-+	ElfW(Phdr) *phdr = phdr_copy;
++	const ElfW(Ehdr) *ehdr = &headers->file;
++	const ElfW(Phdr) *phdr = headers->programs;
  	ElfW(Addr) base = (ElfW(Addr))si->base;
  	int cnt;
  	size_t len;
-@@ -1383,7 +1534,7 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+@@ -1383,12 +1541,11 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
  {
  	char fullpath[512];
  	int fd = apkenv_open_library(name, fullpath);
 -	int cnt;
-+	uint8_t *bytes = NULL;
++	struct apkenv_elf_headers headers;
  	size_t ext_sz;
  	size_t req_base;
  	const char *bname;
-@@ -1412,13 +1563,13 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ 	soinfo *si = NULL;
+-	ElfW(Ehdr) * hdr;
+ 
+ 	if (fd == -1) {
+ 		if (try_glibc) {
+@@ -1412,32 +1569,18 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
  	}
  
  	off_t end;
 -	if ((end = lseek(fd, 0, SEEK_END)) < 0) {
-+	if ((end = lseek(fd, 0, SEEK_END)) < (off_t)sizeof(ElfW(Ehdr)) ||
+-		DL_ERR("lseek() failed!");
+-		goto fail;
+-	}
+-
+-	uint8_t *bytes;
+-	if (!(bytes = calloc(1, end))) {
+-		DL_ERR("calloc() failed!");
+-		goto fail;
+-	}
+-
+-	/* We have to read the ELF header to figure out what to do with this image
+-	 */
+-	if (lseek(fd, 0, SEEK_SET) < 0) {
++	if ((end = lseek(fd, 0, SEEK_END)) < 0 ||
 +	    (uintmax_t)end > SIZE_MAX) {
  		DL_ERR("lseek() failed!");
  		goto fail;
  	}
  
--	uint8_t *bytes;
--	if (!(bytes = calloc(1, end))) {
-+	if (!(bytes = calloc(1, (size_t)end))) {
- 		DL_ERR("calloc() failed!");
- 		goto fail;
- 	}
-@@ -1430,14 +1581,19 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
- 		goto fail;
- 	}
- 
 -	if ((cnt = read(fd, bytes, end)) < 0) {
 -		DL_ERR("read() failed!");
--		goto fail;
-+	for (size_t received = 0; received < (size_t)end;) {
-+		ssize_t count = read(fd, bytes + received, (size_t)end - received);
-+		if (count < 0 && errno == EINTR) continue;
-+		if (count <= 0) {
-+			DL_ERR("Incomplete ELF read for %s", name);
-+			goto fail;
-+		}
-+		received += (size_t)count;
- 	}
++	if (apkenv_read_elf_headers(fd, (size_t)end, name, &headers) < 0)
+ 		goto fail;
+-	}
  
  	/* Parse the ELF header and get the size of the memory footprint for
  	 * the library */
 -	req_base = apkenv_get_lib_extents(fd, name, bytes, &ext_sz);
-+	req_base = apkenv_get_lib_extents(fd, name, bytes, (size_t)end, &ext_sz);
++	req_base = apkenv_get_lib_extents(fd, name, &headers, &ext_sz);
  	if (req_base == (intptr_t)-1)
  		goto fail;
  	TRACE("[ %5d - '%s' (%s) wants base=0x%016lx sz=0x%016lx ]\n", apkenv_pid, name,
-@@ -1477,17 +1633,33 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+@@ -1471,15 +1614,29 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ 	      apkenv_pid, name, (void *)si->base, ext_sz);
+ 
+ 	/* Now actually load the library's segments into right places in memory */
+-	if (apkenv_load_segments(fd, bytes, si) < 0) {
++	if (apkenv_load_segments(fd, &headers, si) < 0) {
+ 		goto fail;
+ 	}
  
  	/* this might not be right. Technically, we don't even need this info
  	 * once we go through 'apkenv_load_segments'. */
@@ -1850,8 +1944,8 @@ index 7824cc1..34c59f2 100644
 +	 * 它并不映射在 si->base。这里用已读入的 header 缓冲区解析，并按首个
 +	 * PT_LOAD 的 (p_vaddr - p_offset) 换算 phdr 的运行时地址。*/
 +	{
-+		ElfW(Ehdr) *file_ehdr = (ElfW(Ehdr) *)bytes;
-+		ElfW(Phdr) *file_phdr = (ElfW(Phdr) *)((unsigned char *)bytes + file_ehdr->e_phoff);
++		const ElfW(Ehdr) *file_ehdr = &headers.file;
++		const ElfW(Phdr) *file_phdr = headers.programs;
 +		ElfW(Addr) map_bias = 0;
 +		int k;
 +		for (k = 0; k < file_ehdr->e_phnum; ++k) {
@@ -1865,18 +1959,8 @@ index 7824cc1..34c59f2 100644
 +	}
  	/**/
  
-+	free(bytes);
  	close(fd);
- 	return si;
- 
- fail:
- 	if (si)
- 		apkenv_free_info(si);
-+	free(bytes);
- 	close(fd);
- 	return NULL;
- }
-@@ -1506,6 +1678,9 @@ apkenv_init_library(soinfo *si)
+@@ -1506,6 +1663,9 @@ apkenv_init_library(soinfo *si)
  		** if no additional libraries have moved it since we updated it.
  		*/
  		munmap((void *)si->base, si->size);
@@ -1886,7 +1970,7 @@ index 7824cc1..34c59f2 100644
  		return NULL;
  	}
  
-@@ -1514,7 +1689,17 @@ apkenv_init_library(soinfo *si)
+@@ -1514,7 +1674,17 @@ apkenv_init_library(soinfo *si)
  
  extern struct override_map lib_override_map;
  
@@ -1905,7 +1989,7 @@ index 7824cc1..34c59f2 100644
  {
  	soinfo *si;
  	const char *bname;
-@@ -1538,6 +1723,18 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+@@ -1538,6 +1708,18 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  	else if(!strncmp(name, prefix64, prefix64_len))
  		name += prefix64_len;
  
@@ -1924,7 +2008,7 @@ index 7824cc1..34c59f2 100644
  	for(int i = 0; i < lib_override_map.len; i++) {
  		if(!strcmp(lib_override_map.overrides[i].from, name)) {
  			name = lib_override_map.overrides[i].to;
-@@ -1548,22 +1745,58 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+@@ -1548,22 +1730,58 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  	bname = strrchr(name, '/');
  	bname = bname ? bname + 1 : name;
  
@@ -1985,7 +2069,7 @@ index 7824cc1..34c59f2 100644
  
  	if (!strcmp(bname, "libstdc++.so")) {
  		soinfo *found = si;
-@@ -1575,6 +1808,14 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+@@ -1575,6 +1793,14 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  	return si;
  }
  
@@ -2000,7 +2084,7 @@ index 7824cc1..34c59f2 100644
  /* TODO:
   *   notify gdb of unload
   *   for non-prelinked libraries, find a way to decrement libbase
-@@ -1582,6 +1823,11 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+@@ -1582,6 +1808,11 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  static void apkenv_call_destructors(soinfo *si);
  unsigned int apkenv_unload_library(soinfo *si)
  {
@@ -2012,7 +2096,7 @@ index 7824cc1..34c59f2 100644
  	if (si->refcount == 1) {
  		TRACE("%5d unloading '%s'\n", apkenv_pid, si->name);
  		apkenv_call_destructors(si);
-@@ -1721,7 +1967,7 @@ void print_backtrace()
+@@ -1721,7 +1952,7 @@ void print_backtrace()
  	printf("simple backtrace:\n");
  
  	/* unwind info is in ELF sections, so we need to make sure libunwind knows about the elf files loaded by our linker */
@@ -2021,7 +2105,7 @@ index 7824cc1..34c59f2 100644
  
  	do {
  		unw_word_t offset, pc;
-@@ -1819,9 +2065,22 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1819,9 +2050,22 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  			sym_name = (const char *)(si->strtab + si->symtab[sym].st_name);
  
  			memcpy(wrap_sym_name + 7, sym_name, MIN(sizeof(wrap_sym_name) - 7, strlen(sym_name)));
@@ -2045,7 +2129,7 @@ index 7824cc1..34c59f2 100644
  				LINKER_DEBUG_PRINTF("%s hooked symbol %s to %p\n", si->name, wrap_sym_name, (void *)sym_addr);
  			} else if ((s = apkenv__do_lookup(si, sym_name, &base))) {
  				// normal symbol
-@@ -1872,6 +2131,7 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1872,6 +2116,7 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  				// We only allow an undefined symbol if this is a weak reference...
  				s = &si->symtab[sym];
  				if (ELF_ST_BIND(s->st_info) != STB_WEAK) {
@@ -2053,7 +2137,7 @@ index 7824cc1..34c59f2 100644
  					DL_ERR("cannot locate symbol \"%s\" referenced by \"%s\"...", sym_name, si->name);
  					if(getenv("LINKER_PRINT_MISSING_SYMBOLS_AND_DIE")) {
  						die_because_of_missing_symbols = true;
-@@ -2268,11 +2528,14 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
+@@ -2268,11 +2513,14 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
  #endif
  			// FIXME: clean up apkenv_reloc_library so we don't need to do this
  			// (this function expects an array, and will probably be extra slow like this)
@@ -2070,7 +2154,7 @@ index 7824cc1..34c59f2 100644
  			ret = apkenv_reloc_library(si, &reloc, 1);
  			if (unlikely(ret))
  				return false;
-@@ -2395,6 +2658,9 @@ void apkenv_call_constructors_recursive(soinfo *si)
+@@ -2395,6 +2643,9 @@ void apkenv_call_constructors_recursive(soinfo *si)
  
  static void apkenv_call_destructors(soinfo *si)
  {
@@ -2080,7 +2164,7 @@ index 7824cc1..34c59f2 100644
  	if (si->fini_array) {
  		TRACE("[ %5d Calling fini_array @ 0x%016lx [%lu] for '%s' ]\n", apkenv_pid,
  		      (intptr_t)si->fini_array, si->fini_array_count, si->name);
-@@ -2563,6 +2829,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2563,6 +2814,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  {
  	ElfW(Phdr) *phdr = si->phdr;
  	int phnum = si->phnum;
@@ -2088,7 +2172,7 @@ index 7824cc1..34c59f2 100644
  
  	void *tls_init = NULL;
  	size_t tls_init_size = 0;
-@@ -2777,6 +3044,8 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2777,6 +3029,8 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  		goto fail;
  	}
  
@@ -2097,7 +2181,7 @@ index 7824cc1..34c59f2 100644
  	/* if this is the main executable, then load all of the apkenv_preloads now */
  	if (si->flags & FLAG_EXE) {
  		int i;
-@@ -2803,8 +3072,35 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2803,8 +3057,35 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  			DEBUG("%5d %s needs %s\n", apkenv_pid, si->name, si->strtab + d->d_un.d_val);
  			soinfo *lsi = NULL;
  			// if (get_builtin_lib_handle(si->strtab + d->d_un.d_val) == NULL)
@@ -2134,7 +2218,7 @@ index 7824cc1..34c59f2 100644
  				/**
  				 * XXX Dirty Hack Alarm --thp XXX
  				 *
-@@ -2828,6 +3124,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2828,6 +3109,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  			*/
  			d->d_un.d_val = (intptr_t)lsi;
  			lsi->refcount++;
@@ -2142,7 +2226,7 @@ index 7824cc1..34c59f2 100644
  		}
  	}
  
-@@ -2870,34 +3167,27 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2870,34 +3152,27 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  
  	apkenv_create_latehook_wrappers(si);
  
@@ -2196,7 +2280,7 @@ index 7824cc1..34c59f2 100644
  
  	if (si->gnu_relro_start != 0 && si->gnu_relro_len != 0) {
  		ElfW(Addr) start = (si->gnu_relro_start & ~PAGE_MASK);
-@@ -2914,6 +3204,9 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2914,6 +3189,9 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  		goto fail;
  	}
  
@@ -2206,7 +2290,7 @@ index 7824cc1..34c59f2 100644
  	/* If this is a SET?ID program, dup /dev/null to opened stdin,
  	   stdout and stderr to close a security hole described in:
  
-@@ -2927,7 +3220,19 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2927,7 +3205,19 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  
  fail:
  	ERROR("failed to link %s\n", si->name);
@@ -2227,7 +2311,7 @@ index 7824cc1..34c59f2 100644
  	return -1;
  }
  
-@@ -2953,3 +3258,35 @@ void dl_parse_library_path(const char *path, char *delim)
+@@ -2953,3 +3243,35 @@ void dl_parse_library_path(const char *path, char *delim)
  		apkenv_ldpaths[i] = NULL;
  	}
  }
@@ -3791,3 +3875,22 @@ index 0000000..390a4b1
 +SIMPLE(pthread_setaffinity_np,(android_thread thread,size_t size,const cpu_set_t *set),(r.host,size,set))
 +SIMPLE(pthread_cancel,(android_thread thread),(r.host))
 +int bionic_pthread_kill(android_thread thread,int signal){struct reference r=acquire(thread);int error=pthread_kill(r.host,signal==33?SIGRTMIN:signal);release(r);return error;}
+diff --git a/wrapper/wrapper.c b/wrapper/wrapper.c
+index 2c721a0..b995875 100644
+--- a/wrapper/wrapper.c
++++ b/wrapper/wrapper.c
+@@ -86,5 +86,14 @@ void * wrapper_create(const char *const symbol, void *function)
+ 		return NULL;
+ 	}
+ 
++	if (!strncmp(symbol, "AMediaCodec_", 12) ||
++		!strcmp(symbol, "avcodec_open2") ||
++		!strcmp(symbol, "avcodec_receive_frame") ||
++		!strcmp(symbol, "avcodec_free_context")) {
++		void *(*codec_symbol)(const char *, void *) =
++			dlsym(RTLD_DEFAULT, "sd_redplayer_ndk_symbol");
++		if (codec_symbol) return codec_symbol(symbol, function);
++	}
++
+ 	return function;
+ }

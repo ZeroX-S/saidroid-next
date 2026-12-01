@@ -153,7 +153,7 @@ public final class SdWebCookies extends CookieManager {
     }
 
     private void schedulePersistLocked() {
-        final long targetGen = ++dirtyGeneration;
+        ++dirtyGeneration;
         if (persistWorkerRunning) return;
         persistWorkerRunning = true;
         Thread worker = new Thread(new Runnable() {
@@ -182,10 +182,7 @@ public final class SdWebCookies extends CookieManager {
         }, "saildroid-cookie-persist");
         worker.setDaemon(true);
         worker.start();
-        (void_sink(targetGen));
     }
-
-    private static void void_sink(long unused) {}
 
     private void persistImmediate() {
         long[] gen = new long[1];

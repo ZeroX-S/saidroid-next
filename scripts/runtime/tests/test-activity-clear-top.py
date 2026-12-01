@@ -169,6 +169,7 @@ public class SdActivityHost {
         Activity activity=new Activity();
         IBinder token=new IBinder(){};
         Intent intent;
+        Entry clearTopTarget;
         final ArrayList<IBinder> remoteObservers=new ArrayList<IBinder>();
         Entry(String name) { info.name=name; }
     }
@@ -346,6 +347,7 @@ package android.os;
 public final class SystemClock {
     public static long elapsedRealtime() { return Handler.nowMs; }
     public static long uptimeMillis() { return Handler.nowMs; }
+    public static long currentThreadTimeMillis() { return Handler.nowMs; }
 }
 ''',
     'android/graphics/Region.java': r'''
@@ -620,13 +622,17 @@ public class ActivityThread {
         public int state = ActivityLifecycleItem.ON_RESUME;
         public final Activity activity = new Activity();
         public final ActivityInfo info;
+        public final Surface surface = new Surface();
         public IWindow window;
+        public int lastRelayoutResult;
         public boolean autoAttachWindow = true;
         ClientRecord(ActivityInfo info) { this.info = info; }
         public int getLifecycleState() { return state; }
     }
     private static final ActivityThread INSTANCE = new ActivityThread();
     public static final ArrayList<String> events = new ArrayList<String>();
+    public static IBinder resultRecipient;
+    public static android.app.ResultInfo lastResult;
     public static final LinkedHashMap<IBinder, ClientRecord> records = new LinkedHashMap<IBinder, ClientRecord>();
     public static final LinkedHashMap<IWindow, Boolean> windowFocus = new LinkedHashMap<IWindow, Boolean>();
     public static final HashSet<String> noWindowClasses = new HashSet<String>();
@@ -673,9 +679,9 @@ public class ActivityThread {
                     }
                 });
     }
-    public static void relayoutWindow(IBinder token, int visibility) {
+    public static int relayoutWindow(IBinder token, int visibility) {
         ClientRecord r = records.get(token);
-        if (r == null || r.window == null) return;
+        if (r == null || r.window == null) return 0;
         try {
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
             lp.type = WindowManager.LayoutParams.TYPE_BASE_APPLICATION;
@@ -686,9 +692,10 @@ public class ActivityThread {
             Class<?> sessionCls = Class.forName("SdWindowSession");
             android.view.IWindowSession ws = (android.view.IWindowSession)
                     sessionCls.getMethod("service").invoke(null);
-            ws.relayout(r.window, 0, lp, 1080, 1920, visibility, 0, -1L,
+            r.lastRelayoutResult = ws.relayout(r.window, 0, lp, 1080, 1920, visibility, 0, -1L,
                     new Rect(), new Rect(), new Rect(), new Rect(), new Rect(), new Rect(), new Rect(),
-                    new DisplayCutout.ParcelableWrapper(), new MergedConfiguration(), new Surface());
+                    new DisplayCutout.ParcelableWrapper(), new MergedConfiguration(), r.surface);
+            return r.lastRelayoutResult;
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -779,7 +786,11 @@ public class ActivityThread {
     }
     public void handleSendResult(IBinder token, List<android.app.ResultInfo> results, String reason) {
         ClientRecord r = records.get(token);
-        if (r != null) events.add("result:" + shortName(r.info));
+        if (r != null) {
+            events.add("result:" + shortName(r.info));
+            resultRecipient = token;
+            lastResult = results.get(0);
+        }
     }
     private void handleConfigurationChanged(Configuration config, CompatibilityInfo compat) {}
 }
@@ -818,10 +829,13 @@ class SdServices {
     public static void registerActivity(IBinder token, ActivityInfo info, Intent intent, int displayId) {}
 }
 class SdDisplayShim {
-    public static final int WIDTH = 1080, HEIGHT = 1920, DENSITY = 480, DISPLAY_ID = 0;
+    public static int WIDTH = 1080, HEIGHT = 1920;
+    public static final int DENSITY = 480, DISPLAY_ID = 0;
 }
 class SdRuntimeDiagnostics {
     public static void captureUncaught() {}
+    static void sampleNextActivityIfRequested(String activity) {}
+    public static void write(String line) {}
     public static UnsupportedOperationException unsupported(String owner, Method m) {
         return new UnsupportedOperationException(owner + ":" + m);
     }
@@ -830,10 +844,12 @@ class SdCoverSnapshot {
     static final class Frame {}
 }
 class SdWindowHost {
+    public static boolean activityTimingEnabled() { return false; }
     public static boolean isStarted() { return true; }
     public static void cancelCover() {}
     public static SdCoverSnapshot.Frame captureCover() { return new SdCoverSnapshot.Frame(); }
-    public static void commitCover(SdCoverSnapshot.Frame cover) {}
+    public static long commitCover(SdCoverSnapshot.Frame cover) { return 1L; }
+    public static void completeCoverLifecycle(long generation) {}
     public static void stop() {}
     public static boolean moveTaskToBack() { return true; }
 }
@@ -870,6 +886,7 @@ class SdServiceHost {
 class SdSurfaceStore {
     private static long nextId = 1;
     public static final LinkedHashMap<Long, Boolean> visibleMap = new LinkedHashMap<Long, Boolean>();
+    private static final IdentityHashMap<Surface, Long> attached = new IdentityHashMap<Surface, Long>();
     public static long create() {
         long id = nextId++;
         visibleMap.put(id, false);
@@ -878,14 +895,20 @@ class SdSurfaceStore {
     public static void z(long id, int z) {}
     public static void layout(long id, Rect frame, boolean visible) { visibleMap.put(id, visible); }
     public static void dim(long id, float amount) {}
-    public static void attach(Surface surface, long id) {}
+    public static boolean attach(Surface surface, long id) {
+        return !Long.valueOf(id).equals(attached.put(surface, id));
+    }
     public static void remove(long id) { visibleMap.remove(id); }
+}
+class SdViewRepair {
+    public static void markDirty() {}
 }
 class SdInputMethods {
     public static void hostFocus(boolean active) {}
 }
 class SdViewDump {
     public static void dump() {}
+    public static android.view.View windowView(Object client) { return null; }
 }
 ''',
     'org/saildroid/host/HostApi.java': r'''
@@ -899,8 +922,11 @@ import android.app.Activity;
 import android.app.ActivityThread;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Handler;
 import android.os.IBinder;
+import android.view.View;
+import android.view.WindowManagerGlobal;
 import java.util.*;
 
 public final class TransitionOrderRunner {
@@ -921,6 +947,52 @@ public final class TransitionOrderRunner {
         SdWindowSession.focus(true);
         Handler.drainReady();
         ActivityThread.events.clear();
+
+        if ("display-configuration-sequence".equals(scenario)) {
+            Configuration first = SdActivityHost.displayConfiguration();
+            Configuration repeat = SdActivityHost.displayConfiguration();
+            require(first.seq > 0 && !first.isOtherSeqNewer(repeat), "Repeated display state looked newer");
+            repeat.seq = 0;
+            require(SdActivityHost.displayConfiguration().seq == first.seq, "Caller changed the stored sequence");
+
+            SdDisplayShim.WIDTH += 120;
+            Configuration resized = SdActivityHost.displayConfiguration();
+            require(first.isOtherSeqNewer(resized) && resized.screenWidthDp > first.screenWidthDp,
+                    "Real display resize must publish a new configuration");
+
+            Locale previousLocale = Locale.getDefault();
+            Locale nextLocale = Locale.JAPAN.equals(previousLocale) ? Locale.FRANCE : Locale.JAPAN;
+            try {
+                Locale.setDefault(nextLocale);
+                Configuration localized = SdActivityHost.displayConfiguration();
+                require(resized.isOtherSeqNewer(localized) && nextLocale.equals(localized.getLocales().get(0)),
+                        "Real locale change must publish a new configuration");
+                require(!localized.isOtherSeqNewer(SdActivityHost.displayConfiguration()), "Locale was rebroadcast");
+            } finally {
+                Locale.setDefault(previousLocale);
+            }
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("relayout-draw-report".equals(scenario)) {
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder token = tokens().get(0);
+            int firstDraw = WindowManagerGlobal.RELAYOUT_RES_FIRST_TIME;
+            int replaced = WindowManagerGlobal.RELAYOUT_RES_SURFACE_CHANGED;
+            int initial = ActivityThread.records.get(token).lastRelayoutResult;
+            require((initial & (firstDraw | replaced)) == (firstDraw | replaced),
+                    "New visible surface must request a draw report");
+            require((ActivityThread.relayoutWindow(token, View.VISIBLE) & (firstDraw | replaced)) == 0,
+                    "Unchanged surface requested another draw report");
+            require((ActivityThread.relayoutWindow(token, View.GONE) & (firstDraw | replaced)) == 0,
+                    "Hidden window requested a draw report");
+            require((ActivityThread.relayoutWindow(token, View.VISIBLE) & (firstDraw | replaced)) == firstDraw,
+                    "Showing the retained surface must request a fresh draw report");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
 
         if ("forward-draw-order".equals(scenario)) {
             SdActivityHost.requestStart(intentFor("ActivityA"));
@@ -954,6 +1026,28 @@ public final class TransitionOrderRunner {
                     "Unexpected forward transition ordering");
             require(SdSurfaceStore.visibleMap.get(1L) == Boolean.FALSE,
                     "ActivityA surface remained visible after ActivityB drew and went idle");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("draw-report-defers-stop".equals(scenario)) {
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder first = tokens().get(0);
+            ActivityThread.finishDrawWindow(first);
+            SdActivityHost.onActivityIdle(first);
+            Handler.drainReady();
+            SdActivityHost.requestStart(intentFor("ActivityB"));
+            Handler.advanceBy(30);
+            IBinder second = tokens().get(1);
+            SdActivityHost.onActivityIdle(second);
+            Handler.drainReady();
+            ActivityThread.finishDrawWindow(second);
+            require(!ActivityThread.events.contains("stop:ActivityA"),
+                    "finishDrawing ran outgoing lifecycle callbacks inline");
+            Handler.drainReady();
+            require(ActivityThread.events.contains("stop:ActivityA"),
+                    "Outgoing stop was not delivered after the draw report");
             System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
             return;
         }
@@ -999,6 +1093,65 @@ public final class TransitionOrderRunner {
                     "Unexpected finish transition ordering");
             require(!SdSurfaceStore.visibleMap.containsKey(2L),
                     "LaunchAdActivity surface was not removed after MainActivity drew");
+            System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
+            return;
+        }
+
+        if ("clear-top-skips-intermediate-resume".equals(scenario)) {
+            SdActivityHost.requestStart(intentFor("ActivityA"));
+            Handler.advanceBy(30);
+            IBinder tokA = tokens().get(0);
+            ActivityThread.finishDrawWindow(tokA);
+            SdActivityHost.onActivityIdle(tokA);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("ActivityB"));
+            Handler.advanceBy(30);
+            IBinder tokB = tokens().get(1);
+            ActivityThread.finishDrawWindow(tokB);
+            SdActivityHost.onActivityIdle(tokB);
+            Handler.drainReady();
+
+            SdActivityHost.requestStart(intentFor("ActivityC"), tokB, "child", 666);
+            Handler.advanceBy(30);
+            IBinder tokC = tokens().get(2);
+            ActivityThread.finishDrawWindow(tokC);
+            Handler.drainReady();
+            require(SdSurfaceStore.visibleMap.get(2L) == Boolean.TRUE,
+                    "Paused intermediate must still have its old drawn surface");
+            ActivityThread.events.clear();
+
+            Intent clearTop = intentFor("ActivityA").addFlags(
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            SdActivityHost.requestStart(clearTop);
+            // The app's explicit result is queued ahead of the clear-top's
+            // synthetic finish requests.
+            SdActivityHost.requestFinish(tokC, Activity.RESULT_OK, new Intent("fixture.RESULT"));
+            Handler.drainReady();
+            require(Arrays.asList("pause:ActivityC(finishing)", "result:ActivityB", "resume:ActivityA")
+                    .equals(ActivityThread.events), "Clear-top resumed or tore down an intermediate");
+            require(ActivityThread.resultRecipient == tokB, "Explicit result delivered to the wrong Activity");
+            require(ActivityThread.lastResult.mRequestCode == 666
+                    && ActivityThread.lastResult.mResultCode == Activity.RESULT_OK
+                    && "fixture.RESULT".equals(ActivityThread.lastResult.mData.getAction()),
+                    "Explicit result changed during clear-top");
+            require(SdActivityHost.isTop(tokA), "Clear-top did not keep the original target");
+            require(ActivityThread.windowFocus.get(ActivityThread.records.get(tokB).window) == Boolean.FALSE,
+                    "Closing intermediate retained window focus");
+
+            ActivityThread.finishDrawWindow(tokA);
+            Handler.drainReady();
+            require(!ActivityThread.events.contains("destroy:ActivityC")
+                    && !ActivityThread.events.contains("destroy:ActivityB"),
+                    "Clear-top tore down children before target idle");
+            SdActivityHost.onActivityIdle(tokA);
+            Handler.drainReady();
+            require(tokens().equals(Collections.singletonList(tokA)),
+                    "Clear-top did not destroy both children after the target drew and went idle");
+            require(Collections.frequency(ActivityThread.events, "result:ActivityB") == 1
+                    && Collections.frequency(ActivityThread.events, "destroy:ActivityB") == 1
+                    && Collections.frequency(ActivityThread.events, "destroy:ActivityC") == 1,
+                    "Clear-top delivered a result or destruction twice");
             System.out.println("ACTIVITY_TRANSITION=PASS|case=" + scenario);
             return;
         }
@@ -1154,8 +1307,12 @@ class ActivityTransitionOrderTest(unittest.TestCase):
 
     def test_transition_draw_ordering(self):
         scenarios = [
+            'display-configuration-sequence',
+            'relayout-draw-report',
             'forward-draw-order',
+            'draw-report-defers-stop',
             'finish-reveal-draw-order',
+            'clear-top-skips-intermediate-resume',
             'chained-splash-ad-transitions',
             'draw-timeout-fallback',
             'draw-timeout-preserves-only-drawn-finishing',

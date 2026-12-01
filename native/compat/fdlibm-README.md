@@ -12,6 +12,11 @@ order and their IEEE/aliasing settings:
 python3 native/compat/build-fdlibm-helper-vm.py /var/tmp/saildroid-fdlibm-build
 ```
 
+The ARM64 build requires LLVM `ld.lld` with `-z rodynamic` support. Add it to
+`PATH` or pass its directory with `--lld-directory`. The builder and package
+validator check the read-only `PT_DYNAMIC` segment. The build also verifies
+that glibc leaves the loaded table pointers relative to the load address.
+
 The builder verifies all 80 sources and headers against this repository's
 nested source snapshot, compiles outside that snapshot, disables floating-point
 contraction, and records the compiler, commands and source/payload hashes.
