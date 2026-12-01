@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 static _Atomic int listening;
 static int listener=-1;
 static pthread_t server_thread;
@@ -18,6 +21,7 @@ static int (*activate_window)(void);
 static int (*close_window)(void);
 static int (*open_uri)(const char *);
 static int (*dump_threads)(void);
+static int (*trim_memory_cb)(int);
 void sd_window_set_gpu_timing(int enabled);
 static void *serve(void *unused){
     (void)unused;
@@ -34,6 +38,18 @@ static void *serve(void *unused){
         else if(!strcmp(command,"dump\n"))reply=dump_threads&&dump_threads()?"requested\n":"unsupported\n";
         else if(!strcmp(command,"frame-timing on\n")){sd_window_set_gpu_timing(1);reply="enabled\n";}
         else if(!strcmp(command,"frame-timing off\n")){sd_window_set_gpu_timing(0);reply="disabled\n";}
+        else if(used>6&&!strncmp(command,"trim ",5)&&command[used-1]=='\n'&&!memchr(command,'\n',used-1)){
+            command[used-1]=0;
+            char *endp=NULL;
+            long lvl=strtol(command+5,&endp,10);
+            if(endp&&*endp=='\0'&&lvl>=0&&lvl<=100){
+                int ok=trim_memory_cb?trim_memory_cb((int)lvl):0;
+#ifdef __GLIBC__
+                malloc_trim(0);
+#endif
+                reply=ok?"trimmed\n":"malloc-trimmed\n";
+            }
+        }
         else if(used>6&&!strncmp(command,"open ",5)&&command[used-1]=='\n'&&!memchr(command,'\n',used-1)){
             command[used-1]=0;
             if(open_uri&&open_uri(command+5)){activate_window();reply="requested\n";}else reply="unsupported\n";
@@ -41,6 +57,9 @@ static void *serve(void *unused){
         send(client,reply,strlen(reply),MSG_NOSIGNAL);close(client);
     }
     return NULL;
+}
+void sd_activation_set_trim(int (*trim_request)(int)){
+    trim_memory_cb=trim_request;
 }
 int sd_activation_start(const char *path,int (*request)(void),int (*close_request)(void),int (*open_request)(const char *),int (*dump_request)(void)){
     if(!path||!path[0])return 0;

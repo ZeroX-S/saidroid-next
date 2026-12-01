@@ -44,9 +44,12 @@ struct Entry {
   bool audio_active = false;
   bool foreground_service = false;
   bool frozen = false;
+  bool deep_trimmed = false;
+  bool tombstoned = false;
   gint64 heavy_since_us = 0;
   gint64 background_since_us = 0;
   gint64 temp_thaw_until_us = 0;
+  gint64 permission_prompt_until_us = 0;
   SdForegroundDecoderAffinity decoder_affinity;
 };
 static std::map<std::string, Entry> entries;
@@ -67,6 +70,7 @@ static std::map<std::string, guint> freeze_timers;
 static guint retiring_timer_id = 0;
 static guint orphan_timer_id = 0;
 static guint exit_recheck_timer_id = 0;
+static guint memory_pressure_timer_id = 0;
 struct PendingExitCheck {
   std::string key;
   std::string launch_id;
@@ -357,6 +361,7 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='Close'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='ClipboardPut'><arg type='t' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='ClipboardGet'><arg type='t' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method>
+ <method name='ReclaimMemory'><arg type='i' direction='in'/><arg type='i' direction='out'/></method>
  <signal name='StateChanged'><arg type='s'/></signal>
  <signal name='TimeZoneChanged'><arg type='s'/></signal>
  </interface></node>)";
@@ -655,10 +660,11 @@ static void retire_entry(const std::string &key) {
   heavy_queue.erase(
       std::remove(heavy_queue.begin(), heavy_queue.end(), key),
       heavy_queue.end());
-  r["state"] = "exited";
-  r["exit_reason"] = "process-ended";
+  r["state"] = value.tombstoned ? "tombstoned" : "exited";
+  r["exit_reason"] = value.tombstoned ? "tombstoned-low-memory" : "process-ended";
   r["exit_code"] = nullptr;
   r["frozen"] = false;
+  r["tombstoned"] = value.tombstoned;
   publish(key, true);
   retiring.push_back({r, g_get_monotonic_time() + 1500000});
   reap_helpers();
@@ -724,10 +730,18 @@ static void thaw_family(const std::string &package, const char *reason,
       signal_owned(e.record, SIGCONT);
       e.frozen = false;
       e.record["frozen"] = false;
+      if (foreground_transition) {
+        e.deep_trimmed = false;
+        e.record["memory_trimmed"] = false;
+      }
       e.temp_thaw_until_us = now + cooldown;
       publish(key, false);
       any_thawed = true;
     } else if (had_timer || !strcmp(reason, "wayland-event")) {
+      if (foreground_transition) {
+        e.deep_trimmed = false;
+        e.record["memory_trimmed"] = false;
+      }
       e.temp_thaw_until_us = std::max(e.temp_thaw_until_us, now + cooldown);
     }
   }
@@ -780,6 +794,12 @@ static void evaluate_freeze(const std::string &package) {
       return;
     if (e.gpu_busy || e.wake_lock_held || e.audio_active || e.foreground_service)
       return;
+    if (e.permission_prompt_until_us > now)
+      wait_until_us = std::max(wait_until_us, e.permission_prompt_until_us);
+    else if (e.permission_prompt_until_us != 0) {
+      e.permission_prompt_until_us = 0;
+      e.record["permission_prompt"] = false;
+    }
     if (e.temp_thaw_until_us > now)
       wait_until_us = std::max(wait_until_us, e.temp_thaw_until_us);
     if (is_window_entry(e)) {
@@ -855,6 +875,171 @@ static void evaluate_freeze(const std::string &package) {
   }
 }
 
+static gint64 read_available_memory_mb() {
+  std::ifstream mem("/proc/meminfo");
+  std::string key;
+  long long kb = 0;
+  std::string unit;
+  while (mem >> key >> kb) {
+    std::getline(mem, unit);
+    if (key == "MemAvailable:")
+      return static_cast<gint64>(kb / 1024);
+  }
+  return 4096;
+}
+
+static bool arm_app_tombstone_marker(const std::string &package) {
+  if (!valid_package(package))
+    return false;
+  fs::path cache_dir = fs::path("/home/art/apps") / package / "data/cache";
+  std::error_code ec;
+  if (!fs::exists(cache_dir, ec)) {
+    fs::create_directories(cache_dir, ec);
+  }
+  struct stat st{};
+  if (lstat(cache_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+      st.st_uid != getuid())
+    return false;
+  fs::path snap = cache_dir / ".saildroid-tombstone-v1.bin";
+  struct stat sst{};
+  if (lstat(snap.c_str(), &sst) != 0 || !S_ISREG(sst.st_mode) ||
+      sst.st_uid != getuid())
+    return false;
+  fs::path armed = cache_dir / ".saildroid-tombstone-armed";
+  int fd = open(armed.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0)
+    return false;
+  close(fd);
+  return true;
+}
+
+static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombstone) {
+  gint64 trim_floor_mb = std::max<gint64>(
+      explicit_target_mb, env_ms("SAILDROID_LOWMEM_TRIM_MB", 450));
+  gint64 tombstone_floor_mb = env_ms("SAILDROID_LOWMEM_TOMBSTONE_MB", 170);
+  gint64 avail_mb = read_available_memory_mb();
+  if (avail_mb >= trim_floor_mb)
+    return 0;
+
+  int actions = 0;
+
+  // Step 1: Retire idle background child service/sandboxed processes of frozen families.
+  std::vector<std::string> idle_services;
+  for (const auto &[k, e] : entries) {
+    if (e.cleaned || !e.frozen || e.record.value("role", "") != "service")
+      continue;
+    if (e.foreground_service || e.audio_active || e.wake_lock_held || e.gpu_busy)
+      continue;
+    if (!alive(e.record))
+      continue;
+    idle_services.push_back(k);
+  }
+  for (const auto &svc_key : idle_services) {
+    auto it = entries.find(svc_key);
+    if (it == entries.end() || it->second.cleaned)
+      continue;
+    it->second.frozen = false;
+    it->second.record["frozen"] = false;
+    it->second.record["close_requested"] = true;
+    signal_owned(it->second.record, SIGCONT);
+    try {
+      control(it->second.record, "close");
+    } catch (...) {
+      signal_owned(it->second.record, SIGTERM);
+    }
+    ++actions;
+  }
+
+  // Step 2 (Tier A): Deep-trim oldest LRU frozen background apps while keeping them resident!
+  struct Candidate {
+    std::string key;
+    std::string package;
+    gint64 bg_since;
+    bool trimmed;
+  };
+  std::vector<Candidate> candidates;
+  for (const auto &[k, e] : entries) {
+    std::string pkg = e.record.value("package", "");
+    if (e.cleaned || !e.frozen || is_unfreezable_package(pkg))
+      continue;
+    if (e.record.value("role", "") != "activity" || !alive(e.record))
+      continue;
+    if (e.foreground_service || e.audio_active || e.wake_lock_held || e.gpu_busy)
+      continue;
+    candidates.push_back({k, pkg, e.background_since_us, e.deep_trimmed});
+  }
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate &lhs, const Candidate &rhs) {
+              return lhs.bg_since < rhs.bg_since;
+            });
+
+  for (const auto &cand : candidates) {
+    if (cand.trimmed)
+      continue;
+    auto it = entries.find(cand.key);
+    if (it == entries.end() || it->second.cleaned)
+      continue;
+    thaw_family(cand.package, "lowmem-tier-a-trim", false);
+    try {
+      control(it->second.record, "trim 80");
+    } catch (...) {
+    }
+    it->second.deep_trimmed = true;
+    it->second.record["memory_trimmed"] = true;
+    publish(cand.key, false);
+    std::cerr << "SDHOST_MANAGER=lowmem_trimmed|package=" << cand.package
+              << "|avail_mb=" << avail_mb << '\n';
+    ++actions;
+    if (explicit_target_mb <= 0)
+      break; // Pace background trims one family per tick unless explicitly requested.
+  }
+
+  // Step 3 (Tier B Emergency Tombstone): Only when MemAvailable < tombstone_floor_mb
+  // and at least one already-trimmed frozen background app can hibernate cleanly.
+  avail_mb = read_available_memory_mb();
+  if (allow_tombstone && actions == 0 && avail_mb < tombstone_floor_mb &&
+      candidates.size() >= 1) {
+    const auto &oldest = candidates.front();
+    auto it = entries.find(oldest.key);
+    if (it != entries.end() && !it->second.cleaned && it->second.deep_trimmed) {
+      bool armed = arm_app_tombstone_marker(oldest.package);
+      it->second.tombstoned = armed;
+      it->second.record["tombstoned"] = armed;
+      it->second.record["close_requested"] = true;
+      thaw_family(oldest.package, "lowmem-tier-b-tombstone", false);
+      try {
+        control(it->second.record, "close");
+      } catch (...) {
+        signal_owned(it->second.record, SIGCONT);
+        signal_owned(it->second.record, SIGTERM);
+      }
+      std::cerr << "SDHOST_MANAGER=lowmem_tombstoned|package=" << oldest.package
+                << "|armed=" << (armed ? "true" : "false")
+                << "|avail_mb=" << avail_mb << '\n';
+      ++actions;
+    }
+  }
+  return actions;
+}
+
+static gboolean memory_pressure_monitor(gpointer) {
+  try {
+    bool any_frozen_app = false;
+    for (const auto &[k, e] : entries) {
+      if (!e.cleaned && e.frozen && e.record.value("role", "") == "activity") {
+        any_frozen_app = true;
+        break;
+      }
+    }
+    if (any_frozen_app) {
+      reclaim_background_memory(0, true);
+    }
+  } catch (const std::exception &ex) {
+    std::cerr << "SDHOST_MANAGER=lowmem_monitor_error|" << ex.what() << '\n';
+  }
+  return G_SOURCE_CONTINUE;
+}
+
 static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
                      const gchar *, const gchar *method, GVariant *params,
                      GDBusMethodInvocation *reply, gpointer) {
@@ -897,6 +1082,14 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           reply, g_variant_new("(tss)", (guint64)session_clipboard.seq,
                                session_clipboard.text.c_str(),
                                session_clipboard.html.c_str()));
+      return;
+    }
+    if (m == "ReclaimMemory") {
+      gint32 target_mb = 0;
+      g_variant_get(params, "(i)", &target_mb);
+      int count = reclaim_background_memory(
+          std::clamp<gint64>(target_mb, 0, 1024), false);
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(i)", count));
       return;
     }
     if (m == "RegisterHost") {
@@ -1006,6 +1199,11 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       g_variant_get(params, "(&s)", &a);
       if (!valid_package(a) || std::string(a).rfind("org.saildroid.", 0) == 0)
         throw std::runtime_error("Invalid application");
+      auto existing_it = entries.find(a);
+      if (existing_it != entries.end() && existing_it->second.tombstoned) {
+        existing_it->second.tombstoned = false;
+        existing_it->second.record["tombstoned"] = false;
+      }
       thaw_family(a, "open-app", true);
       std::vector<std::string> req = {"--package", a};
       if (!try_zygote_launch(req))
@@ -1161,6 +1359,10 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           } else if (flag == "foreground-service") {
             host.foreground_service = active;
             host.record["foreground_service"] = active;
+          } else if (flag == "permission-prompt") {
+            host.permission_prompt_until_us =
+                active ? (g_get_monotonic_time() + 75 * G_USEC_PER_SEC) : 0;
+            host.record["permission_prompt"] = active;
           } else {
             throw std::runtime_error("Invalid process flag");
           }
@@ -1381,6 +1583,12 @@ int sd_manager_main(const fs::path &root) {
   if (std::any_of(entries.begin(), entries.end(), [](const auto &item) { return has_focused_app(item.second); }))
     watch_foreground_decoders();
   ensure_orphan_timer();
+  if (!memory_pressure_timer_id) {
+    guint mem_poll_ms = static_cast<guint>(
+        std::max<gint64>(1000, env_ms("SAILDROID_LOWMEM_POLL_MS", 3000)));
+    memory_pressure_timer_id =
+        g_timeout_add(mem_poll_ms, memory_pressure_monitor, nullptr);
+  }
   ensure_zygote();
   std::cerr << "SDHOST_MANAGER=ready|pid=" << getpid()
             << "|cpu_source=" << host_topology.capacity_source

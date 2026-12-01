@@ -27,7 +27,9 @@ public final class WindowHapticsProbe {
 
     private static Object invoke(Method m, Object[] a) {
         String n = m.getName();
+        switch (n) {
         HANDLER
+        }
         throw new AssertionError("Unexpected method " + n);
     }
 
@@ -74,10 +76,10 @@ def main():
     repository = Path(__file__).resolve().parents[3]
     source = arguments.source or repository / 'scripts/device/SdWindowSession.java'
     text = source.read_text(encoding='utf-8')
-    start = '        if(n.equals("performHapticFeedback")){'
+    start = '            case "performHapticFeedback":{'
     assert text.count(start) == 1
     begin = text.index(start)
-    end = text.index('\n        }', begin) + len('\n        }')
+    end = text.index('\n            }', begin) + len('\n            }')
     branch = text[begin:end]
     with tempfile.TemporaryDirectory(prefix='saildroid-window-haptics-') as directory:
         work = Path(directory)

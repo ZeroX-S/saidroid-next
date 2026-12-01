@@ -836,9 +836,17 @@ class SdRuntimeDiagnostics {
     public static void captureUncaught() {}
     static void sampleNextActivityIfRequested(String activity) {}
     public static void write(String line) {}
+    public static android.os.Bundle captureActivityInstanceState(Activity activity) { return null; }
+    public static void saveTombstoneSnapshot(List<Intent> intents, List<android.os.Bundle> bundles) {}
+    public static boolean consumeTombstoneSnapshot(List<Intent> intents, List<android.os.Bundle> bundles) { return false; }
+    public static void clearTombstoneSnapshot() {}
+    public static void trimMemory(int level) {}
     public static UnsupportedOperationException unsupported(String owner, Method m) {
         return new UnsupportedOperationException(owner + ":" + m);
     }
+}
+class SdQqListPrefetch {
+    static void afterDrawing(android.view.View root) {}
 }
 class SdCoverSnapshot {
     static final class Frame {}

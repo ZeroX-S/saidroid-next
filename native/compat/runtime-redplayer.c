@@ -156,6 +156,9 @@ static void frame(JNIEnv *env, jobject player) {
     atomic_load(&app_frame)(env, player);
     if ((*env)->ExceptionCheck(env)) return;
     unsigned seq = atomic_fetch_add_explicit(&frame_count, 1, memory_order_relaxed);
+    const char *mode = redplayer_mode();
+    bool verbose = (mode && !strcmp(mode, "trace")) || getenv("SAILDROID_REDPLAYER_TRACE") != NULL;
+    if (!verbose && seq >= 3) return;
     if (seq >= MAX_FRAME_RECORDS) return;
     fprintf(stderr,"SDREDPLAYER=surface_frame|sequence=%u|time_ns=%lld\n", seq + 1, clock_ns());
     GetCodecInfo info = atomic_load(&app_codec_info);
@@ -186,7 +189,8 @@ static jint register_player(JNIEnv *env, jclass klass, const JNINativeMethod *me
     int config = method(methods, count, "_setConfig", "(ILjava/lang/String;J)V");
     int prepare = method(methods, count, "_prepareAsync", "()V");
     if (config < 0 || prepare < 0) return real(env, klass, methods, count);
-    jclass observed = (*env)->FindClass(env, "com/xingin/redplayercore/RedPlayerCore");
+    static const char red_player_class[] = "com/xingin/redplayercore/RedPlayerCore";
+    jclass observed = (*env)->FindClass(env, red_player_class);
     if (!observed) {
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         return real(env, klass, methods, count);

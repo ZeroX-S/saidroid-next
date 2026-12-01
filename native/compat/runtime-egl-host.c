@@ -28,6 +28,52 @@ static _Thread_local int g_sd_ctx_tracked;
  * both other writers and swaps/interval calls that read that map. The lock is
  * process-private and never spans Java callbacks or sdwindow geometry locks. */
 static pthread_rwlock_t window_mappings=PTHREAD_RWLOCK_INITIALIZER;
+static _Thread_local unsigned g_wm_write_depth;
+static _Thread_local unsigned g_wm_read_depth;
+
+static inline void wm_rdlock(void) {
+    if (g_wm_write_depth > 0 || g_wm_read_depth > 0) {
+        g_wm_read_depth++;
+        return;
+    }
+    if (pthread_rwlock_rdlock(&window_mappings) == 0) {
+        g_wm_read_depth = 1;
+    }
+}
+static inline void wm_rdunlock(void) {
+    if (g_wm_read_depth == 0) return;
+    g_wm_read_depth--;
+    if (g_wm_read_depth == 0 && g_wm_write_depth == 0) {
+        pthread_rwlock_unlock(&window_mappings);
+    }
+}
+static inline void wm_wrlock(void) {
+    if (g_wm_write_depth > 0) {
+        g_wm_write_depth++;
+        return;
+    }
+    unsigned saved_reads = g_wm_read_depth;
+    if (saved_reads > 0) {
+        g_wm_read_depth = 0;
+        pthread_rwlock_unlock(&window_mappings);
+    }
+    if (pthread_rwlock_wrlock(&window_mappings) == 0) {
+        g_wm_write_depth = 1;
+        g_wm_read_depth = saved_reads;
+    }
+}
+static inline void wm_wrunlock(void) {
+    if (g_wm_write_depth == 0) return;
+    g_wm_write_depth--;
+    if (g_wm_write_depth == 0) {
+        unsigned saved_reads = g_wm_read_depth;
+        g_wm_read_depth = 0;
+        pthread_rwlock_unlock(&window_mappings);
+        if (saved_reads > 0 && pthread_rwlock_rdlock(&window_mappings) == 0) {
+            g_wm_read_depth = saved_reads;
+        }
+    }
+}
 EGLSurface sd_egl_host_create_window(EGLDisplay d,EGLConfig c,void *window,const EGLint *attrs);
 EGLBoolean sd_egl_host_swap(EGLDisplay d,EGLSurface surface);
 EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface);
@@ -156,23 +202,23 @@ struct display_state {EGLDisplay display;int initialized;struct display_state *n
 static pthread_mutex_t displays_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct display_state *displays;
 static void initialized(EGLDisplay display,int state){pthread_mutex_lock(&displays_lock);struct display_state *found=displays;while(found&&found->display!=display)found=found->next;if(!found){found=calloc(1,sizeof(*found));if(found){found->display=display;found->next=displays;displays=found;}}if(found)found->initialized=state;pthread_mutex_unlock(&displays_lock);}
-EGLBoolean bionic_eglInitialize(EGLDisplay d,EGLint *major,EGLint *minor){EGLBoolean(*fn)(EGLDisplay,EGLint*,EGLint*)=entry("eglInitialize");if(!fn)return unsupported(0x3001);pthread_rwlock_wrlock(&window_mappings);EGLBoolean result=fn(d,major,minor);pthread_rwlock_unlock(&window_mappings);if(result)initialized(d,1);return result;}
-EGLBoolean bionic_eglTerminate(EGLDisplay d){EGLBoolean(*fn)(EGLDisplay)=entry("eglTerminate");if(!fn)return unsupported(0x3001);pthread_rwlock_wrlock(&window_mappings);EGLBoolean result=fn(d);pthread_rwlock_unlock(&window_mappings);if(result){initialized(d,0);g_sd_bound_ctx=NULL;g_sd_ctx_tracked=0;}return result;}
+EGLBoolean bionic_eglInitialize(EGLDisplay d,EGLint *major,EGLint *minor){EGLBoolean(*fn)(EGLDisplay,EGLint*,EGLint*)=entry("eglInitialize");if(!fn)return unsupported(0x3001);wm_wrlock();EGLBoolean result=fn(d,major,minor);wm_wrunlock();if(result)initialized(d,1);return result;}
+EGLBoolean bionic_eglTerminate(EGLDisplay d){EGLBoolean(*fn)(EGLDisplay)=entry("eglTerminate");if(!fn)return unsupported(0x3001);wm_wrlock();EGLBoolean result=fn(d);wm_wrunlock();if(result){initialized(d,0);g_sd_bound_ctx=NULL;g_sd_ctx_tracked=0;}return result;}
 EGLBoolean bionic_eglMakeCurrent(EGLDisplay d,EGLSurface draw,EGLSurface read,EGLContext ctx){
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface,EGLSurface,EGLContext),fn,"eglMakeCurrent");
     if(!fn)return unsupported(0x3001);
-    pthread_rwlock_rdlock(&window_mappings);
+    wm_rdlock();
     EGLBoolean result=fn(d,draw,read,ctx);
-    pthread_rwlock_unlock(&window_mappings);
+    wm_rdunlock();
     if(result){g_sd_bound_ctx=ctx;g_sd_ctx_tracked=1;}
     return result;
 }
 EGLBoolean bionic_eglDestroyContext(EGLDisplay d,EGLContext ctx){
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLContext),fn,"eglDestroyContext");
     if(!fn)return unsupported(0x3001);
-    pthread_rwlock_wrlock(&window_mappings);
+    wm_wrlock();
     EGLBoolean result=fn(d,ctx);
-    pthread_rwlock_unlock(&window_mappings);
+    wm_wrunlock();
     if(result&&g_sd_bound_ctx==ctx)g_sd_bound_ctx=NULL;
     return result;
 }
@@ -206,7 +252,7 @@ EGLDisplay bionic_eglGetDisplay(void *native) {
             fprintf(stderr,"SDHWUI=early_egl_display|native=%p|toplevel=false\n",native);
         }
     }
-    pthread_rwlock_wrlock(&window_mappings);EGLDisplay result=fn(native);pthread_rwlock_unlock(&window_mappings);return result;
+    wm_wrlock();EGLDisplay result=fn(native);wm_wrunlock();return result;
 }
 /* Successful submissions to each actual HWUI/Wayland queue. These are
  * submission counters, not display presentation timestamps. */
@@ -263,9 +309,9 @@ static void ensure_nonblocking_swap_interval(EGLDisplay d, EGLSurface surface) {
     if (need_zero) {
         EGLBoolean (*set_interval)(EGLDisplay, EGLint) = entry("eglSwapInterval");
         if (set_interval) {
-            pthread_rwlock_rdlock(&window_mappings);
+            wm_rdlock();
             (void)set_interval(d, 0);
-            pthread_rwlock_unlock(&window_mappings);
+            wm_rdunlock();
         }
     }
 }
@@ -290,9 +336,9 @@ static int submitted(EGLSurface surface,int *id_out,uint64_t *gen_out){
 EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value) {
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay, EGLSurface, EGLint, EGLint *), query, "eglQuerySurface");
     if (!query) return unsupported(0x3001);
-    pthread_rwlock_rdlock(&window_mappings);
+    wm_rdlock();
     EGLBoolean result = query(display, surface, attribute, value);
-    pthread_rwlock_unlock(&window_mappings);
+    wm_rdunlock();
     if (result && value && attribute == EGL_BUFFER_AGE_EXT) {
         /* libhybris WaylandNativeWindow rotates 3 buffers while upstream reports
          * a fixed age of 2. Report age 0 for the first 3 swaps after surface
@@ -319,9 +365,9 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
 EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface){
     EGLBoolean(*fn)(EGLDisplay,EGLSurface)=entry("eglDestroySurface");
     if(!fn)return unsupported(0x3001);
-    pthread_rwlock_wrlock(&window_mappings);
+    wm_wrlock();
     EGLBoolean result=fn(display,surface);
-    pthread_rwlock_unlock(&window_mappings);
+    wm_wrunlock();
     return result;
 }
 EGLBoolean bionic_eglDestroySurface(EGLDisplay display,EGLSurface surface){
@@ -376,13 +422,13 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay d,EGLConfig c,void *window,c
 EGLSurface sd_egl_host_create_window(EGLDisplay d,EGLConfig c,void *window,const EGLint *attrs){
     EGLSurface(*fn)(EGLDisplay,EGLConfig,void*,const EGLint*)=entry("eglCreateWindowSurface");
     if(!fn){unsupported(0x3001);return NULL;}
-    pthread_rwlock_wrlock(&window_mappings);EGLSurface result=fn(d,c,window,attrs);pthread_rwlock_unlock(&window_mappings);return result;
+    wm_wrlock();EGLSurface result=fn(d,c,window,attrs);wm_wrunlock();return result;
 }
 EGLBoolean sd_egl_host_swap(EGLDisplay d,EGLSurface surface){
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface), fn, "eglSwapBuffers");
     if(!fn)return unsupported(0x3001);
     ensure_nonblocking_swap_interval(d,surface);
-    pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,surface);pthread_rwlock_unlock(&window_mappings);return result;
+    wm_rdlock();EGLBoolean result=fn(d,surface);wm_rdunlock();return result;
 }
 EGLBoolean bionic_eglSwapInterval(EGLDisplay d,EGLint interval){
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLint), fn, "eglSwapInterval");
@@ -402,7 +448,7 @@ EGLBoolean bionic_eglSwapInterval(EGLDisplay d,EGLint interval){
             }
         }
     }
-    pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,interval);pthread_rwlock_unlock(&window_mappings);return result;
+    wm_rdlock();EGLBoolean result=fn(d,interval);wm_rdunlock();return result;
 }
 EGLSurface bionic_eglCreatePlatformWindowSurface(EGLDisplay d,EGLConfig c,void *window,const EGLAttrib *attrs){(void)d;(void)c;(void)window;(void)attrs;unsupported(0x300b);return NULL;}
 EGLClientBuffer bionic_eglGetNativeClientBufferANDROID(const void *buffer){void*(*convert)(void*)=dlsym(RTLD_DEFAULT,"sd_texture_native_client_buffer");void*result=convert?convert((void*)buffer):NULL;if(!result)unsupported(0x300c);return result;}
@@ -460,7 +506,7 @@ EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,co
     if(!fn)return bionic_eglSwapBuffers(d,surface);
     trace_swap_begin(surface);
     ensure_nonblocking_swap_interval(d,surface);
-    pthread_rwlock_rdlock(&window_mappings);EGLBoolean result=fn(d,surface,rects,count);pthread_rwlock_unlock(&window_mappings);
+    wm_rdlock();EGLBoolean result=fn(d,surface,rects,count);wm_rdunlock();
     return hwui_swapped(surface,result);
 }
 EGLBoolean bionic_eglSwapBuffersWithDamageEXT(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count){return bionic_eglSwapBuffersWithDamageKHR(d,surface,rects,count);}

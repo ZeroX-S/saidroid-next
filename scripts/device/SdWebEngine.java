@@ -197,7 +197,8 @@ public final class SdWebEngine {
                         byte[] encoded=command.toString().getBytes("UTF-8");
                         if(encoded.length>MAX_COMMAND_BYTES)throw new IOException(
                             "command too large: "+encoded.length+" bytes (limit "+MAX_COMMAND_BYTES+")");
-                        out.writeInt(encoded.length);out.write(encoded);out.flush();}
+                        out.writeInt(encoded.length);out.write(encoded);
+                        if(commands.peek()==null)out.flush();}
                 }catch(Exception failure){if(!closed)fail("write:"+failure.getClass().getSimpleName()+":"+failure.getMessage());}
             }},"sd-webview-writer");writer.setDaemon(true);writer.start();
             try(DataInputStream input=new DataInputStream(new BufferedInputStream(child.getInputStream(),65536))){

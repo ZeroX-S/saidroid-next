@@ -137,7 +137,8 @@ static GstFlowReturn render(GstAppSink*sink,void*data,bool preroll){
  int w=GST_VIDEO_INFO_WIDTH(&info),h=GST_VIDEO_INFO_HEIGHT(&info);bool changed=p->width.exchange(w)!=w;changed=(p->height.exchange(h)!=h)||changed;if(changed)p->event(5,w,h);
  bool posted=false;uint64_t hash=1469598103934665603ULL;
  const uint64_t next_n=p->frames.load(std::memory_order_relaxed)+1;
- const bool want_hash=(next_n==1||next_n%30==0);
+ static const bool media_diag=(getenv("SAILDROID_MEDIA_DIAG")!=nullptr);
+ const bool want_hash=(next_n==1||(media_diag&&next_n%30==0));
  {std::lock_guard<std::mutex>g(p->surface_mutex);if(p->window&&!p->quit){
   // Native-window producers may call Java while dequeuing or posting buffers.
   // Attach once per streaming thread and detach before ART's TLS cleanup.
@@ -171,7 +172,7 @@ static GstFlowReturn render(GstAppSink*sink,void*data,bool preroll){
    }else fprintf(stderr,"SDMEDIA=surface_lock_error|id=%ld|code=%d\n",p->id,rc);
   }
  }}
- if(posted){uint64_t n=++p->frames;if(n==1){p->event(200,3);fprintf(stderr,"SDMEDIA=first_frame|id=%ld|size=%dx%d|queue=android-native-window\n",p->id,w,h);}if(n==1||n%30==0)fprintf(stderr,"SDMEDIA=frame|id=%ld|n=%llu|pts_ns=%llu|hash=%016llx|preroll=%d\n",p->id,(unsigned long long)n,(unsigned long long)GST_BUFFER_PTS(buffer),(unsigned long long)hash,preroll);}
+ if(posted){uint64_t n=++p->frames;if(n==1){p->event(200,3);fprintf(stderr,"SDMEDIA=first_frame|id=%ld|size=%dx%d|queue=android-native-window\n",p->id,w,h);}if(want_hash)fprintf(stderr,"SDMEDIA=frame|id=%ld|n=%llu|pts_ns=%llu|hash=%016llx|preroll=%d\n",p->id,(unsigned long long)n,(unsigned long long)GST_BUFFER_PTS(buffer),(unsigned long long)hash,preroll);}
  gst_video_frame_unmap(&frame);gst_sample_unref(sample);return GST_FLOW_OK;
 }
 static GstFlowReturn sample_cb(GstAppSink*s,gpointer p){return render(s,p,false);}static GstFlowReturn preroll_cb(GstAppSink*s,gpointer p){return render(s,p,true);}
@@ -200,6 +201,17 @@ static bool ensure_gstreamer(JNIEnv*e){
  if(!gstreamer_ready)fail(e,"java/io/IOException","GStreamer media backend is unavailable");
  return gstreamer_ready;
 }
+static void element_setup(GstElement*,GstElement*elem,gpointer){
+ if(!elem)return;
+ GObjectClass*klass=G_OBJECT_GET_CLASS(elem);
+ if(!klass)return;
+ const gchar*type_name=G_OBJECT_TYPE_NAME(elem);
+ if(type_name&&!strncmp(type_name,"GstAvDec",8)&&g_object_class_find_property(klass,"max-threads")){
+  g_object_set(elem,"max-threads",4,nullptr);
+ }else if(type_name&&!strcmp(type_name,"GstVideoConvert")&&g_object_class_find_property(klass,"n-threads")){
+  g_object_set(elem,"n-threads",2,nullptr);
+ }
+}
 static bool configure(JNIEnv*e,std::shared_ptr<Player>p,const char*uri,bool retrieve=false){
  if(p->configured){fail(e,"java/lang/IllegalStateException","Data source already set");return false;}
  if(!ensure_gstreamer(e))return false;
@@ -207,7 +219,10 @@ static bool configure(JNIEnv*e,std::shared_ptr<Player>p,const char*uri,bool retr
  if(!p->pipe||!p->sink||!audio){fail(e,"java/io/IOException","GStreamer playbin/appsink/pulsesink unavailable");return false;}
  GstCaps*caps=gst_caps_new_simple("video/x-raw","format",G_TYPE_STRING,"RGBA",nullptr);gst_app_sink_set_caps(GST_APP_SINK(p->sink),caps);gst_caps_unref(caps);
  g_object_set(p->sink,"sync",!retrieve,"max-buffers",2,"drop",TRUE,"enable-last-sample",FALSE,nullptr);GstAppSinkCallbacks cb{};if(!retrieve){cb.new_sample=sample_cb;cb.new_preroll=preroll_cb;}gst_app_sink_set_callbacks(GST_APP_SINK(p->sink),&cb,p.get(),nullptr);
- g_object_set(p->pipe,"video-sink",p->sink,"audio-sink",audio,"uri",uri,"volume",(double)((p->left+p->right)/2),nullptr);
+ // GST_PLAY_FLAG_VIDEO (0x1) | GST_PLAY_FLAG_AUDIO (0x2) | GST_PLAY_FLAG_NATIVE_AUDIO (0x20):
+ // omit soft-colorbalance and deinterlace elements so video frames avoid redundant CPU passes.
+ g_object_set(p->pipe,"flags",0x23,"video-sink",p->sink,"audio-sink",audio,"uri",uri,"volume",(double)((p->left+p->right)/2),nullptr);
+ g_signal_connect(p->pipe,"element-setup",G_CALLBACK(element_setup),nullptr);
  g_signal_connect(p->pipe,"source-setup",G_CALLBACK(source_setup),p.get());p->bus=gst_element_get_bus(p->pipe);p->configured=true;p->worker=std::thread([raw=p.get()]{raw->bus_loop();});
  fprintf(stderr,"SDMEDIA=data_source|id=%ld|kind=%s|length=%lld|backend=gstreamer|purpose=%s\n",p->id,p->fd>=0?"bounded-fd":p->java_source?"android-media-data-source":"uri",(long long)p->length,retrieve?"metadata":"playback");return true;
 }

@@ -1,7 +1,15 @@
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
 
 /** Explicit, one-shot diagnostics on the authenticated application control socket. */
@@ -135,5 +143,212 @@ public final class SdRuntimeDiagnostics {
         }
         try{SdServices.activityManager().dumpBroadcasts();}catch(IllegalStateException notApplication){}
         if(System.getProperty("saidroid.apk")!=null)for(android.content.pm.PackageParser.Activity receiver:SdApkPackage.parsed().receivers)for(android.content.pm.PackageParser.ActivityIntentInfo filter:receiver.intents)for(int i=0;i<filter.countActions();i++)write("SDDIAGNOSTICS=manifest_receiver|class="+receiver.info.name+"|process="+receiver.info.processName+"|action="+filter.getAction(i));
+    }
+
+    private static final int TOMBSTONE_MAGIC = 0x53445442; // "SDTB"
+    private static final int TOMBSTONE_VERSION = 1;
+    private static final int MAX_TOMBSTONE_ENTRIES = 6;
+    private static final int MAX_PARCEL_BYTES = 512 * 1024;
+
+    private static File tombstoneDir() {
+        if (SdApkPackage.DATA == null || SdApkPackage.DATA.isEmpty()) return null;
+        File cache = new File(SdApkPackage.DATA, "cache");
+        if (!cache.isDirectory() && !cache.mkdirs()) return null;
+        if (Files.isSymbolicLink(cache.toPath())) return null;
+        return cache;
+    }
+
+    public static android.os.Bundle captureActivityInstanceState(android.app.Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return null;
+        try {
+            android.app.ActivityThread thread = android.app.ActivityThread.currentActivityThread();
+            if (thread == null || thread.getInstrumentation() == null) return null;
+            android.os.Bundle state = new android.os.Bundle();
+            thread.getInstrumentation().callActivityOnSaveInstanceState(activity, state);
+            return state.isEmpty() ? null : state;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] marshallSafe(android.os.Parcelable value) {
+        if (value == null) return new byte[0];
+        android.os.Parcel parcel = android.os.Parcel.obtain();
+        try {
+            value.writeToParcel(parcel, 0);
+            if (parcel.hasFileDescriptors()) return new byte[0];
+            byte[] bytes = parcel.marshall();
+            return (bytes != null && bytes.length <= MAX_PARCEL_BYTES) ? bytes : new byte[0];
+        } catch (Throwable ignored) {
+            return new byte[0];
+        } finally {
+            parcel.recycle();
+        }
+    }
+
+    public static void saveTombstoneSnapshot(List<android.content.Intent> intents,
+                                             List<android.os.Bundle> bundles) {
+        try {
+            if ("org.saildroid.manager".equals(SdApkPackage.NAME) || intents == null || intents.isEmpty()) return;
+            File cache = tombstoneDir();
+            if (cache == null) return;
+            File apk = new File(SdApkPackage.APK);
+            if (!apk.isFile()) return;
+            int total = intents.size();
+            int startIdx = Math.max(0, total - MAX_TOMBSTONE_ENTRIES);
+            int count = total - startIdx;
+            File tmp = File.createTempFile(".saildroid-tombstone-", ".tmp", cache);
+            boolean ok = false;
+            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(tmp), 8192))) {
+                out.writeInt(TOMBSTONE_MAGIC);
+                out.writeInt(TOMBSTONE_VERSION);
+                out.writeLong(apk.length());
+                out.writeLong(apk.lastModified());
+                out.writeInt(count);
+                for (int i = startIdx; i < total; i++) {
+                    byte[] intentBytes = marshallSafe(intents.get(i));
+                    byte[] bundleBytes = (bundles != null && i < bundles.size())
+                            ? marshallSafe(bundles.get(i)) : new byte[0];
+                    out.writeInt(intentBytes.length);
+                    if (intentBytes.length > 0) out.write(intentBytes);
+                    out.writeInt(bundleBytes.length);
+                    if (bundleBytes.length > 0) out.write(bundleBytes);
+                }
+                out.flush();
+                ok = true;
+            } finally {
+                if (!ok) tmp.delete();
+            }
+            if (ok) {
+                File target = new File(cache, ".saildroid-tombstone-v1.bin");
+                Files.move(tmp.toPath(), target.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                write("SDTOMBSTONE=saved|package=" + SdApkPackage.NAME + "|activities=" + count);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static boolean isTombstoneArmed() {
+        try {
+            File cache = tombstoneDir();
+            if (cache == null) return false;
+            return Files.exists(new File(cache, ".saildroid-tombstone-armed").toPath(), LinkOption.NOFOLLOW_LINKS);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean consumeTombstoneSnapshot(List<android.content.Intent> outIntents,
+                                                   List<android.os.Bundle> outBundles) {
+        try {
+            File cache = tombstoneDir();
+            if (cache == null) return false;
+            File armed = new File(cache, ".saildroid-tombstone-armed");
+            File snap = new File(cache, ".saildroid-tombstone-v1.bin");
+            if (!Files.exists(armed.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
+            Files.deleteIfExists(armed.toPath());
+            if (!Files.isRegularFile(snap.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
+            byte[] rawSnapshot = Files.readAllBytes(snap.toPath());
+            Files.deleteIfExists(snap.toPath());
+            File apk = new File(SdApkPackage.APK);
+            if (!apk.isFile() || rawSnapshot.length > 4 * 1024 * 1024) return false;
+            try (DataInputStream in = new DataInputStream(
+                    new BufferedInputStream(new java.io.ByteArrayInputStream(rawSnapshot)))) {
+                if (in.readInt() != TOMBSTONE_MAGIC || in.readInt() != TOMBSTONE_VERSION) return false;
+                if (in.readLong() != apk.length() || in.readLong() != apk.lastModified()) return false;
+                int count = in.readInt();
+                if (count <= 0 || count > MAX_TOMBSTONE_ENTRIES) return false;
+                for (int i = 0; i < count; i++) {
+                    int ilen = in.readInt();
+                    if (ilen <= 0 || ilen > MAX_PARCEL_BYTES) return false;
+                    byte[] ibytes = new byte[ilen];
+                    in.readFully(ibytes);
+                    android.os.Parcel ip = android.os.Parcel.obtain();
+                    android.content.Intent intent;
+                    try {
+                        ip.unmarshall(ibytes, 0, ilen);
+                        ip.setDataPosition(0);
+                        intent = android.content.Intent.CREATOR.createFromParcel(ip);
+                    } finally {
+                        ip.recycle();
+                    }
+                    int blen = in.readInt();
+                    if (blen < 0 || blen > MAX_PARCEL_BYTES) return false;
+                    android.os.Bundle bundle = null;
+                    if (blen > 0) {
+                        byte[] bbytes = new byte[blen];
+                        in.readFully(bbytes);
+                        android.os.Parcel bp = android.os.Parcel.obtain();
+                        try {
+                            bp.unmarshall(bbytes, 0, blen);
+                            bp.setDataPosition(0);
+                            bundle = android.os.Bundle.CREATOR.createFromParcel(bp);
+                        } catch (Throwable ignored) {
+                            bundle = null;
+                        } finally {
+                            bp.recycle();
+                        }
+                    }
+                    outIntents.add(intent);
+                    outBundles.add(bundle);
+                }
+            }
+            write("SDTOMBSTONE=restored|package=" + SdApkPackage.NAME + "|activities=" + outIntents.size());
+            return !outIntents.isEmpty();
+        } catch (Throwable failure) {
+            outIntents.clear();
+            outBundles.clear();
+            write("SDTOMBSTONE=restore_skipped|cause=" + failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    public static void clearTombstoneSnapshot() {
+        try {
+            File cache = tombstoneDir();
+            if (cache == null) return;
+            File armed = new File(cache, ".saildroid-tombstone-armed");
+            if (Files.exists(armed.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                write("SDTOMBSTONE=armed_preserved|package=" + SdApkPackage.NAME);
+                return;
+            }
+            Files.deleteIfExists(new File(cache, ".saildroid-tombstone-v1.bin").toPath());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void trimMemory(final int level) {
+        final android.os.Looper main = android.os.Looper.getMainLooper();
+        if (main == null) return;
+        Runnable task = new Runnable() {
+            @Override public void run() {
+                try {
+                    android.app.Application app = android.app.ActivityThread.currentApplication();
+                    if (app != null) {
+                        try { app.onTrimMemory(level); } catch (Throwable ignored) {}
+                    }
+                    try {
+                        android.view.WindowManagerGlobal.getInstance().trimMemory(level);
+                    } catch (Throwable ignored) {
+                    }
+                    if (level >= 60) {
+                        try {
+                            dalvik.system.VMRuntime.getRuntime().requestConcurrentGC();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    write("SDMEMORY=trimmed|pid=" + android.os.Process.myPid() + "|level=" + level);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        if (android.os.Looper.myLooper() == main) {
+            task.run();
+        } else {
+            android.os.Message msg = android.os.Message.obtain(new android.os.Handler(main), task);
+            msg.setAsynchronous(true);
+            msg.getTarget().sendMessage(msg);
+        }
     }
 }

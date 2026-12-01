@@ -469,3 +469,224 @@ int32_t sd_shared_dex_extract(void *archive, const void *entry, uint8_t *bytes, 
     errno = saved_errno;
     return result;
 }
+
+/* Native Android packers compiled against Bionic libc++ (sizeof(std::string) == 24)
+ * may construct or hot-patch art::DexFile objects whose fields after location_
+ * sit 8 bytes earlier than host libstdc++ (sizeof(std::string) == 32).
+ * Interposing DexFile lookup entry points converts such objects in-place into
+ * valid host libstdc++ art::StandardDexFile instances without touching Android
+ * library .text pages. */
+typedef const void *(*dex_find_type_id_fn)(const void *, const char *);
+typedef const void *(*dex_find_string_id_fn)(const void *, const char *);
+typedef const void *(*dex_find_class_def_fn)(const void *, uint16_t);
+static dex_find_type_id_fn g_real_find_type_id;
+static dex_find_string_id_fn g_real_find_string_id;
+static dex_find_class_def_fn g_real_find_class_def;
+static uintptr_t g_host_standard_dex_vptr;
+static pthread_once_t g_dex_find_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_dex_repair_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void resolve_dex_find_symbols(void) {
+    static const char sym_type[] = "_ZNK3art7DexFile10FindTypeIdEPKc";
+    static const char sym_str[] = "_ZNK3art7DexFile12FindStringIdEPKc";
+    static const char sym_cls[] = "_ZNK3art7DexFile12FindClassDefENS_3dex9TypeIndexE";
+    static const char sym_vtv[] = "_ZTVN3art15StandardDexFileE";
+
+    g_real_find_type_id = (dex_find_type_id_fn)dlsym(RTLD_NEXT, sym_type);
+    g_real_find_string_id = (dex_find_string_id_fn)dlsym(RTLD_NEXT, sym_str);
+    g_real_find_class_def = (dex_find_class_def_fn)dlsym(RTLD_NEXT, sym_cls);
+    void *vtv = dlsym(RTLD_NEXT, sym_vtv);
+
+    const char *root = getenv("ANDROID_ROOT");
+    if (root && (!g_real_find_type_id || !g_real_find_string_id || !g_real_find_class_def || !vtv)) {
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s/lib/libdexfile.so", root);
+        if (n > 0 && n < (int)sizeof(path)) {
+            void *h = dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+            if (h) {
+                if (!g_real_find_type_id)
+                    g_real_find_type_id = (dex_find_type_id_fn)dlsym(h, sym_type);
+                if (!g_real_find_string_id)
+                    g_real_find_string_id = (dex_find_string_id_fn)dlsym(h, sym_str);
+                if (!g_real_find_class_def)
+                    g_real_find_class_def = (dex_find_class_def_fn)dlsym(h, sym_cls);
+                if (!vtv)
+                    vtv = dlsym(h, sym_vtv);
+                dlclose(h);
+            }
+        }
+    }
+    if (vtv)
+        g_host_standard_dex_vptr = (uintptr_t)vtv + 16;
+}
+
+static void convert_libcpp_string_to_gnu_inplace(uintptr_t *loc_slots) {
+    /* On 64-bit little-endian ARM64:
+     *   libc++ std::__1::string (24B at loc_slots[0..2]):
+     *     short: (byte0 & 1) == 0, len = byte0 >> 1, data = &byte[1]
+     *     long:  (byte0 & 1) == 1, cap = (loc_slots[0] & ~1) - 1,
+     *            len = loc_slots[1], ptr = (char *)loc_slots[2]
+     *   libstdc++ std::__cxx11::string (32B at loc_slots[0..3]):
+     *     loc_slots[0] = ptr (&loc_slots[2] for SSO len <= 15, else heap)
+     *     loc_slots[1] = len
+     *     loc_slots[2..3] = local_buf[16] (or loc_slots[2] = cap for heap) */
+    uint8_t raw[24];
+    memcpy(raw, loc_slots, sizeof(raw));
+    if ((raw[0] & 1u) != 0) {
+        size_t cap_word = 0, slen = 0;
+        uintptr_t sptr = 0;
+        memcpy(&cap_word, raw + 0, 8);
+        memcpy(&slen, raw + 8, 8);
+        memcpy(&sptr, raw + 16, 8);
+        if (sptr >= 0x10000 && slen < (1u << 20)) {
+            size_t cap = (cap_word & ~(size_t)1) > 0 ? ((cap_word & ~(size_t)1) - 1) : slen;
+            if (cap < slen)
+                cap = slen;
+            loc_slots[0] = sptr;
+            loc_slots[1] = slen;
+            loc_slots[2] = cap;
+            loc_slots[3] = 0;
+            return;
+        }
+    } else {
+        size_t slen = (size_t)(raw[0] >> 1);
+        if (slen <= 22) {
+            if (slen <= 15) {
+                char *local = (char *)&loc_slots[2];
+                loc_slots[0] = (uintptr_t)local;
+                loc_slots[1] = slen;
+                memset(local, 0, 16);
+                if (slen > 0)
+                    memcpy(local, raw + 1, slen);
+                return;
+            }
+            char *dup = (char *)malloc(slen + 1);
+            if (dup) {
+                memcpy(dup, raw + 1, slen);
+                dup[slen] = '\0';
+                loc_slots[0] = (uintptr_t)dup;
+                loc_slots[1] = slen;
+                loc_slots[2] = slen;
+                loc_slots[3] = 0;
+                return;
+            }
+        }
+    }
+    /* Fallback: valid empty SSO libstdc++ string */
+    char *local = (char *)&loc_slots[2];
+    loc_slots[0] = (uintptr_t)local;
+    loc_slots[1] = 0;
+    loc_slots[2] = 0;
+    loc_slots[3] = 0;
+}
+
+static void repair_libcpp_dexfile_layout_if_needed(const void *dex_file) {
+    if (!dex_file)
+        return;
+    uintptr_t *slots = (uintptr_t *)(uintptr_t)dex_file;
+    uintptr_t begin = slots[1];
+    uintptr_t size = slots[2];
+    if (begin < 0x10000 || size < 112)
+        return;
+    /* Fast path for normal host DexFiles: header_ == begin_. */
+    if (__atomic_load_n(&slots[10], __ATOMIC_ACQUIRE) == begin)
+        return;
+
+    pthread_mutex_lock(&g_dex_repair_lock);
+    if (slots[10] == begin || slots[9] != begin) {
+        pthread_mutex_unlock(&g_dex_repair_lock);
+        return;
+    }
+    const uint8_t *hdr = (const uint8_t *)begin;
+    if (memcmp(hdr, "dex\n", 4) != 0) {
+        pthread_mutex_unlock(&g_dex_repair_lock);
+        return;
+    }
+
+    uint32_t checksum = 0, file_size = 0;
+    uint32_t str_sz = 0, str_off = 0, type_sz = 0, type_off = 0;
+    uint32_t proto_sz = 0, proto_off = 0, field_sz = 0, field_off = 0;
+    uint32_t meth_sz = 0, meth_off = 0, cls_sz = 0, cls_off = 0;
+    memcpy(&checksum, hdr + 8, 4);
+    memcpy(&file_size, hdr + 32, 4);
+    memcpy(&str_sz, hdr + 56, 4);
+    memcpy(&str_off, hdr + 60, 4);
+    memcpy(&type_sz, hdr + 64, 4);
+    memcpy(&type_off, hdr + 68, 4);
+    memcpy(&proto_sz, hdr + 72, 4);
+    memcpy(&proto_off, hdr + 76, 4);
+    memcpy(&field_sz, hdr + 80, 4);
+    memcpy(&field_off, hdr + 84, 4);
+    memcpy(&meth_sz, hdr + 88, 4);
+    memcpy(&meth_off, hdr + 92, 4);
+    memcpy(&cls_sz, hdr + 96, 4);
+    memcpy(&cls_off, hdr + 100, 4);
+
+    if (file_size < 112 || file_size > size) {
+        pthread_mutex_unlock(&g_dex_repair_lock);
+        return;
+    }
+
+    Dl_info vinfo;
+    memset(&vinfo, 0, sizeof(vinfo));
+    (void)dladdr((const void *)slots[0], &vinfo);
+    bool from_android_dexfile = (!vinfo.dli_fname || strstr(vinfo.dli_fname, "android-libs") != NULL);
+
+    if (from_android_dexfile) {
+        if (g_host_standard_dex_vptr)
+            slots[0] = g_host_standard_dex_vptr;
+        convert_libcpp_string_to_gnu_inplace(&slots[5]);
+    }
+    slots[3] = begin;
+    slots[4] = file_size;
+    slots[9] = (uintptr_t)checksum;
+    slots[11] = str_sz ? (begin + str_off) : 0;
+    slots[12] = type_sz ? (begin + type_off) : 0;
+    slots[13] = field_sz ? (begin + field_off) : 0;
+    slots[14] = meth_sz ? (begin + meth_off) : 0;
+    slots[15] = proto_sz ? (begin + proto_off) : 0;
+    slots[16] = cls_sz ? (begin + cls_off) : 0;
+    for (int i = 17; i <= 23; i++)
+        slots[i] = 0;
+    uint8_t *tail = (uint8_t *)&slots[24];
+    tail[0] = 0; /* is_compact_dex_ = false */
+    uint32_t domain = 2u; /* hiddenapi::Domain::kApplication */
+    memcpy(tail + 4, &domain, sizeof(domain));
+    /* Publish header_ == begin_ last with release semantics for lock-free readers. */
+    __atomic_store_n(&slots[10], begin, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_dex_repair_lock);
+
+    fprintf(stderr,
+            "SDDEX_ABI_REPAIR=converted|df=%p|begin=%p|size=%zu|cls=%u|host_vptr=%p\n",
+            dex_file, (const void *)begin, (size_t)size, cls_sz, (const void *)slots[0]);
+}
+
+const void *sd_dex_find_type_id(const void *dex_file, const char *descriptor)
+    __asm__("_ZNK3art7DexFile10FindTypeIdEPKc");
+const void *sd_dex_find_type_id(const void *dex_file, const char *descriptor) {
+    pthread_once(&g_dex_find_once, resolve_dex_find_symbols);
+    repair_libcpp_dexfile_layout_if_needed(dex_file);
+    if (!g_real_find_type_id)
+        return NULL;
+    return g_real_find_type_id(dex_file, descriptor);
+}
+
+const void *sd_dex_find_string_id(const void *dex_file, const char *cstr)
+    __asm__("_ZNK3art7DexFile12FindStringIdEPKc");
+const void *sd_dex_find_string_id(const void *dex_file, const char *cstr) {
+    pthread_once(&g_dex_find_once, resolve_dex_find_symbols);
+    repair_libcpp_dexfile_layout_if_needed(dex_file);
+    if (!g_real_find_string_id)
+        return NULL;
+    return g_real_find_string_id(dex_file, cstr);
+}
+
+const void *sd_dex_find_class_def(const void *dex_file, uint16_t type_idx)
+    __asm__("_ZNK3art7DexFile12FindClassDefENS_3dex9TypeIndexE");
+const void *sd_dex_find_class_def(const void *dex_file, uint16_t type_idx) {
+    pthread_once(&g_dex_find_once, resolve_dex_find_symbols);
+    repair_libcpp_dexfile_layout_if_needed(dex_file);
+    if (!g_real_find_class_def)
+        return NULL;
+    return g_real_find_class_def(dex_file, type_idx);
+}

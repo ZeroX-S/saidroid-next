@@ -30,4 +30,5 @@ public final class HostApi {
     public static native void releaseWakeLock(String sessionId, boolean cancelScreenPause);
     public static native void clipboardPut(long seq, String originPackage, String text, String html);
     public static native String[] clipboardGet();
+    public static native int reclaimMemory(int targetFreeMb);
 }

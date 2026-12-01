@@ -43,7 +43,7 @@ public final class SdAppRegistry {
     public static List<JSONObject> installed(){ArrayList<JSONObject> result=new ArrayList<JSONObject>();File[] dirs=APPS.listFiles();if(dirs!=null)for(File dir:dirs)if(validName(dir.getName()))try{result.add(get(dir.getName()));}catch(Exception ignored){System.err.println("APP_REGISTRY=invalid_record|package="+dir.getName());}return result;}
     private static final class StopLock implements Closeable {
         final RandomAccessFile file;final FileLock lock;
-        StopLock(String name)throws IOException{try{if(new JSONObject(NativeHost.state(name)).optBoolean("running"))throw new IOException("请先关闭应用，再更新或卸载。");}catch(IOException failure){throw failure;}catch(Exception failure){throw new IOException("应用状态不可用",failure);}File runtime=new File(System.getProperty("saidroid.runtime.directory","/run/user/"+android.os.Process.myUid()+"/saildroid"));directory(runtime);file=new RandomAccessFile(new File(runtime,name+".lock"),"rw");FileLock held;
+        StopLock(String name)throws IOException{if(!Boolean.getBoolean("saidroid.cli.offline")){try{String rawState=NativeHost.state(name);if(rawState!=null&&!rawState.isEmpty()&&new JSONObject(rawState).optBoolean("running"))throw new IOException("请先关闭应用，再更新、重编 AOT 或卸载。");}catch(IOException failure){throw failure;}catch(Exception failure){throw new IOException("应用状态不可用",failure);}}File runtime=new File(System.getProperty("saidroid.runtime.directory","/run/user/"+android.os.Process.myUid()+"/saildroid"));directory(runtime);file=new RandomAccessFile(new File(runtime,name+".lock"),"rw");FileLock held;
             try{held=file.getChannel().tryLock();}catch(OverlappingFileLockException busy){held=null;}
             if(held==null){file.close();throw new IOException("请先关闭应用，再更新或卸载。");}lock=held;}
         public void close()throws IOException{lock.release();file.close();}
@@ -111,5 +111,49 @@ public final class SdAppRegistry {
     public static synchronized void refreshLaunchers()throws Exception{for(JSONObject record:installed())writeDesktop(record);}
     public static synchronized void uninstall(String name)throws Exception{get(name);try(StopLock stopped=new StopLock(name)){File entry=new File(DESKTOP,desktopId(name)+".desktop");File legacy=new File(DESKTOP,"saildroid-"+name+".desktop");if(entry.exists()&&!entry.delete())throw new IOException("无法移除启动图标");if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");File activation=legacyActivationFile(name);if(activation.exists()&&!activation.delete())throw new IOException("无法移除启动入口");deleteTree(app(name));}}
     static void deleteTree(File file)throws IOException{if(file.isDirectory()&&new File(file.getParentFile().getCanonicalFile(),file.getName()).getAbsolutePath().equals(file.getCanonicalPath())){File[] children=file.listFiles();if(children==null)throw new IOException("无法读取卸载目录");for(File child:children)deleteTree(child);}if(file.exists()&&!file.delete())throw new IOException("无法移除文件 "+file.getName());}
+    public static synchronized JSONObject compileAppAot(String name,Progress progress)throws Exception{
+        JSONObject record=get(name);
+        try(StopLock stopped=new StopLock(name)){
+            File appDir=app(name),recordFile=child(appDir,"record.json");
+            File apk=new File(record.getString("apk")).getCanonicalFile();
+            File versionDir=apk.getParentFile();
+            if(!apk.isFile()||versionDir==null||!versionDir.toPath().startsWith(child(appDir,"versions").getCanonicalFile().toPath())){
+                throw new IOException("安装记录中的 APK 路径无效");
+            }
+            PackageParser parser=new PackageParser();
+            PackageParser.Package metadata=parser.parsePackage(apk,0);
+            JSONObject aot=InstallAot.build(metadata,versionDir,record,progress);
+            record.put("installAot",aot);
+            write(recordFile,record);
+            return aot;
+        }
+    }
+    public static synchronized JSONObject compileAllInstalledAot(boolean onlyMissing,Progress progress)throws Exception{
+        List<JSONObject> apps=installed();
+        int ready=0,skipped=0,failed=0;
+        JSONArray details=new JSONArray();
+        for(int i=0;i<apps.size();i++){
+            JSONObject rec=apps.get(i);
+            String pkg=rec.getString("package");
+            String label=rec.optString("label",pkg);
+            if(onlyMissing&&CompatStatusProbe.isAppAotReady(rec)&&"saildroid-installer".equals(rec.optJSONObject("installAot")==null?"":rec.optJSONObject("installAot").optString("generator"))){
+                skipped++;
+                continue;
+            }
+            if(progress!=null)progress.update("("+ (i+1) +"/"+ apps.size() +") 正在为 "+label+" 编译 AOT…");
+            try{
+                JSONObject aot=compileAppAot(pkg,progress);
+                String st=aot.optString("status","failed");
+                if("ready".equals(st))ready++;
+                else if("skipped".equals(st))skipped++;
+                else failed++;
+                details.put(new JSONObject().put("package",pkg).put("aot",aot));
+            }catch(Exception err){
+                failed++;
+                details.put(new JSONObject().put("package",pkg).put("error",err.getMessage()));
+            }
+        }
+        return new JSONObject().put("total",apps.size()).put("ready",ready).put("skipped",skipped).put("failed",failed).put("details",details);
+    }
     public static void launch(String name)throws Exception{JSONObject record=get(name);if(record.isNull("launchActivity"))throw new IOException("此应用没有启动入口");NativeHost.open(name);}
 }

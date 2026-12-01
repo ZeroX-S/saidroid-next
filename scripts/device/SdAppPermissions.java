@@ -40,9 +40,12 @@ public final class SdAppPermissions {
     private final Map<String, Integer> declarations = new HashMap<String, Integer>();
     private final Map<String, Integer> platformDeclarations = new HashMap<String, Integer>();
     private final Set<String> requested = new HashSet<String>();
+    private static final Set<String> SESSION_GRANTS = Collections.synchronizedSet(new HashSet<String>());
     private Properties cachedDecisions;
     private long cachedDecisionsMtime = Long.MIN_VALUE;
     private long cachedDecisionsLength = -1L;
+    private long cachedSfosMtime = Long.MIN_VALUE;
+    private long cachedSfosLength = -1L;
 
     public SdAppPermissions(String apk, String expectedPackage) throws Exception {
         if (apk == null) throw new IllegalArgumentException("APK path is required");
@@ -242,14 +245,27 @@ public final class SdAppPermissions {
         return base == PermissionInfo.PROTECTION_NORMAL || base == PermissionInfo.PROTECTION_SIGNATURE;
     }
 
+    public void grantSessionOnly(java.util.Collection<String> names) {
+        if (!SdApkPackage.NAME.equals(owner) || names == null) return;
+        for (String name : names) {
+            if (name != null && canRequest(name) && supported(name)) {
+                SESSION_GRANTS.add(owner + "|" + name);
+            }
+        }
+    }
+
     private boolean runtimeGranted(String permission) {
+        if (SdApkPackage.NAME.equals(owner) && SESSION_GRANTS.contains(owner + "|" + permission)) {
+            return true;
+        }
         Properties state = decisions();
         String decision = state.getProperty(permission);
         if ("granted".equals(decision)) return true;
         // An explicit READ denial remains authoritative for existing records.
         return decision == null && android.os.Build.VERSION.SDK_INT == 28
-                && READ_STORAGE.equals(permission) && canRequest(WRITE_STORAGE)
-                && "granted".equals(state.getProperty(WRITE_STORAGE)) && supported(WRITE_STORAGE);
+                && READ_STORAGE.equals(permission) && (SESSION_GRANTS.contains(owner + "|" + WRITE_STORAGE)
+                || (canRequest(WRITE_STORAGE) && "granted".equals(state.getProperty(WRITE_STORAGE))
+                && supported(WRITE_STORAGE)));
     }
 
     private File decisionFile() {
@@ -257,35 +273,85 @@ public final class SdAppPermissions {
         return new File(SdApkPackage.DATA, "saildroid-runtime-permissions.properties");
     }
 
+    private File sfosDecisionFile() {
+        return new File("/var/lib/saildroid-app-permissions", owner + ".properties");
+    }
+
+    private static Properties readSfosProperties(File sfosFile, String expectedOwner) {
+        if (sfosFile == null) return null;
+        Path sfosPath = sfosFile.toPath();
+        if (!Files.exists(sfosPath, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isRegularFile(sfosPath, LinkOption.NOFOLLOW_LINKS)) {
+            return null;
+        }
+        Properties loaded = new Properties();
+        try (FileInputStream in = new FileInputStream(sfosFile)) {
+            loaded.load(in);
+        } catch (IOException ignored) {
+            return null;
+        }
+        if (!expectedOwner.equals(loaded.getProperty("package"))) {
+            return null;
+        }
+        Properties filtered = new Properties();
+        for (String name : loaded.stringPropertyNames()) {
+            if (name.startsWith("android.permission.")) {
+                String val = loaded.getProperty(name);
+                if ("granted".equals(val) || "denied".equals(val)) {
+                    filtered.setProperty(name, val);
+                }
+            }
+        }
+        return filtered;
+    }
+
     private synchronized Properties decisions() {
         if (!SdApkPackage.NAME.equals(owner)) return new Properties();
         File rawFile = decisionFile();
         Path path = rawFile.toPath();
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
-            if (cachedDecisions == null || cachedDecisionsLength != 0L) {
-                cachedDecisions = new Properties();
-                cachedDecisionsLength = 0L;
-                cachedDecisionsMtime = 0L;
-            }
-            return cachedDecisions;
-        }
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+        boolean rawExists = Files.exists(path, LinkOption.NOFOLLOW_LINKS);
+        if (rawExists && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalStateException("Runtime permission record must be a regular file");
         }
-        long len = rawFile.length();
-        long mtime = rawFile.lastModified();
-        if (cachedDecisions != null && len == cachedDecisionsLength && mtime == cachedDecisionsMtime) {
+        long len = rawExists ? rawFile.length() : 0L;
+        long mtime = rawExists ? rawFile.lastModified() : 0L;
+
+        File sfosFile = sfosDecisionFile();
+        Path sfosPath = sfosFile.toPath();
+        boolean sfosExists = Files.exists(sfosPath, LinkOption.NOFOLLOW_LINKS)
+                && Files.isRegularFile(sfosPath, LinkOption.NOFOLLOW_LINKS);
+        long sfosLen = sfosExists ? sfosFile.length() : 0L;
+        long sfosMtime = sfosExists ? sfosFile.lastModified() : 0L;
+
+        if (cachedDecisions != null && len == cachedDecisionsLength && mtime == cachedDecisionsMtime
+                && sfosLen == cachedSfosLength && sfosMtime == cachedSfosMtime) {
             return cachedDecisions;
         }
-        Properties result = new Properties();
-        try (FileInputStream input = new FileInputStream(rawFile)) {
-            result.load(input);
-        } catch (IOException failure) {
-            throw new IllegalStateException("Cannot read runtime grants", failure);
+
+        Properties localProps = new Properties();
+        if (rawExists) {
+            try (FileInputStream input = new FileInputStream(rawFile)) {
+                localProps.load(input);
+            } catch (IOException failure) {
+                throw new IllegalStateException("Cannot read runtime grants", failure);
+            }
         }
+        Properties sfosProps = sfosExists ? readSfosProperties(sfosFile, owner) : null;
+
+        Properties result = new Properties();
+        if (sfosProps != null && (!rawExists || sfosMtime > mtime)) {
+            result.putAll(localProps);
+            result.putAll(sfosProps);
+        } else {
+            if (sfosProps != null) result.putAll(sfosProps);
+            result.putAll(localProps);
+        }
+
         cachedDecisions = result;
         cachedDecisionsLength = len;
         cachedDecisionsMtime = mtime;
+        cachedSfosLength = sfosLen;
+        cachedSfosMtime = sfosMtime;
         return result;
     }
 
@@ -293,6 +359,8 @@ public final class SdAppPermissions {
         cachedDecisions = null;
         cachedDecisionsLength = -1L;
         cachedDecisionsMtime = Long.MIN_VALUE;
+        cachedSfosLength = -1L;
+        cachedSfosMtime = Long.MIN_VALUE;
     }
 
     public boolean canRequest(String name) {
@@ -354,6 +422,7 @@ public final class SdAppPermissions {
                     }
                 }
                 for (Map.Entry<String, Boolean> choice : choices.entrySet()) {
+                    SESSION_GRANTS.remove(owner + "|" + choice.getKey());
                     state.setProperty(choice.getKey(), choice.getValue() ? "granted" : "denied");
                 }
                 temporary = Files.createTempFile(destination.getParentFile().toPath(), ".saildroid-permissions-", ".tmp");

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rasterize the component's simple SVG mark deterministically for native GL.
+"""Rasterize the component's symmetric SVG mark deterministically for native GL.
 The geometry and colours match package-component.py's SailDroid SVG.
 """
 import struct,zlib,sys
@@ -14,8 +14,9 @@ for y in range(size):
     px=x+(sx+.5)/samples;py=y+(sy+.5)/samples
     dx=max(28-px,px-100,0);dy=max(28-py,py-100,0)
     colour=(23,63,88,255) if dx*dx+dy*dy<=28*28 else (0,0,0,0)
-    if 26<=py<=83 and 57-(py-26)*28/57<=px<=57+(py-26)*39/57:colour=(220,234,240,255)
-    if 29<=px<=96 and 87<=py<=95:colour=(88,197,215,255)
+    if 26<=py<=84 and abs(px-64)<=(py-26)*34/58:colour=(220,234,240,255)
+    bx=max(34-px,px-94,0);by=py-96
+    if bx*bx+by*by<=16:colour=(88,197,215,255)
     for i,v in enumerate(colour):values[i]+=v
   row.extend(round(v/(samples*samples)) for v in values)
  rows.append(b'\0'+row)

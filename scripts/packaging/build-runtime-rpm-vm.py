@@ -91,40 +91,64 @@ if texture_host.is_file():
 # Android/Bionic DSOs must never generate host RPM requirements. Derive host
 # ABI requirements from glibc ELF version tables only, including the isolated
 # compiler, and suppress providers for all privately shipped libraries.
-def private_names(prefix):
-    return {Path(s).name for s in (*expected['files'], *expected['symlinks']) if s.startswith(prefix) and '/' not in s[len(prefix):]}
+def private_names(prefix, recursive=False):
+    names = set()
+    for s in (*expected['files'], *expected['symlinks']):
+        if not s.startswith(prefix):
+            continue
+        rest = s[len(prefix):]
+        if recursive or '/' not in rest:
+            names.add(Path(s).name)
+    return names
 provided_runtime = private_names('lib/')
 provided_compiler = private_names('compiler/lib/')
-provided_webview = provided_runtime | private_names('lib/webview/')
+provided_webview = provided_runtime | private_names('lib/webview/', recursive=True)
 requirements = {'glibc >= 2.38', 'libstdc++ >= 13.2'}
 if 'bin/saildroid-setup' in expected['files']:
     # Python's actual file provider is portable across python3/python3-base
     # package naming. The helper independently checks its supported version.
     requirements.add('/usr/bin/python3')
 webview = runtime.get('host_webview_runtime')
+webview_bundled = False
 if webview is not None:
-    manifest_relative = PurePosixPath(webview['manifest'])
-    manifest_path = (root / manifest_relative).resolve()
-    assert (not manifest_relative.is_absolute()
-            and manifest_path.is_relative_to(root)), 'WebView manifest outside release'
-    assert digest(manifest_path) == webview['manifest_sha256'], 'WebView manifest hash mismatch'
-    engine = json.loads(manifest_path.read_text())
-    packages = {package['name']: package for package in engine['engine_rpms']}
-    assert len(packages) == len(engine['engine_rpms']), 'Duplicate WebView engine package'
-    # Recorded engine inputs define minimum versions for the rolling repository.
-    for package_name in webview['dependency_packages']:
-        assert re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', package_name), 'Unsafe WebView package name'
-        package = packages[package_name]
-        assert package['arch'] in ('aarch64', 'noarch'), 'Unsupported WebView package architecture'
-        version = package['version']
-        epoch = str(version.get('epoch') or '0')
-        evr = version['ver'] + '-' + version['rel']
-        if epoch != '0':
-            evr = epoch + ':' + evr
-        assert re.fullmatch(
-            r'(?:[0-9]+:)?[A-Za-z0-9][A-Za-z0-9._+~^]*-[A-Za-z0-9][A-Za-z0-9._+~^]*',
-            evr), 'Unsafe WebView package version'
-        requirements.add(package_name + ' >= ' + evr)
+    if webview.get('mode') == 'bundled':
+        webview_bundled = True
+        for req_rel in (
+            'lib/webview/libWPEWebKit-2.0.so.1',
+            'lib/webview/libWPEBackend-fdo-1.0.so.1',
+            'lib/webview/libwpe-1.0.so.1',
+            'lib/webview/libepoxy.so.0',
+            'lib/webview/libqtwpe.so',
+            'lib/webview/libsdwebview-bundle-preload.so',
+            'libexec/webview/WPEWebProcess',
+            'libexec/webview/WPENetworkProcess',
+        ):
+            assert req_rel in expected['files'] or req_rel in expected['symlinks'], (
+                'Bundled WebView runtime missing required payload: ' + req_rel
+            )
+    else:
+        manifest_relative = PurePosixPath(webview['manifest'])
+        manifest_path = (root / manifest_relative).resolve()
+        assert (not manifest_relative.is_absolute()
+                and manifest_path.is_relative_to(root)), 'WebView manifest outside release'
+        assert digest(manifest_path) == webview['manifest_sha256'], 'WebView manifest hash mismatch'
+        engine = json.loads(manifest_path.read_text())
+        packages = {package['name']: package for package in engine['engine_rpms']}
+        assert len(packages) == len(engine['engine_rpms']), 'Duplicate WebView engine package'
+        # Recorded engine inputs define minimum versions for the rolling repository.
+        for package_name in webview['dependency_packages']:
+            assert re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]*', package_name), 'Unsafe WebView package name'
+            package = packages[package_name]
+            assert package['arch'] in ('aarch64', 'noarch'), 'Unsupported WebView package architecture'
+            version = package['version']
+            epoch = str(version.get('epoch') or '0')
+            evr = version['ver'] + '-' + version['rel']
+            if epoch != '0':
+                evr = epoch + ':' + evr
+            assert re.fullmatch(
+                r'(?:[0-9]+:)?[A-Za-z0-9][A-Za-z0-9._+~^]*-[A-Za-z0-9][A-Za-z0-9._+~^]*',
+                evr), 'Unsafe WebView package version'
+            requirements.add(package_name + ' >= ' + evr)
 host_elf = []
 for relative in expected['files']:
     file = root / relative
@@ -137,7 +161,7 @@ for relative in expected['files']:
     host_elf.append(relative)
     if relative.startswith('compiler/'):
         provided = provided_compiler
-    elif relative.startswith('lib/webview/'):
+    elif relative.startswith(('lib/webview/', 'libexec/webview/', 'libexec/sdwebview')):
         provided = provided_webview
     else:
         provided = provided_runtime
@@ -153,6 +177,15 @@ for relative in expected['files']:
         match = re.search(r'Name: ((?:GLIBC|GLIBCXX|CXXABI)_[\w.]+)', line)
         if match and current and current not in provided:
             requirements.add(current + '(' + match.group(1) + ')(64bit)')
+
+if webview_bundled:
+    forbidden_prefixes = (
+        'libepoxy', 'libwpe', 'wpebackend-fdo', 'wpewebkit2',
+        'libWPEWebKit', 'libWPEBackend', 'libqtwpe', 'libsoup-3.0',
+        'libavif', 'libdav1d', 'libenchant', 'libhunspell', 'libbrotli', 'libwoff2',
+    )
+    leaked = [r for r in sorted(requirements) if r.startswith(forbidden_prefixes)]
+    assert not leaked, 'Self-contained RPM leaked external WebView dependencies: ' + ', '.join(leaked)
 
 a.output.mkdir(parents=True)
 top = a.output.resolve() / 'rpmbuild'
@@ -218,15 +251,78 @@ else:
 capabilities = query('--qf', '[%{FILENAMES} %{FILECAPS}\n]')
 cap_lines = [line for line in capabilities.splitlines() if 'cap_' in line]
 assert cap_lines == [installed + '/libexec/saildroid-app ' + bootstrap_capability]
+def extract_newc_cpio(stream, dest):
+    def read_exact(n):
+        chunks = []
+        rem = n
+        while rem > 0:
+            buf = stream.read(rem)
+            if not buf:
+                raise EOFError('Truncated CPIO stream')
+            chunks.append(buf)
+            rem -= len(buf)
+        return b''.join(chunks)
+
+    dest = Path(dest).resolve()
+    while True:
+        hdr = read_exact(110)
+        magic = hdr[:6]
+        if magic not in (b'070701', b'070702'):
+            raise ValueError('Unsupported CPIO magic: ' + repr(magic))
+        mode = int(hdr[14:22], 16)
+        filesize = int(hdr[54:62], 16)
+        namesize = int(hdr[94:102], 16)
+        name_raw = read_exact(namesize)
+        pad_name = (4 - ((110 + namesize) % 4)) % 4
+        if pad_name:
+            read_exact(pad_name)
+        name = name_raw.rstrip(b'\x00').decode('utf-8')
+        if name == 'TRAILER!!!':
+            break
+        rel = name.lstrip('./')
+        target = (dest / rel).resolve() if rel else dest
+        if rel and not (target == dest or target.is_relative_to(dest)):
+            raise ValueError('CPIO path escapes destination: ' + name)
+        if stat.S_ISDIR(mode):
+            target.mkdir(parents=True, exist_ok=True)
+            os.chmod(target, stat.S_IMODE(mode))
+        elif stat.S_ISLNK(mode):
+            link_target = read_exact(filesize).decode('utf-8')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            os.symlink(link_target, target)
+        elif stat.S_ISREG(mode):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('wb') as out:
+                rem = filesize
+                while rem > 0:
+                    chunk = read_exact(min(rem, 1024 * 1024))
+                    out.write(chunk)
+                    rem -= len(chunk)
+            os.chmod(target, stat.S_IMODE(mode))
+        else:
+            if filesize:
+                read_exact(filesize)
+        pad_data = (4 - (filesize % 4)) % 4
+        if pad_data:
+            read_exact(pad_data)
+
+
 extract = a.output.resolve() / 'extracted'
 extract.mkdir()
 with (a.output / 'extract.log').open('wb') as log:
     producer = subprocess.Popen(['rpm2cpio', str(rpm)], stdout=subprocess.PIPE, stderr=log)
     try:
-        consumer = subprocess.run(['cpio', '-idm', '--quiet'], stdin=producer.stdout,
-                                  stdout=log, stderr=log, cwd=extract, timeout=a.extract_timeout)
-        producer.stdout.close()
-        assert consumer.returncode == 0 and producer.wait(timeout=30) == 0
+        if shutil.which('cpio'):
+            consumer = subprocess.run(['cpio', '-idm', '--quiet'], stdin=producer.stdout,
+                                      stdout=log, stderr=log, cwd=extract, timeout=a.extract_timeout)
+            producer.stdout.close()
+            assert consumer.returncode == 0 and producer.wait(timeout=30) == 0
+        else:
+            extract_newc_cpio(producer.stdout, extract)
+            producer.stdout.close()
+            assert producer.wait(timeout=30) == 0
     finally:
         producer.stdout.close()
         if producer.poll() is None:

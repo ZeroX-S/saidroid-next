@@ -84,18 +84,44 @@ final class SdQqListPrefetch {
                     || !apk.getPath().equals(identity.getString("dex_location"))
                     || setting().length() != 65 || !file.getString("sha256").equals(
                         new String(Files.readAllBytes(setting().toPath()), "US-ASCII").trim())) return;
-            try (RandomAccessFile input = new RandomAccessFile(new File(oat, "base.vdex"), "r")) {
+            try (RandomAccessFile input = new RandomAccessFile(new File(oat, "base.vdex"), "r");
+                 java.nio.channels.FileChannel channel = input.getChannel()) {
                 if (input.length() != file.getLong("bytes")) return;
-                byte[] block = new byte[4096];
                 long start = System.nanoTime();
                 File profile = new File(System.getenv("ANDROID_ROOT"), "share/qq-list-prefetch.json");
                 org.json.JSONArray offsets = new JSONObject(new String(Files.readAllBytes(profile.toPath()), "UTF-8")).getJSONArray("offsets");
-                if (offsets.length() > 640) return;
-                for (int index = 0; index < offsets.length(); index++) {
-                    input.seek(offsets.getLong(index));
-                    input.readFully(block);
+                int count = offsets.length();
+                if (count > 640) return;
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(65536);
+                int index = 0;
+                int batches = 0;
+                while (index < count) {
+                    long runStart = offsets.getLong(index);
+                    int runPages = 1;
+                    while (index + runPages < count && runPages < 16
+                            && offsets.getLong(index + runPages) == runStart + (long) runPages * 4096L) {
+                        runPages++;
+                    }
+                    int bytesToRead = runPages * 4096;
+                    buf.clear().limit(bytesToRead);
+                    long pos = runStart;
+                    while (buf.hasRemaining()) {
+                        int n = channel.read(buf, pos);
+                        if (n <= 0) break;
+                        pos += n;
+                    }
+                    index += runPages;
+                    if (++batches % 24 == 0 && index < count) {
+                        Thread.yield();
+                        try {
+                            Thread.sleep(1);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
                 }
-                SdRuntimeDiagnostics.write("SDQQ_PREFETCH=done|pages=" + offsets.length() + "|start_ns=" + start
+                SdRuntimeDiagnostics.write("SDQQ_PREFETCH=done|pages=" + count + "|reads=" + batches + "|start_ns=" + start
                         + "|end_ns=" + System.nanoTime());
             }
         } catch (Exception failure) {

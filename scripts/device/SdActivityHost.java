@@ -127,6 +127,7 @@ public final class SdActivityHost {
     }
     private static final class Entry {
         Binder token;Object record;ActivityInfo info;Intent intent;Activity activity;boolean resumed,stopped,idle;
+        Bundle savedState;
         Entry clearTopTarget;
         IBinder resultTo;String resultWho;int requestCode=-1;
         IBinder remoteResult;
@@ -258,6 +259,8 @@ public final class SdActivityHost {
     private static void stop(Entry e){
         if(e.stopped)return;
         tracePhase("stop_begin",e.info.name);
+        Bundle captured=SdRuntimeDiagnostics.captureActivityInstanceState(e.activity);
+        if(captured!=null)e.savedState=captured;
         ActivityThread.currentActivityThread().handleStopActivity(e.token,false,0,new PendingTransactionActions(),false,"SailDroid host background");
         e.stopped=true;
         tracePhase("stop_end",e.info.name);
@@ -271,6 +274,7 @@ public final class SdActivityHost {
         cancelTransitionTimeoutIfIdle();
         if(e.resumed)return;
         e.idle=false;
+        e.savedState=null;
         tracePhase("resume_begin",e.info.name);
         ActivityThread.currentActivityThread().handleResumeActivity(e.token,true,false,"SailDroid host foreground");
         e.resumed=true;e.stopped=false;
@@ -392,6 +396,16 @@ public final class SdActivityHost {
             if(e.activity!=null){
                 pause(e);if(!remoteLaunchPending())stop(e);
             }
+            ArrayList<Intent> snapIntents=new ArrayList<Intent>();
+            ArrayList<Bundle> snapBundles=new ArrayList<Bundle>();
+            for(Entry item:stack){
+                if(item.intent!=null&&(item.activity==null||!item.activity.isFinishing())){
+                    snapIntents.add(item.intent);
+                    snapBundles.add(item.savedState);
+                }
+            }
+            SdRuntimeDiagnostics.saveTombstoneSnapshot(snapIntents,snapBundles);
+            SdRuntimeDiagnostics.trimMemory(20);
             refreshTask();
             System.err.println("SDACTIVITY=host_visibility|foreground=false|activity="+e.info.name
                     +"|cover_queue_ms="+(queued-started)
@@ -409,6 +423,9 @@ public final class SdActivityHost {
         launch(request,resultTo,resultWho,requestCode,remoteResult,referrer,null,false);
     }
     private static void launch(Intent request,IBinder resultTo,String resultWho,int requestCode,IBinder remoteResult,String referrer,ComponentName remoteCaller,boolean remoteForResult)throws Exception{
+        launch(request,resultTo,resultWho,requestCode,remoteResult,referrer,remoteCaller,remoteForResult,null);
+    }
+    private static void launch(Intent request,IBinder resultTo,String resultWho,int requestCode,IBinder remoteResult,String referrer,ComponentName remoteCaller,boolean remoteForResult,Bundle initialSavedState)throws Exception{
         if(Looper.myLooper()!=Looper.getMainLooper())throw new IllegalStateException("Activity launch must use main Looper");
         List<ResolveInfo> candidates=SdApkPackage.resolveActivities(request,request.getType(),0);
         if(candidates.isEmpty())throw new ActivityNotFoundException(request.toString());
@@ -458,7 +475,7 @@ public final class SdActivityHost {
         // Activity.getReferrer() falls back to the launch caller's package when
         // the Intent has no explicit referrer. Result callbacks are optional,
         // so ordinary startActivity calls must retain their caller too.
-        transaction.addCallback(LaunchActivityItem.obtain(e.intent,++ident,info,displayConfiguration(),new Configuration(),CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO,referrer,null,hostVisible?ActivityManager.PROCESS_STATE_TOP:ActivityManager.PROCESS_STATE_IMPORTANT_BACKGROUND,null,null,null,null,true,null));
+        transaction.addCallback(LaunchActivityItem.obtain(e.intent,++ident,info,displayConfiguration(),new Configuration(),CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO,referrer,null,hostVisible?ActivityManager.PROCESS_STATE_TOP:ActivityManager.PROCESS_STATE_IMPORTANT_BACKGROUND,initialSavedState,null,null,null,true,null));
         if(traceLaunch)transaction.addCallback(new LaunchPhaseMarker("client_create_return",info.name));
         transaction.setLifecycleStateRequest(ResumeActivityItem.obtain(true));
         tracePhase("transaction_queue_begin",info.name);
@@ -519,15 +536,15 @@ public final class SdActivityHost {
         System.err.println("SDACTIVITY=relaunch_reported|class="+entry.info.name);
     }
     private static void verifyLaunch(final ActivityThread thread,final Entry e,final Entry old,final int attempt){
-        post(new Runnable(){public void run(){try{
+        transitionQueue().post(new Runnable(){public void run(){try{
             if(!stack.contains(e))return;
             e.record=ActivityThread.class.getMethod("getActivityClient",IBinder.class).invoke(thread,e.token);
             // Android 9 getActivity() dereferences an absent client record.
             // Launch and relaunch transactions can still be queued here.
             e.activity=e.record==null?null:thread.getActivity(e.token);
-            if((e.activity==null||e.record==null)&&attempt<80){
-                System.err.println("SDACTIVITY=transaction_pending|class="+e.info.name+"|attempt="+attempt);
-                new Handler(Looper.getMainLooper()).postDelayed(new Runnable(){public void run(){verifyLaunch(thread,e,old,attempt+1);}},25);
+            if((e.activity==null||e.record==null)&&attempt<160){
+                if(attempt>0&&(attempt==1||attempt%20==0))System.err.println("SDACTIVITY=transaction_pending|class="+e.info.name+"|attempt="+attempt);
+                transitionQueue().postDelayed(new Runnable(){public void run(){verifyLaunch(thread,e,old,attempt+1);}},8);
                 return;
             }
             if(e.activity==null||e.record==null)throw new IllegalStateException("Activity transaction did not create the requested Activity|class="+e.info.name+"|attempts="+attempt);
@@ -639,6 +656,19 @@ public final class SdActivityHost {
 
     public static void launchMainActivity(String apk)throws Exception{
         if(!apk.equals(SdApkPackage.APK))throw new SecurityException("Application APK identity mismatch");
+        ArrayList<Intent> restoredIntents=new ArrayList<Intent>();
+        ArrayList<Bundle> restoredBundles=new ArrayList<Bundle>();
+        if(SdRuntimeDiagnostics.consumeTombstoneSnapshot(restoredIntents,restoredBundles)&&!restoredIntents.isEmpty()){
+            try{
+                for(int i=0;i<restoredIntents.size();i++){
+                    Bundle b=i<restoredBundles.size()?restoredBundles.get(i):null;
+                    launch(restoredIntents.get(i),null,null,-1,null,SdApkPackage.NAME,null,false,b);
+                }
+                return;
+            }catch(Exception restoreFailure){
+                System.err.println("SDTOMBSTONE=launch_fallback|cause="+restoreFailure.getClass().getSimpleName());
+            }
+        }
         Intent intent=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(SdApkPackage.NAME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);launch(intent);
     }
     public static void requestStart(final Intent intent){
@@ -821,6 +851,7 @@ public final class SdActivityHost {
         ActivityThread thread=ActivityThread.currentActivityThread();
         for(Entry entry:stack)if(entry.activity==null){closeWhenReady=true;return;}
         flushPendingTransitions("task-close",true);
+        SdRuntimeDiagnostics.clearTombstoneSnapshot();
         while(!stack.isEmpty()){
             Entry e=stack.get(stack.size()-1);SdPermissionController.cancel(e.token);pause(e);
             for(IBinder callback:remoteCallbacks(e))try{SdRemoteActivities.finish(callback,Activity.RESULT_CANCELED,null,false);}catch(RemoteException ignored){}

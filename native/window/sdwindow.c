@@ -26,6 +26,7 @@
 #include "sdgpu-graveyard.h"
 void sd_control_install(JNIEnv *env);
 int sd_activation_start(const char *path,int (*request)(void),int (*close_request)(void),int (*open_request)(const char *),int (*dump_request)(void));
+void sd_activation_set_trim(int (*trim_request)(int));
 void sd_activation_stop(void);
 static JavaVM *vm;
 static _Atomic int callbacks_ready;
@@ -39,7 +40,7 @@ static void (*native_host_ready)(void);
 void sd_window_bind_host_hooks(void (*event)(const char*,int),void (*ready_hook)(void)){native_host_event=event;native_host_ready=ready_hook;}
 static void host_window_event(const char *event,int value){if(native_host_event)native_host_event(event,value);}
 static jclass host_class,frame_class,surface_class,diagnostics_class;
-static jmethodID dump_method;
+static jmethodID dump_method,trim_method;
 static jmethodID frame_done,input_event,focus_event,visibility_event,closed_event,open_event;
 static jmethodID display_init_method,display_dispose_method,display_schedule_method;
 static jmethodID surface_lock_method,surface_unlock_method,surface_release_method;
@@ -1048,6 +1049,13 @@ static int request_dump(void){
     if(!success){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
     (*vm)->DetachCurrentThread(vm);return success;
 }
+static int request_trim(int level){
+    if(!atomic_load(&callbacks_ready)||!trim_method)return 0;
+    JNIEnv *env=NULL;if((*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
+    (*env)->CallStaticVoidMethod(env,diagnostics_class,trim_method,(jint)level);int success=!(*env)->ExceptionCheck(env);
+    if(!success){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
+    (*vm)->DetachCurrentThread(vm);return success;
+}
 static int request_open(const char *uri){
     if(!atomic_load(&callbacks_ready)||!running||strcmp(title,"org.saildroid.manager"))return 0;
     JNIEnv *env=NULL;
@@ -1745,6 +1753,7 @@ static int start_window(const char *ts, const char *as, int w, int h) {
             if (watch_wl && wfd >= 0) watch_wl(wfd);
         }
         const char *control = getenv("SAILDROID_CONTROL_SOCKET");
+        sd_activation_set_trim(request_trim);
         if (control && sd_activation_start(control, request_activation, request_close, request_open, request_dump) < 0) {
             fprintf(stderr, "SDWINDOW=activation_unavailable|errno=%d\n", errno);
         }
@@ -2130,7 +2139,9 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeInstall(JNIEnv *e, jclass c) {
     host_class = (*e)->NewGlobalRef(e, c);
     diagnostics_class = (*e)->NewGlobalRef(e, (*e)->FindClass(e, "SdRuntimeDiagnostics"));
     if (!diagnostics_class || (*e)->ExceptionCheck(e)) return;
-    dump_method = (*e)->GetStaticMethodID(e, diagnostics_class, "dumpThreads", "()V");
+    dump_method = (*e)->GetStaticMethodID(e,diagnostics_class,"dumpThreads","()V");
+    if ((*e)->ExceptionCheck(e)) return;
+    trim_method = (*e)->GetStaticMethodID(e,diagnostics_class,"trimMemory","(I)V");
     if ((*e)->ExceptionCheck(e)) return;
     frame_class = (*e)->NewGlobalRef(e, (*e)->FindClass(e, "SdDisplayFrames"));
     if (!frame_class || (*e)->ExceptionCheck(e)) return;

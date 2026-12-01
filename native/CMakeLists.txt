@@ -103,6 +103,7 @@ set_target_properties(sdbridge_runtime_control PROPERTIES
 target_compile_definitions(sdbridge_runtime_control PRIVATE
   sd_activation_start=sd_runtime_control_start
   sd_activation_stop=sd_runtime_control_stop
+  sd_activation_set_trim=sd_runtime_control_set_trim
 )
 target_compile_options(sdbridge_runtime_control PRIVATE -O2 -ftree-vectorize -Wall)
 
@@ -451,6 +452,15 @@ set_target_properties(sdwebview-host PROPERTIES
 )
 target_compile_options(sdwebview-host PRIVATE -O2 -Wall -Wextra)
 
+add_library(sdwebview-bundle-preload SHARED
+  "${CMAKE_CURRENT_SOURCE_DIR}/webview/qt-helper/webview-bundle-preload.c"
+)
+set_target_properties(sdwebview-bundle-preload PROPERTIES
+  OUTPUT_NAME "sdwebview-bundle-preload"
+)
+target_compile_options(sdwebview-bundle-preload PRIVATE -O2 -Wall -Wextra)
+target_link_libraries(sdwebview-bundle-preload PRIVATE ${CMAKE_DL_LIBS})
+
 # ---------------------------------------------------------------------------
 # 16-17. Conditional Qt5 helpers (sdwebviewd & saildroid-permission-broker)
 # ---------------------------------------------------------------------------
@@ -478,6 +488,7 @@ if(SD_BUILD_QT_HELPERS)
       POSITION_INDEPENDENT_CODE ON
     )
     target_include_directories(sdwebviewd PRIVATE "${SD_GENERATED_DIR}")
+    target_compile_definitions(sdwebviewd PRIVATE QT_NO_VERSION_TAGGING)
     target_compile_options(sdwebviewd PRIVATE -O2 -ftree-vectorize -Wall -Wextra -Wno-deprecated-copy)
     target_link_options(sdwebviewd PRIVATE -Wl,--allow-shlib-undefined)
     target_link_libraries(sdwebviewd PRIVATE PkgConfig::QT5_WEBVIEW)
@@ -509,7 +520,7 @@ if(SD_BUILD_QT_HELPERS)
     target_include_directories(saildroid-permission-broker PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/permissions"
     )
-    target_compile_definitions(saildroid-permission-broker PRIVATE QT_NO_KEYWORDS)
+    target_compile_definitions(saildroid-permission-broker PRIVATE QT_NO_KEYWORDS QT_NO_VERSION_TAGGING)
     target_compile_options(saildroid-permission-broker PRIVATE
       -O2 -Wall -Wextra -Werror
       -Wno-deprecated-copy -Wno-deprecated-declarations -Wno-stringop-overread

@@ -13,15 +13,70 @@ import android.provider.Settings;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
-/** The API 28 permission prompt and per-app choices hosted in the requesting task. */
+/** The API 28 permission prompt and per-app choices bridged to Sailfish OS Lipstick UI. */
 public final class SdPermissionController {
     public static final String PACKAGE = "org.saildroid.permissioncontroller";
     private static final Map<IBinder, AlertDialog> pending = new HashMap<IBinder, AlertDialog>();
+    private static volatile int nativeState; // 0 = unloaded, 1 = loaded, -1 = unavailable
+
+    private static native boolean nativeDecision(String packageName, String permission);
+    private static native int nativePromptBatch(String packageName, String[] permissions);
+    private static native boolean nativeSetPermissions(String packageName, String[] keys, String[] values);
+
+    private static boolean ensureNativeLoaded() {
+        int current = nativeState;
+        if (current != 0) return current == 1;
+        synchronized (SdPermissionController.class) {
+            if (nativeState != 0) return nativeState == 1;
+            try {
+                String root = System.getenv("ANDROID_ROOT");
+                File lib = root != null ? new File(root, "lib/libsdpermissions.so") : null;
+                if (lib != null && lib.isFile()) {
+                    System.load(lib.getAbsolutePath());
+                    nativeState = 1;
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+            nativeState = -1;
+            return false;
+        }
+    }
+
+    private static void setProcessFlagSafe(String flag, boolean active) {
+        try {
+            Class<?> hostApi = Class.forName("org.saildroid.host.HostApi");
+            hostApi.getMethod("setProcessFlag", String.class, boolean.class).invoke(null, flag, active);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void syncBrokerBestEffort(Map<String, Boolean> choices) {
+        if (choices == null || choices.isEmpty() || !ensureNativeLoaded()) return;
+        final String[] keys = new String[choices.size()];
+        final String[] vals = new String[choices.size()];
+        int i = 0;
+        for (Map.Entry<String, Boolean> entry : choices.entrySet()) {
+            keys[i] = entry.getKey();
+            vals[i] = Boolean.TRUE.equals(entry.getValue()) ? "granted" : "denied";
+            i++;
+        }
+        Thread syncWorker = new Thread(() -> {
+            try {
+                nativeSetPermissions(SdApkPackage.NAME, keys, vals);
+            } catch (Throwable ignored) {
+            }
+        }, "SailDroid permission sync");
+        syncWorker.setDaemon(true);
+        syncWorker.start();
+    }
 
     public static boolean accepts(Intent intent) {
         return PackageManager.ACTION_REQUEST_PERMISSIONS.equals(intent.getAction())
@@ -56,19 +111,35 @@ public final class SdPermissionController {
         return info;
     }
 
-    private static String label(String name) {
-        if ("android.permission.CAMERA".equals(name)) return "摄像头";
-        if ("android.permission.READ_EXTERNAL_STORAGE".equals(name)) return "读取照片和共享文件";
-        if ("android.permission.WRITE_EXTERNAL_STORAGE".equals(name)) return "写入共享文件";
-        if ("android.permission.RECORD_AUDIO".equals(name)) return "麦克风";
+    public static String label(String name) {
+        if ("android.permission.CAMERA".equals(name)) return "摄像头（拍照与录像）";
+        if ("android.permission.READ_EXTERNAL_STORAGE".equals(name)) return "读取共享照片和媒体文件";
+        if ("android.permission.WRITE_EXTERNAL_STORAGE".equals(name)) return "写入与保存共享文件";
+        if ("android.permission.RECORD_AUDIO".equals(name)) return "麦克风录音";
+        if ("android.permission.USE_SIP".equals(name)) return "网络语音通话 (SIP)";
+        if ("android.permission.ACCESS_FINE_LOCATION".equals(name)) return "精确位置信息";
+        if ("android.permission.ACCESS_COARSE_LOCATION".equals(name)) return "大致位置信息";
+        if ("android.permission.READ_PHONE_STATE".equals(name)) return "读取设备与电话状态";
+        if ("android.permission.CALL_PHONE".equals(name)) return "拨打电话";
+        if ("android.permission.READ_CONTACTS".equals(name)) return "读取通讯录";
+        if ("android.permission.WRITE_CONTACTS".equals(name)) return "修改通讯录";
+        if ("android.permission.READ_CALENDAR".equals(name)) return "读取日历日程";
+        if ("android.permission.WRITE_CALENDAR".equals(name)) return "修改日历日程";
+        if ("android.permission.BODY_SENSORS".equals(name)) return "身体传感器";
         return name.replace("android.permission.", "");
     }
 
     public static void request(Activity activity, IBinder token, Intent intent, String who, int code) {
-        if (!accepts(intent) || pending.containsKey(token)) throw new IllegalStateException("Invalid or overlapping permission request");
+        if (!accepts(intent) || pending.containsKey(token)) {
+            throw new IllegalStateException("Invalid or overlapping permission request");
+        }
         String[] requested = intent.getStringArrayExtra(PackageManager.EXTRA_REQUEST_PERMISSIONS_NAMES);
-        if (requested == null || requested.length > 64) throw new IllegalArgumentException("Invalid requested permission array");
-        for (String name : requested) if (name == null || name.isEmpty()) throw new IllegalArgumentException("Permission name is empty");
+        if (requested == null || requested.length > 64) {
+            throw new IllegalArgumentException("Invalid requested permission array");
+        }
+        for (String name : requested) {
+            if (name == null || name.isEmpty()) throw new IllegalArgumentException("Permission name is empty");
+        }
         try {
             Request request = new Request(activity, token, requested.clone(), who, code);
             pending.put(token, null);
@@ -98,46 +169,116 @@ public final class SdPermissionController {
         }
 
         void show() {
+            final List<String> toPrompt = new ArrayList<String>();
+            for (String name : names) {
+                if (state.supported(name) && !state.holds(name) && !toPrompt.contains(name)) {
+                    toPrompt.add(name);
+                }
+            }
+            if (toPrompt.isEmpty()) {
+                finish(false, false, false);
+                return;
+            }
+            boolean forceInApp = "1".equals(System.getenv("SAILDROID_FORCE_INAPP_PERMISSION_DIALOG"))
+                    || System.getenv("SAILDROID_DIAG_INPUT") != null;
+            if (!forceInApp && ensureNativeLoaded()) {
+                final String[] batch = toPrompt.toArray(new String[0]);
+                Thread worker = new Thread(() -> {
+                    int status = -1;
+                    setProcessFlagSafe("permission-prompt", true);
+                    try {
+                        status = nativePromptBatch(SdApkPackage.NAME, batch);
+                    } catch (Throwable failure) {
+                        System.err.println("SDPERMISSION=sfos_broker_error|type=" + failure.getClass().getName());
+                        status = -1;
+                    } finally {
+                        setProcessFlagSafe("permission-prompt", false);
+                    }
+                    final int finalStatus = status;
+                    activity.runOnUiThread(() -> {
+                        if (completed || !pending.containsKey(token)) return;
+                        if (finalStatus == 1) {
+                            System.err.println("SDPERMISSION=sfos_decision|choice=allow_always|request_code=" + code);
+                            finish(true, true, false);
+                        } else if (finalStatus == 2) {
+                            System.err.println("SDPERMISSION=sfos_decision|choice=allow_once|request_code=" + code);
+                            state.grantSessionOnly(toPrompt);
+                            finish(true, false, false);
+                        } else if (finalStatus == 0) {
+                            System.err.println("SDPERMISSION=sfos_decision|choice=deny|request_code=" + code);
+                            finish(false, true, false);
+                        } else {
+                            showFallbackDialog(toPrompt);
+                        }
+                    });
+                }, "SailDroid SFOS permission");
+                worker.setDaemon(true);
+                worker.start();
+                return;
+            }
+            showFallbackDialog(toPrompt);
+        }
+
+        void showFallbackDialog(List<String> toPrompt) {
+            if (completed || !pending.containsKey(token) || activity.isFinishing() || activity.isDestroyed()) {
+                finish(false, false, false);
+                return;
+            }
             StringBuilder access = new StringBuilder();
-            for (String name : names) if (state.supported(name) && !state.holds(name)) {
+            for (String name : toPrompt) {
                 if (access.length() > 0) access.append("\n");
                 access.append("• ").append(label(name));
             }
-            if (access.length() == 0) { finish(false, false); return; }
             CharSequence appLabel = activity.getApplicationInfo().loadLabel(activity.getPackageManager());
-            AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("允许“" + appLabel + "”访问以下内容？")
-                    .setMessage(access.toString()).setPositiveButton("允许", this).setNegativeButton("不允许", this)
-                    .setOnCancelListener(this).create();
-            dialog.setOnDismissListener(ignored -> finish(false, false));
+            AlertDialog dialog = new AlertDialog.Builder(activity)
+                    .setTitle("允许“" + appLabel + "”访问以下内容？")
+                    .setMessage(access.toString())
+                    .setPositiveButton("允许", this)
+                    .setNegativeButton("不允许", this)
+                    .setOnCancelListener(this)
+                    .create();
+            dialog.setOnDismissListener(ignored -> finish(false, false, false));
             pending.put(token, dialog);
             dialog.show();
             logButtons(dialog, code);
-            System.err.println("SDPERMISSION=prompt_shown|request_code=" + code + "|count=" + names.length);
+            System.err.println("SDPERMISSION=prompt_shown|mode=in_app_fallback|request_code=" + code + "|count=" + names.length);
         }
 
         @Override public void onClick(DialogInterface dialog, int button) {
-            finish(button == DialogInterface.BUTTON_POSITIVE, true);
+            finish(button == DialogInterface.BUTTON_POSITIVE, true, true);
         }
 
-        @Override public void onCancel(DialogInterface dialog) { finish(false, true); }
+        @Override public void onCancel(DialogInterface dialog) {
+            finish(false, true, true);
+        }
 
-        void finish(boolean grant, boolean save) {
+        void finish(boolean grant, boolean save, boolean syncBroker) {
             if (completed || !pending.containsKey(token)) return;
             completed = true;
             pending.remove(token);
             if (save) {
                 Map<String, Boolean> choices = new LinkedHashMap<String, Boolean>();
-                for (String name : names) if (state.supported(name) && !state.holds(name)) choices.put(name, grant);
-                try { state.decide(choices); }
-                catch (RuntimeException failure) {
-                    System.err.println("SDPERMISSION=save_failed|type=" + failure.getClass().getName());
+                for (String name : names) {
+                    if (state.supported(name) && !state.holds(name)) choices.put(name, grant);
+                }
+                if (!choices.isEmpty()) {
+                    try {
+                        state.decide(choices);
+                        if (syncBroker) syncBrokerBestEffort(choices);
+                    } catch (RuntimeException failure) {
+                        System.err.println("SDPERMISSION=save_failed|type=" + failure.getClass().getName());
+                    }
                 }
             }
             if (activity.isFinishing() || activity.isDestroyed()
-                    || ActivityThread.currentActivityThread().getActivityClient(token) == null) return;
+                    || ActivityThread.currentActivityThread().getActivityClient(token) == null) {
+                return;
+            }
             int[] grants = new int[names.length];
             for (int index = 0; index < names.length; index++) {
-                grants[index] = state.holds(names[index]) ? PackageManager.PERMISSION_GRANTED : PackageManager.PERMISSION_DENIED;
+                grants[index] = state.holds(names[index])
+                        ? PackageManager.PERMISSION_GRANTED
+                        : PackageManager.PERMISSION_DENIED;
                 System.err.println("SDPERMISSION=result|permission=" + names[index] + "|granted="
                         + (grants[index] == PackageManager.PERMISSION_GRANTED) + "|request_code=" + code);
             }
@@ -145,7 +286,8 @@ public final class SdPermissionController {
                     .putExtra(PackageManager.EXTRA_REQUEST_PERMISSIONS_RESULTS, grants);
             ArrayList<ResultInfo> results = new ArrayList<ResultInfo>();
             results.add(new ResultInfo(who, code, Activity.RESULT_OK, result));
-            ActivityThread.currentActivityThread().handleSendResult(token, results, "SailDroid runtime permission decision");
+            ActivityThread.currentActivityThread().handleSendResult(
+                    token, results, "SailDroid runtime permission decision");
             System.err.println("SDPERMISSION=callback_delivered|request_code=" + code + "|count=" + names.length);
         }
     }
@@ -162,7 +304,7 @@ public final class SdPermissionController {
             for (String name : state.getRuntimePermissions()) {
                 CheckBox control = new CheckBox(activity);
                 boolean supported = state.supported(name);
-                control.setText(label(name) + (supported ? "" : "（后端尚不可用）"));
+                control.setText(label(name) + (supported ? "" : "（已安全隔离 / 无系统后端）"));
                 control.setChecked(state.holds(name));
                 control.setEnabled(supported);
                 controls.put(name, control);
@@ -171,19 +313,26 @@ public final class SdPermissionController {
             ScrollView scroll = new ScrollView(activity);
             scroll.addView(content);
             CharSequence appLabel = activity.getApplicationInfo().loadLabel(activity.getPackageManager());
-            AlertDialog dialog = new AlertDialog.Builder(activity).setTitle(appLabel + " · 应用权限").setView(scroll)
+            AlertDialog dialog = new AlertDialog.Builder(activity)
+                    .setTitle(appLabel + " · SFOS 应用权限")
+                    .setView(scroll)
                     .setPositiveButton("保存", (ignored, button) -> {
                         Map<String, Boolean> choices = new LinkedHashMap<String, Boolean>();
                         for (Map.Entry<String, CheckBox> entry : controls.entrySet()) {
-                            if (entry.getValue().isEnabled()) choices.put(entry.getKey(), entry.getValue().isChecked());
+                            if (entry.getValue().isEnabled()) {
+                                choices.put(entry.getKey(), entry.getValue().isChecked());
+                            }
                         }
                         try {
                             state.decide(choices);
+                            syncBrokerBestEffort(choices);
                             System.err.println("SDPERMISSION=settings_saved|count=" + choices.size());
                         } catch (RuntimeException failure) {
                             System.err.println("SDPERMISSION=save_failed|type=" + failure.getClass().getName());
                         }
-                    }).setNegativeButton("取消", null).create();
+                    })
+                    .setNegativeButton("取消", null)
+                    .create();
             dialog.setOnDismissListener(ignored -> {
                 if (!pending.containsKey(token)) return;
                 pending.remove(token);

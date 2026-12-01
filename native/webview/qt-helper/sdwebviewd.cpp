@@ -94,15 +94,28 @@ class WebHost : public QObject {
 
     static void flipAndUnpremultiplyRows(unsigned char *dstBase, const unsigned char *srcBase, int w, int h) {
         const size_t stride = size_t(w) * 4;
+        static constexpr quint64 kAlphaMask64 = 0xff000000ff000000ULL;
         for (int y = 0; y < h; ++y) {
             const unsigned char *src = srcBase + size_t(h - 1 - y) * stride;
             unsigned char *dst = dstBase + size_t(y) * stride;
-            // Fast scan: web viewports are almost always opaque (alpha == 255).
+            // Fast 64-bit scan (4 pixels / 16 bytes per iteration): web viewports are almost always opaque.
             bool allOpaque = true;
-            for (size_t i = 3; i < stride; i += 4) {
-                if (src[i] != 255) {
+            size_t i = 0;
+            for (; i + 16 <= stride; i += 16) {
+                quint64 w0 = 0, w1 = 0;
+                std::memcpy(&w0, src + i, sizeof(w0));
+                std::memcpy(&w1, src + i + 8, sizeof(w1));
+                if (((w0 & w1) & kAlphaMask64) != kAlphaMask64) {
                     allOpaque = false;
                     break;
+                }
+            }
+            if (allOpaque) {
+                for (size_t k = i + 3; k < stride; k += 4) {
+                    if (src[k] != 255) {
+                        allOpaque = false;
+                        break;
+                    }
                 }
             }
             if (allOpaque) {
@@ -388,8 +401,13 @@ public:
         output.setEnabled(false);
         fcntl(STDIN_FILENO,F_SETFL,fcntl(STDIN_FILENO,F_GETFL)|O_NONBLOCK);
         fcntl(STDOUT_FILENO,F_SETFL,fcntl(STDOUT_FILENO,F_GETFL)|O_NONBLOCK);
-        connect(&input,&QSocketNotifier::activated,this,[this](int){readCommands();});
-        connect(&output,&QSocketNotifier::activated,this,[this](int){flush();});
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+        connect(&input,&QSocketNotifier::activated,this,[this](QSocketDescriptor, QSocketNotifier::Type){readCommands();});
+        connect(&output,&QSocketNotifier::activated,this,[this](QSocketDescriptor, QSocketNotifier::Type){flush();});
+#else
+        connect(&input,static_cast<void (QSocketNotifier::*)(int)>(&QSocketNotifier::activated),this,[this](int){readCommands();});
+        connect(&output,static_cast<void (QSocketNotifier::*)(int)>(&QSocketNotifier::activated),this,[this](int){flush();});
+#endif
         renderTimer.setSingleShot(true);
         connect(&renderTimer,&QTimer::timeout,this,[this]{render();});
         watchdog.setSingleShot(true);
