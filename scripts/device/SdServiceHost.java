@@ -18,7 +18,7 @@ public final class SdServiceHost {
         final Binder token=new Binder();final ServiceInfo info;final ComponentName name;
         final long since=SystemClock.elapsedRealtime();
         final HashMap<Intent.FilterComparison,Binding> bindings=new HashMap<Intent.FilterComparison,Binding>();
-        boolean created,started,closing,foreground;int startId,startResult;
+        boolean created,started,closing,foreground;int startId,startResult,foregroundNotifId;
         Hosted(ServiceInfo info){this.info=info;name=new ComponentName(info.packageName,info.name);}
     }
     private static void updateForegroundFlagLocked(){
@@ -30,11 +30,24 @@ public final class SdServiceHost {
         catch(LinkageError | RuntimeException ignored){}
     }
     public static void setForeground(ComponentName name,IBinder token,boolean active){
+        setForeground(name,token,active,0,null,0);
+    }
+    public static void setForeground(ComponentName name,IBinder token,boolean active,int notifId,Notification notification,int flags){
+        int previousId=0;
+        String tag=name!=null?name.getClassName():"";
         synchronized(lock){
             Hosted current=token!=null?tokens.get(token):(name!=null?services.get(name):null);
             if(current==null)return;
+            if(tag.isEmpty())tag=current.name.getClassName();
+            previousId=current.foregroundNotifId;
             current.foreground=active;
+            current.foregroundNotifId=active?notifId:0;
             updateForegroundFlagLocked();
+        }
+        if(active&&notifId!=0&&notification!=null){
+            SdNotificationPolicy.postForegroundServiceNotification(tag,notifId,notification);
+        }else if(!active&&previousId!=0&&((flags&Service.STOP_FOREGROUND_REMOVE)!=0||flags==0)){
+            SdNotificationPolicy.cancelForegroundServiceNotification(tag,previousId);
         }
     }
     private static final class Binding {
@@ -88,7 +101,9 @@ public final class SdServiceHost {
     }});}
     private static void destroy(Hosted current)throws Exception{
         if(current.created)invoke("handleStopService",current.token,IBinder.class);
-        synchronized(lock){if(services.get(current.name)==current)services.remove(current.name);tokens.remove(current.token);current.created=false;current.foreground=false;updateForegroundFlagLocked();}
+        int previousNotifId=0;
+        synchronized(lock){if(services.get(current.name)==current)services.remove(current.name);tokens.remove(current.token);current.created=false;current.foreground=false;previousNotifId=current.foregroundNotifId;current.foregroundNotifId=0;updateForegroundFlagLocked();}
+        if(previousNotifId!=0)SdNotificationPolicy.cancelForegroundServiceNotification(current.name.getClassName(),previousNotifId);
         System.err.println("SDSERVICE=destroyed|class="+current.info.name);
     }
     private static void pruneDeadConnectionLocked(Connection connection){
@@ -144,7 +159,7 @@ public final class SdServiceHost {
     public static ComponentName start(final Intent intent,String type,boolean foreground,String caller,int user){
         ownUser(user);if(!SdApkPackage.NAME.equals(caller))throw new SecurityException("Service caller mismatch");ServiceInfo info=resolve(intent,type);
         if(!available(info))return null;
-        if(foreground)throw new UnsupportedOperationException("Foreground services require a host notification backend");
+        if(foreground&&!SdNotificationPolicy.isHostAvailable())throw new UnsupportedOperationException("Foreground services require a host notification backend");
         final Hosted current;final int id;
         synchronized(lock){current=hosted(info);current.started=true;id=++current.startId;}
         post(new Work(){public void run()throws Exception{create(current,intent);Object data=data("ServiceArgsData","token",current.token,"startId",id,"flags",0,"args",new Intent(intent));invoke("handleServiceArgs",data,data.getClass());System.err.println("SDSERVICE=started|class="+current.info.name+"|startId="+id);activatePendingBindings(current);}});

@@ -434,9 +434,14 @@ public final class SdActivityManagerService implements InvocationHandler {
         if ("getServices".equals(name))return SdServiceHost.running((Integer)args[0]);
         if ("getTasks".equals(name))return System.getProperty("saidroid.service")!=null?SdRemoteServices.tasks((Integer)args[0]):SdActivityHost.runningTasks((Integer)args[0]);
         if ("setServiceForeground".equals(name)){
-            if((Integer)args[2]!=0)throw new UnsupportedOperationException("Foreground Service notifications are unavailable");
-            SdServiceHost.setForeground((android.content.ComponentName)args[0],(IBinder)args[1],false);
-            return null; // No foreground notification was published by this backend.
+            android.content.ComponentName component=(android.content.ComponentName)args[0];
+            IBinder token=(IBinder)args[1];
+            int id=(Integer)args[2];
+            android.app.Notification notification=(android.app.Notification)args[3];
+            int flags=args.length>4&&args[4] instanceof Integer?(Integer)args[4]:0;
+            if(id!=0&&!SdNotificationPolicy.isHostAvailable())throw new UnsupportedOperationException("Foreground Service notifications are unavailable");
+            SdServiceHost.setForeground(component,token,id!=0,id,notification,flags);
+            return null;
         }
         if ("getForegroundServiceType".equals(name))return 0; // Foreground starts are rejected above.
         if ("getCurrentUser".equals(name)) return SdUsers.current();

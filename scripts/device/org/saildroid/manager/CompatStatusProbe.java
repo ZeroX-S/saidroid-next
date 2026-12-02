@@ -123,6 +123,27 @@ public final class CompatStatusProbe {
                 "已识别",
                 sfosPretty + " · Kernel " + kernel + " · " + hwModel,
                 LEVEL_OK));
+        String capsRaw = NativeHost.kernelCapsSafe();
+        if (capsRaw != null && !capsRaw.isEmpty()) {
+            try {
+                JSONObject kc = new JSONObject(capsRaw);
+                int pageKb = kc.optInt("page_kb", 4);
+                boolean hasPidfd = kc.optBoolean("pidfd_open", false);
+                boolean hasCloseRange = kc.optBoolean("close_range", false);
+                int landlockAbi = kc.optInt("landlock_abi", 0);
+                String freezeMode = kc.optString("freeze_backend", "sigstop");
+                String sandboxTier = kc.optString("sandbox_tier", "tier2-seccomp-path");
+                runtimeItems.add(new StatusItem(
+                        "内核自适应能力矩阵 (≥4.9)",
+                        landlockAbi >= 1 ? "现代内核" : "4.9+ 兼容",
+                        "页大小 " + pageKb + "KB · pidfd:" + (hasPidfd ? "原生" : "回退")
+                                + " · close_range:" + (hasCloseRange ? "原生" : "回退")
+                                + " · 冻结:" + freezeMode
+                                + " · 沙箱:" + (landlockAbi >= 1 ? ("Landlock v" + landlockAbi) : sandboxTier),
+                        LEVEL_OK));
+            } catch (Throwable ignored) {
+            }
+        }
         runtimeItems.add(new StatusItem(
                 "SailDroid 运行时基座",
                 "API " + api + " 就绪",

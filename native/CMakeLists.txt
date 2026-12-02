@@ -104,6 +104,7 @@ target_compile_definitions(sdbridge_runtime_control PRIVATE
   sd_activation_start=sd_runtime_control_start
   sd_activation_stop=sd_runtime_control_stop
   sd_activation_set_trim=sd_runtime_control_set_trim
+  sd_activation_set_event=sd_runtime_control_set_event
 )
 target_compile_options(sdbridge_runtime_control PRIVATE -O2 -ftree-vectorize -Wall)
 

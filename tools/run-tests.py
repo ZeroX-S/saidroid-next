@@ -173,6 +173,7 @@ def main() -> None:
             ('seccomp-bionic-compat', seccomp_cmd),
             ('gles-no-context-guard', gles_guard_cmd),
             ('shared-props', [sys.executable, 'native/compat/tests/check-shared-props.py']),
+            ('kernel-caps-matrix', [sys.executable, 'native/host/tests/check-kernel-caps-matrix.py']),
             ('shared-dex-crc', [sys.executable, 'native/compat/tests/check-shared-dex-crc.py']),
             ('app-aot-cache', [sys.executable, 'scripts/perf/test-app-aot-cache-vm.py']),
             ('aarch64-contracts', [sys.executable, 'tools/test-aarch64-contracts.py']),
@@ -242,6 +243,7 @@ def main() -> None:
         device_tests_framework_only = {
             'check-app-widgets.py',
             'check-notification-channel-arguments.py',
+            'check-notification-delivery.py',
             'check-runtime-permissions.py',
             'check-window-haptics.py',
         }

@@ -33,4 +33,11 @@ public final class HostApi {
     public static native void clipboardPut(long seq, String originPackage, String text, String html);
     public static native String[] clipboardGet();
     public static native int reclaimMemory(int targetFreeMb);
+    public static native String kernelCaps();
+    public static native boolean notificationsAvailable();
+    public static native int postNotification(String packageName, String key, String tag,
+            int androidId, String appName, String title, String body, String iconPath,
+            String channelId, int priority, int progress, int progressMax, boolean ongoing);
+    public static native void cancelNotification(String packageName, String key);
+    public static native void cancelAllNotifications(String packageName);
 }

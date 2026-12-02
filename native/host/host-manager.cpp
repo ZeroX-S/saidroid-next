@@ -1,6 +1,7 @@
 #include "foreground-decoder-affinity.hpp"
 #include "host-common.hpp"
 #include "host-props.hpp"
+#include "kernel-caps.hpp"
 #include "sched-policy.hpp"
 #include <deque>
 #include <gio/gunixfdlist.h>
@@ -44,6 +45,7 @@ struct Entry {
   bool audio_active = false;
   bool foreground_service = false;
   bool frozen = false;
+  std::string cgroup_freeze_file;
   bool deep_trimmed = false;
   bool tombstoned = false;
   gint64 heavy_since_us = 0;
@@ -54,6 +56,18 @@ struct Entry {
 };
 static std::map<std::string, Entry> entries;
 static std::map<std::string, gint64> pending_child_until_us;
+struct HostNotification {
+  uint32_t host_id = 0;
+  std::string package;
+  std::string key;
+  std::string tag;
+  int32_t android_id = 0;
+  bool ongoing = false;
+};
+static std::map<uint32_t, HostNotification> active_notifications;
+static std::map<std::string, uint32_t> notif_key_to_host_id;
+static std::map<std::string, std::vector<std::string>> pending_host_events;
+static int host_notif_available_cache = -1; // -1 unknown, 0 no, 1 yes
 static std::deque<std::string> heavy_queue;
 static std::string latest_activation;
 static uint64_t activation_serial;
@@ -354,6 +368,17 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='OpenApplication'><arg type='s' direction='in'/></method>
  <method name='OpenExternalUrl'><arg type='s' direction='in'/></method>
  <method name='OpenHostSettings'><arg type='s' direction='in'/></method>
+ <method name='KernelCaps'><arg type='s' direction='out'/></method>
+ <method name='NotificationsAvailable'><arg type='b' direction='out'/></method>
+ <method name='PostNotification'>
+  <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
+  <arg type='i' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
+  <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
+  <arg type='i' direction='in'/><arg type='i' direction='in'/><arg type='i' direction='in'/>
+  <arg type='b' direction='in'/><arg type='u' direction='out'/>
+ </method>
+ <method name='CancelNotification'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
+ <method name='CancelAllNotifications'><arg type='s' direction='in'/></method>
  <method name='StartService'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='StartActivityProcess'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='StartProviderProcess'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
@@ -772,6 +797,9 @@ static gboolean exit_recheck_monitor(gpointer) {
   return G_SOURCE_CONTINUE;
 }
 
+static void thaw_entry(Entry &e);
+static void cancel_ongoing_host_notifications(const std::string &package);
+
 static void retire_entry(const std::string &key) {
   auto it = entries.find(key);
   if (it == entries.end() || it->second.cleaned)
@@ -779,6 +807,9 @@ static void retire_entry(const std::string &key) {
   auto &value = it->second;
   auto &r = value.record;
   std::string package = r.value("package", "");
+  if (!value.cgroup_freeze_file.empty()) {
+    thaw_entry(value);
+  }
   value.cleaned = true;
   value.heavy = false;
   value.frozen = false;
@@ -816,8 +847,7 @@ static void retire_entry(const std::string &key) {
           service.record.value("owner_launch_id", "") ==
               r.value("launch_id", "")) {
         if (service.frozen) {
-          service.frozen = false;
-          service.record["frozen"] = false;
+          thaw_entry(service);
         }
         service.record["close_requested"] = true;
         signal_owned(service.record, SIGCONT);
@@ -831,11 +861,86 @@ static void retire_entry(const std::string &key) {
     for (const auto &[k, e] : entries)
       if (!e.cleaned && e.record.value("package", "") == package && alive(e.record))
         any_live = true;
-    if (!any_live)
+    if (!any_live) {
       cancel_freeze_timer(package);
-    else
+      cancel_ongoing_host_notifications(package);
+    } else
       evaluate_freeze(package);
   }
+}
+
+static bool write_cgroup_value(const std::string &path, const std::string &val) {
+  int fd = open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return false;
+  ssize_t n = write(fd, val.data(), val.size());
+  close(fd);
+  return n == static_cast<ssize_t>(val.size());
+}
+
+static bool try_cgroup_freeze_entry(Entry &e, const std::string &package) {
+  const auto &caps = sd_kernel_caps();
+  if (!caps.has_cgroup_v2_freeze || caps.cgroup_v2_freeze_path.empty())
+    return false;
+  if (!e.record.contains("pid") || !e.record.at("pid").is_number_integer())
+    return false;
+  pid_t pid = e.record.at("pid").get<pid_t>();
+  if (pid <= 1)
+    return false;
+  fs::path parent = fs::path(caps.cgroup_v2_freeze_path).parent_path();
+  std::string safe_pkg = package;
+  for (char &ch : safe_pkg) {
+    if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '_' || ch == '-'))
+      ch = '_';
+  }
+  fs::path app_cg = parent / ("saildroid-app-" + safe_pkg);
+  std::error_code ec;
+  if (!fs::exists(app_cg, ec) && !fs::create_directory(app_cg, ec))
+    return false;
+  std::string procs_file = (app_cg / "cgroup.procs").string();
+  if (!write_cgroup_value(procs_file, std::to_string(pid)))
+    return false;
+  // Also migrate helper processes in the same process group (e.g. WebView helpers).
+  if (getpgid(pid) == pid) {
+    for (auto &ent : fs::directory_iterator("/proc", ec)) {
+      std::string name = ent.path().filename().string();
+      if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos)
+        continue;
+      pid_t member = static_cast<pid_t>(std::strtol(name.c_str(), nullptr, 10));
+      if (member <= 1 || member == pid || member == getpid())
+        continue;
+      if (getpgid(member) == pid) {
+        write_cgroup_value(procs_file, std::to_string(member));
+      }
+    }
+  }
+  std::string freeze_file = (app_cg / "cgroup.freeze").string();
+  if (!write_cgroup_value(freeze_file, "1"))
+    return false;
+  e.cgroup_freeze_file = std::move(freeze_file);
+  return true;
+}
+
+static void freeze_entry(Entry &e, const std::string &package) {
+  if (try_cgroup_freeze_entry(e, package)) {
+    e.record["freeze_backend"] = "cgroup-v2";
+  } else {
+    e.cgroup_freeze_file.clear();
+    signal_owned(e.record, SIGSTOP);
+    e.record["freeze_backend"] = "sigstop";
+  }
+  e.frozen = true;
+  e.record["frozen"] = true;
+}
+
+static void thaw_entry(Entry &e) {
+  if (!e.cgroup_freeze_file.empty()) {
+    write_cgroup_value(e.cgroup_freeze_file, "0");
+    e.cgroup_freeze_file.clear();
+  }
+  signal_owned(e.record, SIGCONT);
+  e.frozen = false;
+  e.record["frozen"] = false;
 }
 
 static void thaw_family(const std::string &package, const char *reason,
@@ -857,9 +962,7 @@ static void thaw_family(const std::string &package, const char *reason,
     if (!alive(e.record))
       continue;
     if (e.frozen) {
-      signal_owned(e.record, SIGCONT);
-      e.frozen = false;
-      e.record["frozen"] = false;
+      thaw_entry(e);
       if (foreground_transition) {
         e.deep_trimmed = false;
         e.record["memory_trimmed"] = false;
@@ -985,9 +1088,7 @@ static void evaluate_freeze(const std::string &package) {
     auto &e = entries.at(key);
     if (e.cleaned || !alive(e.record))
       continue;
-    signal_owned(e.record, SIGSTOP);
-    e.frozen = true;
-    e.record["frozen"] = true;
+    freeze_entry(e, package);
     if (e.wayland_fd >= 0 && !e.wayland_watch) {
       e.wayland_watch = g_unix_fd_add_full(
           G_PRIORITY_DEFAULT, e.wayland_fd,
@@ -1068,10 +1169,8 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
     auto it = entries.find(svc_key);
     if (it == entries.end() || it->second.cleaned)
       continue;
-    it->second.frozen = false;
-    it->second.record["frozen"] = false;
+    thaw_entry(it->second);
     it->second.record["close_requested"] = true;
-    signal_owned(it->second.record, SIGCONT);
     try {
       control(it->second.record, "close");
     } catch (...) {
@@ -1168,6 +1267,309 @@ static gboolean memory_pressure_monitor(gpointer) {
     std::cerr << "SDHOST_MANAGER=lowmem_monitor_error|" << ex.what() << '\n';
   }
   return G_SOURCE_CONTINUE;
+}
+
+static bool host_notifications_available() {
+  if (!connection)
+    return false;
+  if (host_notif_available_cache >= 0)
+    return host_notif_available_cache == 1;
+  GError *e = nullptr;
+  GVariant *res = g_dbus_connection_call_sync(
+      connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "NameHasOwner",
+      g_variant_new("(s)", "org.freedesktop.Notifications"),
+      G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &e);
+  if (res) {
+    gboolean owned = FALSE;
+    g_variant_get(res, "(b)", &owned);
+    g_variant_unref(res);
+    host_notif_available_cache = owned ? 1 : 0;
+    return owned != FALSE;
+  }
+  g_clear_error(&e);
+  host_notif_available_cache = 0;
+  return false;
+}
+
+static bool valid_notif_icon_path(const std::string &path) {
+  if (path.empty() || path.size() > 512)
+    return false;
+  if (path.find("..") != std::string::npos || path.find('\n') != std::string::npos)
+    return false;
+  std::string run_prefix = runtime_dir().string() + "/notif-icons/";
+  if (path.rfind(run_prefix, 0) == 0 ||
+      path.rfind("/home/art/apps/", 0) == 0 ||
+      path.rfind("/usr/share/icons/", 0) == 0 ||
+      path.rfind("icon-", 0) == 0) {
+    return true;
+  }
+  return false;
+}
+
+static std::string sanitize_notif_text(const std::string &raw, size_t max_len) {
+  std::string out;
+  out.reserve(std::min(raw.size(), max_len));
+  for (size_t i = 0; i < raw.size() && out.size() < max_len; ++i) {
+    unsigned char ch = static_cast<unsigned char>(raw[i]);
+    if (ch == '\0')
+      continue;
+    if (ch < 0x20 && ch != '\n' && ch != '\t')
+      out.push_back(' ');
+    else
+      out.push_back(static_cast<char>(ch));
+  }
+  return out;
+}
+
+static bool send_host_event_now(const std::string &package,
+                                const std::string &payload) {
+  if (payload.empty() || payload.size() > 14000 ||
+      payload.find('\n') != std::string::npos)
+    return false;
+  auto act_it = entries.find(package);
+  if (act_it != entries.end() && !act_it->second.cleaned &&
+      alive(act_it->second.record)) {
+    try {
+      thaw_family(package, "host-event", false);
+      control(act_it->second.record, "event " + payload);
+      return true;
+    } catch (...) {
+    }
+  }
+  for (auto &[k, e] : entries) {
+    if (e.cleaned || e.record.value("package", "") != package || !alive(e.record))
+      continue;
+    try {
+      thaw_family(package, "host-event-svc", false);
+      control(e.record, "event " + payload);
+      return true;
+    } catch (...) {
+    }
+  }
+  return false;
+}
+
+static void queue_or_send_host_event(const std::string &package,
+                                     const std::string &payload,
+                                     bool launch_if_absent) {
+  if (send_host_event_now(package, payload))
+    return;
+  auto &q = pending_host_events[package];
+  if (q.size() >= 16)
+    q.erase(q.begin());
+  q.push_back(payload);
+  if (launch_if_absent && valid_package(package) &&
+      package.rfind("org.saildroid.", 0) != 0) {
+    std::vector<std::string> req = {"--package", package};
+    if (!try_zygote_launch(req))
+      launch(std::move(req));
+  }
+}
+
+static void flush_pending_host_events(const std::string &package) {
+  auto it = pending_host_events.find(package);
+  if (it == pending_host_events.end() || it->second.empty())
+    return;
+  auto queued = std::move(it->second);
+  pending_host_events.erase(it);
+  for (const auto &ev : queued) {
+    send_host_event_now(package, ev);
+  }
+}
+
+static uint32_t post_host_notification(
+    const std::string &package, const std::string &key, const std::string &tag,
+    int32_t android_id, const std::string &app_name, const std::string &title,
+    const std::string &body, const std::string &icon_path,
+    const std::string &channel_id, int32_t priority, int32_t progress,
+    int32_t progress_max, bool ongoing) {
+  if (!valid_package(package) || key.empty() || key.size() > 256 ||
+      key.find('\n') != std::string::npos)
+    throw std::runtime_error("Invalid notification identity");
+  if (!host_notifications_available())
+    return 0;
+
+  std::string composite = package + "\x1f" + key;
+  uint32_t replaces_id = 0;
+  auto existing = notif_key_to_host_id.find(composite);
+  if (existing != notif_key_to_host_id.end())
+    replaces_id = existing->second;
+
+  std::string safe_app = sanitize_notif_text(app_name.empty() ? package : app_name, 128);
+  std::string safe_title = sanitize_notif_text(title, 256);
+  std::string safe_body = sanitize_notif_text(body, 1024);
+  std::string safe_icon = valid_notif_icon_path(icon_path) ? icon_path : "";
+  if (safe_icon.empty()) {
+    fs::path app_icon = fs::path("/home/art/apps") / package / "icon.png";
+    if (fs::is_regular_file(app_icon))
+      safe_icon = app_icon.string();
+  }
+
+  GVariantBuilder actions;
+  g_variant_builder_init(&actions, G_VARIANT_TYPE("as"));
+  g_variant_builder_add(&actions, "s", "default");
+  g_variant_builder_add(&actions, "s", "Open");
+
+  GVariantBuilder hints;
+  g_variant_builder_init(&hints, G_VARIANT_TYPE("a{sv}"));
+  const char *category = ongoing ? "x-nemo.transfer"
+                                 : (priority >= 0 ? "x-nemo.messaging.im"
+                                                  : "x-nemo.system.update");
+  g_variant_builder_add(&hints, "{sv}", "category", g_variant_new_string(category));
+  g_variant_builder_add(&hints, "{sv}", "x-nemo-preview-summary",
+                        g_variant_new_string(safe_title.c_str()));
+  g_variant_builder_add(&hints, "{sv}", "x-nemo-preview-body",
+                        g_variant_new_string(safe_body.c_str()));
+  if (!ongoing && priority >= 0) {
+    g_variant_builder_add(&hints, "{sv}", "x-nemo-feedback",
+                          g_variant_new_string("chat_exists"));
+  }
+  if (priority >= 1 && !ongoing) {
+    g_variant_builder_add(&hints, "{sv}", "x-nemo-display-on",
+                          g_variant_new_boolean(TRUE));
+  }
+  if (progress_max > 0) {
+    double ratio = std::clamp(static_cast<double>(progress) /
+                                  static_cast<double>(progress_max),
+                              0.0, 1.0);
+    g_variant_builder_add(&hints, "{sv}", "x-nemo-progress",
+                          g_variant_new_double(ratio));
+  }
+  guchar urgency = priority < 0 ? 0 : (priority >= 1 ? 2 : 1);
+  g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(urgency));
+  g_variant_builder_add(&hints, "{sv}", "resident",
+                        g_variant_new_boolean(ongoing ? TRUE : FALSE));
+  if (!channel_id.empty() && channel_id.size() <= 128) {
+    g_variant_builder_add(&hints, "{sv}", "x-saildroid-channel",
+                          g_variant_new_string(channel_id.c_str()));
+  }
+
+  GError *e = nullptr;
+  GVariant *res = g_dbus_connection_call_sync(
+      connection, "org.freedesktop.Notifications",
+      "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+      "Notify",
+      g_variant_new("(susssasa{sv}i)", safe_app.c_str(), replaces_id,
+                    safe_icon.c_str(), safe_title.c_str(), safe_body.c_str(),
+                    &actions, &hints, -1),
+      G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &e);
+  if (!res) {
+    std::string msg = e ? e->message : "Host Notify failed";
+    g_clear_error(&e);
+    std::cerr << "SDNOTIF=host_notify_failed|package=" << package << "|error=" << msg << '\n';
+    return 0;
+  }
+  guint32 host_id = 0;
+  g_variant_get(res, "(u)", &host_id);
+  g_variant_unref(res);
+  if (host_id == 0)
+    return 0;
+
+  if (replaces_id != 0 && replaces_id != host_id)
+    active_notifications.erase(replaces_id);
+  active_notifications[host_id] =
+      HostNotification{host_id, package, key, tag, android_id, ongoing};
+  notif_key_to_host_id[composite] = host_id;
+
+  // Brief wakeup grace for background/IM service notifications so IPC completes
+  // before the family re-enters low-power freeze.
+  gint64 now = g_get_monotonic_time();
+  for (auto &[k, entry] : entries) {
+    if (!entry.cleaned && entry.record.value("package", "") == package) {
+      entry.temp_thaw_until_us = std::max(entry.temp_thaw_until_us, now + 2500000);
+    }
+  }
+  defer_evaluate_freeze(package);
+  std::cerr << "SDNOTIF=posted|package=" << package << "|id=" << android_id
+            << "|host_id=" << host_id << "|ongoing=" << (ongoing ? "true" : "false")
+            << '\n';
+  return host_id;
+}
+
+static void cancel_host_notification(const std::string &package,
+                                     const std::string &key) {
+  std::string composite = package + "\x1f" + key;
+  auto it = notif_key_to_host_id.find(composite);
+  if (it == notif_key_to_host_id.end())
+    return;
+  uint32_t host_id = it->second;
+  notif_key_to_host_id.erase(it);
+  active_notifications.erase(host_id);
+  if (connection && host_id != 0) {
+    g_dbus_connection_call(
+        connection, "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+        "CloseNotification", g_variant_new("(u)", host_id), nullptr,
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, nullptr, nullptr);
+  }
+}
+
+static void cancel_all_host_notifications(const std::string &package) {
+  std::vector<std::string> keys;
+  for (const auto &[hid, hn] : active_notifications) {
+    if (hn.package == package)
+      keys.push_back(hn.key);
+  }
+  for (const auto &k : keys)
+    cancel_host_notification(package, k);
+}
+
+static void cancel_ongoing_host_notifications(const std::string &package) {
+  std::vector<std::string> keys;
+  for (const auto &[hid, hn] : active_notifications) {
+    if (hn.package == package && hn.ongoing)
+      keys.push_back(hn.key);
+  }
+  for (const auto &k : keys)
+    cancel_host_notification(package, k);
+}
+
+static void on_host_notification_signal(GDBusConnection *, const gchar *,
+                                        const gchar *, const gchar *,
+                                        const gchar *signal_name,
+                                        GVariant *parameters, gpointer) {
+  if (!signal_name || !parameters)
+    return;
+  if (!strcmp(signal_name, "ActionInvoked")) {
+    guint32 host_id = 0;
+    const char *action_key = "";
+    g_variant_get(parameters, "(u&s)", &host_id, &action_key);
+    auto it = active_notifications.find(host_id);
+    if (it == active_notifications.end())
+      return;
+    std::string pkg = it->second.package;
+    std::string key = it->second.key;
+    std::cerr << "SDNOTIF=action_invoked|package=" << pkg
+              << "|host_id=" << host_id << "|action=" << action_key << '\n';
+    thaw_family(pkg, "notif-click", true);
+    auto app_it = entries.find(pkg);
+    if (app_it != entries.end() && !app_it->second.cleaned &&
+        alive(app_it->second.record)) {
+      latest_activation = pkg;
+      app_it->second.record["activation_serial"] = ++activation_serial;
+      publish(pkg, false);
+      try {
+        control(app_it->second.record, "activate");
+      } catch (...) {
+      }
+      queue_or_send_host_event(pkg, "notif_click:" + key, false);
+    } else {
+      queue_or_send_host_event(pkg, "notif_click:" + key, true);
+    }
+  } else if (!strcmp(signal_name, "NotificationClosed")) {
+    guint32 host_id = 0;
+    guint32 reason = 0;
+    g_variant_get(parameters, "(uu)", &host_id, &reason);
+    auto it = active_notifications.find(host_id);
+    if (it != active_notifications.end()) {
+      std::string composite = it->second.package + "\x1f" + it->second.key;
+      auto ki = notif_key_to_host_id.find(composite);
+      if (ki != notif_key_to_host_id.end() && ki->second == host_id)
+        notif_key_to_host_id.erase(ki);
+      active_notifications.erase(it);
+    }
+  }
 }
 
 static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
@@ -1344,6 +1746,34 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
     } else if (m == "OpenHostSettings") {
       g_variant_get(params, "(&s)", &a);
       open_host_settings_page(a);
+    } else if (m == "KernelCaps") {
+      std::string caps_json = sd_kernel_caps().to_json().dump();
+      g_dbus_method_invocation_return_value(
+          reply, g_variant_new("(s)", caps_json.c_str()));
+      return;
+    } else if (m == "NotificationsAvailable") {
+      gboolean avail = host_notifications_available() ? TRUE : FALSE;
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(b)", avail));
+      return;
+    } else if (m == "PostNotification") {
+      const char *pkg = "", *nkey = "", *ntag = "", *app_name = "",
+                 *title = "", *body = "", *icon_path = "", *chan = "";
+      gint32 aid = 0, prio = 0, prog = 0, prog_max = 0;
+      gboolean ongoing = FALSE;
+      g_variant_get(params, "(&s&s&si&s&s&s&s&siiib)", &pkg, &nkey, &ntag,
+                    &aid, &app_name, &title, &body, &icon_path, &chan, &prio,
+                    &prog, &prog_max, &ongoing);
+      guint32 hid = post_host_notification(
+          pkg, nkey, ntag, aid, app_name, title, body, icon_path, chan, prio,
+          prog, prog_max, ongoing != FALSE);
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(u)", hid));
+      return;
+    } else if (m == "CancelNotification") {
+      g_variant_get(params, "(&s&s)", &a, &b);
+      cancel_host_notification(a, b);
+    } else if (m == "CancelAllNotifications") {
+      g_variant_get(params, "(&s)", &a);
+      cancel_all_host_notifications(a);
     } else if (m == "StartService" || m == "StartActivityProcess" || m == "StartProviderProcess" || m == "StartReceiverProcess") {
       g_variant_get(params, "(&s&s&s)", &a, &b, &c);
       if (!valid_package(a) || !valid_component(b) || !valid_process_name(c))
@@ -1574,8 +2004,10 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             throw std::runtime_error("Invalid lifecycle state");
           host.record["state"] = s;
           publish(a, s == "art-running" || s == "closing" || s == "exited");
-          if (s == "art-running")
+          if (s == "art-running") {
+            flush_pending_host_events(pkg);
             defer_evaluate_freeze(pkg);
+          }
           else if (s == "closing")
             thaw_family(pkg, "closing", false);
         } else if (m == "TryAcquireHeavy") {
@@ -1672,6 +2104,11 @@ int sd_manager_main(const fs::path &root) {
       connection, "org.freedesktop.DBus", "org.freedesktop.DBus",
       "NameOwnerChanged", "/org/freedesktop/DBus", nullptr,
       G_DBUS_SIGNAL_FLAGS_NONE, on_name_owner_changed, nullptr, nullptr);
+  g_dbus_connection_signal_subscribe(
+      connection, "org.freedesktop.Notifications",
+      "org.freedesktop.Notifications", nullptr,
+      "/org/freedesktop/Notifications", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+      on_host_notification_signal, nullptr, nullptr);
   auto result = g_dbus_connection_call_sync(
       connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
       "org.freedesktop.DBus", "RequestName", g_variant_new("(su)", BUS, 4u),
@@ -1726,6 +2163,7 @@ int sd_manager_main(const fs::path &root) {
         g_timeout_add(mem_poll_ms, memory_pressure_monitor, nullptr);
   }
   ensure_zygote();
+  std::cerr << sd_kernel_caps().summary() << '\n';
   std::cerr << "SDHOST_MANAGER=ready|pid=" << getpid()
             << "|cpu_source=" << host_topology.capacity_source
             << "|cpus=" << host_topology.online_count

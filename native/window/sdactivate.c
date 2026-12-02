@@ -22,6 +22,7 @@ static int (*close_window)(void);
 static int (*open_uri)(const char *);
 static int (*dump_threads)(void);
 static int (*trim_memory_cb)(int);
+static int (*host_event_cb)(const char *);
 void sd_window_set_gpu_timing(int enabled);
 static void *serve(void *unused){
     (void)unused;
@@ -54,12 +55,19 @@ static void *serve(void *unused){
             command[used-1]=0;
             if(open_uri&&open_uri(command+5)){activate_window();reply="requested\n";}else reply="unsupported\n";
         }
+        else if(used>7&&!strncmp(command,"event ",6)&&command[used-1]=='\n'&&!memchr(command,'\n',used-1)){
+            command[used-1]=0;
+            reply=(host_event_cb&&host_event_cb(command+6))?"delivered\n":"unsupported\n";
+        }
         send(client,reply,strlen(reply),MSG_NOSIGNAL);close(client);
     }
     return NULL;
 }
 void sd_activation_set_trim(int (*trim_request)(int)){
     trim_memory_cb=trim_request;
+}
+void sd_activation_set_event(int (*event_request)(const char *)){
+    host_event_cb=event_request;
 }
 int sd_activation_start(const char *path,int (*request)(void),int (*close_request)(void),int (*open_request)(const char *),int (*dump_request)(void)){
     if(!path||!path[0])return 0;

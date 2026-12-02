@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real-process native manager gates on a disposable VM session bus."""
 from pathlib import Path
-import subprocess, json, sys, time, fcntl, os, select, signal, socket, struct
+import ast, subprocess, json, sys, time, fcntl, os, select, signal, socket, struct
 
 root = Path(sys.argv[1])
 exe = root / 'libexec/saildroid-host'
@@ -55,6 +55,39 @@ def proc_state(pid):
     except FileNotFoundError:
         return 'X'
     return '?'
+
+
+def proc_cgroup_frozen(pid):
+    try:
+        for ln in Path(f'/proc/{pid}/cgroup').read_text().splitlines():
+            if ln.startswith('0::'):
+                rel = ln[3:]
+                if not rel.startswith('/'):
+                    rel = '/' + rel
+                ev = Path('/sys/fs/cgroup' + rel) / 'cgroup.events'
+                if ev.is_file():
+                    for eln in ev.read_text().splitlines():
+                        if eln.strip() == 'frozen 1':
+                            return True
+    except OSError:
+        pass
+    return False
+
+
+def is_frozen(pid):
+    return proc_state(pid) == 'T' or proc_cgroup_frozen(pid)
+
+
+def wait_frozen(pid, expected_frozen, timeout=4.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if is_frozen(pid) == expected_frozen:
+            return
+        time.sleep(0.02)
+    raise AssertionError(
+        f'pid {pid} frozen={is_frozen(pid)} (state={proc_state(pid)}, cg={proc_cgroup_frozen(pid)}), '
+        f'expected {expected_frozen}'
+    )
 
 
 def wait_state(pid, expected, timeout=4.0):
@@ -317,25 +350,25 @@ try:
 
     # The native startup icon is already mapped, but Android has not drawn.
     time.sleep(0.8)
-    assert all(proc_state(pid) != 'T' for pid in (fz.pid, fz_helper, fz_svc.pid)), (
+    assert all(not is_frozen(pid) for pid in (fz.pid, fz_helper, fz_svc.pid)), (
         'background startup was frozen before its first Android frame'
     )
     first_frame = time.monotonic()
     assert request(fz, 'WindowEvent org.example.freeze first-frame 1')['reply'] == '()'
 
-    # Wait for atomic SIGSTOP across activity + helper + service
-    wait_state(fz.pid, ('T',))
+    # Wait for atomic freeze (cgroup-v2 or SIGSTOP) across activity + helper + service
+    wait_frozen(fz.pid, True)
     assert time.monotonic() - first_frame >= 0.2, 'freeze cooldown did not restart at the first frame'
-    wait_state(fz_helper, ('T',))
-    wait_state(fz_svc.pid, ('T',))
+    wait_frozen(fz_helper, True)
+    wait_frozen(fz_svc.pid, True)
     assert get_state_json('org.example.freeze').get('frozen') is True
 
     # Write 4-byte sentinel on compositor side -> instant wake WITHOUT consuming bytes
     t_wake0 = time.monotonic()
     wl_conn.sendall(b'WL01')
-    wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
-    wait_state(fz_helper, ('S', 'R', 'D'), timeout=1.5)
-    wait_state(fz_svc.pid, ('S', 'R', 'D'), timeout=1.5)
+    wait_frozen(fz.pid, False, timeout=1.5)
+    wait_frozen(fz_helper, False, timeout=1.5)
+    wait_frozen(fz_svc.pid, False, timeout=1.5)
     assert (time.monotonic() - t_wake0) < 1.0, 'Wayland wake took too long'
     got = request(fz, 'ReadWayland 4')
     assert got == {'bytes': 'WL01'}, f'Host manager corrupted or consumed Wayland bytes: {got}'
@@ -350,39 +383,39 @@ try:
         target_proc = fz_svc if 'service.1' in cmd_on else fz
         assert request(target_proc, cmd_on)['reply'] == '()'
         time.sleep(0.45)
-        assert proc_state(fz.pid) != 'T', f'guard {guard_kind} failed to block freeze'
+        assert not is_frozen(fz.pid), f'guard {guard_kind} failed to block freeze'
         assert request(target_proc, cmd_off)['reply'] == '()'
-        wait_state(fz.pid, ('T',))
-        wait_state(fz_svc.pid, ('T',))
+        wait_frozen(fz.pid, True)
+        wait_frozen(fz_svc.pid, True)
         # Wake via Wayland for next iteration
         wl_conn.sendall(b'OK')
-        wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
+        wait_frozen(fz.pid, False, timeout=1.5)
         assert request(fz, 'ReadWayland 2') == {'bytes': 'OK'}
 
     # 5. Pre-thaw on Activate
-    wait_state(fz.pid, ('T',))
+    wait_frozen(fz.pid, True)
     r_act = gdbus_call('Activate', 'org.example.freeze', rfz['launch_id'])
     assert r_act.returncode == 0, r_act.stderr
-    wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
+    wait_frozen(fz.pid, False, timeout=1.5)
     assert 'activate' in request(fz, 'ControlLog')['commands']
 
     # 6. Pre-thaw on StartService (from package member or verify StartService pre-thaws)
-    wait_state(fz.pid, ('T',))
+    wait_frozen(fz.pid, True)
     # Thaw via StartService called by fz_svc? fz_svc is frozen too, so test Thaw + Close below,
     # and test StartService pre-thaw when a second un-frozen peer or same-package process calls it:
     # Let's test ActivateApplication pre-thaw + Close pre-thaw!
     r_act_app = gdbus_call('ActivateApplication', 'org.example.freeze', rfz['launch_id'])
     assert r_act_app.returncode == 0, r_act_app.stderr
-    wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
+    wait_frozen(fz.pid, False, timeout=1.5)
     assert request(fz, 'StartService org.example.freeze com.example.Svc org.example.freeze:svc')['reply'] == '()'
 
     # 7. Pre-thaw on Close
-    wait_state(fz.pid, ('T',))
-    wait_state(fz_svc.pid, ('T',))
+    wait_frozen(fz.pid, True)
+    wait_frozen(fz_svc.pid, True)
     r_cls = gdbus_call('Close', 'org.example.freeze', rfz['launch_id'])
     assert r_cls.returncode == 0, r_cls.stderr
-    wait_state(fz.pid, ('S', 'R', 'D'), timeout=1.5)
-    wait_state(fz_svc.pid, ('S', 'R', 'D'), timeout=1.5)
+    wait_frozen(fz.pid, False, timeout=1.5)
+    wait_frozen(fz_svc.pid, False, timeout=1.5)
     assert 'close' in request(fz, 'ControlLog')['commands']
     wl_conn.close()
     wl_srv.close()
@@ -394,12 +427,21 @@ try:
         time.sleep(0.05)
     assert fz_svc.poll() is not None, 'frozen/thawed service survived owner exit'
 
-    # 8. Zero-poll exit under Linux 4.9 fallback (SAILDROID_DISABLE_PIDFD=1 -> NameOwnerChanged retirement)
+    # 8. Zero-poll exit under Linux 4.9 fallback (SAILDROID_DISABLE_PIDFD=1 + SAILDROID_DISABLE_CGROUP_FREEZE=1)
     stop(c)
     stop(again)
     daemon.terminate()
     daemon.wait(timeout=3)
-    daemon = start_daemon({'SAILDROID_DISABLE_PIDFD': '1', 'SAILDROID_ORPHAN_POLL_MS': '100'})
+    daemon = start_daemon({
+        'SAILDROID_DISABLE_PIDFD': '1',
+        'SAILDROID_DISABLE_CGROUP_FREEZE': '1',
+        'SAILDROID_ORPHAN_POLL_MS': '100',
+    })
+    caps_r = gdbus_call('KernelCaps')
+    assert caps_r.returncode == 0, caps_r.stderr
+    caps_json = json.loads(ast.literal_eval(caps_r.stdout.strip())[0])
+    assert caps_json['schema'] == 'saildroid-kernel-caps-v1', caps_json
+    assert caps_json['pidfd_open'] is False and caps_json['freeze_backend'] == 'sigstop', caps_json
     fb, rfb = start('org.example.fallback')
     assert rfb['accepted']
     t_exit = time.monotonic()

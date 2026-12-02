@@ -1,4 +1,5 @@
 #include "host-common.hpp"
+#include "kernel-caps.hpp"
 #include <dlfcn.h>
 #include <jni.h>
 #include <mutex>
@@ -566,6 +567,113 @@ Java_org_saildroid_host_HostApi_clipboardGet(JNIEnv *e, jclass) {
   } catch (const std::exception &ex) {
     error(e, ex);
     return nullptr;
+  }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_kernelCaps(JNIEnv *e, jclass) {
+  try {
+    std::string json;
+    try {
+      auto c = session();
+      auto v = call(c, "KernelCaps", nullptr, G_VARIANT_TYPE("(s)"));
+      const char *s = "";
+      g_variant_get(v, "(&s)", &s);
+      json = s ? s : "";
+      g_variant_unref(v);
+      g_object_unref(c);
+    } catch (...) {
+      // Fallback to direct in-process probe when session manager is not yet up.
+      json = sd_kernel_caps().to_json().dump();
+    }
+    if (json.empty())
+      json = sd_kernel_caps().to_json().dump();
+    return e->NewStringUTF(json.c_str());
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_saildroid_host_HostApi_notificationsAvailable(JNIEnv *e, jclass) {
+  try {
+    auto c = session();
+    auto v = call(c, "NotificationsAvailable", nullptr, G_VARIANT_TYPE("(b)"));
+    gboolean avail = FALSE;
+    g_variant_get(v, "(b)", &avail);
+    g_variant_unref(v);
+    g_object_unref(c);
+    return avail ? JNI_TRUE : JNI_FALSE;
+  } catch (...) {
+    if (e->ExceptionCheck())
+      e->ExceptionClear();
+    return JNI_FALSE;
+  }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_org_saildroid_host_HostApi_postNotification(
+    JNIEnv *e, jclass, jstring jpkg, jstring jkey, jstring jtag, jint android_id,
+    jstring japp, jstring jtitle, jstring jbody, jstring jicon, jstring jchan,
+    jint prio, jint prog, jint prog_max, jboolean ongoing) {
+  try {
+    std::string pkg = utf8_from_jstring(e, jpkg);
+    std::string key = utf8_from_jstring(e, jkey);
+    std::string tag = utf8_from_jstring(e, jtag);
+    std::string app = utf8_from_jstring(e, japp);
+    std::string title = utf8_from_jstring(e, jtitle);
+    std::string body = utf8_from_jstring(e, jbody);
+    std::string icon = utf8_from_jstring(e, jicon);
+    std::string chan = utf8_from_jstring(e, jchan);
+    auto c = session();
+    auto v = call(
+        c, "PostNotification",
+        g_variant_new("(sssisssssiiib)", pkg.c_str(), key.c_str(), tag.c_str(),
+                      static_cast<gint32>(android_id), app.c_str(),
+                      title.c_str(), body.c_str(), icon.c_str(), chan.c_str(),
+                      static_cast<gint32>(prio), static_cast<gint32>(prog),
+                      static_cast<gint32>(prog_max),
+                      ongoing == JNI_TRUE ? TRUE : FALSE),
+        G_VARIANT_TYPE("(u)"));
+    guint32 hid = 0;
+    g_variant_get(v, "(u)", &hid);
+    g_variant_unref(v);
+    g_object_unref(c);
+    return static_cast<jint>(hid);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return 0;
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_cancelNotification(JNIEnv *e, jclass,
+                                                   jstring jpkg, jstring jkey) {
+  try {
+    std::string pkg = utf8_from_jstring(e, jpkg);
+    std::string key = utf8_from_jstring(e, jkey);
+    auto c = session();
+    auto v = call(c, "CancelNotification",
+                  g_variant_new("(ss)", pkg.c_str(), key.c_str()));
+    g_variant_unref(v);
+    g_object_unref(c);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_cancelAllNotifications(JNIEnv *e, jclass,
+                                                       jstring jpkg) {
+  try {
+    std::string pkg = utf8_from_jstring(e, jpkg);
+    auto c = session();
+    auto v = call(c, "CancelAllNotifications", g_variant_new("(s)", pkg.c_str()));
+    g_variant_unref(v);
+    g_object_unref(c);
+  } catch (const std::exception &ex) {
+    error(e, ex);
   }
 }
 

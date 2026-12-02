@@ -351,4 +351,38 @@ public final class SdRuntimeDiagnostics {
             msg.getTarget().sendMessage(msg);
         }
     }
+
+    public static void onHostEvent(final String payload) {
+        if (payload == null || payload.isEmpty()) return;
+        final android.os.Looper main = android.os.Looper.getMainLooper();
+        if (main == null) return;
+        Runnable task = new Runnable() {
+            @Override public void run() {
+                try {
+                    if (payload.startsWith("notif_click:")) {
+                        String key = payload.substring("notif_click:".length());
+                        Class<?> cls = Class.forName("SdNotificationPolicy");
+                        cls.getMethod("onHostNotificationClicked", String.class).invoke(null, key);
+                    } else if (payload.startsWith("cross_intent:")) {
+                        String token = payload.substring("cross_intent:".length());
+                        Class<?> cls = Class.forName("SdExternalIntents");
+                        cls.getMethod("onHostCrossAppIntent", String.class).invoke(null, token);
+                    } else if (payload.startsWith("cross_result:")) {
+                        String token = payload.substring("cross_result:".length());
+                        Class<?> cls = Class.forName("SdExternalIntents");
+                        cls.getMethod("onHostCrossAppResult", String.class).invoke(null, token);
+                    }
+                } catch (Throwable failure) {
+                    write("SDHOST_EVENT=error|payload=" + payload + "|error=" + failure);
+                }
+            }
+        };
+        if (android.os.Looper.myLooper() == main) {
+            task.run();
+        } else {
+            android.os.Message msg = android.os.Message.obtain(new android.os.Handler(main), task);
+            msg.setAsynchronous(true);
+            msg.getTarget().sendMessage(msg);
+        }
+    }
 }

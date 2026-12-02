@@ -55,4 +55,13 @@ final class NativeHost {
             return 0;
         }
     }
+
+    static String kernelCapsSafe() {
+        try {
+            Object res = hostApiClass().getMethod("kernelCaps").invoke(null);
+            return res instanceof String ? (String) res : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 }
