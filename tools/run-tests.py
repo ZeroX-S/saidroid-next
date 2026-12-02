@@ -83,6 +83,13 @@ def verify_native_builds(
     missing = [name for name in expected if not (out / name).is_file()]
     if missing:
         raise RuntimeError(f'Missing expected native build outputs in {out}: {", ".join(missing)}')
+    # Guard against undefined-symbol regressions (such as bare-install headless
+    # dalvikvm loading libsdbridge.so without libsdwindow.so preloaded).
+    import ctypes
+    for so_path in sorted(out.glob('libsd*.so')):
+        if so_path.name == 'libsdwebview-bundle-preload.so':
+            continue
+        ctypes.CDLL(str(so_path), mode=os.RTLD_NOW | os.RTLD_LOCAL)
     return out
 
 

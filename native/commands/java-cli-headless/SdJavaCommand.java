@@ -38,6 +38,9 @@ public final class SdJavaCommand {
         SdClassLoaderNamespaces.installNativePathListener();
         SdCryptoProvider.install();
         SdTls.install();
+        // A launcher initializes the requested application class even when its
+        // public static main is inherited from another application class.
+        Class.forName(args[0],true,loader);
         System.err.println("SD_JAVA_CLI=ready|sdk="+api+"|hidden_api=enabled|user_loader=application|ui=false");
         System.err.println("SD_JAVA_CLI=framework|mode=headless|native=component-private|ui=false");
         try{main.invoke(null,(Object)Arrays.copyOfRange(args,1,args.length));}

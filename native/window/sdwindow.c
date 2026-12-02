@@ -28,6 +28,7 @@ void sd_control_install(JNIEnv *env);
 int sd_activation_start(const char *path,int (*request)(void),int (*close_request)(void),int (*open_request)(const char *),int (*dump_request)(void));
 void sd_activation_set_trim(int (*trim_request)(int));
 void sd_activation_set_event(int (*event_request)(const char *));
+void sd_activation_set_gpu_timing(void (*timing_request)(int));
 void sd_activation_stop(void);
 static JavaVM *vm;
 static _Atomic int callbacks_ready;
@@ -1846,6 +1847,7 @@ static int start_window(const char *ts, const char *as, int w, int h) {
         const char *control = getenv("SAILDROID_CONTROL_SOCKET");
         sd_activation_set_trim(request_trim);
         sd_activation_set_event(request_host_event);
+        sd_activation_set_gpu_timing(sd_window_set_gpu_timing);
         if (control && sd_activation_start(control, request_activation, request_close, request_open, request_dump) < 0) {
             fprintf(stderr, "SDWINDOW=activation_unavailable|errno=%d\n", errno);
         }

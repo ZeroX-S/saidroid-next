@@ -23,7 +23,7 @@ static int (*open_uri)(const char *);
 static int (*dump_threads)(void);
 static int (*trim_memory_cb)(int);
 static int (*host_event_cb)(const char *);
-void sd_window_set_gpu_timing(int enabled);
+static void (*gpu_timing_cb)(int);
 static void *serve(void *unused){
     (void)unused;
     while(listening){
@@ -37,8 +37,8 @@ static void *serve(void *unused){
         if(!strcmp(command,"activate\n"))reply=activate_window()?"requested\n":"unsupported\n";
         else if(!strcmp(command,"close\n"))reply=close_window()?"closing\n":"unsupported\n";
         else if(!strcmp(command,"dump\n"))reply=dump_threads&&dump_threads()?"requested\n":"unsupported\n";
-        else if(!strcmp(command,"frame-timing on\n")){sd_window_set_gpu_timing(1);reply="enabled\n";}
-        else if(!strcmp(command,"frame-timing off\n")){sd_window_set_gpu_timing(0);reply="disabled\n";}
+        else if(!strcmp(command,"frame-timing on\n")){if(gpu_timing_cb){gpu_timing_cb(1);reply="enabled\n";}else reply="unsupported\n";}
+        else if(!strcmp(command,"frame-timing off\n")){if(gpu_timing_cb){gpu_timing_cb(0);reply="disabled\n";}else reply="unsupported\n";}
         else if(used>6&&!strncmp(command,"trim ",5)&&command[used-1]=='\n'&&!memchr(command,'\n',used-1)){
             command[used-1]=0;
             char *endp=NULL;
@@ -68,6 +68,9 @@ void sd_activation_set_trim(int (*trim_request)(int)){
 }
 void sd_activation_set_event(int (*event_request)(const char *)){
     host_event_cb=event_request;
+}
+void sd_activation_set_gpu_timing(void (*timing_request)(int)){
+    gpu_timing_cb=timing_request;
 }
 int sd_activation_start(const char *path,int (*request)(void),int (*close_request)(void),int (*open_request)(const char *),int (*dump_request)(void)){
     if(!path||!path[0])return 0;

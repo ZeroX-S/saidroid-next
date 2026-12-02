@@ -105,6 +105,7 @@ target_compile_definitions(sdbridge_runtime_control PRIVATE
   sd_activation_stop=sd_runtime_control_stop
   sd_activation_set_trim=sd_runtime_control_set_trim
   sd_activation_set_event=sd_runtime_control_set_event
+  sd_activation_set_gpu_timing=sd_runtime_control_set_gpu_timing
 )
 target_compile_options(sdbridge_runtime_control PRIVATE -O2 -ftree-vectorize -Wall)
 
@@ -124,6 +125,7 @@ set_target_properties(sdbridge PROPERTIES
 )
 target_include_directories(sdbridge PRIVATE ${SD_JNI_INCLUDE_DIRS})
 target_compile_options(sdbridge PRIVATE -O2 -ftree-vectorize -Wall)
+target_link_options(sdbridge PRIVATE -Wl,-z,defs)
 target_link_libraries(sdbridge PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
 # ---------------------------------------------------------------------------
@@ -184,6 +186,7 @@ target_include_directories(sdwindow PRIVATE
   ${SD_JNI_INCLUDE_DIRS}
 )
 target_compile_options(sdwindow PRIVATE -O2 -ftree-vectorize -Wall)
+target_link_options(sdwindow PRIVATE -Wl,-z,defs)
 target_link_libraries(sdwindow PRIVATE
   PkgConfig::WAYLAND_CLIENT
   PkgConfig::LIBPNG
@@ -214,9 +217,11 @@ add_library(sdcompat SHARED
 set_target_properties(sdcompat PROPERTIES OUTPUT_NAME "sdcompat")
 target_include_directories(sdcompat PRIVATE ${SD_JNI_INCLUDE_DIRS})
 target_compile_options(sdcompat PRIVATE -O2 -ftree-vectorize -Wall)
+target_link_options(sdcompat PRIVATE -Wl,-z,defs)
 target_link_libraries(sdcompat PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
 add_library(sdmediaresources SHARED "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-media-resources.c")
+target_link_options(sdmediaresources PRIVATE -Wl,-z,defs)
 
 # ---------------------------------------------------------------------------
 # 4. sdmaliit (libsdmaliit.so)
@@ -245,6 +250,7 @@ target_include_directories(sdmaliit PRIVATE
   ${SD_JNI_INCLUDE_DIRS}
 )
 target_compile_options(sdmaliit PRIVATE -O2 -Wall)
+target_link_options(sdmaliit PRIVATE -Wl,-z,defs)
 target_link_libraries(sdmaliit PRIVATE PkgConfig::GIO Threads::Threads)
 
 # ---------------------------------------------------------------------------
@@ -276,6 +282,7 @@ add_library(sdpermissions SHARED
 set_target_properties(sdpermissions PROPERTIES OUTPUT_NAME "sdpermissions")
 target_include_directories(sdpermissions PRIVATE ${SD_JNI_INCLUDE_DIRS})
 target_compile_options(sdpermissions PRIVATE -O2 -Wall -Wextra -Werror)
+target_link_options(sdpermissions PRIVATE -Wl,-z,defs)
 target_link_libraries(sdpermissions PRIVATE PkgConfig::GIO_UNIX)
 
 # ---------------------------------------------------------------------------
@@ -297,6 +304,7 @@ set_target_properties(sdhostapi PROPERTIES
 )
 target_include_directories(sdhostapi PRIVATE ${SD_ART_INCLUDE_DIRS})
 target_compile_options(sdhostapi PRIVATE -O2 -ftree-vectorize -Wall -Wextra)
+target_link_options(sdhostapi PRIVATE -Wl,-z,defs)
 target_link_libraries(sdhostapi PRIVATE
   PkgConfig::GIO_UNIX
   PkgConfig::LIBPULSE
@@ -317,6 +325,7 @@ set_target_properties(sdvoip PROPERTIES
 )
 target_include_directories(sdvoip PRIVATE ${SD_ART_INCLUDE_DIRS})
 target_compile_options(sdvoip PRIVATE -O2 -ftree-vectorize -fwrapv -Wall -Wextra)
+target_link_options(sdvoip PRIVATE -Wl,-z,defs)
 target_link_libraries(sdvoip PRIVATE
   PkgConfig::LIBPULSE
   ${CMAKE_DL_LIBS}
