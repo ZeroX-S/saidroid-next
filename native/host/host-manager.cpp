@@ -67,6 +67,14 @@ struct HostNotification {
 static std::map<uint32_t, HostNotification> active_notifications;
 static std::map<std::string, uint32_t> notif_key_to_host_id;
 static std::map<std::string, std::vector<std::string>> pending_host_events;
+struct CrossIntentRecord {
+  std::string token;
+  std::string caller_pkg;
+  std::string target_pkg;
+  std::string target_class;
+  gint64 created_us = 0;
+};
+static std::map<std::string, CrossIntentRecord> cross_intents;
 static int host_notif_available_cache = -1; // -1 unknown, 0 no, 1 yes
 static std::deque<std::string> heavy_queue;
 static std::string latest_activation;
@@ -379,6 +387,20 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  </method>
  <method name='CancelNotification'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='CancelAllNotifications'><arg type='s' direction='in'/></method>
+ <method name='StartCrossAppIntent'>
+  <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
+  <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='out'/>
+ </method>
+ <method name='FetchCrossAppPayload'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>
+ <method name='DeliverCrossAppResult'>
+  <arg type='s' direction='in'/><arg type='i' direction='in'/><arg type='s' direction='in'/>
+  <arg type='b' direction='out'/>
+ </method>
+ <method name='ShareToHost'>
+  <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
+  <arg type='s' direction='in'/><arg type='b' direction='out'/>
+ </method>
+ <method name='NotifyMediaFile'><arg type='s' direction='in'/><arg type='b' direction='out'/></method>
  <method name='StartService'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='StartActivityProcess'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='StartProviderProcess'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
@@ -1572,6 +1594,269 @@ static void on_host_notification_signal(GDBusConnection *, const gchar *,
   }
 }
 
+static bool valid_cross_token(const std::string &token) {
+  if (token.empty() || token.size() > 96)
+    return false;
+  for (unsigned char ch : token) {
+    if (!(std::isalnum(ch) || ch == '-' || ch == '_'))
+      return false;
+  }
+  return true;
+}
+
+static fs::path cross_intent_dir() {
+  fs::path d = runtime_dir() / "intents";
+  std::error_code ec;
+  if (!fs::exists(d, ec)) {
+    fs::create_directories(d, ec);
+    chmod(d.c_str(), 0700);
+  }
+  return d;
+}
+
+static void write_private_payload(const fs::path &path, const std::string &data) {
+  fs::path tmp = path;
+  tmp += ".tmp";
+  int fd = open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0)
+    throw std::runtime_error("Cannot store cross-app intent payload");
+  size_t written = 0;
+  while (written < data.size()) {
+    ssize_t n = write(fd, data.data() + written, data.size() - written);
+    if (n <= 0) {
+      close(fd);
+      unlink(tmp.c_str());
+      throw std::runtime_error("Failed writing cross-app intent payload");
+    }
+    written += static_cast<size_t>(n);
+  }
+  close(fd);
+  if (rename(tmp.c_str(), path.c_str()) != 0) {
+    unlink(tmp.c_str());
+    throw std::runtime_error("Failed committing cross-app intent payload");
+  }
+}
+
+static std::string start_cross_app_intent(const std::string &caller_pkg,
+                                          const std::string &target_pkg,
+                                          const std::string &target_class,
+                                          const std::string &intent_json,
+                                          const std::string &req_token) {
+  if (!valid_package(caller_pkg) || !valid_package(target_pkg) ||
+      target_pkg.rfind("org.saildroid.", 0) == 0)
+    throw std::runtime_error("Invalid cross-app intent package");
+  if (intent_json.size() > 65536)
+    throw std::runtime_error("Cross-app intent payload too large");
+  std::string token = valid_cross_token(req_token) ? req_token : nonce();
+
+  gint64 now = g_get_monotonic_time();
+  for (auto it = cross_intents.begin(); it != cross_intents.end();) {
+    if (now - it->second.created_us > 300 * G_USEC_PER_SEC)
+      it = cross_intents.erase(it);
+    else
+      ++it;
+  }
+  if (cross_intents.size() >= 64)
+    cross_intents.erase(cross_intents.begin());
+  cross_intents[token] =
+      CrossIntentRecord{token, caller_pkg, target_pkg, target_class, now};
+
+  Json wrapper = {{"token", token},
+                  {"callerPackage", caller_pkg},
+                  {"targetPackage", target_pkg},
+                  {"targetClass", target_class},
+                  {"intent", intent_json}};
+  write_private_payload(cross_intent_dir() / (token + ".json"), wrapper.dump());
+
+  thaw_family(target_pkg, "cross-intent", true);
+  auto app_it = entries.find(target_pkg);
+  if (app_it != entries.end() && !app_it->second.cleaned &&
+      alive(app_it->second.record)) {
+    latest_activation = target_pkg;
+    app_it->second.record["activation_serial"] = ++activation_serial;
+    publish(target_pkg, false);
+    try {
+      control(app_it->second.record, "activate");
+    } catch (...) {
+    }
+    queue_or_send_host_event(target_pkg, "cross_intent:" + token, false);
+  } else {
+    queue_or_send_host_event(target_pkg, "cross_intent:" + token, true);
+  }
+  std::cerr << "SDCROSS_INTENT=started|caller=" << caller_pkg
+            << "|target=" << target_pkg << "|token=" << token << '\n';
+  return token;
+}
+
+static std::string fetch_cross_app_payload(const std::string &token) {
+  if (!valid_cross_token(token))
+    return "";
+  fs::path p = cross_intent_dir() / (token + ".json");
+  struct stat st{};
+  if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+      st.st_size > 131072)
+    return "";
+  std::ifstream in(p, std::ios::binary);
+  if (!in)
+    return "";
+  std::string data((std::istreambuf_iterator<char>(in)),
+                   std::istreambuf_iterator<char>());
+  in.close();
+  unlink(p.c_str());
+  return data;
+}
+
+static bool deliver_cross_app_result(const std::string &token, int32_t result_code,
+                                     const std::string &result_json) {
+  if (!valid_cross_token(token) || result_json.size() > 65536)
+    return false;
+  auto it = cross_intents.find(token);
+  if (it == cross_intents.end())
+    return false;
+  std::string caller_pkg = it->second.caller_pkg;
+  cross_intents.erase(it);
+  Json wrapper = {{"token", token},
+                  {"resultCode", result_code},
+                  {"intent", result_json}};
+  write_private_payload(cross_intent_dir() / ("res-" + token + ".json"),
+                        wrapper.dump());
+  thaw_family(caller_pkg, "cross-result", true);
+  auto app_it = entries.find(caller_pkg);
+  if (app_it != entries.end() && !app_it->second.cleaned &&
+      alive(app_it->second.record)) {
+    latest_activation = caller_pkg;
+    app_it->second.record["activation_serial"] = ++activation_serial;
+    publish(caller_pkg, false);
+    try {
+      control(app_it->second.record, "activate");
+    } catch (...) {
+    }
+    queue_or_send_host_event(caller_pkg, "cross_result:" + token, false);
+  }
+  std::cerr << "SDCROSS_INTENT=result|caller=" << caller_pkg
+            << "|result_code=" << result_code << "|token=" << token << '\n';
+  return true;
+}
+
+static bool share_to_sailfish_host(const std::string &title,
+                                   const std::string &mime_type,
+                                   const std::string &text,
+                                   const std::string &files_json) {
+  if (!connection)
+    return false;
+  std::vector<std::string> files;
+  if (!files_json.empty()) {
+    try {
+      Json arr = Json::parse(files_json);
+      if (arr.is_array()) {
+        for (const auto &item : arr) {
+          if (!item.is_string())
+            continue;
+          std::string p = item.get<std::string>();
+          if (!p.empty() && p[0] == '/' && p.find("..") == std::string::npos &&
+              access(p.c_str(), R_OK) == 0) {
+            files.push_back(std::move(p));
+          }
+        }
+      }
+    } catch (...) {
+    }
+  }
+  std::string safe_title = sanitize_notif_text(title.empty() ? "Share" : title, 128);
+  std::string safe_mime = mime_type.empty() ? "text/plain" : mime_type;
+
+  GVariantBuilder resources;
+  g_variant_builder_init(&resources, G_VARIANT_TYPE("av"));
+  if (!files.empty()) {
+    for (const auto &f : files) {
+      g_variant_builder_add(&resources, "v", g_variant_new_string(f.c_str()));
+    }
+  } else if (!text.empty()) {
+    GVariantBuilder item;
+    g_variant_builder_init(&item, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&item, "{sv}", "type", g_variant_new_string(safe_mime.c_str()));
+    g_variant_builder_add(&item, "{sv}", "data", g_variant_new_string(text.c_str()));
+    g_variant_builder_add(&item, "{sv}", "name", g_variant_new_string(safe_title.c_str()));
+    g_variant_builder_add(&resources, "v", g_variant_builder_end(&item));
+  } else {
+    g_variant_builder_clear(&resources);
+    return false;
+  }
+
+  GVariantBuilder cfg;
+  g_variant_builder_init(&cfg, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&cfg, "{sv}", "title", g_variant_new_string(safe_title.c_str()));
+  g_variant_builder_add(&cfg, "{sv}", "mimeType", g_variant_new_string(safe_mime.c_str()));
+  g_variant_builder_add(&cfg, "{sv}", "resources", g_variant_builder_end(&resources));
+
+  GError *e = nullptr;
+  GVariant *res = g_dbus_connection_call_sync(
+      connection, "org.sailfishos.share", "/", "org.sailfishos.share", "share",
+      g_variant_new("(@a{sv})", g_variant_builder_end(&cfg)), nullptr,
+      G_DBUS_CALL_FLAGS_NONE, 2500, nullptr, &e);
+  if (res) {
+    g_variant_unref(res);
+    std::cerr << "SDSHARE=dispatched|backend=sailfish-share|mime=" << safe_mime
+              << "|files=" << files.size() << '\n';
+    return true;
+  }
+  g_clear_error(&e);
+  if (!files.empty()) {
+    try {
+      spawn_xdg_open("file://" + files.front());
+      std::cerr << "SDSHARE=dispatched|backend=xdg-open|mime=" << safe_mime << '\n';
+      return true;
+    } catch (...) {
+    }
+  }
+  return false;
+}
+
+static std::string percent_encode_file_uri(const std::string &path) {
+  static const char hex[] = "0123456789ABCDEF";
+  std::string out = "file://";
+  out.reserve(path.size() + 16);
+  for (unsigned char ch : path) {
+    if (std::isalnum(ch) || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+      out.push_back(static_cast<char>(ch));
+    } else {
+      out.push_back('%');
+      out.push_back(hex[ch >> 4]);
+      out.push_back(hex[ch & 0xF]);
+    }
+  }
+  return out;
+}
+
+static bool notify_tracker3_media_file(const std::string &path) {
+  if (!connection || path.empty() || path[0] != '/' ||
+      path.find("..") != std::string::npos || path.size() > 1024)
+    return false;
+  const char *home = getenv("HOME");
+  if (!home || !*home)
+    return false;
+  std::string home_str(home);
+  if (path.rfind(home_str + "/Pictures", 0) != 0 &&
+      path.rfind(home_str + "/Videos", 0) != 0 &&
+      path.rfind(home_str + "/Music", 0) != 0 &&
+      path.rfind(home_str + "/Downloads", 0) != 0 &&
+      path.rfind("/home/art/shared/", 0) != 0) {
+    return false;
+  }
+  std::string uri = percent_encode_file_uri(path);
+  GVariantBuilder graphs, flags;
+  g_variant_builder_init(&graphs, G_VARIANT_TYPE("as"));
+  g_variant_builder_init(&flags, G_VARIANT_TYPE("as"));
+  g_dbus_connection_call(
+      connection, "org.freedesktop.Tracker3.Miner.Files.Control",
+      "/org/freedesktop/Tracker3/Miner/Files/Index",
+      "org.freedesktop.Tracker3.Miner.Files.Index", "IndexLocation",
+      g_variant_new("(sasas)", uri.c_str(), &graphs, &flags), nullptr,
+      G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, nullptr, nullptr);
+  std::cerr << "SDMEDIASTORE=tracker3_notified|uri=" << uri << '\n';
+  return true;
+}
+
 static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
                      const gchar *, const gchar *method, GVariant *params,
                      GDBusMethodInvocation *reply, gpointer) {
@@ -1774,6 +2059,42 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
     } else if (m == "CancelAllNotifications") {
       g_variant_get(params, "(&s)", &a);
       cancel_all_host_notifications(a);
+    } else if (m == "StartCrossAppIntent") {
+      const char *caller_pkg = "", *target_pkg = "", *target_cls = "",
+                 *intent_json = "", *req_tok = "";
+      g_variant_get(params, "(&s&s&s&s&s)", &caller_pkg, &target_pkg,
+                    &target_cls, &intent_json, &req_tok);
+      std::string tok = start_cross_app_intent(
+          caller_pkg, target_pkg, target_cls, intent_json, req_tok);
+      g_dbus_method_invocation_return_value(reply,
+                                            g_variant_new("(s)", tok.c_str()));
+      return;
+    } else if (m == "FetchCrossAppPayload") {
+      g_variant_get(params, "(&s)", &a);
+      std::string payload = fetch_cross_app_payload(a);
+      g_dbus_method_invocation_return_value(
+          reply, g_variant_new("(s)", payload.c_str()));
+      return;
+    } else if (m == "DeliverCrossAppResult") {
+      const char *tok = "", *res_json = "";
+      gint32 res_code = 0;
+      g_variant_get(params, "(&si&s)", &tok, &res_code, &res_json);
+      gboolean ok =
+          deliver_cross_app_result(tok, res_code, res_json) ? TRUE : FALSE;
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(b)", ok));
+      return;
+    } else if (m == "ShareToHost") {
+      const char *title = "", *mime = "", *text = "", *files_json = "";
+      g_variant_get(params, "(&s&s&s&s)", &title, &mime, &text, &files_json);
+      gboolean ok =
+          share_to_sailfish_host(title, mime, text, files_json) ? TRUE : FALSE;
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(b)", ok));
+      return;
+    } else if (m == "NotifyMediaFile") {
+      g_variant_get(params, "(&s)", &a);
+      gboolean ok = notify_tracker3_media_file(a) ? TRUE : FALSE;
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(b)", ok));
+      return;
     } else if (m == "StartService" || m == "StartActivityProcess" || m == "StartProviderProcess" || m == "StartReceiverProcess") {
       g_variant_get(params, "(&s&s&s)", &a, &b, &c);
       if (!valid_package(a) || !valid_component(b) || !valid_process_name(c))

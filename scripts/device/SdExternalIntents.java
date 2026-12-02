@@ -1,19 +1,44 @@
 import android.app.Activity;
+import android.app.ActivityThread;
+import android.app.Application;
+import android.content.ClipData;
 import android.content.ComponentName;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.IBinder;
+import android.os.Parcelable;
 import android.provider.Settings;
-import java.util.Locale;
+import java.io.*;
+import java.util.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
-/** Bridges external URLs and Android Settings intents to Sailfish OS browser and Settings. */
+/** Bridges external URLs, Android Settings, Sailfish Share, and cross-app Intents. */
 public final class SdExternalIntents {
     public static final String PACKAGE = "org.saildroid.external";
     public static final String URL_CLASS = SdExternalIntents.class.getName() + "$Browser";
     public static final String SETTINGS_CLASS = SdExternalIntents.class.getName() + "$Settings";
+    public static final String SHARE_CLASS = SdExternalIntents.class.getName() + "$Share";
+    private static final long MAX_STAGED_FILE_BYTES = 64L * 1024L * 1024L;
+
+    private static final class PendingCrossResult {
+        final IBinder resultTo;
+        final String resultWho;
+        final int requestCode;
+        PendingCrossResult(IBinder resultTo, String resultWho, int requestCode) {
+            this.resultTo = resultTo;
+            this.resultWho = resultWho;
+            this.requestCode = requestCode;
+        }
+    }
+
+    private static final HashMap<String, PendingCrossResult> pendingResults =
+            new HashMap<String, PendingCrossResult>();
 
     private SdExternalIntents() {}
 
@@ -23,7 +48,7 @@ public final class SdExternalIntents {
         ComponentName component = intent.getComponent();
         if (component != null && !PACKAGE.equals(component.getPackageName())) return intent;
         try {
-            android.os.Parcelable inner = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+            Parcelable inner = intent.getParcelableExtra(Intent.EXTRA_INTENT);
             if (inner instanceof Intent) return (Intent) inner;
         } catch (Throwable ignored) {
         }
@@ -87,6 +112,20 @@ public final class SdExternalIntents {
         return action.startsWith("android.settings.")
                 || action.startsWith("android.app.action.") && action.contains("SETTINGS")
                 || "android.net.vpn.SETTINGS".equals(action);
+    }
+
+    public static boolean isShareIntent(Intent raw) {
+        Intent intent = unwrapChooser(raw);
+        if (intent == null) return false;
+        ComponentName component = intent.getComponent();
+        if (component != null) {
+            return PACKAGE.equals(component.getPackageName())
+                    && SHARE_CLASS.equals(component.getClassName());
+        }
+        String pkg = intent.getPackage();
+        if (pkg != null && !pkg.isEmpty() && !PACKAGE.equals(pkg)) return false;
+        String action = intent.getAction();
+        return Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action);
     }
 
     public static String mapSettingsPage(Intent raw) {
@@ -181,7 +220,7 @@ public final class SdExternalIntents {
     }
 
     public static boolean accepts(Intent intent) {
-        return extractExternalUrl(intent) != null || isSettingsIntent(intent);
+        return extractExternalUrl(intent) != null || isSettingsIntent(intent) || isShareIntent(intent);
     }
 
     public static ActivityInfo activityInfo(String className, String label) {
@@ -211,10 +250,426 @@ public final class SdExternalIntents {
             info.match = IntentFilter.MATCH_CATEGORY_EMPTY;
             return info;
         }
+        if (isShareIntent(intent)) {
+            ResolveInfo info = new ResolveInfo();
+            info.activityInfo = activityInfo(SHARE_CLASS, "Sailfish 分享");
+            info.isDefault = true;
+            info.match = IntentFilter.MATCH_CATEGORY_TYPE;
+            return info;
+        }
         return null;
     }
 
+    private static File stagingDir() {
+        String rt = System.getenv("XDG_RUNTIME_DIR");
+        if (rt == null || rt.isEmpty()) {
+            rt = "/run/user/" + (android.os.Process.myUid() % 100000);
+        }
+        File dir = new File(rt, "saildroid/share-staging");
+        if (!dir.isDirectory()) {
+            dir.mkdirs();
+            dir.setReadable(true, true);
+            dir.setWritable(true, true);
+            dir.setExecutable(true, true);
+        }
+        return dir;
+    }
+
+    private static String safeFileName(String raw, String fallbackExt) {
+        String base = raw == null ? "" : raw;
+        int slash = base.lastIndexOf('/');
+        if (slash >= 0) base = base.substring(slash + 1);
+        base = base.replaceAll("[^A-Za-z0-9._-]", "_");
+        while (base.startsWith(".")) base = base.substring(1);
+        if (base.isEmpty()) base = "shared" + (fallbackExt != null ? fallbackExt : "");
+        if (base.length() > 96) base = base.substring(base.length() - 96);
+        return base;
+    }
+
+    private static String stageUriToFilePath(Uri uri, String token, int index) {
+        if (uri == null) return null;
+        String scheme = uri.getScheme();
+        if ("file".equalsIgnoreCase(scheme)) {
+            String path = uri.getPath();
+            if (path != null && new File(path).isFile()) return path;
+            return null;
+        }
+        if (!"content".equalsIgnoreCase(scheme)) return null;
+        try {
+            Application app = ActivityThread.currentApplication();
+            if (app == null) return null;
+            ContentResolver cr = app.getContentResolver();
+            String mime = cr.getType(uri);
+            String ext = "";
+            if (mime != null && mime.contains("/")) {
+                String sub = mime.substring(mime.indexOf('/') + 1).replaceAll("[^A-Za-z0-9]", "");
+                if (!sub.isEmpty() && sub.length() <= 8) ext = "." + sub;
+            }
+            String name = safeFileName(uri.getLastPathSegment(), ext);
+            if (!name.contains(".") && !ext.isEmpty()) name = name + ext;
+            File out = new File(stagingDir(), token + "-" + index + "-" + name);
+            try (InputStream in = cr.openInputStream(uri);
+                 OutputStream os = new FileOutputStream(out)) {
+                if (in == null) return null;
+                byte[] buf = new byte[32768];
+                long total = 0;
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > MAX_STAGED_FILE_BYTES) {
+                        out.delete();
+                        return null;
+                    }
+                    os.write(buf, 0, n);
+                }
+            }
+            out.setReadable(true, true);
+            return out.getAbsolutePath();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static String serializeIntent(Intent intent, String token) {
+        if (intent == null) return "{}";
+        try {
+            JSONObject obj = new JSONObject();
+            if (intent.getAction() != null) obj.put("action", intent.getAction());
+            if (intent.getType() != null) obj.put("type", intent.getType());
+            obj.put("flags", intent.getFlags());
+            ComponentName comp = intent.getComponent();
+            if (comp != null) {
+                obj.put("componentPkg", comp.getPackageName());
+                obj.put("componentCls", comp.getClassName());
+            }
+            int stageIdx = 0;
+            Uri data = intent.getData();
+            if (data != null) {
+                String staged = ("content".equalsIgnoreCase(data.getScheme()) && token != null)
+                        ? stageUriToFilePath(data, token, stageIdx++) : null;
+                obj.put("data", staged != null ? Uri.fromFile(new File(staged)).toString() : data.toString());
+            }
+            Set<String> cats = intent.getCategories();
+            if (cats != null && !cats.isEmpty()) {
+                JSONArray cArr = new JSONArray();
+                for (String c : cats) cArr.put(c);
+                obj.put("categories", cArr);
+            }
+            Bundle extras = intent.getExtras();
+            if (extras != null && !extras.isEmpty()) {
+                JSONObject eObj = new JSONObject();
+                for (String key : extras.keySet()) {
+                    Object val = extras.get(key);
+                    if (val == null) continue;
+                    JSONObject item = new JSONObject();
+                    if (val instanceof String) {
+                        item.put("t", "s"); item.put("v", (String) val);
+                    } else if (val instanceof CharSequence) {
+                        item.put("t", "s"); item.put("v", val.toString());
+                    } else if (val instanceof Integer) {
+                        item.put("t", "i"); item.put("v", ((Integer) val).intValue());
+                    } else if (val instanceof Long) {
+                        item.put("t", "l"); item.put("v", ((Long) val).longValue());
+                    } else if (val instanceof Boolean) {
+                        item.put("t", "b"); item.put("v", ((Boolean) val).booleanValue());
+                    } else if (val instanceof Double) {
+                        item.put("t", "d"); item.put("v", ((Double) val).doubleValue());
+                    } else if (val instanceof Float) {
+                        item.put("t", "f"); item.put("v", ((Float) val).doubleValue());
+                    } else if (val instanceof String[]) {
+                        item.put("t", "sa");
+                        JSONArray arr = new JSONArray();
+                        for (String s : (String[]) val) arr.put(s);
+                        item.put("v", arr);
+                    } else if (val instanceof Uri) {
+                        Uri u = (Uri) val;
+                        String staged = ("content".equalsIgnoreCase(u.getScheme()) && token != null)
+                                ? stageUriToFilePath(u, token, stageIdx++) : null;
+                        item.put("t", "u");
+                        item.put("v", staged != null ? Uri.fromFile(new File(staged)).toString() : u.toString());
+                    } else if (val instanceof ArrayList<?>) {
+                        ArrayList<?> list = (ArrayList<?>) val;
+                        if (!list.isEmpty() && list.get(0) instanceof Uri) {
+                            item.put("t", "ul");
+                            JSONArray arr = new JSONArray();
+                            for (Object elem : list) {
+                                if (elem instanceof Uri) {
+                                    Uri u = (Uri) elem;
+                                    String staged = ("content".equalsIgnoreCase(u.getScheme()) && token != null)
+                                            ? stageUriToFilePath(u, token, stageIdx++) : null;
+                                    arr.put(staged != null ? Uri.fromFile(new File(staged)).toString() : u.toString());
+                                }
+                            }
+                            item.put("v", arr);
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                    eObj.put(key, item);
+                }
+                if (eObj.length() > 0) obj.put("extras", eObj);
+            }
+            return obj.toString();
+        } catch (Throwable ignored) {
+            return "{}";
+        }
+    }
+
+    public static Intent deserializeIntent(String rawJson) {
+        Intent intent = new Intent();
+        if (rawJson == null || rawJson.isEmpty()) return intent;
+        try {
+            JSONObject obj = new JSONObject(rawJson);
+            String action = obj.optString("action", null);
+            if (action != null && !action.isEmpty()) intent.setAction(action);
+            String dataStr = obj.optString("data", null);
+            String type = obj.optString("type", null);
+            if (dataStr != null && !dataStr.isEmpty() && type != null && !type.isEmpty()) {
+                intent.setDataAndType(Uri.parse(dataStr), type);
+            } else if (dataStr != null && !dataStr.isEmpty()) {
+                intent.setData(Uri.parse(dataStr));
+            } else if (type != null && !type.isEmpty()) {
+                intent.setType(type);
+            }
+            int flags = obj.optInt("flags", 0);
+            if (flags != 0) intent.setFlags(flags);
+            String cPkg = obj.optString("componentPkg", null);
+            String cCls = obj.optString("componentCls", null);
+            if (cPkg != null && !cPkg.isEmpty() && cCls != null && !cCls.isEmpty()) {
+                intent.setComponent(new ComponentName(cPkg, cCls));
+            }
+            JSONArray cats = obj.optJSONArray("categories");
+            if (cats != null) {
+                for (int i = 0; i < cats.length(); i++) {
+                    String c = cats.optString(i, null);
+                    if (c != null && !c.isEmpty()) intent.addCategory(c);
+                }
+            }
+            JSONObject extras = obj.optJSONObject("extras");
+            if (extras != null) {
+                Iterator<String> it = extras.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    JSONObject item = extras.optJSONObject(k);
+                    if (item == null) continue;
+                    String t = item.optString("t", "");
+                    if ("s".equals(t)) intent.putExtra(k, item.optString("v", ""));
+                    else if ("i".equals(t)) intent.putExtra(k, item.optInt("v", 0));
+                    else if ("l".equals(t)) intent.putExtra(k, item.optLong("v", 0L));
+                    else if ("b".equals(t)) intent.putExtra(k, item.optBoolean("v", false));
+                    else if ("d".equals(t)) intent.putExtra(k, item.optDouble("v", 0.0));
+                    else if ("f".equals(t)) intent.putExtra(k, (float) item.optDouble("v", 0.0));
+                    else if ("sa".equals(t)) {
+                        JSONArray arr = item.optJSONArray("v");
+                        if (arr != null) {
+                            String[] sa = new String[arr.length()];
+                            for (int i = 0; i < arr.length(); i++) sa[i] = arr.optString(i, "");
+                            intent.putExtra(k, sa);
+                        }
+                    } else if ("u".equals(t)) {
+                        String us = item.optString("v", "");
+                        if (!us.isEmpty()) intent.putExtra(k, Uri.parse(us));
+                    } else if ("ul".equals(t)) {
+                        JSONArray arr = item.optJSONArray("v");
+                        if (arr != null) {
+                            ArrayList<Uri> ul = new ArrayList<Uri>(arr.length());
+                            for (int i = 0; i < arr.length(); i++) {
+                                String us = arr.optString(i, "");
+                                if (!us.isEmpty()) ul.add(Uri.parse(us));
+                            }
+                            intent.putParcelableArrayListExtra(k, ul);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return intent;
+    }
+
+    private static boolean dispatchSailfishShare(Intent raw, final IBinder resultTo,
+                                                 final String resultWho, final int requestCode) {
+        final Intent intent = unwrapChooser(raw);
+        if (intent == null) return false;
+        final String token = "share-" + Long.toHexString(System.nanoTime());
+        CharSequence titleCs = raw != null ? raw.getCharSequenceExtra(Intent.EXTRA_TITLE) : null;
+        if (titleCs == null) titleCs = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
+        final String title = titleCs != null ? titleCs.toString() : "Share";
+        final String mime = intent.getType() != null ? intent.getType() : "text/plain";
+        CharSequence textCs = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        final String text = textCs != null ? textCs.toString() : "";
+
+        final JSONArray stagedFiles = new JSONArray();
+        int idx = 0;
+        Parcelable singleStream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        if (singleStream instanceof Uri) {
+            String path = stageUriToFilePath((Uri) singleStream, token, idx++);
+            if (path != null) stagedFiles.put(path);
+        }
+        ArrayList<Parcelable> multiStreams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+        if (multiStreams != null) {
+            for (Parcelable p : multiStreams) {
+                if (p instanceof Uri) {
+                    String path = stageUriToFilePath((Uri) p, token, idx++);
+                    if (path != null) stagedFiles.put(path);
+                }
+            }
+        }
+        ClipData clip = intent.getClipData();
+        if (stagedFiles.length() == 0 && clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) {
+                    String path = stageUriToFilePath(u, token, idx++);
+                    if (path != null) stagedFiles.put(path);
+                }
+            }
+        }
+        final String filesJson = stagedFiles.toString();
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    boolean ok = org.saildroid.host.HostApi.shareToHost(title, mime, text, filesJson);
+                    System.err.println("SDEXTERNAL=share_dispatched|mime=" + mime
+                            + "|files=" + stagedFiles.length() + "|ok=" + ok);
+                } catch (LinkageError | RuntimeException failure) {
+                    System.err.println("SDEXTERNAL=share_failed|error=" + failure.getClass().getSimpleName());
+                }
+            }
+        }, "SailDroid host share");
+        worker.setDaemon(true);
+        worker.start();
+        if (requestCode >= 0 && resultTo != null) {
+            SdActivityHost.deliverExternalResult(resultTo, resultWho, requestCode, Activity.RESULT_OK, null);
+        }
+        return true;
+    }
+
+    private static boolean dispatchCrossApp(Intent raw, ResolveInfo resolved,
+                                            final IBinder resultTo, final String resultWho,
+                                            final int requestCode) {
+        if (resolved == null || resolved.activityInfo == null) return false;
+        final String targetPkg = resolved.activityInfo.packageName;
+        final String targetCls = resolved.activityInfo.name;
+        if (targetPkg == null || targetPkg.isEmpty() || SdApkPackage.NAME.equals(targetPkg)) return false;
+        final Intent unwrapped = unwrapChooser(raw);
+        final Intent outgoing = unwrapped != null ? new Intent(unwrapped) : new Intent();
+        outgoing.setComponent(new ComponentName(targetPkg, targetCls));
+        final String reqToken = "ci-" + Long.toHexString(System.nanoTime()) + "-"
+                + Integer.toHexString(System.identityHashCode(outgoing));
+        final String serialized = serializeIntent(outgoing, reqToken);
+        if (requestCode >= 0 && resultTo != null) {
+            synchronized (pendingResults) {
+                pendingResults.put(reqToken, new PendingCrossResult(resultTo, resultWho, requestCode));
+            }
+        }
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    org.saildroid.host.HostApi.startCrossAppIntent(
+                            SdApkPackage.NAME, targetPkg, targetCls, serialized, reqToken);
+                    System.err.println("SDCROSS_INTENT=dispatched|target=" + targetPkg
+                            + "|class=" + targetCls + "|token=" + reqToken);
+                } catch (LinkageError | RuntimeException failure) {
+                    synchronized (pendingResults) {
+                        pendingResults.remove(reqToken);
+                    }
+                    System.err.println("SDCROSS_INTENT=dispatch_failed|target=" + targetPkg
+                            + "|error=" + failure.getClass().getSimpleName());
+                    if (requestCode >= 0 && resultTo != null) {
+                        SdActivityHost.deliverExternalResult(
+                                resultTo, resultWho, requestCode, Activity.RESULT_CANCELED, null);
+                    }
+                }
+            }
+        }, "SailDroid cross-app intent");
+        worker.setDaemon(true);
+        worker.start();
+        return true;
+    }
+
+    public static void onHostCrossAppIntent(final String token) {
+        if (token == null || token.isEmpty()) return;
+        try {
+            String rawWrapper = org.saildroid.host.HostApi.fetchCrossAppPayload(token);
+            if (rawWrapper == null || rawWrapper.isEmpty()) {
+                System.err.println("SDCROSS_INTENT=payload_missing|token=" + token);
+                return;
+            }
+            JSONObject wrapper = new JSONObject(rawWrapper);
+            String targetPkg = wrapper.optString("targetPackage", "");
+            String targetCls = wrapper.optString("targetClass", "");
+            String callerPkg = wrapper.optString("callerPackage", "");
+            String intentJson = wrapper.optString("intent", "{}");
+            if (!SdApkPackage.NAME.equals(targetPkg)) {
+                System.err.println("SDCROSS_INTENT=target_mismatch|expected=" + SdApkPackage.NAME + "|got=" + targetPkg);
+                return;
+            }
+            Intent incoming = deserializeIntent(intentJson);
+            if (targetCls != null && !targetCls.isEmpty()) {
+                incoming.setComponent(new ComponentName(targetPkg, targetCls));
+            }
+            SdActivityHost.launchCrossAppIntent(incoming, callerPkg, token);
+        } catch (Throwable failure) {
+            System.err.println("SDCROSS_INTENT=receive_failed|token=" + token + "|error=" + failure);
+        }
+    }
+
+    public static void sendCrossAppResult(final String token, final int resultCode, final Intent resultData) {
+        if (token == null || token.isEmpty()) return;
+        final String serialized = serializeIntent(resultData, "res-" + token);
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    org.saildroid.host.HostApi.deliverCrossAppResult(token, resultCode, serialized);
+                } catch (Throwable failure) {
+                    System.err.println("SDCROSS_INTENT=send_result_failed|token=" + token + "|error=" + failure);
+                }
+            }
+        }, "SailDroid cross-app result");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    public static void onHostCrossAppResult(final String token) {
+        if (token == null || token.isEmpty()) return;
+        PendingCrossResult pending;
+        synchronized (pendingResults) {
+            pending = pendingResults.remove(token);
+        }
+        if (pending == null) return;
+        try {
+            String rawWrapper = org.saildroid.host.HostApi.fetchCrossAppPayload("res-" + token);
+            int resultCode = Activity.RESULT_CANCELED;
+            Intent resultIntent = null;
+            if (rawWrapper != null && !rawWrapper.isEmpty()) {
+                JSONObject wrapper = new JSONObject(rawWrapper);
+                resultCode = wrapper.optInt("resultCode", Activity.RESULT_CANCELED);
+                String intentJson = wrapper.optString("intent", "");
+                if (intentJson != null && !intentJson.isEmpty() && !"{}".equals(intentJson)) {
+                    resultIntent = deserializeIntent(intentJson);
+                }
+            }
+            SdActivityHost.deliverExternalResult(
+                    pending.resultTo, pending.resultWho, pending.requestCode, resultCode, resultIntent);
+            System.err.println("SDCROSS_INTENT=result_delivered|token=" + token + "|code=" + resultCode);
+        } catch (Throwable failure) {
+            System.err.println("SDCROSS_INTENT=result_receive_failed|token=" + token + "|error=" + failure);
+        }
+    }
+
     public static boolean dispatch(Intent raw, final IBinder resultTo, final String resultWho, final int requestCode) {
+        // 1. Check installed cross-app Android targets first (explicit or implicit).
+        Intent unwrapped = unwrapChooser(raw);
+        if (unwrapped != null) {
+            List<ResolveInfo> cross = SdIntentRegistry.query(unwrapped, unwrapped.getType(), SdApkPackage.NAME, 0);
+            if (!cross.isEmpty()) {
+                return dispatchCrossApp(raw, cross.get(0), resultTo, resultWho, requestCode);
+            }
+        }
+        // 2. External URL -> Sailfish Browser / xdg-open.
         final String url = extractExternalUrl(raw);
         if (url != null) {
             final String scheme = url.substring(0, url.indexOf(':')).toLowerCase(Locale.US);
@@ -231,12 +686,12 @@ public final class SdExternalIntents {
             worker.setDaemon(true);
             worker.start();
             if (requestCode >= 0 && resultTo != null) {
-                SdActivityHost.deliverExternalResult(resultTo, resultWho, requestCode, Activity.RESULT_OK);
+                SdActivityHost.deliverExternalResult(resultTo, resultWho, requestCode, Activity.RESULT_OK, null);
             }
             return true;
         }
+        // 3. Android Settings -> Sailfish Settings D-Bus.
         if (isSettingsIntent(raw)) {
-            final Intent unwrapped = unwrapChooser(raw);
             final String action = unwrapped != null ? String.valueOf(unwrapped.getAction()) : "component";
             final String page = mapSettingsPage(raw);
             Thread worker = new Thread(new Runnable() {
@@ -252,9 +707,13 @@ public final class SdExternalIntents {
             worker.setDaemon(true);
             worker.start();
             if (requestCode >= 0 && resultTo != null) {
-                SdActivityHost.deliverExternalResult(resultTo, resultWho, requestCode, Activity.RESULT_OK);
+                SdActivityHost.deliverExternalResult(resultTo, resultWho, requestCode, Activity.RESULT_OK, null);
             }
             return true;
+        }
+        // 4. ACTION_SEND / ACTION_SEND_MULTIPLE -> Sailfish native org.sailfishos.share.
+        if (isShareIntent(raw)) {
+            return dispatchSailfishShare(raw, resultTo, resultWho, requestCode);
         }
         return false;
     }

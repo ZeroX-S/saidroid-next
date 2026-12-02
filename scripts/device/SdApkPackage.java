@@ -146,6 +146,7 @@ public final class SdApkPackage {
         if(component!=null&&SdExternalIntents.PACKAGE.equals(component.getPackageName())){
             if(SdExternalIntents.URL_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.URL_CLASS,"Sailfish 浏览器");
             if(SdExternalIntents.SETTINGS_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.SETTINGS_CLASS,"系统设置");
+            if(SdExternalIntents.SHARE_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.SHARE_CLASS,"Sailfish 分享");
         }
         if(component==null||!NAME.equals(component.getPackageName()))return null;
         parsed();
@@ -277,11 +278,15 @@ public final class SdApkPackage {
         if(intent.getComponent()!=null){
             ActivityInfo info=activityInfo(intent.getComponent(),flags);
             if(info!=null){ResolveInfo resolved=new ResolveInfo();resolved.activityInfo=info;result.add(resolved);return result;}
+            List<ResolveInfo> cross=SdIntentRegistry.query(intent,type,NAME,flags);
+            if(!cross.isEmpty()){result.addAll(cross);return result;}
             ResolveInfo external=SdExternalIntents.resolve(intent,type);
             if(external!=null)result.add(external);
             return result;
         }
         if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage())){
+            List<ResolveInfo> cross=SdIntentRegistry.query(intent,type,NAME,flags);
+            if(!cross.isEmpty()){result.addAll(cross);return result;}
             ResolveInfo external=SdExternalIntents.resolve(intent,type);
             if(external!=null)result.add(external);
             return result;
@@ -305,6 +310,10 @@ public final class SdApkPackage {
             }
         }
         if(result.isEmpty()){ResolveInfo document=SdDocumentPicker.resolve(intent,type);if(document!=null)result.add(document);}
+        if(result.isEmpty()){
+            List<ResolveInfo> cross=SdIntentRegistry.query(unwrapped,type,NAME,flags);
+            if(!cross.isEmpty())result.addAll(cross);
+        }
         if(result.isEmpty()){ResolveInfo external=SdExternalIntents.resolve(intent,type);if(external!=null)result.add(external);}
         return result;
     }

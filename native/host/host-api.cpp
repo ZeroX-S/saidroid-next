@@ -677,6 +677,124 @@ Java_org_saildroid_host_HostApi_cancelAllNotifications(JNIEnv *e, jclass,
   }
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_startCrossAppIntent(
+    JNIEnv *e, jclass, jstring jcaller, jstring jtarget, jstring jcls,
+    jstring jjson, jstring jtok) {
+  try {
+    std::string caller = utf8_from_jstring(e, jcaller);
+    std::string target = utf8_from_jstring(e, jtarget);
+    std::string cls = utf8_from_jstring(e, jcls);
+    std::string json = utf8_from_jstring(e, jjson);
+    std::string tok = utf8_from_jstring(e, jtok);
+    auto c = session();
+    auto v = call(
+        c, "StartCrossAppIntent",
+        g_variant_new("(sssss)", caller.c_str(), target.c_str(), cls.c_str(),
+                      json.c_str(), tok.c_str()),
+        G_VARIANT_TYPE("(s)"));
+    const char *out = "";
+    g_variant_get(v, "(&s)", &out);
+    jstring res = jstring_from_utf8(e, out, strlen(out));
+    g_variant_unref(v);
+    g_object_unref(c);
+    return res;
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_fetchCrossAppPayload(JNIEnv *e, jclass,
+                                                     jstring jtok) {
+  try {
+    std::string tok = utf8_from_jstring(e, jtok);
+    auto c = session();
+    auto v = call(c, "FetchCrossAppPayload", g_variant_new("(s)", tok.c_str()),
+                  G_VARIANT_TYPE("(s)"));
+    const char *out = "";
+    g_variant_get(v, "(&s)", &out);
+    jstring res = jstring_from_utf8(e, out, strlen(out));
+    g_variant_unref(v);
+    g_object_unref(c);
+    return res;
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_saildroid_host_HostApi_deliverCrossAppResult(JNIEnv *e, jclass,
+                                                      jstring jtok,
+                                                      jint result_code,
+                                                      jstring jjson) {
+  try {
+    std::string tok = utf8_from_jstring(e, jtok);
+    std::string json = utf8_from_jstring(e, jjson);
+    auto c = session();
+    auto v = call(c, "DeliverCrossAppResult",
+                  g_variant_new("(sis)", tok.c_str(),
+                                static_cast<gint32>(result_code), json.c_str()),
+                  G_VARIANT_TYPE("(b)"));
+    gboolean ok = FALSE;
+    g_variant_get(v, "(b)", &ok);
+    g_variant_unref(v);
+    g_object_unref(c);
+    return ok ? JNI_TRUE : JNI_FALSE;
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return JNI_FALSE;
+  }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_saildroid_host_HostApi_shareToHost(JNIEnv *e, jclass, jstring jtitle,
+                                            jstring jmime, jstring jtext,
+                                            jstring jfiles) {
+  try {
+    std::string title = utf8_from_jstring(e, jtitle);
+    std::string mime = utf8_from_jstring(e, jmime);
+    std::string text = utf8_from_jstring(e, jtext);
+    std::string files = utf8_from_jstring(e, jfiles);
+    auto c = session();
+    auto v = call(
+        c, "ShareToHost",
+        g_variant_new("(ssss)", title.c_str(), mime.c_str(), text.c_str(),
+                      files.c_str()),
+        G_VARIANT_TYPE("(b)"));
+    gboolean ok = FALSE;
+    g_variant_get(v, "(b)", &ok);
+    g_variant_unref(v);
+    g_object_unref(c);
+    return ok ? JNI_TRUE : JNI_FALSE;
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return JNI_FALSE;
+  }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_saildroid_host_HostApi_notifyMediaFile(JNIEnv *e, jclass,
+                                                jstring jpath) {
+  try {
+    std::string path = utf8_from_jstring(e, jpath);
+    auto c = session();
+    auto v = call(c, "NotifyMediaFile", g_variant_new("(s)", path.c_str()),
+                  G_VARIANT_TYPE("(b)"));
+    gboolean ok = FALSE;
+    g_variant_get(v, "(b)", &ok);
+    g_variant_unref(v);
+    g_object_unref(c);
+    return ok ? JNI_TRUE : JNI_FALSE;
+  } catch (const std::exception &ex) {
+    if (e->ExceptionCheck())
+      e->ExceptionClear();
+    return JNI_FALSE;
+  }
+}
+
 namespace {
 struct TimeZoneSubState {
   void (*callback)(const char *, void *) = nullptr;

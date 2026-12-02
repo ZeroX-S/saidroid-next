@@ -36,6 +36,9 @@ resolver=classes/'SdSharedLibraries.class'
 if not manager_classes or not resolver.is_file():
     raise ValueError('Manager APK requires its installer classes and the shared-library resolver')
 apk_classes=manager_classes+[resolver]+sorted(classes.glob('SdSharedLibraries$*.class'))
+intent_reg=classes/'SdIntentRegistry.class'
+if intent_reg.is_file():
+    apk_classes=apk_classes+[intent_reg]+sorted(classes.glob('SdIntentRegistry$*.class'))
 subprocess.run([
     str(java/'java'), '-cp', str(args.inputs/'r8-8.3.37.jar'), 'com.android.tools.r8.D8',
     '--release', '--min-api', str(args.api), '--lib', str(fw), '--output',

@@ -896,6 +896,7 @@ class SdExternalIntents {
     public static final String PACKAGE = "org.saildroid.external";
     public static Intent unwrapChooser(Intent i) { return i; }
     public static boolean dispatch(Intent i, IBinder t, String w, int c) { return false; }
+    public static void sendCrossAppResult(String tok, int code, Intent data) {}
 }
 class SdInstrumentation {
     public static boolean requested() { return true; }

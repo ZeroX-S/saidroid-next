@@ -242,6 +242,8 @@ def main() -> None:
         }
         device_tests_framework_only = {
             'check-app-widgets.py',
+            'check-cross-app-intent.py',
+            'check-mediastore-write.py',
             'check-notification-channel-arguments.py',
             'check-notification-delivery.py',
             'check-runtime-permissions.py',

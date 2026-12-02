@@ -40,4 +40,10 @@ public final class HostApi {
             String channelId, int priority, int progress, int progressMax, boolean ongoing);
     public static native void cancelNotification(String packageName, String key);
     public static native void cancelAllNotifications(String packageName);
+    public static native String startCrossAppIntent(String callerPackage, String targetPackage,
+            String targetClass, String intentJson, String requestToken);
+    public static native String fetchCrossAppPayload(String token);
+    public static native boolean deliverCrossAppResult(String token, int resultCode, String resultJson);
+    public static native boolean shareToHost(String title, String mimeType, String text, String filesJson);
+    public static native boolean notifyMediaFile(String filePath);
 }

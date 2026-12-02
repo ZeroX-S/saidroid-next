@@ -130,6 +130,7 @@ public final class SdActivityHost {
         Bundle savedState;
         Entry clearTopTarget;
         IBinder resultTo;String resultWho;int requestCode=-1;
+        String crossAppToken;
         IBinder remoteResult;
         ComponentName remoteCaller;
         boolean remoteForResult;
@@ -706,7 +707,8 @@ public final class SdActivityHost {
             if(SdExternalIntents.dispatch(intent,resultTo,resultWho,requestCode))return;
             throw new ActivityNotFoundException(intent.toString());
         }
-        if(SdExternalIntents.PACKAGE.equals(candidates.get(0).activityInfo.packageName)){
+        if(SdExternalIntents.PACKAGE.equals(candidates.get(0).activityInfo.packageName)
+                ||!SdApkPackage.NAME.equals(candidates.get(0).activityInfo.packageName)){
             if(SdExternalIntents.dispatch(intent,resultTo,resultWho,requestCode))return;
             throw new ActivityNotFoundException(intent.toString());
         }
@@ -757,13 +759,31 @@ public final class SdActivityHost {
         }});
     }
     public static void deliverExternalResult(final IBinder token,final String who,final int requestCode,final int resultCode){
+        deliverExternalResult(token,who,requestCode,resultCode,null);
+    }
+    public static void deliverExternalResult(final IBinder token,final String who,final int requestCode,final int resultCode,final Intent data){
         if(token==null||requestCode<0)return;
         post(new Runnable(){public void run(){
             Entry caller=findOrNull(token);
             if(caller==null||caller.activity==null||caller.activity.isFinishing())return;
             ArrayList<ResultInfo> results=new ArrayList<ResultInfo>();
-            results.add(new ResultInfo(who,requestCode,resultCode,null));
+            results.add(new ResultInfo(who,requestCode,resultCode,data==null?null:new Intent(data)));
             ActivityThread.currentActivityThread().handleSendResult(token,results,"SailDroid external intent completed");
+        }});
+    }
+    public static void launchCrossAppIntent(final Intent intent,final String callerPackage,final String token){
+        if(intent==null)return;
+        post(new Runnable(){public void run(){
+            try{
+                int before=stack.size();
+                launch(intent,null,null,-1,null,callerPackage!=null&&!callerPackage.isEmpty()?callerPackage:SdApkPackage.NAME);
+                if(token!=null&&!token.isEmpty()&&stack.size()>before){
+                    stack.get(stack.size()-1).crossAppToken=token;
+                }
+            }catch(Exception failure){
+                System.err.println("SDCROSS_INTENT=launch_failed|token="+token+"|error="+failure.getClass().getSimpleName());
+                if(token!=null&&!token.isEmpty())SdExternalIntents.sendCrossAppResult(token,Activity.RESULT_CANCELED,null);
+            }
         }});
     }
     public static void permissionSettingsClosed(IBinder token,String who,int requestCode){
@@ -896,6 +916,11 @@ public final class SdActivityHost {
                     tracePhase("finish_result_end",target.info.name);
                     System.err.println("SDACTIVITY=result_delivered|request_code="+e.requestCode+"|result_code="+resultCode+"|target="+target.info.name);
                 }
+            }
+            if(e.crossAppToken!=null){
+                String crossToken=e.crossAppToken;
+                e.crossAppToken=null;
+                SdExternalIntents.sendCrossAppResult(crossToken,resultCode,result==null?null:new Intent(result));
             }
             for(IBinder callback:remoteCallbacks(e))try{SdRemoteActivities.finish(callback,resultCode,result,hostVisible);}catch(RemoteException failure){System.err.println("SDACTIVITY=remote_caller_ended");}
             pendingStops.remove(e);
