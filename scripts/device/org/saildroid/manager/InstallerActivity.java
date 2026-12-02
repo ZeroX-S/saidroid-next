@@ -15,11 +15,12 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -27,6 +28,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.CompoundButton;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -41,7 +43,6 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -58,30 +59,27 @@ import org.json.JSONObject;
 /**
  * SailDroid Management Center — Google Material Design 3 multi-tab UI.
  *
- * Tabs:
- *  0. 应用 (Apps): Installed Android apps, launch, permissions, notifications, AOT & uninstall.
- *  1. 安装 (Install): Clean APK file browser with quick location chips and direct install flow.
- *  2. 优化 (Optimize): ART local AOT batch/per-app compiler, RAM gauge and background memory reclaim.
- *  3. 状态 (Status): Live hardware-generic compatibility layer, codec, bridge and kernel diagnostics.
+ * Uses 4 persistent cached tab ScrollViews + a fixed-geometry opaque Top App Bar
+ * so switching tabs is instantaneous, preserves scroll position, and never flickers.
  */
 public final class InstallerActivity extends Activity {
     // Google Material Design 3 Light Baseline Tokens (Google Blue seed #0B57D0)
     private static final int M3_SURFACE_BG = 0xfff8f9fa;
     private static final int M3_SURFACE_CARD = 0xffffffff;
     private static final int M3_SURFACE_LOW = 0xfff1f3f4;
-    private static final int M3_SURFACE_CONTAINER = 0xffeff3f8;
     private static final int M3_OUTLINE_VARIANT = 0xffe0e3e7;
     private static final int M3_OUTLINE = 0xffc4c7c5;
     private static final int M3_PRIMARY = 0xff0b57d0;
+    private static final int M3_PRIMARY_PRESSED = 0xff0842a0;
     private static final int M3_ON_PRIMARY = 0xffffffff;
     private static final int M3_PRIMARY_CONTAINER = 0xffd3e3fd;
     private static final int M3_ON_PRIMARY_CONTAINER = 0xff041e49;
     private static final int M3_SECONDARY_CONTAINER = 0xffe8f0fe;
+    private static final int M3_SECONDARY_PRESSED = 0xffd2e3fc;
     private static final int M3_ON_SECONDARY_CONTAINER = 0xff174ea6;
     private static final int M3_ON_SURFACE = 0xff1f1f1f;
     private static final int M3_ON_SURFACE_VARIANT = 0xff5f6368;
-    private static final int M3_RIPPLE = 0x1f0b57d0;
-    private static final int M3_RIPPLE_ON_PRIMARY = 0x33ffffff;
+    private static final int M3_PRESS_LIGHT = 0xffeef2f6;
 
     // Semantic status pills (Google Material 3 semantic colors)
     private static final int M3_OK_BG = 0xffe6f4ea;
@@ -105,11 +103,11 @@ public final class InstallerActivity extends Activity {
     private static final int ICON_OPTIMIZE = 3;
     private static final int ICON_STATUS = 4;
     private static final int ICON_BACK = 5;
-    private static final int ICON_REFRESH = 6;
     private static final int ICON_FOLDER = 7;
     private static final int ICON_APK = 8;
     private static final int ICON_CHEVRON = 9;
-    private static final int ICON_ADD = 10;
+
+    private static final long AUTO_REFRESH_STALE_MS = 30_000L;
 
     private static final class AppSnapshot {
         final String pkg;
@@ -150,19 +148,24 @@ public final class InstallerActivity extends Activity {
     private ExecutorService bgExecutor;
 
     // Persistent M3 shell widgets
+    private LinearLayout topBar;
     private ImageView topBackButton;
     private TextView topTitleView;
     private TextView topSubtitleView;
     private TextView topActionChip;
     private LinearLayout busyBanner;
     private TextView busyTextView;
-    private ScrollView contentScroll;
-    private LinearLayout contentBody;
+    private final ScrollView[] tabScrolls = new ScrollView[4];
+    private final LinearLayout[] tabBodies = new LinearLayout[4];
+    private final boolean[] tabDirty = new boolean[]{true, true, true, true};
+    private ScrollView permScroll;
+    private LinearLayout permBody;
     private View bottomDivider;
     private LinearLayout bottomNavBar;
     private final FrameLayout[] navPills = new FrameLayout[4];
     private final ImageView[] navIcons = new ImageView[4];
     private final TextView[] navLabels = new TextView[4];
+    private int renderedNavTab = -1;
 
     // State
     private int activeTab = TAB_APPS;
@@ -173,6 +176,7 @@ public final class InstallerActivity extends Activity {
     private DashboardData cachedData;
     private boolean initialLoading = true;
     private boolean refreshing;
+    private long lastRefreshElapsedMs;
     private boolean busy;
     private String busyMessage = "";
     private int dataGeneration;
@@ -201,7 +205,7 @@ public final class InstallerActivity extends Activity {
         activeTab = resolveInitialTab();
 
         buildPersistentShell();
-        renderCurrentView(true);
+        showActiveSurface(false);
 
         bgExecutor.execute(new Runnable() {
             @Override
@@ -225,6 +229,16 @@ public final class InstallerActivity extends Activity {
         if (incoming != null && !incoming.isEmpty()) {
             File file = new File(incoming.startsWith("file:") ? Uri.parse(incoming).getPath() : incoming);
             confirmInstall(file);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!initialLoading && !refreshing && !busy && subpagePermissionApp == null
+                && lastRefreshElapsedMs > 0
+                && (SystemClock.elapsedRealtime() - lastRefreshElapsedMs > AUTO_REFRESH_STALE_MS)) {
+            requestDashboardRefresh(false);
         }
     }
 
@@ -256,20 +270,12 @@ public final class InstallerActivity extends Activity {
     }
 
     @Override
-    protected void onResume() {
-        super.onResume();
-        if (!initialLoading && !refreshing && !busy && subpagePermissionApp == null) {
-            requestDashboardRefresh(false);
-        }
-    }
-
-    @Override
     public void onBackPressed() {
         if (subpagePermissionApp != null) {
             subpagePermissionApp = null;
             subpagePermSummary = null;
             subpagePermLoading = false;
-            renderCurrentView(true);
+            showActiveSurface(false);
             return;
         }
         if (activeTab != TAB_APPS) {
@@ -317,7 +323,7 @@ public final class InstallerActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
-    // Persistent Material Design 3 Shell
+    // Persistent Material Design 3 Shell (Fixed-Geometry Header + 4 Tab Hosts)
     // -------------------------------------------------------------------------
 
     private void buildPersistentShell() {
@@ -325,18 +331,17 @@ public final class InstallerActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(M3_SURFACE_BG);
 
-        // 1. M3 Top App Bar
-        LinearLayout topBar = new LinearLayout(this);
+        // 1. Fixed-height opaque M3 Top App Bar (zero layout jump / zero flicker)
+        topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(M3_SURFACE_CARD);
-        topBar.setMinimumHeight(dp(60));
-        topBar.setPadding(dp(12), dp(8), dp(16), dp(8));
+        topBar.setPadding(dp(12), 0, dp(16), 0);
 
         topBackButton = new ImageView(this);
         topBackButton.setScaleType(ImageView.ScaleType.CENTER);
         topBackButton.setImageDrawable(new MaterialIconDrawable(ICON_BACK, M3_ON_SURFACE, false, dp(22)));
-        topBackButton.setBackground(rippleBg(null, roundedBg(0xffffffff, 20, 0, 0), M3_RIPPLE));
+        topBackButton.setBackground(stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 20, 0, 0));
         topBackButton.setPadding(dp(8), dp(8), dp(8), dp(8));
         topBackButton.setVisibility(View.GONE);
         topBackButton.setOnClickListener(new View.OnClickListener() {
@@ -351,33 +356,38 @@ public final class InstallerActivity extends Activity {
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleCol.setPadding(dp(4), 0, dp(8), 0);
+        titleCol.setGravity(Gravity.CENTER_VERTICAL);
+        titleCol.setBackgroundColor(M3_SURFACE_CARD);
+        titleCol.setPadding(dp(4), 0, dp(10), 0);
 
         topTitleView = labelView("SailDroid", 20f, M3_ON_SURFACE, true);
+        topTitleView.setBackgroundColor(M3_SURFACE_CARD);
         topTitleView.setSingleLine(true);
         topTitleView.setEllipsize(TextUtils.TruncateAt.END);
-        titleCol.addView(topTitleView);
+        titleCol.addView(topTitleView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        topSubtitleView = labelView("", 12f, M3_ON_SURFACE_VARIANT, false);
+        topSubtitleView = labelView("Android 9 兼容层", 12f, M3_ON_SURFACE_VARIANT, false);
+        topSubtitleView.setBackgroundColor(M3_SURFACE_CARD);
         topSubtitleView.setSingleLine(true);
         topSubtitleView.setEllipsize(TextUtils.TruncateAt.END);
         topSubtitleView.setPadding(0, dp(1), 0, 0);
-        titleCol.addView(topSubtitleView);
+        titleCol.addView(topSubtitleView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        topBar.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        topBar.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
+        // Fixed-width right action pill so titleCol width NEVER shifts across tabs
         topActionChip = new TextView(this);
         topActionChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         topActionChip.setTypeface(Typeface.DEFAULT_BOLD);
         topActionChip.setTextColor(M3_PRIMARY);
         topActionChip.setGravity(Gravity.CENTER);
-        topActionChip.setPadding(dp(14), dp(7), dp(14), dp(7));
-        topActionChip.setBackground(rippleBg(roundedBg(M3_SECONDARY_CONTAINER, 18, 0, 0), null, M3_RIPPLE));
-        topBar.addView(topActionChip, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        topActionChip.setSingleLine(true);
+        topActionChip.setBackground(stateBg(M3_SECONDARY_CONTAINER, M3_SECONDARY_PRESSED, 17, 0, 0));
+        topBar.addView(topActionChip, new LinearLayout.LayoutParams(dp(76), dp(34)));
 
-        root.addView(topBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
 
         // Top hairline divider
         root.addView(hairline(M3_OUTLINE_VARIANT));
@@ -405,29 +415,54 @@ public final class InstallerActivity extends Activity {
         root.addView(busyBanner, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 3. Scrollable Content Area
-        contentScroll = new ScrollView(this);
-        contentScroll.setFillViewport(true);
-        contentScroll.setBackgroundColor(M3_SURFACE_BG);
-        contentScroll.setVerticalScrollBarEnabled(false);
+        // 3. Multi-Page Tab Host (4 persistent ScrollViews + 1 subpage ScrollView)
+        FrameLayout tabHost = new FrameLayout(this);
+        tabHost.setBackgroundColor(M3_SURFACE_BG);
 
-        contentBody = new LinearLayout(this);
-        contentBody.setOrientation(LinearLayout.VERTICAL);
-        contentBody.setPadding(dp(16), dp(14), dp(16), dp(24));
-        contentScroll.addView(contentBody, new FrameLayout.LayoutParams(
+        for (int i = 0; i < 4; i++) {
+            ScrollView sv = new ScrollView(this);
+            sv.setFillViewport(true);
+            sv.setBackgroundColor(M3_SURFACE_BG);
+            sv.setVerticalScrollBarEnabled(false);
+            sv.setVisibility(View.GONE);
+
+            LinearLayout body = new LinearLayout(this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setPadding(dp(16), dp(14), dp(16), dp(24));
+            sv.addView(body, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            tabScrolls[i] = sv;
+            tabBodies[i] = body;
+            tabHost.addView(sv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+
+        permScroll = new ScrollView(this);
+        permScroll.setFillViewport(true);
+        permScroll.setBackgroundColor(M3_SURFACE_BG);
+        permScroll.setVerticalScrollBarEnabled(false);
+        permScroll.setVisibility(View.GONE);
+
+        permBody = new LinearLayout(this);
+        permBody.setOrientation(LinearLayout.VERTICAL);
+        permBody.setPadding(dp(16), dp(14), dp(16), dp(24));
+        permScroll.addView(permBody, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        tabHost.addView(permScroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        root.addView(contentScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(tabHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 4. Bottom hairline + M3 Navigation Bar (4 destinations)
+        // 4. Bottom hairline + fixed-height M3 Navigation Bar (4 destinations)
         bottomDivider = hairline(M3_OUTLINE_VARIANT);
         root.addView(bottomDivider);
 
         bottomNavBar = new LinearLayout(this);
         bottomNavBar.setOrientation(LinearLayout.HORIZONTAL);
+        bottomNavBar.setGravity(Gravity.CENTER_VERTICAL);
         bottomNavBar.setBackgroundColor(M3_SURFACE_CARD);
-        bottomNavBar.setPadding(dp(6), dp(6), dp(6), dp(8));
+        bottomNavBar.setPadding(dp(6), dp(6), dp(6), dp(6));
 
         final String[] titles = new String[]{"应用", "安装", "优化", "状态"};
         final int[] icons = new int[]{ICON_APPS, ICON_INSTALL, ICON_OPTIMIZE, ICON_STATUS};
@@ -438,8 +473,8 @@ public final class InstallerActivity extends Activity {
             item.setGravity(Gravity.CENTER);
             item.setClickable(true);
             item.setFocusable(true);
-            item.setPadding(dp(4), dp(4), dp(4), dp(4));
-            item.setBackground(rippleBg(null, roundedBg(0xffffffff, 16, 0, 0), M3_RIPPLE));
+            item.setPadding(dp(4), dp(2), dp(4), dp(2));
+            item.setBackground(stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 16, 0, 0));
             item.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -463,41 +498,54 @@ public final class InstallerActivity extends Activity {
             navPills[i] = pill;
             navIcons[i] = iv;
             navLabels[i] = tv;
-            bottomNavBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            bottomNavBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         }
 
-        root.addView(bottomNavBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(bottomNavBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(68)));
 
         setContentView(root);
     }
 
     private void selectTab(int tab) {
-        boolean changed = (activeTab != tab) || (subpagePermissionApp != null);
+        if (subpagePermissionApp == null && activeTab == tab) return;
         activeTab = tab;
         subpagePermissionApp = null;
         subpagePermSummary = null;
         subpagePermLoading = false;
-        renderCurrentView(changed);
-        if ((tab == TAB_OPTIMIZE || tab == TAB_STATUS) && !refreshing) {
+        showActiveSurface(false);
+
+        if ((tab == TAB_OPTIMIZE || tab == TAB_STATUS) && !refreshing
+                && (lastRefreshElapsedMs == 0L
+                || SystemClock.elapsedRealtime() - lastRefreshElapsedMs > AUTO_REFRESH_STALE_MS)) {
             requestDashboardRefresh(false);
         }
     }
 
+    private void markDataTabsDirty() {
+        tabDirty[TAB_APPS] = true;
+        tabDirty[TAB_OPTIMIZE] = true;
+        tabDirty[TAB_STATUS] = true;
+    }
+
+    private void markAllTabsDirty() {
+        for (int i = 0; i < 4; i++) tabDirty[i] = true;
+    }
+
     private void updateBusyBanner() {
         if (busy) {
-            busyBanner.setVisibility(View.VISIBLE);
-            busyTextView.setText(busyMessage == null || busyMessage.isEmpty() ? "正在处理任务…" : busyMessage);
+            setVisIfChanged(busyBanner, View.VISIBLE);
+            setTextIfChanged(busyTextView,
+                    (busyMessage == null || busyMessage.isEmpty()) ? "正在处理任务…" : busyMessage);
         } else {
-            busyBanner.setVisibility(View.GONE);
+            setVisIfChanged(busyBanner, View.GONE);
         }
     }
 
     private void updateNavigationBar() {
         boolean showNav = (subpagePermissionApp == null);
-        bottomDivider.setVisibility(showNav ? View.VISIBLE : View.GONE);
-        bottomNavBar.setVisibility(showNav ? View.VISIBLE : View.GONE);
-        if (!showNav) return;
+        setVisIfChanged(bottomDivider, showNav ? View.VISIBLE : View.GONE);
+        setVisIfChanged(bottomNavBar, showNav ? View.VISIBLE : View.GONE);
+        if (!showNav || renderedNavTab == activeTab) return;
 
         final int[] icons = new int[]{ICON_APPS, ICON_INSTALL, ICON_OPTIMIZE, ICON_STATUS};
         for (int i = 0; i < 4; i++) {
@@ -508,30 +556,28 @@ public final class InstallerActivity extends Activity {
             navLabels[i].setTextColor(selected ? M3_ON_SURFACE : M3_ON_SURFACE_VARIANT);
             navLabels[i].setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
+        renderedNavTab = activeTab;
     }
 
     private void updateTopAppBar() {
         if (subpagePermissionApp != null) {
             String label = subpagePermissionApp.optString("label", subpagePermissionApp.optString("package"));
-            topBackButton.setVisibility(View.VISIBLE);
-            topTitleView.setText(label);
-            topSubtitleView.setText("权限映射与 Lipstick 通知设置");
-            topSubtitleView.setVisibility(View.VISIBLE);
-            topActionChip.setVisibility(View.GONE);
+            setVisIfChanged(topBackButton, View.VISIBLE);
+            setTextIfChanged(topTitleView, label);
+            setTextIfChanged(topSubtitleView, "权限映射与 Lipstick 通知设置");
+            setVisIfChanged(topActionChip, View.GONE);
+            topBar.invalidate();
             return;
         }
 
-        topBackButton.setVisibility(View.GONE);
-        CompatStatusProbe.Report report = cachedData != null ? cachedData.report : null;
+        setVisIfChanged(topBackButton, View.GONE);
+        setVisIfChanged(topActionChip, View.VISIBLE);
 
+        boolean headerChanged = false;
         if (activeTab == TAB_APPS) {
-            topTitleView.setText("SailDroid");
-            topSubtitleView.setText(report != null
-                    ? ("Android 9 · " + report.totalInstalledApps + " 个应用 · 可用 " + report.memAvailableMb + " MB")
-                    : "Sailfish OS 原生 Android 兼容层");
-            topSubtitleView.setVisibility(View.VISIBLE);
-            topActionChip.setText("+ 安装");
-            topActionChip.setVisibility(View.VISIBLE);
+            headerChanged |= setTextIfChanged(topTitleView, "SailDroid");
+            headerChanged |= setTextIfChanged(topSubtitleView, "Sailfish OS 原生 Android 9 兼容层");
+            headerChanged |= setTextIfChanged(topActionChip, "+ 安装");
             topActionChip.setEnabled(!busy);
             topActionChip.setAlpha(busy ? 0.45f : 1.0f);
             topActionChip.setOnClickListener(new View.OnClickListener() {
@@ -541,30 +587,24 @@ public final class InstallerActivity extends Activity {
                 }
             });
         } else if (activeTab == TAB_INSTALL) {
-            topTitleView.setText("安装 APK");
-            topSubtitleView.setText("选择本地安装包，自动校验签名并编译 AOT");
-            topSubtitleView.setVisibility(View.VISIBLE);
-            topActionChip.setText("刷新");
-            topActionChip.setVisibility(View.VISIBLE);
+            headerChanged |= setTextIfChanged(topTitleView, "安装 APK");
+            headerChanged |= setTextIfChanged(topSubtitleView, "选择本地安装包并自动编译 AOT");
+            headerChanged |= setTextIfChanged(topActionChip, "刷新");
             topActionChip.setEnabled(true);
             topActionChip.setAlpha(1.0f);
             topActionChip.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    renderCurrentView(false);
+                    tabDirty[TAB_INSTALL] = true;
+                    showActiveSurface(false);
                 }
             });
         } else if (activeTab == TAB_OPTIMIZE) {
-            topTitleView.setText("性能与优化");
-            topSubtitleView.setText(report != null
-                    ? ("AOT " + report.aotReadyApps + "/" + report.totalInstalledApps
-                        + " · 内存 " + report.memAvailableMb + "/" + report.memTotalMb + " MB")
-                    : "本地 AOT 编译与三级后台内存保护");
-            topSubtitleView.setVisibility(View.VISIBLE);
-            topActionChip.setText(refreshing ? "刷新中" : "刷新");
-            topActionChip.setVisibility(View.VISIBLE);
+            headerChanged |= setTextIfChanged(topTitleView, "性能与优化");
+            headerChanged |= setTextIfChanged(topSubtitleView, "本机 AOT 编译与三级内存守护");
+            headerChanged |= setTextIfChanged(topActionChip, "刷新");
             topActionChip.setEnabled(!refreshing);
-            topActionChip.setAlpha(refreshing ? 0.5f : 1.0f);
+            topActionChip.setAlpha(refreshing ? 0.55f : 1.0f);
             topActionChip.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -572,13 +612,11 @@ public final class InstallerActivity extends Activity {
                 }
             });
         } else {
-            topTitleView.setText("兼容层状态");
-            topSubtitleView.setText(report != null ? report.subheadline : "实时硬件桥接、软硬解与内核能力诊断");
-            topSubtitleView.setVisibility(View.VISIBLE);
-            topActionChip.setText(refreshing ? "检测中" : "刷新");
-            topActionChip.setVisibility(View.VISIBLE);
+            headerChanged |= setTextIfChanged(topTitleView, "兼容层状态");
+            headerChanged |= setTextIfChanged(topSubtitleView, "硬件桥接、软硬解与内核能力诊断");
+            headerChanged |= setTextIfChanged(topActionChip, "刷新");
             topActionChip.setEnabled(!refreshing);
-            topActionChip.setAlpha(refreshing ? 0.5f : 1.0f);
+            topActionChip.setAlpha(refreshing ? 0.55f : 1.0f);
             topActionChip.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -586,33 +624,47 @@ public final class InstallerActivity extends Activity {
                 }
             });
         }
+        if (headerChanged) {
+            topBar.invalidate();
+        }
     }
 
-    private void renderCurrentView(boolean scrollToTop) {
+    private void showActiveSurface(boolean scrollActiveToTop) {
         updateBusyBanner();
         updateNavigationBar();
         updateTopAppBar();
 
-        contentBody.removeAllViews();
         if (subpagePermissionApp != null) {
-            renderPermissionsSubpage(subpagePermissionApp);
-        } else if (activeTab == TAB_APPS) {
-            renderAppsTab();
-        } else if (activeTab == TAB_INSTALL) {
-            renderInstallTab();
-        } else if (activeTab == TAB_OPTIMIZE) {
-            renderOptimizeTab();
-        } else {
-            renderStatusTab();
+            for (int i = 0; i < 4; i++) setVisIfChanged(tabScrolls[i], View.GONE);
+            setVisIfChanged(permScroll, View.VISIBLE);
+            permBody.removeAllViews();
+            renderPermissionsSubpage(permBody, subpagePermissionApp);
+            if (scrollActiveToTop) permScroll.scrollTo(0, 0);
+            return;
         }
 
-        if (scrollToTop) {
-            contentScroll.post(new Runnable() {
-                @Override
-                public void run() {
-                    contentScroll.scrollTo(0, 0);
-                }
-            });
+        setVisIfChanged(permScroll, View.GONE);
+        for (int i = 0; i < 4; i++) {
+            setVisIfChanged(tabScrolls[i], i == activeTab ? View.VISIBLE : View.GONE);
+        }
+
+        if (tabDirty[activeTab]) {
+            LinearLayout body = tabBodies[activeTab];
+            body.removeAllViews();
+            if (activeTab == TAB_APPS) {
+                renderAppsTab(body);
+            } else if (activeTab == TAB_INSTALL) {
+                renderInstallTab(body);
+            } else if (activeTab == TAB_OPTIMIZE) {
+                renderOptimizeTab(body);
+            } else {
+                renderStatusTab(body);
+            }
+            tabDirty[activeTab] = false;
+        }
+
+        if (scrollActiveToTop) {
+            tabScrolls[activeTab].scrollTo(0, 0);
         }
     }
 
@@ -623,7 +675,10 @@ public final class InstallerActivity extends Activity {
     private void requestDashboardRefresh(final boolean announceToast) {
         final int gen = ++dataGeneration;
         refreshing = true;
-        updateTopAppBar();
+        if (activeTab == TAB_OPTIMIZE || activeTab == TAB_STATUS) {
+            topActionChip.setEnabled(false);
+            topActionChip.setAlpha(0.55f);
+        }
 
         bgExecutor.execute(new Runnable() {
             @Override
@@ -644,7 +699,7 @@ public final class InstallerActivity extends Activity {
                     boolean aotReady = CompatStatusProbe.isAppAotReady(app);
                     String aotBadge = CompatStatusProbe.appAotBadge(app);
                     String runBadge = null;
-                    int runLevel = M3_INFO_BG;
+                    int runLevel = 0;
                     try {
                         JSONObject st = new JSONObject(NativeHost.state(pkg));
                         if (st.optBoolean("tombstoned", false)) {
@@ -653,10 +708,10 @@ public final class InstallerActivity extends Activity {
                         } else if (st.optBoolean("running", false)) {
                             if (st.optBoolean("frozen", false)) {
                                 runBadge = "后台冻结";
-                                runLevel = -1; // neutral
+                                runLevel = -1;
                             } else {
                                 runBadge = "运行中";
-                                runLevel = -2; // info blue
+                                runLevel = -2;
                             }
                         }
                     } catch (Throwable ignored) {
@@ -682,7 +737,13 @@ public final class InstallerActivity extends Activity {
                         cachedData = result;
                         initialLoading = false;
                         refreshing = false;
-                        renderCurrentView(false);
+                        lastRefreshElapsedMs = SystemClock.elapsedRealtime();
+                        markDataTabsDirty();
+                        if (subpagePermissionApp == null) {
+                            showActiveSurface(false);
+                        } else {
+                            updateTopAppBar();
+                        }
                         if (announceToast) {
                             Toast.makeText(InstallerActivity.this, "状态已刷新", Toast.LENGTH_SHORT).show();
                         }
@@ -696,9 +757,9 @@ public final class InstallerActivity extends Activity {
     // Tab 0: 应用 (Installed Android Applications)
     // -------------------------------------------------------------------------
 
-    private void renderAppsTab() {
+    private void renderAppsTab(LinearLayout body) {
         if (cachedData == null && initialLoading) {
-            addSpaced(loadingCard("正在加载已安装应用与运行状态…"), 12);
+            addSpaced(body, loadingCard("正在加载已安装应用与运行状态…"), 12);
             return;
         }
         List<JSONObject> apps = cachedData != null ? cachedData.apps : Collections.<JSONObject>emptyList();
@@ -728,16 +789,17 @@ public final class InstallerActivity extends Activity {
                         selectTab(TAB_OPTIMIZE);
                     }
                 });
-        addSpaced(metricsRow, 14);
+        addSpaced(body, metricsRow, 12);
 
-        // Quick health strip if any error or warning worth surfacing
+        // Quick compatibility status strip
         if (report != null) {
             LinearLayout healthStrip = new LinearLayout(this);
             healthStrip.setOrientation(LinearLayout.HORIZONTAL);
             healthStrip.setGravity(Gravity.CENTER_VERTICAL);
             int stripBg = report.errCount > 0 ? M3_ERR_BG : M3_SURFACE_CARD;
+            int stripPressed = report.errCount > 0 ? 0xfff8d3d0 : M3_PRESS_LIGHT;
             int stripStroke = report.errCount > 0 ? 0xfff5c2c0 : M3_OUTLINE_VARIANT;
-            healthStrip.setBackground(rippleBg(roundedBg(stripBg, 14, stripStroke, 1), null, M3_RIPPLE));
+            healthStrip.setBackground(stateBg(stripBg, stripPressed, 14, stripStroke, 1));
             healthStrip.setPadding(dp(14), dp(10), dp(12), dp(10));
             healthStrip.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -768,7 +830,7 @@ public final class InstallerActivity extends Activity {
             ImageView chev = new ImageView(this);
             chev.setImageDrawable(new MaterialIconDrawable(ICON_CHEVRON, M3_ON_SURFACE_VARIANT, false, dp(18)));
             healthStrip.addView(chev, new LinearLayout.LayoutParams(dp(20), dp(20)));
-            addSpaced(healthStrip, 16);
+            addSpaced(body, healthStrip, 16);
         }
 
         // Section Header
@@ -776,10 +838,10 @@ public final class InstallerActivity extends Activity {
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         headerRow.setPadding(dp(2), 0, dp(2), dp(8));
-        headerRow.addView(labelView("已安装应用", 14.5f, M3_ON_SURFACE_VARIANT, true),
+        headerRow.addView(labelView("已安装应用", 14f, M3_ON_SURFACE_VARIANT, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         headerRow.addView(labelView(appCount + " 个", 12.5f, M3_ON_SURFACE_VARIANT, false));
-        contentBody.addView(headerRow);
+        body.addView(headerRow);
 
         if (apps.isEmpty()) {
             LinearLayout empty = m3Card();
@@ -811,12 +873,12 @@ public final class InstallerActivity extends Activity {
                 }
             });
             empty.addView(goInstall, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            addSpaced(empty, 12);
+            addSpaced(body, empty, 12);
             return;
         }
 
         for (final JSONObject app : apps) {
-            addSpaced(buildAppCard(app), 10);
+            addSpaced(body, buildAppCard(app), 10);
         }
     }
 
@@ -828,7 +890,6 @@ public final class InstallerActivity extends Activity {
 
         LinearLayout card = m3Card();
 
-        // Top row: icon + title + package + status chips
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
@@ -872,7 +933,6 @@ public final class InstallerActivity extends Activity {
         pkgTv.setPadding(0, dp(1), 0, dp(5));
         metaCol.addView(pkgTv);
 
-        // Compact non-wrapping horizontal chips
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
         chipScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
@@ -904,7 +964,7 @@ public final class InstallerActivity extends Activity {
         top.addView(metaCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         card.addView(top);
 
-        // Clean 3-button M3 pill action row (never cramped on portrait screens!)
+        // Clean 3-button M3 pill action row
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setPadding(0, dp(12), 0, 0);
@@ -1000,11 +1060,10 @@ public final class InstallerActivity extends Activity {
     // Tab 1: 安装 (APK File Browser)
     // -------------------------------------------------------------------------
 
-    private void renderInstallTab() {
+    private void renderInstallTab(LinearLayout body) {
         final File current = browseDir != null ? browseDir : defaultDownloadsDir();
         System.err.println("INSTALLER=browser|directory=" + current.getAbsolutePath());
 
-        // M3 Filter Chips for quick directory switching
         final File downloads = defaultDownloadsDir();
         final File homeDir = defaultHomeDir();
 
@@ -1014,14 +1073,16 @@ public final class InstallerActivity extends Activity {
             @Override
             public void onClick(View v) {
                 browseDir = downloads;
-                renderCurrentView(true);
+                tabDirty[TAB_INSTALL] = true;
+                showActiveSurface(true);
             }
         }), chipMarginLp(8));
         chipRow.addView(filterChip("主目录", samePath(current, homeDir), true, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 browseDir = homeDir;
-                renderCurrentView(true);
+                tabDirty[TAB_INSTALL] = true;
+                showActiveSurface(true);
             }
         }), chipMarginLp(8));
         final File parent = current.getParentFile();
@@ -1030,11 +1091,12 @@ public final class InstallerActivity extends Activity {
             public void onClick(View v) {
                 if (parent != null) {
                     browseDir = parent;
-                    renderCurrentView(true);
+                    tabDirty[TAB_INSTALL] = true;
+                    showActiveSurface(true);
                 }
             }
         }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        addSpaced(chipRow, 10);
+        addSpaced(body, chipRow, 10);
 
         // Current path pill bar
         LinearLayout pathBar = new LinearLayout(this);
@@ -1051,7 +1113,7 @@ public final class InstallerActivity extends Activity {
         pathTv.setSingleLine(true);
         pathTv.setEllipsize(TextUtils.TruncateAt.START);
         pathBar.addView(pathTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        addSpaced(pathBar, 12);
+        addSpaced(body, pathBar, 12);
 
         File[] entries = current.listFiles();
         if (entries == null) {
@@ -1060,7 +1122,7 @@ public final class InstallerActivity extends Activity {
             TextView sub = labelView("当前用户没有访问此目录的权限，请返回上一级或切换到“下载目录”。", 12.5f, M3_ON_SURFACE_VARIANT, false);
             sub.setPadding(0, dp(4), 0, 0);
             card.addView(sub);
-            addSpaced(card, 12);
+            addSpaced(body, card, 12);
             return;
         }
 
@@ -1084,11 +1146,10 @@ public final class InstallerActivity extends Activity {
         Collections.sort(apks, byName);
         Collections.sort(dirs, byName);
 
-        // APKs section first (most actionable!)
         if (!apks.isEmpty()) {
             TextView apkHead = labelView("可安装的 APK (" + apks.size() + ")", 13.5f, M3_PRIMARY, true);
             apkHead.setPadding(dp(2), 0, dp(2), dp(8));
-            contentBody.addView(apkHead);
+            body.addView(apkHead);
 
             LinearLayout apkCard = m3Card();
             apkCard.setPadding(dp(12), dp(6), dp(12), dp(6));
@@ -1100,7 +1161,7 @@ public final class InstallerActivity extends Activity {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setPadding(dp(4), dp(10), dp(4), dp(10));
-                row.setBackground(rippleBg(null, roundedBg(0xffffffff, 10, 0, 0), M3_RIPPLE));
+                row.setBackground(stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 10, 0, 0));
                 row.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
@@ -1140,21 +1201,20 @@ public final class InstallerActivity extends Activity {
 
                 apkCard.addView(row);
             }
-            addSpaced(apkCard, 14);
+            addSpaced(body, apkCard, 14);
         } else {
             LinearLayout emptyApk = m3Card();
             emptyApk.addView(labelView("当前目录未发现 .apk 安装包", 14.5f, M3_ON_SURFACE, true));
             TextView hint = labelView("请浏览下方子目录，或将 APK 放入 ~/Downloads 后点击右上角“刷新”。", 12.5f, M3_ON_SURFACE_VARIANT, false);
             hint.setPadding(0, dp(4), 0, 0);
             emptyApk.addView(hint);
-            addSpaced(emptyApk, 14);
+            addSpaced(body, emptyApk, 14);
         }
 
-        // Subdirectories card
         if (!dirs.isEmpty()) {
             TextView dirHead = labelView("文件夹 (" + dirs.size() + ")", 13.5f, M3_ON_SURFACE_VARIANT, true);
             dirHead.setPadding(dp(2), 0, dp(2), dp(8));
-            contentBody.addView(dirHead);
+            body.addView(dirHead);
 
             LinearLayout dirCard = m3Card();
             dirCard.setPadding(dp(12), dp(4), dp(12), dp(4));
@@ -1166,12 +1226,13 @@ public final class InstallerActivity extends Activity {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setPadding(dp(4), dp(10), dp(4), dp(10));
-                row.setBackground(rippleBg(null, roundedBg(0xffffffff, 10, 0, 0), M3_RIPPLE));
+                row.setBackground(stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 10, 0, 0));
                 row.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
                         browseDir = dir;
-                        renderCurrentView(true);
+                        tabDirty[TAB_INSTALL] = true;
+                        showActiveSurface(true);
                     }
                 });
 
@@ -1195,7 +1256,7 @@ public final class InstallerActivity extends Activity {
 
                 dirCard.addView(row);
             }
-            addSpaced(dirCard, 12);
+            addSpaced(body, dirCard, 12);
         }
     }
 
@@ -1203,9 +1264,9 @@ public final class InstallerActivity extends Activity {
     // Tab 2: 优化 (AOT Compilation + Memory & Background Session Control)
     // -------------------------------------------------------------------------
 
-    private void renderOptimizeTab() {
+    private void renderOptimizeTab(LinearLayout body) {
         if (cachedData == null && initialLoading) {
-            addSpaced(loadingCard("正在检测 AOT 缓存与系统内存状态…"), 12);
+            addSpaced(body, loadingCard("正在检测 AOT 缓存与系统内存状态…"), 12);
             return;
         }
         List<JSONObject> apps = cachedData != null ? cachedData.apps : Collections.<JSONObject>emptyList();
@@ -1240,7 +1301,6 @@ public final class InstallerActivity extends Activity {
 
             memCard.addView(m3ProgressBar(ratio, barColor));
 
-            // 3 session boxes
             LinearLayout sessRow = new LinearLayout(this);
             sessRow.setOrientation(LinearLayout.HORIZONTAL);
             sessRow.setPadding(0, dp(12), 0, dp(12));
@@ -1258,7 +1318,7 @@ public final class InstallerActivity extends Activity {
         });
         memCard.addView(reclaimBtn, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        addSpaced(memCard, 12);
+        addSpaced(body, memCard, 12);
 
         // Card 2: Local ART AOT Compilation
         LinearLayout aotCard = m3Card();
@@ -1305,7 +1365,8 @@ public final class InstallerActivity extends Activity {
 
         if (!apps.isEmpty()) {
             View div = hairline(M3_SURFACE_LOW);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
             dlp.topMargin = dp(14);
             dlp.bottomMargin = dp(6);
             aotCard.addView(div, dlp);
@@ -1337,7 +1398,7 @@ public final class InstallerActivity extends Activity {
                 row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
                 TextView compileChip = labelView(ready ? "重编" : "编译", 12.5f, M3_PRIMARY, true);
-                compileChip.setBackground(rippleBg(roundedBg(M3_SECONDARY_CONTAINER, 14, 0, 0), null, M3_RIPPLE));
+                compileChip.setBackground(stateBg(M3_SECONDARY_CONTAINER, M3_SECONDARY_PRESSED, 14, 0, 0));
                 compileChip.setPadding(dp(12), dp(6), dp(12), dp(6));
                 compileChip.setAlpha(busy ? 0.45f : 1.0f);
                 compileChip.setOnClickListener(new View.OnClickListener() {
@@ -1351,21 +1412,20 @@ public final class InstallerActivity extends Activity {
                 aotCard.addView(row);
             }
         }
-        addSpaced(aotCard, 12);
+        addSpaced(body, aotCard, 12);
     }
 
     // -------------------------------------------------------------------------
     // Tab 3: 状态 (Live Compatibility Diagnostics)
     // -------------------------------------------------------------------------
 
-    private void renderStatusTab() {
+    private void renderStatusTab(LinearLayout body) {
         if (cachedData == null || cachedData.report == null) {
-            addSpaced(loadingCard("正在采集硬件桥接、编解码器与内核能力矩阵…"), 12);
+            addSpaced(body, loadingCard("正在采集硬件桥接、编解码器与内核能力矩阵…"), 12);
             return;
         }
         CompatStatusProbe.Report report = cachedData.report;
 
-        // M3 Health Banner Card
         LinearLayout banner = new LinearLayout(this);
         banner.setOrientation(LinearLayout.VERTICAL);
         int bg = report.errCount > 0 ? M3_ERR_BG : M3_OK_BG;
@@ -1399,9 +1459,8 @@ public final class InstallerActivity extends Activity {
             addChip(summaryChips, "异常 " + report.errCount, M3_SURFACE_CARD, M3_ERR_FG);
         }
         banner.addView(summaryChips);
-        addSpaced(banner, 12);
+        addSpaced(body, banner, 12);
 
-        // Diagnostic Section Cards
         for (CompatStatusProbe.StatusSection section : report.sections) {
             LinearLayout card = m3Card();
             TextView secTitle = labelView(section.title, 14f, M3_PRIMARY, true);
@@ -1433,7 +1492,7 @@ public final class InstallerActivity extends Activity {
                 detail.setPadding(0, dp(4), 0, 0);
                 card.addView(detail);
             }
-            addSpaced(card, 10);
+            addSpaced(body, card, 10);
         }
     }
 
@@ -1446,7 +1505,7 @@ public final class InstallerActivity extends Activity {
         subpagePermSummary = null;
         subpagePermLoading = true;
         final int gen = ++permGeneration;
-        renderCurrentView(true);
+        showActiveSurface(true);
 
         bgExecutor.execute(new Runnable() {
             @Override
@@ -1459,7 +1518,7 @@ public final class InstallerActivity extends Activity {
                             if (gen != permGeneration || subpagePermissionApp == null) return;
                             subpagePermSummary = summary;
                             subpagePermLoading = false;
-                            renderCurrentView(false);
+                            showActiveSurface(false);
                         }
                     });
                 } catch (final Exception error) {
@@ -1469,7 +1528,7 @@ public final class InstallerActivity extends Activity {
                             if (gen != permGeneration) return;
                             subpagePermLoading = false;
                             subpagePermissionApp = null;
-                            renderCurrentView(false);
+                            showActiveSurface(false);
                             failure(error);
                         }
                     });
@@ -1478,7 +1537,7 @@ public final class InstallerActivity extends Activity {
         });
     }
 
-    private void renderPermissionsSubpage(final JSONObject app) {
+    private void renderPermissionsSubpage(LinearLayout body, final JSONObject app) {
         final String pkg = app.optString("package");
 
         // Card 1: Per-app Sailfish Lipstick Notification Switch
@@ -1496,9 +1555,9 @@ public final class InstallerActivity extends Activity {
         notifRow.addView(notifLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Switch notifSwitch = m3Switch(readAppNotificationsEnabled(app));
-        notifSwitch.setOnCheckedChangeListener(new Switch.OnCheckedChangeListener() {
+        notifSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
-            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 if (writeAppNotificationsEnabled(app, isChecked)) {
                     Toast.makeText(InstallerActivity.this,
                             isChecked ? "已开启 Lipstick 通知" : "已静音 Lipstick 通知",
@@ -1511,10 +1570,10 @@ public final class InstallerActivity extends Activity {
         });
         notifRow.addView(notifSwitch);
         notifCard.addView(notifRow);
-        addSpaced(notifCard, 12);
+        addSpaced(body, notifCard, 12);
 
         if (subpagePermLoading || subpagePermSummary == null) {
-            addSpaced(loadingCard("正在读取应用权限清单与 SFOS 授权状态…"), 12);
+            addSpaced(body, loadingCard("正在读取应用权限清单与 SFOS 授权状态…"), 12);
             return;
         }
 
@@ -1522,7 +1581,6 @@ public final class InstallerActivity extends Activity {
         final Map<String, Switch> switches = new LinkedHashMap<String, Switch>();
         final Map<String, CheckBox> askBoxes = new LinkedHashMap<String, CheckBox>();
 
-        // Card 2: Controlled SFOS Permissions
         LinearLayout permCard = m3Card();
         LinearLayout pHead = new LinearLayout(this);
         pHead.setOrientation(LinearLayout.HORIZONTAL);
@@ -1575,15 +1633,15 @@ public final class InstallerActivity extends Activity {
             askBox.setTextColor(M3_ON_SURFACE_VARIANT);
             askBox.setButtonTintList(checkedColorStateList(M3_PRIMARY, M3_ON_SURFACE_VARIANT));
             askBox.setChecked("ask".equals(entry.state));
-            toggle.setOnCheckedChangeListener(new Switch.OnCheckedChangeListener() {
+            toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 @Override
-                public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     if (isChecked) askBox.setChecked(false);
                 }
             });
-            askBox.setOnCheckedChangeListener(new CheckBox.OnCheckedChangeListener() {
+            askBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 @Override
-                public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     if (isChecked) toggle.setChecked(false);
                 }
             });
@@ -1638,9 +1696,8 @@ public final class InstallerActivity extends Activity {
             btnRow.addView(save, s3);
             permCard.addView(btnRow);
         }
-        addSpaced(permCard, 12);
+        addSpaced(body, permCard, 12);
 
-        // Card 3: Privacy Isolated Permissions
         if (summary.isolatedCount > 0) {
             LinearLayout isoCard = m3Card();
             isoCard.addView(labelView("SFOS 隐私安全隔离项 (" + summary.isolatedCount + ")", 14.5f, M3_ON_SURFACE, true));
@@ -1653,13 +1710,12 @@ public final class InstallerActivity extends Activity {
                 row.setPadding(0, dp(3), 0, 0);
                 isoCard.addView(row);
             }
-            addSpaced(isoCard, 12);
+            addSpaced(body, isoCard, 12);
         }
 
-        // Package info footer
         TextView footer = labelView("包名: " + pkg, 11.5f, M3_ON_SURFACE_VARIANT, false);
         footer.setPadding(dp(4), 0, dp(4), 0);
-        contentBody.addView(footer);
+        body.addView(footer);
     }
 
     private void savePermissionsAsync(final JSONObject app, final Map<String, String> updates) {
@@ -1679,7 +1735,7 @@ public final class InstallerActivity extends Activity {
                                     Toast.LENGTH_SHORT).show();
                             subpagePermissionApp = null;
                             subpagePermSummary = null;
-                            renderCurrentView(true);
+                            showActiveSurface(false);
                             requestDashboardRefresh(false);
                         }
                     });
@@ -1701,12 +1757,14 @@ public final class InstallerActivity extends Activity {
     // -------------------------------------------------------------------------
 
     private void setBusy(boolean state, String message) {
+        boolean changed = (busy != state);
         busy = state;
         busyMessage = message == null ? "" : message;
-        updateBusyBanner();
-        updateTopAppBar();
+        if (changed) markAllTabsDirty();
         if (subpagePermissionApp == null) {
-            renderCurrentView(false);
+            showActiveSurface(false);
+        } else {
+            updateBusyBanner();
         }
     }
 
@@ -1715,7 +1773,7 @@ public final class InstallerActivity extends Activity {
             @Override
             public void run() {
                 busyMessage = message == null ? "" : message;
-                if (busy) busyTextView.setText(busyMessage);
+                if (busy) setTextIfChanged(busyTextView, busyMessage);
             }
         });
     }
@@ -2037,6 +2095,22 @@ public final class InstallerActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
+    // Diff-Guarded UI Update Helpers (Zero Redundant Relayout)
+    // -------------------------------------------------------------------------
+
+    private static boolean setTextIfChanged(TextView tv, String value) {
+        String next = value == null ? "" : value;
+        CharSequence cur = tv.getText();
+        if (cur != null && next.equals(cur.toString())) return false;
+        tv.setText(next);
+        return true;
+    }
+
+    private static void setVisIfChanged(View v, int vis) {
+        if (v.getVisibility() != vis) v.setVisibility(vis);
+    }
+
+    // -------------------------------------------------------------------------
     // Material Design 3 Component Builders
     // -------------------------------------------------------------------------
 
@@ -2052,8 +2126,13 @@ public final class InstallerActivity extends Activity {
         return d;
     }
 
-    private Drawable rippleBg(Drawable content, Drawable mask, int rippleColor) {
-        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
+    private Drawable stateBg(int normalFill, int pressedFill, int radiusDp, int strokeColor, int strokeWidthDp) {
+        StateListDrawable sld = new StateListDrawable();
+        sld.addState(new int[]{android.R.attr.state_pressed},
+                roundedBg(pressedFill, radiusDp, strokeColor, strokeWidthDp));
+        sld.addState(new int[]{},
+                roundedBg(normalFill, radiusDp, strokeColor, strokeWidthDp));
+        return sld;
     }
 
     private View hairline(int color) {
@@ -2094,18 +2173,20 @@ public final class InstallerActivity extends Activity {
         return card;
     }
 
-    private void addSpaced(View child, int bottomMarginDp) {
+    private void addSpaced(LinearLayout container, View child, int bottomMarginDp) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = dp(bottomMarginDp);
-        contentBody.addView(child, lp);
+        container.addView(child, lp);
     }
 
     private void addMetricTile(LinearLayout parent, String value, String caption, int valueColor,
                                boolean rightMargin, View.OnClickListener click) {
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setBackground(rippleBg(roundedBg(M3_SURFACE_CARD, 14, M3_OUTLINE_VARIANT, 1), null, M3_RIPPLE));
+        tile.setBackground(click != null
+                ? stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 14, M3_OUTLINE_VARIANT, 1)
+                : roundedBg(M3_SURFACE_CARD, 14, M3_OUTLINE_VARIANT, 1));
         tile.setPadding(dp(12), dp(11), dp(12), dp(11));
         if (click != null) tile.setOnClickListener(click);
 
@@ -2188,10 +2269,12 @@ public final class InstallerActivity extends Activity {
         chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         chip.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         chip.setTextColor(!enabled ? M3_OUTLINE : (selected ? M3_ON_PRIMARY_CONTAINER : M3_ON_SURFACE));
-        Drawable bg = selected
-                ? roundedBg(M3_PRIMARY_CONTAINER, 10, 0, 0)
-                : roundedBg(M3_SURFACE_CARD, 10, M3_OUTLINE, 1);
-        chip.setBackground(enabled ? rippleBg(bg, null, M3_RIPPLE) : bg);
+        Drawable bg = !enabled
+                ? roundedBg(M3_SURFACE_CARD, 10, M3_OUTLINE_VARIANT, 1)
+                : (selected
+                    ? stateBg(M3_PRIMARY_CONTAINER, M3_SECONDARY_PRESSED, 10, 0, 0)
+                    : stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 10, M3_OUTLINE, 1));
+        chip.setBackground(bg);
         chip.setPadding(dp(12), dp(7), dp(12), dp(7));
         chip.setEnabled(enabled);
         if (enabled && click != null) chip.setOnClickListener(click);
@@ -2206,19 +2289,18 @@ public final class InstallerActivity extends Activity {
     }
 
     private Button m3FilledButton(String title, View.OnClickListener action) {
-        Button btn = basePillButton(title, M3_ON_PRIMARY,
-                rippleBg(roundedBg(M3_PRIMARY, 20, 0, 0), null, M3_RIPPLE_ON_PRIMARY), action);
-        return btn;
+        return basePillButton(title, M3_ON_PRIMARY,
+                stateBg(M3_PRIMARY, M3_PRIMARY_PRESSED, 20, 0, 0), action);
     }
 
     private Button m3TonalButton(String title, View.OnClickListener action) {
         return basePillButton(title, M3_ON_SECONDARY_CONTAINER,
-                rippleBg(roundedBg(M3_SECONDARY_CONTAINER, 20, 0, 0), null, M3_RIPPLE), action);
+                stateBg(M3_SECONDARY_CONTAINER, M3_SECONDARY_PRESSED, 20, 0, 0), action);
     }
 
     private Button m3OutlinedButton(String title, View.OnClickListener action) {
         return basePillButton(title, M3_ON_SURFACE,
-                rippleBg(roundedBg(M3_SURFACE_CARD, 20, M3_OUTLINE, 1), null, M3_RIPPLE), action);
+                stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 20, M3_OUTLINE, 1), action);
     }
 
     private Button basePillButton(String title, int textColor, Drawable bg, View.OnClickListener action) {
@@ -2368,15 +2450,6 @@ public final class InstallerActivity extends Activity {
                 p.lineTo(5.2f, 12f);
                 p.lineTo(11.2f, 17.8f);
                 canvas.drawPath(p, paint);
-            } else if (kind == ICON_REFRESH) {
-                paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(2.0f);
-                canvas.drawArc(new RectF(5f, 5f, 19f, 19f), -45f, 290f, false, paint);
-                Path head = new Path();
-                head.moveTo(15.2f, 4.5f);
-                head.lineTo(18.5f, 7.6f);
-                head.lineTo(14.5f, 8.8f);
-                canvas.drawPath(head, paint);
             } else if (kind == ICON_FOLDER) {
                 Path f = new Path();
                 f.moveTo(3.5f, 7f);
@@ -2413,11 +2486,6 @@ public final class InstallerActivity extends Activity {
                 p.lineTo(15f, 12f);
                 p.lineTo(9.5f, 17.5f);
                 canvas.drawPath(p, paint);
-            } else if (kind == ICON_ADD) {
-                paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(2.2f);
-                canvas.drawLine(12f, 5f, 12f, 19f, paint);
-                canvas.drawLine(5f, 12f, 19f, 12f, paint);
             }
 
             canvas.restore();

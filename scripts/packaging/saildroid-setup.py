@@ -287,6 +287,32 @@ class Platform:
         require(result.returncode == 0 and 'SAILDROID_BINDER_READY' in result.stdout,
                 'Private Binder provisioning failed: ' + result.stdout + result.stderr)
 
+    def prepare_permissions(self, account, release):
+        broker = release / 'libexec/saildroid-permission-broker'
+        conf = release / 'share/permissions/org.saildroid.Permissions.conf'
+        unit = release / 'share/permissions/saildroid-permissions.unit'
+        if not (broker.is_file() and conf.is_file() and unit.is_file()):
+            return False
+        trusted(broker, self.prefix)
+        trusted(conf, self.prefix)
+        trusted(unit, self.prefix)
+        dbus_dir = self.path('/etc/dbus-1/system.d')
+        sysd_dir = self.path('/etc/systemd/system')
+        if not (dbus_dir.is_dir() and sysd_dir.is_dir()):
+            return False
+        atomic_file(dbus_dir / 'org.saildroid.Permissions.conf', conf.read_bytes(), 0o644)
+        atomic_file(sysd_dir / 'saildroid-permissions.service', unit.read_bytes(), 0o644)
+        if shutil.which('gdbus'):
+            self.run(['gdbus', 'call', '--system', '--dest', 'org.freedesktop.DBus',
+                      '--object-path', '/org/freedesktop/DBus',
+                      '--method', 'org.freedesktop.DBus.ReloadConfig'])
+        if shutil.which('systemctl'):
+            self.run(['systemctl', 'daemon-reload'])
+            self.run(['systemctl', 'enable', 'saildroid-permissions.service'])
+            result = self.run(['systemctl', 'restart', 'saildroid-permissions.service'])
+            return result.returncode == 0
+        return False
+
     def check_package(self, release, release_id):
         name = 'saildroid-runtime-' + release_id
         q = self.run(['rpm', '-qf', '--qf', '%{NAME}\n%{ARCH}\n', str(release / 'runtime.json')])
@@ -804,7 +830,11 @@ class Setup:
             (self.state / 'pending.json').unlink()
             fsync_directory(self.state)
             raise
-        return dict(status='already-active' if same else 'activated', release=target, previous=old, refreshed_apps=len(records))
+        permissions_ready = False
+        if hasattr(self.host, 'prepare_permissions'):
+            permissions_ready = bool(self.host.prepare_permissions(self.account, release))
+        return dict(status='already-active' if same else 'activated', release=target, previous=old,
+                    refreshed_apps=len(records), permissions_service=permissions_ready)
 
     def rollback(self):
         self.host.check_session(self.account)
