@@ -1657,7 +1657,7 @@ index bdbdef0..b67c8f3 100644
  
  	// since it seems to not be particularly trivial to figure out which
 diff --git a/linker/linker.c b/linker/linker.c
-index 7824cc1..fa59b6b 100644
+index 7824cc1..531ae03 100644
 --- a/linker/linker.c
 +++ b/linker/linker.c
 @@ -39,6 +39,7 @@
@@ -2250,7 +2250,21 @@ index 7824cc1..fa59b6b 100644
  
  	if (fd == -1) {
  		if (try_glibc) {
-@@ -1412,32 +1559,18 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+@@ -1403,7 +1550,12 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+ 				DEBUG("Loaded %s with glibc dlopen\n", name);
+ 				return NULL;
+ 			} else {
+-				DEBUG("failed to load %s with glibc dlopen (error: %s)\n", name, dlerror());
++				const char *glibc_err = dlerror();
++				DEBUG("failed to load %s with glibc dlopen (error: %s)\n", name, glibc_err ? glibc_err : "unknown");
++				if (glibc_err && *glibc_err && access(name, F_OK) == 0) {
++					DL_ERR("shim bionic linker: failed to load '%s': %s", name, glibc_err);
++					return NULL;
++				}
+ 			}
+ 		}
+ 		DL_ERR("shim bionic linker: library '%s' not found", name);
+@@ -1412,32 +1564,18 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
  	}
  
  	off_t end;
@@ -2287,7 +2301,7 @@ index 7824cc1..fa59b6b 100644
  	if (req_base == (intptr_t)-1)
  		goto fail;
  	TRACE("[ %5d - '%s' (%s) wants base=0x%016lx sz=0x%016lx ]\n", apkenv_pid, name,
-@@ -1471,15 +1604,29 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
+@@ -1471,15 +1609,29 @@ apkenv_load_library(const char *name, const bool try_glibc, int glibc_flag, void
  	      apkenv_pid, name, (void *)si->base, ext_sz);
  
  	/* Now actually load the library's segments into right places in memory */
@@ -2321,7 +2335,7 @@ index 7824cc1..fa59b6b 100644
  	/**/
  
  	close(fd);
-@@ -1506,6 +1653,9 @@ apkenv_init_library(soinfo *si)
+@@ -1506,6 +1658,9 @@ apkenv_init_library(soinfo *si)
  		** if no additional libraries have moved it since we updated it.
  		*/
  		munmap((void *)si->base, si->size);
@@ -2331,7 +2345,7 @@ index 7824cc1..fa59b6b 100644
  		return NULL;
  	}
  
-@@ -1514,7 +1664,17 @@ apkenv_init_library(soinfo *si)
+@@ -1514,7 +1669,17 @@ apkenv_init_library(soinfo *si)
  
  extern struct override_map lib_override_map;
  
@@ -2350,7 +2364,7 @@ index 7824cc1..fa59b6b 100644
  {
  	soinfo *si;
  	const char *bname;
-@@ -1538,6 +1698,18 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+@@ -1538,6 +1703,18 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  	else if(!strncmp(name, prefix64, prefix64_len))
  		name += prefix64_len;
  
@@ -2369,7 +2383,7 @@ index 7824cc1..fa59b6b 100644
  	for(int i = 0; i < lib_override_map.len; i++) {
  		if(!strcmp(lib_override_map.overrides[i].from, name)) {
  			name = lib_override_map.overrides[i].to;
-@@ -1548,22 +1720,58 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+@@ -1548,23 +1725,59 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  	bname = strrchr(name, '/');
  	bname = bname ? bname + 1 : name;
  
@@ -2414,8 +2428,8 @@ index 7824cc1..fa59b6b 100644
  	TRACE("[ %5d '%s' has not been loaded yet.  Locating...]\n", apkenv_pid, name);
 -	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)) || !(si = apkenv_init_library(si)))
 +	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)))
-+		return NULL;
-+
+ 		return NULL;
+ 
 +	bool pushed_root = false;
 +	if (is_load_root && apkenv_load_root_count < SO_MAX) {
 +		apkenv_load_roots[apkenv_load_root_count++] = si;
@@ -2425,12 +2439,13 @@ index 7824cc1..fa59b6b 100644
 +	if (pushed_root)
 +		--apkenv_load_root_count;
 +	if (!linked)
- 		return NULL;
++		return NULL;
 +	si = linked;
- 
++
  	if (!strcmp(bname, "libstdc++.so")) {
  		soinfo *found = si;
-@@ -1575,6 +1783,14 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 		ElfW(Sym) *sym = apkenv_lookup_in_library(&found, "__cxa_demangle");
+@@ -1575,6 +1788,14 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  	return si;
  }
  
@@ -2445,7 +2460,7 @@ index 7824cc1..fa59b6b 100644
  /* TODO:
   *   notify gdb of unload
   *   for non-prelinked libraries, find a way to decrement libbase
-@@ -1582,39 +1798,25 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+@@ -1582,39 +1803,25 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  static void apkenv_call_destructors(soinfo *si);
  unsigned int apkenv_unload_library(soinfo *si)
  {
@@ -2500,7 +2515,7 @@ index 7824cc1..fa59b6b 100644
  			}
  		}
  
-@@ -1721,7 +1923,7 @@ void print_backtrace()
+@@ -1721,7 +1928,7 @@ void print_backtrace()
  	printf("simple backtrace:\n");
  
  	/* unwind info is in ELF sections, so we need to make sure libunwind knows about the elf files loaded by our linker */
@@ -2509,7 +2524,7 @@ index 7824cc1..fa59b6b 100644
  
  	do {
  		unw_word_t offset, pc;
-@@ -1792,12 +1994,469 @@ static inline ElfW(Addr) get_addend(REL_TYPE *rel) {
+@@ -1792,12 +1999,469 @@ static inline ElfW(Addr) get_addend(REL_TYPE *rel) {
  #endif
  }
  
@@ -2980,7 +2995,7 @@ index 7824cc1..fa59b6b 100644
  
  	for (size_t idx = 0; idx < count; ++idx, ++rel) {
  
-@@ -1807,7 +2466,6 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1807,7 +2471,6 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  		ElfW(Addr) reloc = (ElfW(Addr))(rel->r_offset + si->base);
  		ElfW(Addr) sym_addr = 0;
  		const char *sym_name = NULL;
@@ -2988,7 +3003,7 @@ index 7824cc1..fa59b6b 100644
  
  		DEBUG("Processing '%s' relocation at index %zd", si->name, idx);
  
-@@ -1816,20 +2474,41 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1816,20 +2479,41 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  		}
  
  		if (sym != 0) {
@@ -3037,7 +3052,7 @@ index 7824cc1..fa59b6b 100644
  				LINKER_DEBUG_PRINTF("=======================================\n");
  				LINKER_DEBUG_PRINTF("%s symbol %s is an OpenGL extension?\n", si->name, sym_name);
  				if ((sym_addr = (uintptr_t)eglGetProcAddress(sym_name)))
-@@ -1863,15 +2542,18 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1863,15 +2547,18 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  
  			if (sym_addr != 0) {
  #ifdef __GLIBC__
@@ -3060,7 +3075,7 @@ index 7824cc1..fa59b6b 100644
  					DL_ERR("cannot locate symbol \"%s\" referenced by \"%s\"...", sym_name, si->name);
  					if(getenv("LINKER_PRINT_MISSING_SYMBOLS_AND_DIE")) {
  						die_because_of_missing_symbols = true;
-@@ -1879,6 +2561,13 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1879,6 +2566,13 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  					}
  					return -1;
  				}
@@ -3074,7 +3089,7 @@ index 7824cc1..fa59b6b 100644
  				/* IHI0044C AAELF 4.5.1.1:
  					 Libraries are not searched to resolve weak references.
  					 It is not an error for a weak reference to remain unsatisfied.
-@@ -1932,14 +2621,24 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1932,14 +2626,24 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  				/* We got a definition.  */
  				sym_addr = (ElfW(Addr))(s->st_value + base);
  				LINKER_DEBUG_PRINTF("%s symbol (from %s) %s to %p\n", si->name, apkenv_last_library_used, sym_name, (void *)sym_addr);
@@ -3100,7 +3115,7 @@ index 7824cc1..fa59b6b 100644
  		switch (type) {
  		case R_GENERIC_JUMP_SLOT:
  			COUNT_RELOC(RELOC_ABSOLUTE);
-@@ -2209,7 +2908,7 @@ static bool apkenv_relocate_relr(soinfo *si) {
+@@ -2209,7 +2913,7 @@ static bool apkenv_relocate_relr(soinfo *si) {
  	typedef ElfW(Rel) rel_t;
  #endif
  
@@ -3109,7 +3124,7 @@ index 7824cc1..fa59b6b 100644
  	const uint8_t *current = packed_relocs;
  	const uint8_t *end = packed_relocs + packed_relocs_size;
  	const size_t num_relocs = sleb128_decoder_pop_front(&current, end);
-@@ -2250,32 +2949,57 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
+@@ -2250,32 +2954,57 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
  		}
  #endif
  
@@ -3187,7 +3202,7 @@ index 7824cc1..fa59b6b 100644
  		}
  
  		idx += group_size;
-@@ -2284,7 +3008,7 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
+@@ -2284,7 +3013,7 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
  	return true;
  }
  
@@ -3196,7 +3211,7 @@ index 7824cc1..fa59b6b 100644
  	// check signature
  	if (si->android_relocs_size_ > 3 &&
  	    si->android_relocs_[0] == 'A' &&
-@@ -2294,7 +3018,7 @@ static bool apkenv_relocate_android_relocs(soinfo *si) {
+@@ -2294,7 +3023,7 @@ static bool apkenv_relocate_android_relocs(soinfo *si) {
  		const uint8_t* packed_relocs = si->android_relocs_ + 4;
  		const size_t packed_relocs_size = si->android_relocs_size_ - 4;
  
@@ -3205,7 +3220,7 @@ index 7824cc1..fa59b6b 100644
  	} else {
  		DL_ERR("bad android relocation header.");
  		return false;
-@@ -2364,17 +3088,13 @@ void apkenv_call_constructors_recursive(soinfo *si)
+@@ -2364,17 +3093,13 @@ void apkenv_call_constructors_recursive(soinfo *si)
  	apkenv_call_array(si->preinit_array, si->preinit_array_count, 0);
  	TRACE("[ %5d Done calling preinit_array for '%s' ]\n", apkenv_pid, si->name);
  
@@ -3230,7 +3245,7 @@ index 7824cc1..fa59b6b 100644
  		}
  	}
  
-@@ -2395,6 +3115,9 @@ void apkenv_call_constructors_recursive(soinfo *si)
+@@ -2395,6 +3120,9 @@ void apkenv_call_constructors_recursive(soinfo *si)
  
  static void apkenv_call_destructors(soinfo *si)
  {
@@ -3240,7 +3255,7 @@ index 7824cc1..fa59b6b 100644
  	if (si->fini_array) {
  		TRACE("[ %5d Calling fini_array @ 0x%016lx [%lu] for '%s' ]\n", apkenv_pid,
  		      (intptr_t)si->fini_array, si->fini_array_count, si->name);
-@@ -2480,9 +3203,9 @@ static int apkenv_nullify_closed_stdio(void)
+@@ -2480,9 +3208,9 @@ static int apkenv_nullify_closed_stdio(void)
  	return return_value;
  }
  
@@ -3251,7 +3266,7 @@ index 7824cc1..fa59b6b 100644
  	void *hook = NULL;
  	if ((hook = apkenv_get_hooked_symbol(sym_name, 0)) != NULL) {
  		// if we have a hook redirect the call to that by overwriting
-@@ -2515,7 +3238,6 @@ static void apkenv_wrap_function(void *sym_addr, char *sym_name, int is_thumb, s
+@@ -2515,7 +3243,6 @@ static void apkenv_wrap_function(void *sym_addr, char *sym_name, int is_thumb, s
  			__clear_cache((int16_t *)sym_addr, (int16_t *)sym_addr + 8);
  		}
  	} else
@@ -3259,7 +3274,7 @@ index 7824cc1..fa59b6b 100644
  		// TODO: this will fail if the first 2 instructions do something pc related
  		// (this DOES NOT happen very often)
  		if (sym_addr && !is_thumb) {
-@@ -2558,11 +3280,13 @@ static void apkenv_create_latehook_wrappers(soinfo *si)
+@@ -2558,11 +3285,13 @@ static void apkenv_create_latehook_wrappers(soinfo *si)
  		}
  	}
  }
@@ -3273,7 +3288,7 @@ index 7824cc1..fa59b6b 100644
  
  	void *tls_init = NULL;
  	size_t tls_init_size = 0;
-@@ -2777,6 +3501,8 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2777,6 +3506,8 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  		goto fail;
  	}
  
@@ -3282,7 +3297,7 @@ index 7824cc1..fa59b6b 100644
  	/* if this is the main executable, then load all of the apkenv_preloads now */
  	if (si->flags & FLAG_EXE) {
  		int i;
-@@ -2798,66 +3524,101 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2798,66 +3529,101 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  		}
  	}
  
@@ -3411,7 +3426,7 @@ index 7824cc1..fa59b6b 100644
  			goto fail;
  	}
  #endif
-@@ -2868,36 +3629,31 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2868,36 +3634,31 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  			goto fail;
  	}
  
@@ -3469,7 +3484,7 @@ index 7824cc1..fa59b6b 100644
  
  	if (si->gnu_relro_start != 0 && si->gnu_relro_len != 0) {
  		ElfW(Addr) start = (si->gnu_relro_start & ~PAGE_MASK);
-@@ -2914,6 +3670,9 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2914,6 +3675,9 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  		goto fail;
  	}
  
@@ -3479,7 +3494,7 @@ index 7824cc1..fa59b6b 100644
  	/* If this is a SET?ID program, dup /dev/null to opened stdin,
  	   stdout and stderr to close a security hole described in:
  
-@@ -2927,7 +3686,21 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2927,7 +3691,21 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  
  fail:
  	ERROR("failed to link %s\n", si->name);
@@ -3502,7 +3517,7 @@ index 7824cc1..fa59b6b 100644
  	return -1;
  }
  
-@@ -2937,6 +3710,11 @@ void dl_parse_library_path(const char *path, char *delim)
+@@ -2937,6 +3715,11 @@ void dl_parse_library_path(const char *path, char *delim)
  	char *apkenv_ldpaths_bufp = apkenv_ldpaths_buf;
  	int i = 0;
  
@@ -3514,7 +3529,7 @@ index 7824cc1..fa59b6b 100644
  	len = apkenv_strlcpy(apkenv_ldpaths_buf, path, sizeof(apkenv_ldpaths_buf));
  
  	while (i < LDPATH_MAX && (apkenv_ldpaths[i] = strsep(&apkenv_ldpaths_bufp, delim))) {
-@@ -2952,4 +3730,62 @@ void dl_parse_library_path(const char *path, char *delim)
+@@ -2952,4 +3735,62 @@ void dl_parse_library_path(const char *path, char *delim)
  	} else {
  		apkenv_ldpaths[i] = NULL;
  	}
