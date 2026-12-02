@@ -236,6 +236,7 @@ def main() -> None:
             'check-cover-snapshot.py',
             'check-foreign-broadcast.py',
             'check-full-stack-audit-regressions.py',
+            'check-hardware-bridges.py',
             'check-input-method-finish.py',
             'check-package-safe-mode.py',
             'check-text-services.py',

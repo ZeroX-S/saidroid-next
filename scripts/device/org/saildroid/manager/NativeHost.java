@@ -64,4 +64,38 @@ final class NativeHost {
             return null;
         }
     }
+
+    static boolean locationAvailableSafe() {
+        try {
+            return Boolean.TRUE.equals(hostApiClass().getMethod("locationAvailable").invoke(null));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static String[] sensorsAvailableSafe() {
+        try {
+            Object res = hostApiClass().getMethod("sensorsAvailable").invoke(null);
+            return res instanceof String[] ? (String[]) res : new String[0];
+        } catch (Throwable ignored) {
+            return new String[0];
+        }
+    }
+
+    static String bluetoothSnapshotSafe() {
+        try {
+            Object res = hostApiClass().getMethod("bluetoothSnapshot").invoke(null);
+            return res instanceof String ? (String) res : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static boolean ngfAvailableSafe() {
+        try {
+            return Boolean.TRUE.equals(hostApiClass().getMethod("ngfAvailable").invoke(null));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 }

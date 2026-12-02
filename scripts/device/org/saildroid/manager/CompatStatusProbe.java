@@ -332,6 +332,29 @@ public final class CompatStatusProbe {
                             ? (webviewBundled ? "内置独立 WPE/Qt5 (零外部依赖)" : "Qt5/WPE 三缓冲 SHM")
                             : "缺失"),
                 (maliitLib && webviewOk) ? LEVEL_OK : LEVEL_WARN));
+
+        boolean locAvail = NativeHost.locationAvailableSafe();
+        String[] sensorPlugins = NativeHost.sensorsAvailableSafe();
+        boolean ngfAvail = NativeHost.ngfAvailableSafe();
+        String btRaw = NativeHost.bluetoothSnapshotSafe();
+        boolean btAvail = false, btPowered = false;
+        if (btRaw != null && !btRaw.isEmpty()) {
+            try {
+                JSONObject btJson = new JSONObject(btRaw);
+                btAvail = btJson.optBoolean("available", false);
+                btPowered = btJson.optBoolean("powered", false);
+            } catch (Throwable ignored) {
+            }
+        }
+        int hwLiveCount = (locAvail ? 1 : 0) + (sensorPlugins.length > 0 ? 1 : 0) + (btAvail ? 1 : 0) + (ngfAvail ? 1 : 0);
+        bridgeItems.add(new StatusItem(
+                "SFOS 硬件服务桥接 (定位/传感/蓝牙/震动)",
+                hwLiveCount >= 2 ? "已连通 (" + hwLiveCount + "/4)" : "按需连接",
+                "Geoclue 定位: " + (locAvail ? "在线" : "离线")
+                        + " · sensorfw 传感器: " + (sensorPlugins.length > 0 ? (sensorPlugins.length + " 项") : "未启用")
+                        + " · BlueZ 蓝牙: " + (btAvail ? (btPowered ? "已开启" : "待机") : "离线")
+                        + " · NGFD 触感震动: " + (ngfAvail ? "在线" : "离线"),
+                hwLiveCount >= 1 ? LEVEL_OK : LEVEL_WARN));
         sections.add(new StatusSection("四、SFOS 系统服务桥接矩阵", bridgeItems));
 
         // 5. CPU Topology & Low-Memory / Tombstone Protection

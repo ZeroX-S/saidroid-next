@@ -3,12 +3,56 @@ import android.system.*;
 import java.io.*;
 import java.util.*;
 
-/** API 28 native sensor protocol. No host sensors are exposed by this component. */
+/** API 28 native sensor protocol + Sailfish OS sensorfw (com.nokia.SensorService) probe bridge. */
 public final class SdSensorService extends Binder {
+    public interface SensorBackend {
+        String[] availablePlugins();
+    }
+
     private static final String SERVER="android.gui.SensorServer",EVENT="android.gui.SensorEventConnection";
+    private static final long PROBE_TTL_NS=10_000_000_000L;
+    private static final SensorBackend DEFAULT_BACKEND=new SensorBackend(){
+        @Override public String[] availablePlugins(){
+            try{
+                Class<?> hostApi=Class.forName("org.saildroid.host.HostApi");
+                Object res=hostApi.getMethod("sensorsAvailable").invoke(null);
+                if(res instanceof String[])return (String[])res;
+            }catch(Throwable ignored){}
+            return new String[0];
+        }
+    };
+    private static volatile SensorBackend sensorBackend=DEFAULT_BACKEND;
+    private static volatile List<String> cachedPlugins;
+    private static volatile long cachedPluginsAtNs;
+
     private final SdBinderRegistry registry;
     private final HashSet<Connection> connections=new HashSet<Connection>();
     SdSensorService(SdBinderRegistry registry){this.registry=registry;attachInterface(null,SERVER);}
+
+    static void setBackendForTesting(SensorBackend backend){
+        sensorBackend=backend==null?DEFAULT_BACKEND:backend;
+        cachedPlugins=null;
+        cachedPluginsAtNs=0L;
+    }
+
+    /** Returns live Sailfish OS sensorfw plugin inventory (e.g. accelerometeradaptor, gyroscopeadaptor). */
+    public static List<String> availableHostSensors(){
+        long now=System.nanoTime();
+        List<String> cached=cachedPlugins;
+        if(cached!=null&&(now-cachedPluginsAtNs)<PROBE_TTL_NS)return cached;
+        String[] raw=sensorBackend.availablePlugins();
+        List<String> out=new ArrayList<String>();
+        if(raw!=null){
+            for(String item:raw){
+                if(item!=null&&!item.isEmpty())out.add(item);
+            }
+        }
+        List<String> unmodifiable=Collections.unmodifiableList(out);
+        cachedPlugins=unmodifiable;
+        cachedPluginsAtNs=now;
+        return unmodifiable;
+    }
+
     private static void checkUid(){if(Binder.getCallingUid()!=android.os.Process.myUid())throw new SecurityException("Sensor caller UID differs");}
     private static void skipString8(Parcel data){
         int length=data.readInt();long end=(long)data.dataPosition()+(((long)length+1+3)&~3L);

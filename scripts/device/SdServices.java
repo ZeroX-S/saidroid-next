@@ -68,6 +68,8 @@ public final class SdServices {
         register("alarm", SdAlarmManager.binder());
         register("jobscheduler", SdJobScheduler.binder());
         register("location", SdLocationManager.binder());
+        register("vibrator", SdVibratorService.binder());
+        register("bluetooth_manager", SdBluetoothService.binder());
         register("account", SdAccounts.binder());
         register("telephony.registry", SdTelephonyRegistry.binder());
         register("shortcut", SdShortcuts.binder());

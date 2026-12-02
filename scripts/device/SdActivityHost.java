@@ -395,6 +395,7 @@ public final class SdActivityHost {
     public static void hostVisibility(boolean active){
         SdRuntimeDiagnostics.captureUncaught();
         if(hostVisible==active)return;hostVisible=active;
+        try{Class.forName("SdLocationManager").getMethod("setHostForeground",boolean.class).invoke(null,Boolean.valueOf(active));}catch(Throwable ignored){}
         if(active){
             SdWindowHost.cancelCover();
             if(stack.isEmpty())return;

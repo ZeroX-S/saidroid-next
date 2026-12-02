@@ -284,6 +284,7 @@ add_library(sdhostapi SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-audio.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-audio-record.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-audio-track.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/host/host-hardware-bridges.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-network.cpp"
 )
 set_target_properties(sdhostapi PROPERTIES

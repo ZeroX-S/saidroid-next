@@ -46,4 +46,11 @@ public final class HostApi {
     public static native boolean deliverCrossAppResult(String token, int resultCode, String resultJson);
     public static native boolean shareToHost(String title, String mimeType, String text, String filesJson);
     public static native boolean notifyMediaFile(String filePath);
+    public static native boolean locationAvailable();
+    public static native double[] locationGetPosition(boolean fine);
+    public static native String[] sensorsAvailable();
+    public static native String bluetoothSnapshot();
+    public static native boolean ngfAvailable();
+    public static native int ngfPlay(String eventName, int durationMs);
+    public static native void ngfStop(int eventId);
 }

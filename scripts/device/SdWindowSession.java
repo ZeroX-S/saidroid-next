@@ -413,8 +413,13 @@ public final class SdWindowSession implements InvocationHandler {
                 window(a[0]);
                 int effectId=(Integer)a[1];
                 boolean always=(Boolean)a[2];
-                System.err.println("SDWINDOW_SESSION=haptic_feedback|effect="+effectId+"|always="+always+"|supported=false");
-                return false;
+                boolean supported=false;
+                try{
+                    Object ok=Class.forName("SdVibratorService").getMethod("performHapticFeedback",int.class).invoke(null,Integer.valueOf(effectId));
+                    supported=Boolean.TRUE.equals(ok);
+                }catch(Throwable ignored){}
+                System.err.println("SDWINDOW_SESSION=haptic_feedback|effect="+effectId+"|always="+always+"|supported="+supported);
+                return supported;
             }
             case "performDeferredDestroy":{Window w=windowOrNull(a[0]);if(w!=null&&w.visibility!=View.VISIBLE)SdSurfaceStore.layout(w.surface,w.frame,false);return null;}
             case "onRectangleOnScreenRequested":return null; /* Entire Android display is inside this one host window. */
