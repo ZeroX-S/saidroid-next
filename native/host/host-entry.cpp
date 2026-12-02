@@ -539,7 +539,9 @@ static void verify_native_preload_owners(const fs::path &root) {
               << "|jni_registration=original\n";
   }
 }
-static void apply_app_sandbox(const fs::path &root, const Json &manifest) {
+static void apply_app_sandbox(const fs::path &root, const Json &manifest,
+                              const std::string &package,
+                              const fs::path &data_dir) {
   if (chdir("/") != 0)
     throw std::runtime_error("Cannot establish Android application working directory");
   std::cerr << "SDHOST=app_working_directory|cwd=/|scope=application-process\n";
@@ -557,10 +559,23 @@ static void apply_app_sandbox(const fs::path &root, const Json &manifest) {
     std::cerr << "SDHOST=app_commands|backend=android10-toybox|owner=component-private"
                  "|scope=application-process\n";
   }
-  if (!sd_install_app_filesystem_policy())
+  SdSandboxPolicyConfig cfg;
+  std::string data_str = data_dir.string();
+  std::string root_str = root.string();
+  cfg.package_name = package.c_str();
+  cfg.app_data_dir = data_str.c_str();
+  cfg.runtime_root = root_str.c_str();
+  cfg.exempt = (package == "org.saildroid.manager");
+  SdSandboxTier tier = sd_install_adaptive_filesystem_sandbox(cfg);
+  if (tier == SdSandboxTier::None)
     throw std::runtime_error("Cannot enforce Android app hardlink restriction");
+  const char *tier_name =
+      cfg.exempt ? "exempt"
+                 : (tier == SdSandboxTier::Tier1Landlock ? "tier1-landlock"
+                                                         : "tier2-seccomp-path");
   std::cerr << "SDHOST=app_filesystem_policy|hardlinks=denied|errno=EACCES"
-               "|existing_threads=synchronized|scope=application-process\n";
+               "|existing_threads=synchronized|scope=application-process|tier="
+            << tier_name << '\n';
 }
 int sd_host_post_fork_setup(
     const fs::path &root, const std::vector<std::string> &req_args,
@@ -735,7 +750,7 @@ int sd_host_post_fork_setup(
     }
 
     Json manifest = read_json(root / "runtime.json");
-    apply_app_sandbox(root, manifest);
+    apply_app_sandbox(root, manifest, package, data);
     return 0;
   } catch (const std::exception &e) {
     std::cerr << "SDHOST=zygote_child_failed|" << e.what() << '\n';
@@ -1387,7 +1402,7 @@ int main(int argc, char **argv) {
       raw.push_back(s.data());
     raw.push_back(nullptr);
     if (!broker && !manager) {
-      apply_app_sandbox(root, manifest);
+      apply_app_sandbox(root, manifest, package, data);
     }
     unsetenv("LD_PRELOAD");
     int rc = sd_art_main(args.size(), raw.data());

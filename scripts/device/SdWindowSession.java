@@ -58,7 +58,7 @@ public final class SdWindowSession implements InvocationHandler {
     private static final class Window {
         final IWindow client;
         final WindowManager.LayoutParams attributes=new WindowManager.LayoutParams();
-        final Rect frame=new Rect(),contentInsets=new Rect(),visibleInsets=new Rect();
+        final Rect baseFrame=new Rect(),frame=new Rect(),contentInsets=new Rect(),visibleInsets=new Rect();
         final Region transparent=new Region(),touchable=new Region();
         final ArrayList<IWindowFocusObserver> observers=new ArrayList<IWindowFocusObserver>();
         long surface;
@@ -309,6 +309,39 @@ public final class SdWindowSession implements InvocationHandler {
         if(w.frame.bottom>0&&w.frame.top>=bar)return 0;
         return Math.max(0,bar-Math.max(0,w.frame.top));
     }
+    /** Compute Maliit IME anti-occlusion frame shift & insets for Activity, Dialog, and BottomSheet windows. */
+    static void computeImeLayout(WindowManager.LayoutParams attrs,Rect baseFrame,int displayHeight,
+                                 int topInset,int keyboardHeight,Rect outFrame,
+                                 Rect outContentInsets,Rect outVisibleInsets){
+        outFrame.set(baseFrame);
+        outContentInsets.bottom=0;
+        outVisibleInsets.bottom=0;
+        if(keyboardHeight<=0||outFrame.isEmpty())return;
+        int flags=attrs!=null?attrs.flags:0;
+        if((flags&WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)!=0)return;
+        int imeTop=Math.max(0,displayHeight-keyboardHeight);
+        int softInput=attrs!=null?(attrs.softInputMode&WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)
+                :WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED;
+        if(softInput==WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)return;
+        boolean isFloating=outFrame.height()<(displayHeight-topInset-16)
+                ||(attrs!=null&&attrs.type>=WindowManager.LayoutParams.FIRST_SUB_WINDOW)
+                ||(attrs!=null&&(flags&WindowManager.LayoutParams.FLAG_DIM_BEHIND)!=0
+                        &&outFrame.height()<displayHeight);
+        if(isFloating&&(flags&WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)==0){
+            int overlap=Math.max(0,outFrame.bottom-imeTop);
+            if(overlap>0){
+                int maxShift=Math.max(0,outFrame.top-Math.max(0,topInset));
+                int shift=Math.min(overlap,maxShift);
+                if(shift>0)outFrame.offset(0,-shift);
+            }
+        }
+        int remainingOverlap=Math.max(0,outFrame.bottom-imeTop);
+        boolean shouldResize=softInput==WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                ||(softInput==WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED
+                        &&outFrame.height()>=(displayHeight*3)/4);
+        if(shouldResize)outContentInsets.bottom=remainingOverlap;
+        outVisibleInsets.bottom=remainingOverlap;
+    }
     private int relayout(Object[] a)throws Exception{
         Window w=window(a[0]);int oldLayer=layerType(w);if(a[2]!=null)w.attributes.copyFrom((WindowManager.LayoutParams)a[2]);
         if(exitingActivities.contains(w.attributes.token))
@@ -326,17 +359,18 @@ public final class SdWindowSession implements InvocationHandler {
         boolean resized=w.lastWidth!=0&&(w.lastWidth!=width||w.lastHeight!=height);
         w.lastWidth=width;w.lastHeight=height;
         displayBounds.set(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT);
-        Gravity.apply(w.attributes.gravity,width,height,displayBounds,w.attributes.x,w.attributes.y,w.frame);
-        ((Rect)a[8]).set(w.frame);for(int i=9;i<=14;i++)((Rect)a[i]).setEmpty();
+        Gravity.apply(w.attributes.gravity,width,height,displayBounds,w.attributes.x,w.attributes.y,w.baseFrame);
+        w.frame.set(w.baseFrame);
+        for(int i=9;i<=14;i++)((Rect)a[i]).setEmpty();
         int topInset=computeTopStatusInset(w);
+        computeImeLayout(w.attributes,w.baseFrame,SdDisplayShim.HEIGHT,topInset,keyboardHeight,
+                w.frame,(Rect)a[10],(Rect)a[11]);
+        ((Rect)a[8]).set(w.frame);
         if(topInset>0){
             ((Rect)a[10]).top=topInset;
             ((Rect)a[11]).top=topInset;
             ((Rect)a[12]).top=topInset;
         }
-        int overlap=keyboardHeight>0?Math.max(0,w.frame.bottom-(SdDisplayShim.HEIGHT-keyboardHeight)):0;
-        if((w.attributes.softInputMode&WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)==WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)((Rect)a[10]).bottom=overlap;
-        ((Rect)a[11]).bottom=overlap;
         ((android.view.DisplayCutout.ParcelableWrapper)a[15]).set(android.view.DisplayCutout.NO_CUTOUT);
         android.content.res.Configuration config=android.app.ActivityThread.currentApplication().getResources().getConfiguration();
         ((android.util.MergedConfiguration)a[16]).setConfiguration(config,emptyConfiguration);
@@ -435,12 +469,29 @@ public final class SdWindowSession implements InvocationHandler {
             android.view.DisplayCutout.ParcelableWrapper cutout =
                     new android.view.DisplayCutout.ParcelableWrapper(android.view.DisplayCutout.NO_CUTOUT);
             for (Window window : instance.windows.values()) {
-                int overlap = height > 0 ? Math.max(0, window.frame.bottom - (SdDisplayShim.HEIGHT - height)) : 0;
+                Rect base = window.baseFrame.isEmpty() ? window.frame : window.baseFrame;
+                int topInset = computeTopStatusInset(window);
+                Rect nextFrame = new Rect();
                 Rect content = new Rect();
-                if ((window.attributes.softInputMode & WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST)
-                        == WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) content.bottom = overlap;
-                Rect visible = new Rect(0, 0, 0, overlap);
-                window.client.resized(new Rect(window.frame), new Rect(), content, visible, new Rect(),
+                Rect visible = new Rect();
+                Rect stable = new Rect();
+                computeImeLayout(window.attributes, base, SdDisplayShim.HEIGHT, topInset, height,
+                        nextFrame, content, visible);
+                if (topInset > 0) {
+                    content.top = topInset;
+                    visible.top = topInset;
+                    stable.top = topInset;
+                }
+                if (!nextFrame.equals(window.frame)) {
+                    window.frame.set(nextFrame);
+                    instance.tempBufferFrame.set(window.frame);
+                    instance.tempBufferFrame.left -= window.attributes.surfaceInsets.left;
+                    instance.tempBufferFrame.top -= window.attributes.surfaceInsets.top;
+                    instance.tempBufferFrame.right += window.attributes.surfaceInsets.right;
+                    instance.tempBufferFrame.bottom += window.attributes.surfaceInsets.bottom;
+                    SdSurfaceStore.layout(window.surface, instance.tempBufferFrame, window.visibility == View.VISIBLE);
+                }
+                window.client.resized(new Rect(window.frame), new Rect(), content, visible, stable,
                     new Rect(), false, merged, new Rect(window.frame), false, false,
                     SdDisplayShim.DISPLAY_ID, cutout);
             }

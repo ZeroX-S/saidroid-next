@@ -387,6 +387,24 @@ void *sd_window_gpu_display(void){
  if(!display){display=wl_display_connect(NULL);if(display)fprintf(stderr,"SDHWUI=headless_display_reserved|toplevel=false\n");}
  void *result=display;pthread_mutex_unlock(&lock);return result;
 }
+void *sd_window_gpu_wl_surface(int id){
+ if(!hardware_mode())return NULL;
+ pthread_mutex_lock(&lock);
+ void *result=NULL;
+ if(id>0){
+     for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+         if(p->id==id){
+             for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+                 if(g->state==SD_GPU_GEN_LIVE&&g->surface){result=g->surface;break;}
+             }
+             break;
+         }
+     }
+ }
+ if(!result)result=surface;
+ pthread_mutex_unlock(&lock);
+ return result;
+}
 void sd_window_gpu_swap_started(int id, uint64_t gen) {
     uint64_t sequence = atomic_fetch_add_explicit(&gpu_swap_start_count, 1, memory_order_relaxed) + 1;
     if (sequence <= FRAME_TRACE_LIMIT) {

@@ -92,6 +92,9 @@ static void (*hwui_swap_started)(int,uint64_t);
 void sd_hwui_register_host(void *(*display)(void),void *(*window)(int),int (*identify)(void *),void (*presented)(void)) {
     hwui_display=display;hwui_window=window;hwui_identify=identify;hwui_presented=presented;
 }
+int sd_hwui_identify_window(void *window) {
+    return (hwui_identify && window) ? hwui_identify(window) : 0;
+}
 void sd_hwui_register_lifecycle(void *(*window_acquire)(int,uint64_t *),void (*presented_gen)(int,uint64_t),void (*release)(int,uint64_t,void *,void *,sd_egl_destroy_cb)) {
     hwui_window_acquire=window_acquire;hwui_presented_gen=presented_gen;hwui_release=release;
 }

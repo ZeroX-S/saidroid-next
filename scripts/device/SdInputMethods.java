@@ -28,11 +28,23 @@ public final class SdInputMethods implements InvocationHandler,SdMaliit.Listener
         float density=dismissRoot.getResources().getDisplayMetrics().density;
         Rect visible=new Rect();dismissRoot.getWindowVisibleDisplayFrame(visible);int[] origin=new int[2];dismissRoot.getLocationOnScreen(origin);
         int bottom=Math.min(dismissRoot.getHeight(),Math.min(visible.bottom,SdDisplayShim.HEIGHT-keyboardHeight)-origin[1]);
-        int height=Math.round(44*density),width=Math.round(80*density),gap=Math.round(8*density);
+        int height=Math.round(40*density),width=Math.round(76*density),gap=Math.round(8*density);
         FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(width,height);lp.gravity=Gravity.TOP|Gravity.LEFT;
-        lp.leftMargin=Math.max(0,dismissRoot.getWidth()-width-gap);lp.topMargin=Math.max(0,bottom-height-Math.round(104*density));
+        lp.leftMargin=Math.max(gap,dismissRoot.getWidth()-width-gap);
+        int desiredTop=bottom-height-Math.round(72*density);
+        lp.topMargin=Math.max(gap,Math.min(Math.max(gap,bottom-height-gap),desiredTop));
         FrameLayout.LayoutParams old=(FrameLayout.LayoutParams)dismissButton.getLayoutParams();
         if(old==null||old.width!=lp.width||old.height!=lp.height||old.leftMargin!=lp.leftMargin||old.topMargin!=lp.topMargin)dismissButton.setLayoutParams(lp);
+    }
+    /** Dismiss Maliit cleanly if currently visible (e.g., on Back gesture before Activity pop). */
+    public static boolean dismissIfVisible(){
+        Client c=instance.focused;
+        if(instance.hostActive&&instance.keyboardHeight>0&&c!=null){
+            instance.show(c,false,null);
+            System.err.println("SDIME=dismiss_if_visible|handled=true");
+            return true;
+        }
+        return false;
     }
     private void removeDismiss(){
         if(dismissRoot!=null){dismissRoot.removeOnLayoutChangeListener(dismissLayout);if(dismissButton!=null)dismissRoot.removeView(dismissButton);}

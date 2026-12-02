@@ -163,6 +163,10 @@ def main() -> None:
         if native_out and (native_out / 'libsdcompat.so').is_file():
             gles_guard_cmd.extend(['--sdcompat-so', str(native_out / 'libsdcompat.so')])
 
+        fs_sandbox_cmd = [sys.executable, 'native/host/tests/check-fs-sandbox-policy.py']
+        if native_out and (native_out / 'libsdcompat.so').is_file():
+            fs_sandbox_cmd.extend(['--sdcompat-so', str(native_out / 'libsdcompat.so')])
+
         for label, cmd in [
             ('binder-broker', broker_cmd),
             ('hardware-identity', [sys.executable, 'scripts/runtime/tests/check-hardware-identity.py']),
@@ -174,6 +178,7 @@ def main() -> None:
             ('gles-no-context-guard', gles_guard_cmd),
             ('shared-props', [sys.executable, 'native/compat/tests/check-shared-props.py']),
             ('kernel-caps-matrix', [sys.executable, 'native/host/tests/check-kernel-caps-matrix.py']),
+            ('fs-sandbox-policy', fs_sandbox_cmd),
             ('mediacodec-contract', [sys.executable, 'native/media/codec-host/tests/check-mediacodec-contract.py']),
             ('zygote-fork-isolation', [sys.executable, 'native/host/tests/check-zygote-fork-isolation.py']),
             ('shared-dex-crc', [sys.executable, 'native/compat/tests/check-shared-dex-crc.py']),
@@ -237,6 +242,7 @@ def main() -> None:
             'check-foreign-broadcast.py',
             'check-full-stack-audit-regressions.py',
             'check-hardware-bridges.py',
+            'check-ime-insets-pan.py',
             'check-input-method-finish.py',
             'check-package-safe-mode.py',
             'check-text-services.py',

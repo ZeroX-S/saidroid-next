@@ -208,6 +208,8 @@ add_library(sdcompat SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-hardware-loader.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-redplayer.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-shared-dex.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-vulkan-host.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-sandbox-path.c"
 )
 set_target_properties(sdcompat PROPERTIES OUTPUT_NAME "sdcompat")
 target_include_directories(sdcompat PRIVATE ${SD_JNI_INCLUDE_DIRS})

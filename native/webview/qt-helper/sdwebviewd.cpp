@@ -77,6 +77,18 @@ class WebHost : public QObject {
     int writeSlot = 0;
     unsigned char *shmBase = nullptr;
     size_t shmSize = 0;
+    bool dmaBufCapable = false;
+
+    void probeDmaBufSupport() {
+        const char *want = ::getenv("SAILDROID_WEBVIEW_DMABUF");
+        const bool optIn = (want && want[0] == '1');
+        auto *queryFn = context.getProcAddress("eglExportDMABUFImageQueryMESA");
+        auto *exportFn = context.getProcAddress("eglExportDMABUFImageMESA");
+        auto *createImgFn = context.getProcAddress("eglCreateImageKHR");
+        dmaBufCapable = (queryFn != nullptr && exportFn != nullptr && createImgFn != nullptr);
+        const char *mode = (optIn && dmaBufCapable) ? "dmabuf-ready-shm3" : (shmBase ? "shm3" : "pipe");
+        qWarning("SDWEBHOST=transport|mode=%s|dmabuf_ext=%d|opt_in=%d", mode, dmaBufCapable ? 1 : 0, optIn ? 1 : 0);
+    }
 
     QObject *webObject() {
         if (!cachedWebObject && root) cachedWebObject = root->findChild<QObject *>("web");
@@ -456,7 +468,8 @@ public:
         if (!root) {qCritical()<<component.errors();return false;}
         root->setParentItem(window.contentItem());root->setSize(QSizeF(width,height));
         control.initialize(&context);window.setRenderTarget(fbo.get());initialized=true;
-        packet(QJsonObject{{"event","ready"},{"protocol",1},{"visible_windows",0}});
+        probeDmaBufSupport();
+        packet(QJsonObject{{"event","ready"},{"protocol",1},{"visible_windows",0},{"dmabuf_capable",dmaBufCapable}});
         schedule(); return true;
     }
     ~WebHost() override {

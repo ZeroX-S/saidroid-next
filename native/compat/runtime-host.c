@@ -373,3 +373,59 @@ int bionic_execvp(const char *file, char *const argv[]) {
     errno = got_eacces ? EACCES : ENOENT;
     return -1;
 }
+
+/* Android NDK libc++_shared.so (WeChat :appbrand, XWeb, Skia, V8) implements
+ * C++11 thread_local destructors via __cxa_thread_atexit_impl(dtor, obj, dso).
+ * glibc's __cxa_thread_atexit_impl probes its own link_map for dso_handle,
+ * which fails or corrupts state for Bionic-loaded DSOs. Provide a self-contained
+ * pthread_key LIFO destructor chain that works cleanly for all Bionic libraries. */
+struct sd_tls_dtor_node {
+    void (*dtor)(void *);
+    void *obj;
+    struct sd_tls_dtor_node *next;
+};
+
+static pthread_key_t g_sd_tls_dtor_key;
+static pthread_once_t g_sd_tls_dtor_once = PTHREAD_ONCE_INIT;
+
+static void sd_tls_dtor_run(void *head_ptr) {
+    struct sd_tls_dtor_node *node = (struct sd_tls_dtor_node *)head_ptr;
+    while (node) {
+        struct sd_tls_dtor_node *next = node->next;
+        void (*fn)(void *) = node->dtor;
+        void *obj = node->obj;
+        free(node);
+        if (fn) fn(obj);
+        /* A destructor may register another thread_local destructor. */
+        struct sd_tls_dtor_node *added =
+            (struct sd_tls_dtor_node *)pthread_getspecific(g_sd_tls_dtor_key);
+        if (added) {
+            pthread_setspecific(g_sd_tls_dtor_key, NULL);
+            struct sd_tls_dtor_node *tail = added;
+            while (tail->next) tail = tail->next;
+            tail->next = next;
+            next = added;
+        }
+        node = next;
+    }
+}
+
+static void sd_tls_dtor_init(void) {
+    (void)pthread_key_create(&g_sd_tls_dtor_key, sd_tls_dtor_run);
+}
+
+int bionic___cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso_handle) {
+    (void)dso_handle;
+    if (!dtor) return 0;
+    pthread_once(&g_sd_tls_dtor_once, sd_tls_dtor_init);
+    struct sd_tls_dtor_node *node = (struct sd_tls_dtor_node *)malloc(sizeof(*node));
+    if (!node) return -1;
+    node->dtor = dtor;
+    node->obj = obj;
+    node->next = (struct sd_tls_dtor_node *)pthread_getspecific(g_sd_tls_dtor_key);
+    if (pthread_setspecific(g_sd_tls_dtor_key, node) != 0) {
+        free(node);
+        return -1;
+    }
+    return 0;
+}
