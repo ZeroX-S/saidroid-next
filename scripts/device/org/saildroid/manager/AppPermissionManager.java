@@ -31,7 +31,19 @@ public final class AppPermissionManager {
     private static final String READ_STORAGE = "android.permission.READ_EXTERNAL_STORAGE";
     private static final String WRITE_STORAGE = "android.permission.WRITE_EXTERNAL_STORAGE";
 
+    private static final class ManifestPerms {
+        final Map<String, Integer> declared;
+        final Set<String> requested;
+
+        ManifestPerms(Map<String, Integer> declared, Set<String> requested) {
+            this.declared = declared;
+            this.requested = requested;
+        }
+    }
+
     private static volatile Map<String, Integer> cachedPlatformPerms;
+    private static final Map<String, ManifestPerms> cachedManifestPerms =
+            Collections.synchronizedMap(new HashMap<String, ManifestPerms>());
     private static volatile int nativeLoadedState; // 0 = unloaded, 1 = ok, -1 = failed
 
     private static native boolean nativeSetPermissions(String packageName, String[] keys, String[] values);
@@ -201,9 +213,28 @@ public final class AppPermissionManager {
                 }
             }
         } finally {
-            if (xml != null) xml.close();
-            assets.close();
+            if (xml != null) {
+                try { xml.close(); } catch (Throwable ignored) {}
+            }
+            // Avoid racing AssetManager.close() with FinalizerDaemon's ApkAssets.finalize();
+            // let GC finalize the native AssetManager handle cleanly.
+            assets = null;
         }
+    }
+
+    private static ManifestPerms loadManifestCached(String apkPath, String expectedPkg) throws Exception {
+        String key = expectedPkg + "|" + apkPath;
+        ManifestPerms cached = cachedManifestPerms.get(key);
+        if (cached != null) return cached;
+        Map<String, Integer> appDecls = new HashMap<String, Integer>();
+        Set<String> requested = new LinkedHashSet<String>();
+        parseManifest(apkPath, expectedPkg, appDecls, requested);
+        if (requested.contains(WRITE_STORAGE)) requested.add(READ_STORAGE);
+        ManifestPerms created = new ManifestPerms(
+                Collections.unmodifiableMap(appDecls),
+                Collections.unmodifiableSet(requested));
+        cachedManifestPerms.put(key, created);
+        return created;
     }
 
     private static Properties readMergedDecisions(String pkg, String expectedSha, File dataDir) {
@@ -256,10 +287,9 @@ public final class AppPermissionManager {
         String apkSha = appRecord.optString("apkSha256", null);
         File dataDir = new File(appRecord.getString("data"));
 
-        Map<String, Integer> appDecls = new HashMap<String, Integer>();
-        Set<String> requested = new LinkedHashSet<String>();
-        parseManifest(apkPath, pkg, appDecls, requested);
-        if (requested.contains(WRITE_STORAGE)) requested.add(READ_STORAGE);
+        ManifestPerms manifest = loadManifestCached(apkPath, pkg);
+        Map<String, Integer> appDecls = manifest.declared;
+        Set<String> requested = manifest.requested;
 
         Map<String, Integer> platform = loadPlatformDeclarations();
         Properties decisions = readMergedDecisions(pkg, apkSha, dataDir);

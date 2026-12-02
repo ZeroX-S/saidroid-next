@@ -74,11 +74,25 @@ public final class SdAppRegistry {
                 if(nativeCode&&!arm64)throw new IllegalArgumentException("此安装包没有 arm64 组件，请选择 arm64-v8a 或纯 Java 安装包");
                 String launcher=null;for(PackageParser.Activity activity:metadata.activities)if(activity.info.enabled)for(PackageParser.ActivityIntentInfo filter:activity.intents)if(filter.hasAction(Intent.ACTION_MAIN)&&filter.hasCategory(Intent.CATEGORY_LAUNCHER)){launcher=activity.info.name;break;}
                 String label=metadata.applicationInfo.nonLocalizedLabel==null?metadata.packageName:metadata.applicationInfo.nonLocalizedLabel.toString();
-                AssetManager assets=new AssetManager();try{
-                    if(assets.addAssetPath(apk.getAbsolutePath())==0)throw new IOException("无法读取应用资源");Resources sys=Resources.getSystem();Resources resources=new Resources(assets,sys.getDisplayMetrics(),sys.getConfiguration());
-                    if(metadata.applicationInfo.labelRes!=0)label=resources.getText(metadata.applicationInfo.labelRes).toString();Drawable icon;try{icon=resources.getDrawable(metadata.applicationInfo.icon);}catch(Exception missing){icon=sys.getDrawable(android.R.drawable.sym_def_app_icon);}
-                    Bitmap bitmap=Bitmap.createBitmap(128,128,Bitmap.Config.ARGB_8888);icon.setBounds(0,0,128,128);icon.draw(new Canvas(bitmap));try(OutputStream out=new FileOutputStream(new File(stage,"icon.png"))){if(!bitmap.compress(Bitmap.CompressFormat.PNG,100,out))throw new IOException("无法保存应用图标");}bitmap.recycle();
-                }finally{assets.close();}
+                AssetManager assets=new AssetManager();
+                try{
+                    if(assets.addAssetPath(apk.getAbsolutePath())==0)throw new IOException("无法读取应用资源");
+                    Resources sys=Resources.getSystem();
+                    Resources resources=new Resources(assets,sys.getDisplayMetrics(),sys.getConfiguration());
+                    if(metadata.applicationInfo.labelRes!=0)label=resources.getText(metadata.applicationInfo.labelRes).toString();
+                    Drawable icon;try{icon=resources.getDrawable(metadata.applicationInfo.icon);}catch(Exception missing){icon=sys.getDrawable(android.R.drawable.sym_def_app_icon);}
+                    Bitmap bitmap=Bitmap.createBitmap(128,128,Bitmap.Config.ARGB_8888);
+                    Canvas canvas=new Canvas(bitmap);
+                    icon.setBounds(0,0,128,128);icon.draw(canvas);
+                    canvas.setBitmap(null);
+                    try(OutputStream out=new FileOutputStream(new File(stage,"icon.png"))){if(!bitmap.compress(Bitmap.CompressFormat.PNG,100,out))throw new IOException("无法保存应用图标");}
+                    bitmap.recycle();
+                    icon=null;resources=null;
+                }finally{
+                    // Avoid racing AssetManager.close() with FinalizerDaemon's ApkAssets.finalize()
+                    // on rapid multi-APK installations; let GC finalize native AssetManager cleanly.
+                    assets=null;
+                }
                 JSONObject record=new JSONObject();record.put("package",metadata.packageName);record.put("debuggable",(metadata.applicationInfo.flags&android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0);record.put("label",label);record.put("versionName",metadata.mVersionName);record.put("versionCode",metadata.mVersionCode);record.put("apkSha256",sha(apk));record.put("signers",new JSONArray(identities));record.put("launchActivity",launcher==null?JSONObject.NULL:launcher);
                 JSONArray certificates=new JSONArray();for(Signature signature:signatures)certificates.put(Base64.encodeToString(signature.toByteArray(),Base64.NO_WRAP));record.put("certificates",certificates);
                 directory(app);File versions=child(app,"versions");directory(versions);File destination=child(versions,record.getString("apkSha256")+"-"+Long.toHexString(System.nanoTime()));

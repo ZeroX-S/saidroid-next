@@ -599,7 +599,7 @@ class Setup:
     def manager_file(self):
         text = ('[Desktop Entry]\nType=Application\nName=SailDroid\n'
                 'Exec=' + STABLE_ROOT + '/libexec/saildroid-app --manager --desktop-token org.saildroid.manager %u\n'
-                'Icon=' + STABLE_ROOT + '/share/icons/saildroid.svg\nMimeType=application/vnd.android.package-archive;\n'
+                'Icon=' + STABLE_ROOT + '/share/icons/saildroid.png\nMimeType=application/vnd.android.package-archive;\n'
                 'StartupNotify=true\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\n'
                 'OrganizationName=org.saildroid.app\nApplicationName=' + MANAGER_ID.rsplit('.', 1)[1] + '\n')
         return dict(data=base64.b64encode(text.encode()).decode(), mode=0o644)
