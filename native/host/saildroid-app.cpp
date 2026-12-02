@@ -12,9 +12,11 @@ __thread void *__sd_bionic_tls_guard[6]
 #endif
 #include "host-common.hpp"
 #include "host-thread-identity.hpp"
+#include "kernel-caps.hpp"
 #include "jni.h"
 #include "nativehelper/JniInvocation.h"
 #include <algorithm>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +24,8 @@ __thread void *__sd_bionic_tls_guard[6]
 #include <memory>
 #include <poll.h>
 #include <string>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -283,6 +287,9 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
   auto pre_fork = art ? reinterpret_cast<void (*)(void *)>(
                             dlsym(art, "_ZN3art7Runtime13PreZygoteForkEv"))
                       : nullptr;
+  auto post_fork = art ? reinterpret_cast<void (*)(void *, JNIEnv *, bool, const char *)>(
+                             dlsym(art, "_ZN3art7Runtime17DidForkFromZygoteEP7_JNIEnvbPKc"))
+                       : nullptr;
   auto runtime_instance_ptr =
       art ? reinterpret_cast<void **>(dlsym(art, "_ZN3art7Runtime9instance_E"))
           : nullptr;
@@ -291,6 +298,17 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
     return 125;
   }
   allow(false);
+
+  // Preload app-agnostic framework classes before opening zygote.sock for CoW sharing.
+  if (jclass rt_cls = env->FindClass("SdRuntime")) {
+    if (jmethodID preload = env->GetStaticMethodID(rt_cls, "preloadZygote", "()V")) {
+      env->CallStaticVoidMethod(rt_cls, preload);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    env->DeleteLocalRef(rt_cls);
+  } else if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+  }
 
   jclass sys_cls = env->FindClass("java/lang/System");
   jmethodID set_prop =
@@ -303,7 +321,15 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
     return 125;
   }
 
+  // Reap exited child app processes automatically so Zygote never accumulates zombies.
+  struct sigaction chld_sa{};
+  chld_sa.sa_handler = SIG_IGN;
+  chld_sa.sa_flags = SA_NOCLDWAIT | SA_RESTART;
+  sigaction(SIGCHLD, &chld_sa, nullptr);
+  prctl(PR_SET_NAME, "sd-zygote", 0, 0, 0);
+
   fs::path sock_path = runtime_dir() / "zygote.sock";
+  fs::path pid_path = runtime_dir() / "zygote.pid";
   if (sock_path.string().size() >= sizeof(sockaddr_un::sun_path))
     return 125;
   unlink(sock_path.c_str());
@@ -320,10 +346,19 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
     unlink(sock_path.c_str());
     return 125;
   }
-  fprintf(stderr, "SDZYGOTE=ready|pid=%d|socket=%s\n", getpid(),
-          sock_path.c_str());
+  {
+    int pfd = open(pid_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (pfd >= 0) {
+      std::string pstr = std::to_string(getpid()) + "\n";
+      (void)write(pfd, pstr.data(), pstr.size());
+      close(pfd);
+    }
+  }
+  fprintf(stderr, "SDZYGOTE=ready|pid=%d|page_kb=%ld|socket=%s\n", getpid(),
+          sd_kernel_caps().page_size / 1024, sock_path.c_str());
 
   for (;;) {
+    while (waitpid(-1, nullptr, WNOHANG) > 0) {}
     int client = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
     if (client < 0) {
       if (errno == EINTR)
@@ -383,7 +418,9 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
     // Child process: detach from Zygote listener immediately.
     close(listen_fd);
     close(client);
-    signal(SIGCHLD, SIG_DFL);
+    struct sigaction dfl_sa{};
+    dfl_sa.sa_handler = SIG_DFL;
+    sigaction(SIGCHLD, &dfl_sa, nullptr);
 
     std::vector<std::pair<std::string, std::string>> java_props;
     bool debuggable = false;
@@ -393,6 +430,18 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
       _exit(0);
     if (setup_rc != 0)
       _exit(setup_rc);
+
+    const char *pkg_env = getenv("SAILDROID_PACKAGE");
+    if (pkg_env && *pkg_env) {
+      std::string short_name(pkg_env);
+      if (short_name.size() > 15) {
+        short_name = short_name.substr(short_name.size() - 15);
+      }
+      prctl(PR_SET_NAME, short_name.c_str(), 0, 0, 0);
+    }
+    if (post_fork && runtime_instance_ptr && *runtime_instance_ptr) {
+      post_fork(*runtime_instance_ptr, env, false, "arm64");
+    }
 
     allow(debuggable);
     for (const auto &kv : java_props) {
@@ -428,5 +477,6 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
   }
   close(listen_fd);
   unlink(sock_path.c_str());
+  unlink(pid_path.c_str());
   return 0;
 }

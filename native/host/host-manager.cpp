@@ -477,9 +477,13 @@ static bool valid_process_name(const char *s) {
   return valid_part(s, static_cast<size_t>(colon - s)) &&
          valid_part(colon + 1, strlen(colon + 1));
 }
+static gint64 read_available_memory_mb();
 static bool zygote_enabled() {
   const char *v = getenv("SAILDROID_USE_ZYGOTE");
-  return v && !strcmp(v, "1");
+  // Default-enabled in M4; set SAILDROID_USE_ZYGOTE=0 to force direct cold launches.
+  if (v && !strcmp(v, "0"))
+    return false;
+  return true;
 }
 static bool valid_external_url(const std::string &url) {
   if (url.empty() || url.size() > 4096)
@@ -627,10 +631,15 @@ static void launch(std::vector<std::string> args) {
 static void ensure_zygote() {
   if (!zygote_enabled())
     return;
+  if (access((component / "libexec/saildroid-app").c_str(), X_OK) != 0)
+    return;
   fs::path sock_path = runtime_dir() / "zygote.sock";
   struct stat st{};
   if (lstat(sock_path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) &&
       st.st_uid == getuid())
+    return;
+  gint64 min_mem_mb = env_ms("SAILDROID_ZYGOTE_MIN_MEM_MB", 380);
+  if (read_available_memory_mb() < min_mem_mb)
     return;
   static gint64 last_spawn_us = 0;
   gint64 now = g_get_monotonic_time();
@@ -641,6 +650,37 @@ static void ensure_zygote() {
     launch({"--zygote"});
   } catch (...) {
   }
+}
+
+static bool reclaim_idle_zygote_if_low_mem() {
+  gint64 floor_mb = env_ms("SAILDROID_ZYGOTE_RECLAIM_MB", 350);
+  gint64 avail_mb = read_available_memory_mb();
+  if (avail_mb >= floor_mb)
+    return false;
+  for (const auto &[k, e] : entries) {
+    if (!e.cleaned && e.record.value("role", "") != "broker" && alive(e.record))
+      return false;
+  }
+  fs::path pid_path = runtime_dir() / "zygote.pid";
+  struct stat st{};
+  if (lstat(pid_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_uid != getuid())
+    return false;
+  std::ifstream in(pid_path);
+  pid_t zpid = 0;
+  in >> zpid;
+  if (zpid <= 1)
+    return false;
+  std::error_code ec;
+  if (fs::canonical("/proc/" + std::to_string(zpid) + "/exe", ec) !=
+      component / "libexec/saildroid-host")
+    return false;
+  kill(zpid, SIGTERM);
+  unlink((runtime_dir() / "zygote.sock").c_str());
+  unlink(pid_path.c_str());
+  std::cerr << "SDHOST_MANAGER=zygote_reclaimed|pid=" << zpid
+            << "|avail_mb=" << avail_mb << '\n';
+  return true;
 }
 static bool try_zygote_launch(const std::vector<std::string> &args) {
   if (!zygote_enabled())
@@ -1284,6 +1324,8 @@ static gboolean memory_pressure_monitor(gpointer) {
     }
     if (any_frozen_app) {
       reclaim_background_memory(0, true);
+    } else {
+      reclaim_idle_zygote_if_low_mem();
     }
   } catch (const std::exception &ex) {
     std::cerr << "SDHOST_MANAGER=lowmem_monitor_error|" << ex.what() << '\n';

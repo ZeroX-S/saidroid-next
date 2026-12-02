@@ -92,17 +92,25 @@ final class SdQqListPrefetch {
                 org.json.JSONArray offsets = new JSONObject(new String(Files.readAllBytes(profile.toPath()), "UTF-8")).getJSONArray("offsets");
                 int count = offsets.length();
                 if (count > 640) return;
-                java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(65536);
+                long pageSize = 4096L;
+                try {
+                    long probed = android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE);
+                    if (probed >= 4096L && (probed & (probed - 1L)) == 0L) pageSize = probed;
+                } catch (Throwable ignored) {
+                }
+                int maxRunBytes = 65536;
+                int maxRunPages = Math.max(1, (int) (maxRunBytes / pageSize));
+                java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(maxRunBytes);
                 int index = 0;
                 int batches = 0;
                 while (index < count) {
                     long runStart = offsets.getLong(index);
                     int runPages = 1;
-                    while (index + runPages < count && runPages < 16
-                            && offsets.getLong(index + runPages) == runStart + (long) runPages * 4096L) {
+                    while (index + runPages < count && runPages < maxRunPages
+                            && offsets.getLong(index + runPages) == runStart + (long) runPages * pageSize) {
                         runPages++;
                     }
-                    int bytesToRead = runPages * 4096;
+                    int bytesToRead = (int) ((long) runPages * pageSize);
                     buf.clear().limit(bytesToRead);
                     long pos = runStart;
                     while (buf.hasRemaining()) {

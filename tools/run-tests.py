@@ -175,6 +175,7 @@ def main() -> None:
             ('shared-props', [sys.executable, 'native/compat/tests/check-shared-props.py']),
             ('kernel-caps-matrix', [sys.executable, 'native/host/tests/check-kernel-caps-matrix.py']),
             ('mediacodec-contract', [sys.executable, 'native/media/codec-host/tests/check-mediacodec-contract.py']),
+            ('zygote-fork-isolation', [sys.executable, 'native/host/tests/check-zygote-fork-isolation.py']),
             ('shared-dex-crc', [sys.executable, 'native/compat/tests/check-shared-dex-crc.py']),
             ('app-aot-cache', [sys.executable, 'scripts/perf/test-app-aot-cache-vm.py']),
             ('aarch64-contracts', [sys.executable, 'tools/test-aarch64-contracts.py']),

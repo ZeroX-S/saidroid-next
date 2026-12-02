@@ -372,31 +372,57 @@ public final class SdActivityManagerService implements InvocationHandler {
         }
         return result;
     }
+    private static final Object MEMINFO_LOCK = new Object();
+    private static long cachedMemInfoAtNs;
+    private static long cachedTotalMem;
+    private static long cachedAvailMem;
+    private static long cachedMinFreeThreshold = -1L;
+
     private static void memoryInfo(ActivityManager.MemoryInfo target) throws java.io.IOException {
         if (target == null) throw new IllegalArgumentException("MemoryInfo required");
-        long memTotal = -1L, memAvailable = -1L, memFree = -1L, buffers = -1L, cached = -1L;
-        try(java.io.BufferedReader input=new java.io.BufferedReader(new java.io.FileReader("/proc/meminfo"))){
-            String line;
-            while((line=input.readLine())!=null){
-                if(line.startsWith("MemTotal:")) memTotal = parseLeadingLong(line, 9);
-                else if(line.startsWith("MemAvailable:")) memAvailable = parseLeadingLong(line, 13);
-                else if(line.startsWith("MemFree:")) memFree = parseLeadingLong(line, 8);
-                else if(line.startsWith("Buffers:")) buffers = parseLeadingLong(line, 8);
-                else if(line.startsWith("Cached:")) cached = parseLeadingLong(line, 7);
-                if(memTotal >= 0L && memAvailable >= 0L) break;
+        long now = System.nanoTime();
+        long totalMem;
+        long availMem;
+        long threshold;
+        synchronized (MEMINFO_LOCK) {
+            if (cachedMinFreeThreshold < 0L) {
+                try (java.io.BufferedReader input = new java.io.BufferedReader(
+                        new java.io.FileReader("/proc/sys/vm/min_free_kbytes"))) {
+                    cachedMinFreeThreshold = Long.parseLong(input.readLine().trim()) * 1024L;
+                }
+            }
+            threshold = cachedMinFreeThreshold;
+            if (cachedMemInfoAtNs != 0L && (now - cachedMemInfoAtNs) < 250_000_000L) {
+                totalMem = cachedTotalMem;
+                availMem = cachedAvailMem;
+            } else {
+                long memTotal = -1L, memAvailable = -1L, memFree = -1L, buffers = -1L, cached = -1L;
+                try (java.io.BufferedReader input = new java.io.BufferedReader(
+                        new java.io.FileReader("/proc/meminfo"))) {
+                    String line;
+                    while ((line = input.readLine()) != null) {
+                        if (line.startsWith("MemTotal:")) memTotal = parseLeadingLong(line, 9);
+                        else if (line.startsWith("MemAvailable:")) memAvailable = parseLeadingLong(line, 13);
+                        else if (line.startsWith("MemFree:")) memFree = parseLeadingLong(line, 8);
+                        else if (line.startsWith("Buffers:")) buffers = parseLeadingLong(line, 8);
+                        else if (line.startsWith("Cached:")) cached = parseLeadingLong(line, 7);
+                        if (memTotal >= 0L && memAvailable >= 0L) break;
+                    }
+                }
+                totalMem = Math.max(0L, memTotal) * 1024L;
+                availMem = (memAvailable >= 0L
+                        ? memAvailable
+                        : (Math.max(0L, memFree) + Math.max(0L, cached) + Math.max(0L, buffers))) * 1024L;
+                cachedTotalMem = totalMem;
+                cachedAvailMem = availMem;
+                cachedMemInfoAtNs = now;
             }
         }
-        target.totalMem = Math.max(0L, memTotal) * 1024L;
-        target.availMem = (memAvailable >= 0L
-                ? memAvailable
-                : (Math.max(0L, memFree) + Math.max(0L, cached) + Math.max(0L, buffers))) * 1024L;
-        // This runtime owns no Android low-memory killer. Its pressure boundary
-        // follows Linux's actual minimum free-page policy, not invented RAM.
-        try(java.io.BufferedReader input=new java.io.BufferedReader(new java.io.FileReader("/proc/sys/vm/min_free_kbytes"))){
-            target.threshold=Long.parseLong(input.readLine().trim())*1024L;
-        }
-        target.lowMemory=target.availMem<=target.threshold;
-        target.hiddenAppThreshold=target.secondaryServerThreshold=target.visibleAppThreshold=target.foregroundAppThreshold=target.threshold;
+        target.totalMem = totalMem;
+        target.availMem = availMem;
+        target.threshold = threshold;
+        target.lowMemory = target.availMem <= target.threshold;
+        target.hiddenAppThreshold = target.secondaryServerThreshold = target.visibleAppThreshold = target.foregroundAppThreshold = target.threshold;
     }
 
     @Override

@@ -19,6 +19,7 @@ public final class SdIntentRegistry {
     private static final Object LOCK = new Object();
     private static JSONObject cachedRoot;
     private static long cachedMtime = -1L;
+    private static long cachedStatNs = 0L;
     private static boolean scannedOnce;
 
     private SdIntentRegistry() {}
@@ -37,6 +38,7 @@ public final class SdIntentRegistry {
         synchronized (LOCK) {
             cachedRoot = null;
             cachedMtime = -1L;
+            cachedStatNs = 0L;
             scannedOnce = false;
         }
     }
@@ -186,15 +188,21 @@ public final class SdIntentRegistry {
     }
 
     private static JSONObject loadRootLocked() {
+        long nowNs = System.nanoTime();
+        if (cachedRoot != null && cachedStatNs != 0L && (nowNs - cachedStatNs) < 500_000_000L) {
+            return cachedRoot;
+        }
         File file = registryFile();
         long mtime = file.isFile() ? file.lastModified() : -1L;
         if (cachedRoot != null && mtime == cachedMtime) {
+            cachedStatNs = nowNs;
             return cachedRoot;
         }
         JSONObject parsed = readFileUnlocked(file);
         if (parsed != null) {
             cachedRoot = parsed;
             cachedMtime = mtime;
+            cachedStatNs = nowNs;
             return cachedRoot;
         }
         if (!scannedOnce) {

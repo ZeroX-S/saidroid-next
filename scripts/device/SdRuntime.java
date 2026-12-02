@@ -14,6 +14,37 @@ import java.util.ArrayList;
 public final class SdRuntime {
     private static volatile boolean uiBackendsInstalled;
 
+    /** Preload strictly app-agnostic Android framework classes in Zygote before fork() for CoW sharing. */
+    public static void preloadZygote() {
+        long t0 = System.nanoTime();
+        String[] classes = {
+            "android.os.Handler", "android.os.Looper", "android.os.Message",
+            "android.os.Bundle", "android.os.Parcel", "android.content.Intent",
+            "android.content.IntentFilter", "android.content.ComponentName",
+            "android.content.res.Configuration", "android.content.res.Resources",
+            "android.graphics.Rect", "android.graphics.Point", "android.graphics.Matrix",
+            "android.graphics.Paint", "android.graphics.Canvas", "android.graphics.Path",
+            "android.view.View", "android.view.ViewGroup", "android.view.MotionEvent",
+            "android.view.WindowManager$LayoutParams", "android.widget.TextView",
+            "android.widget.LinearLayout", "android.widget.FrameLayout",
+            "android.widget.ImageView", "org.json.JSONObject", "org.json.JSONArray"
+        };
+        int loaded = 0;
+        ClassLoader cl = SdRuntime.class.getClassLoader();
+        for (String name : classes) {
+            try {
+                Class.forName(name, false, cl);
+                loaded++;
+            } catch (Throwable ignored) {
+            }
+        }
+        System.gc();
+        System.runFinalization();
+        System.gc();
+        long elapsedMs = (System.nanoTime() - t0) / 1000000L;
+        System.err.println("SDZYGOTE=preloaded|classes=" + loaded + "|elapsed_ms=" + elapsedMs);
+    }
+
     private static synchronized void ensureUiBackends() {
         if (uiBackendsInstalled) return;
         SdMediaPlayer.installBackend();

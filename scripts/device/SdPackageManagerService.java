@@ -65,7 +65,10 @@ public final class SdPackageManagerService implements InvocationHandler {
         for(PackageParser.Permission p:platform.permissions)if(name.equals(p.info.name)){PermissionInfo out=new PermissionInfo(p.info);if((flags&PackageManager.GET_META_DATA)!=0)out.metaData=p.metaData;return out;}
         return null;
     }
+    private static volatile int[] cachedProcessGids;
     private static int[] readProcessGids()throws java.io.IOException{
+        int[] existing=cachedProcessGids;
+        if(existing!=null)return existing.clone();
         try(java.io.BufferedReader reader=new java.io.BufferedReader(new java.io.FileReader("/proc/self/status"))){
             String line;
             while((line=reader.readLine())!=null){
@@ -78,7 +81,7 @@ public final class SdPackageManagerService implements InvocationHandler {
                     count++;
                     while(i<len&&line.charAt(i)>' ')i++;
                 }
-                if(count==0)return new int[0];
+                if(count==0){cachedProcessGids=new int[0];return new int[0];}
                 int[] ids=new int[count];
                 int idx=0;
                 i=7;
@@ -89,7 +92,8 @@ public final class SdPackageManagerService implements InvocationHandler {
                     while(i<len&&line.charAt(i)>' ')i++;
                     ids[idx++]=Integer.parseInt(line.substring(start,i));
                 }
-                return ids;
+                cachedProcessGids=ids;
+                return ids.clone();
             }
         }
         throw new IllegalStateException("Process group information unavailable");
