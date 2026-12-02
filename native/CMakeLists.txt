@@ -427,6 +427,7 @@ target_link_libraries(sdcamera-host PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
 add_library(sdmediaplayer-host SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/media/gstreamer-player/player-host.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/codec-host.cpp"
 )
 set_target_properties(sdmediaplayer-host PROPERTIES
   CXX_STANDARD 17

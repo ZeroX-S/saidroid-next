@@ -274,6 +274,7 @@ static void aux(JNIEnv*e,jobject,jint effect){if(effect)unsupported(e,"Audio aux
 static void aux_level(JNIEnv*e,jobject,jfloat level){if(level!=0)unsupported(e,"Audio auxiliary effect send");}
 #include "registration.inc"
 #include "retriever-host.inc"
+#include "../codec-host/codec-backend.h"
 extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jclass){
  e->GetJavaVM(&vm);jclass local=e->FindClass("android/media/MediaPlayer");if(!local)return;mp_class=(jclass)e->NewGlobalRef(local);context_field=e->GetFieldID(mp_class,"mNativeContext","J");post_event=e->GetStaticMethodID(mp_class,"postEventFromNative","(Ljava/lang/Object;IIILjava/lang/Object;)V");
  // Installation runs in the runtime JAR's loader. Later MediaPlayer and
@@ -292,6 +293,9 @@ extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jcla
  if(!from_surface||!window_release||!window_geometry||!window_lock||!window_post||!context_field||!post_event)goto failed;
  if(e->RegisterNatives(mp_class,methods,sizeof(methods)/sizeof(methods[0]))<0)return;
  if(!install_retriever(e))return;
+ sd_install_mediacodec_jni(e,vm,from_surface,window_release,window_geometry,
+                           reinterpret_cast<int(*)(void*,void*,void*)>(window_lock),
+                           window_post);
  {jclass version=e->FindClass("android/os/Build$VERSION");if(!version)return;
   jint sdk=e->GetStaticIntField(version,e->GetStaticFieldID(version,"SDK_INT","I"));
   e->DeleteLocalRef(version);

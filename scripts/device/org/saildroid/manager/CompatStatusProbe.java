@@ -240,11 +240,26 @@ public final class CompatStatusProbe {
 
         boolean gstBridge = new File(root, "lib/libsdmediaplayer-host.so").isFile();
         boolean redPlayerCompat = new File(root, "lib/libsdcompat.so").isFile();
+        String liveCodecNote = "";
+        try {
+            Object raw = Class.forName("SdMediaCodec").getMethod("probeSummary").invoke(null);
+            if (raw instanceof String && !((String) raw).isEmpty()) {
+                JSONObject cj = new JSONObject((String) raw);
+                String tier = cj.optString("backend", "none");
+                int hwD = cj.optInt("hw_video_decoders", 0);
+                int hwE = cj.optInt("hw_video_encoders", 0);
+                int swD = cj.optInt("sw_video_decoders", 0);
+                liveCodecNote = " · MediaCodec 实时后端: " + tier
+                        + " (硬解 " + hwD + " / 硬编 " + hwE + " / 软解 " + swD + ")";
+            }
+        } catch (Throwable ignored) {
+        }
         mediaItems.add(new StatusItem(
                 "软件编解码与播放器兼容桥",
                 gstBridge ? "软硬协同就绪" : "部分缺失",
                 "GStreamer MediaPlayer: " + (gstBridge ? "在线" : "缺失")
                         + " (" + codecs.gstPluginNote + ")"
+                        + liveCodecNote
                         + " · Stagefright 软解 (" + codecs.swDecoders.size() + " 项)"
                         + (redPlayerCompat ? " · RedPlayer/ijkplayer 桥接已启用" : ""),
                 gstBridge ? LEVEL_OK : LEVEL_ERR));

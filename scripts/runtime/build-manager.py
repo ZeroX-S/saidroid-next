@@ -39,6 +39,9 @@ apk_classes=manager_classes+[resolver]+sorted(classes.glob('SdSharedLibraries$*.
 intent_reg=classes/'SdIntentRegistry.class'
 if intent_reg.is_file():
     apk_classes=apk_classes+[intent_reg]+sorted(classes.glob('SdIntentRegistry$*.class'))
+media_codec=classes/'SdMediaCodec.class'
+if media_codec.is_file():
+    apk_classes=apk_classes+[media_codec]
 subprocess.run([
     str(java/'java'), '-cp', str(args.inputs/'r8-8.3.37.jar'), 'com.android.tools.r8.D8',
     '--release', '--min-api', str(args.api), '--lib', str(fw), '--output',
