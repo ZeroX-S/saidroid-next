@@ -32,7 +32,20 @@ public final class InstallAotCli {
     public static void main(String[] args) throws Exception {
         System.setProperty("saidroid.cli.offline", "true");
         ensureStandaloneRuntime();
-        SdAppRegistry.Progress progress = message -> System.err.println("INSTALLER_AOT_PROGRESS=" + message);
+        SdAppRegistry.Progress progress = new SdAppRegistry.Progress() {
+            @Override
+            public void update(String message) {
+                System.err.println("INSTALLER_AOT_PROGRESS=" + message);
+            }
+
+            @Override
+            public void update(SdAppRegistry.ProgressInfo info) {
+                if (info == null) return;
+                String pct = info.indeterminate ? "..." : (info.percent + "%");
+                String meta = (info.meta != null && !info.meta.isEmpty()) ? (" (" + info.meta + ")") : "";
+                System.err.println("INSTALLER_AOT_PROGRESS=[" + pct + "] " + info.detail + meta);
+            }
+        };
         if (args == null || args.length == 0 || "--all".equals(args[0])) {
             boolean onlyMissing = args != null && args.length > 1 && "--only-missing".equals(args[1]);
             JSONObject summary = SdAppRegistry.compileAllInstalledAot(onlyMissing, progress);

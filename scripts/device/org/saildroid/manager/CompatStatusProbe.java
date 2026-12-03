@@ -415,6 +415,47 @@ public final class CompatStatusProbe {
                 gpuSummary, codecSummary, permissionSummary, sections);
     }
 
+    private static volatile String cachedRuntimeRootPath;
+    private static volatile String cachedRuntimeJarSha;
+    private static volatile String cachedBootArtSha;
+
+    private static void ensureCurrentRuntimeHashes() {
+        String rootEnv = System.getenv("ANDROID_ROOT");
+        File root = safeCanonical(rootEnv != null && !rootEnv.isEmpty()
+                ? new File(rootEnv) : new File("/home/art/current"));
+        String path = root.getAbsolutePath();
+        if (path.equals(cachedRuntimeRootPath)) return;
+        synchronized (CompatStatusProbe.class) {
+            if (path.equals(cachedRuntimeRootPath)) return;
+            String rtSha = "";
+            String bootSha = "";
+            try {
+                File seal = new File(root, "share/packaging/activation-manifest.json");
+                if (seal.isFile()) {
+                    JSONObject files = readJsonSafe(seal).optJSONObject("files");
+                    if (files != null) {
+                        JSONObject rtObj = files.optJSONObject("lib/runtime.jar");
+                        if (rtObj != null) rtSha = rtObj.optString("sha256", "");
+                        JSONObject bootObj = files.optJSONObject("framework/arm64/boot.art");
+                        if (bootObj != null) bootSha = bootObj.optString("sha256", "");
+                    }
+                }
+                if (rtSha.isEmpty()) {
+                    File rt = new File(root, "lib/runtime.jar");
+                    if (rt.isFile()) rtSha = SdAppRegistry.sha(rt);
+                }
+                if (bootSha.isEmpty()) {
+                    File boot = new File(root, "framework/arm64/boot.art");
+                    if (boot.isFile()) bootSha = SdAppRegistry.sha(boot);
+                }
+            } catch (Throwable ignored) {
+            }
+            cachedRuntimeJarSha = rtSha;
+            cachedBootArtSha = bootSha;
+            cachedRuntimeRootPath = path;
+        }
+    }
+
     public static boolean isAppAotReady(JSONObject app) {
         if (app == null) return false;
         String apkPath = app.optString("apk", null);
@@ -422,9 +463,30 @@ public final class CompatStatusProbe {
         File versionDir = new File(apkPath).getParentFile();
         if (versionDir == null) return false;
         File oatDir = new File(versionDir, "oat/arm64");
-        return new File(oatDir, "base.odex").isFile()
-                && new File(oatDir, "base.vdex").isFile()
-                && new File(oatDir, "saidroid-cache-manifest.json").isFile();
+        File odex = new File(oatDir, "base.odex");
+        File vdex = new File(oatDir, "base.vdex");
+        File manifestFile = new File(oatDir, "saidroid-cache-manifest.json");
+        if (!odex.isFile() || !vdex.isFile() || !manifestFile.isFile()) return false;
+
+        // Verify AOT cache manifest matches the currently active runtime.jar & boot.art (P1-17).
+        ensureCurrentRuntimeHashes();
+        String curRt = cachedRuntimeJarSha;
+        String curBoot = cachedBootArtSha;
+        if ((curRt != null && !curRt.isEmpty()) || (curBoot != null && !curBoot.isEmpty())) {
+            JSONObject manifest = readJsonSafe(manifestFile);
+            JSONObject pre = manifest.optJSONObject("install_preconditions");
+            if (pre == null) return false;
+            if (curRt != null && !curRt.isEmpty()) {
+                String mRt = pre.optString("runtime_sha256", "");
+                if (!mRt.isEmpty() && !curRt.equalsIgnoreCase(mRt)) return false;
+            }
+            if (curBoot != null && !curBoot.isEmpty()) {
+                JSONObject inputs = pre.optJSONObject("runtime_inputs");
+                String mBoot = inputs != null ? inputs.optString("framework/arm64/boot.art", "") : "";
+                if (!mBoot.isEmpty() && !curBoot.equalsIgnoreCase(mBoot)) return false;
+            }
+        }
+        return true;
     }
 
     public static String appAotBadge(JSONObject app) {
@@ -688,7 +750,9 @@ public final class CompatStatusProbe {
 
     private static int[] countLiveSessions() {
         int active = 0, frozen = 0, tombstoned = 0;
-        File dir = new File("/run/user/" + android.os.Process.myUid() + "/saildroid");
+        File baseDir = new File("/run/user/" + android.os.Process.myUid() + "/saildroid");
+        File dir = new File(baseDir, "sessions");
+        if (!dir.isDirectory()) dir = baseDir;
         File[] files = dir.listFiles();
         Set<String> seenActive = new LinkedHashSet<String>();
         Set<String> seenFrozen = new LinkedHashSet<String>();

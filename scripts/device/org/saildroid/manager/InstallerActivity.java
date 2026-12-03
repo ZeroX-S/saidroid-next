@@ -5,6 +5,8 @@ import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
@@ -22,8 +24,10 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
+import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -146,6 +150,8 @@ public final class InstallerActivity extends Activity {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private ExecutorService bgExecutor;
+    private ExecutorService taskExecutor;
+    private final LruCache<String, Bitmap> iconCache = new LruCache<String, Bitmap>(48);
 
     // Persistent M3 shell widgets
     private LinearLayout topBar;
@@ -182,6 +188,7 @@ public final class InstallerActivity extends Activity {
     private int dataGeneration;
     private int permGeneration;
     private AlertDialog activeDialog;
+    private TaskProgressDialog activeProgressDialog;
 
     // -------------------------------------------------------------------------
     // Lifecycle
@@ -200,6 +207,14 @@ public final class InstallerActivity extends Activity {
                 return t;
             }
         });
+        taskExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, "SailDroid-Manager-Tasks");
+                t.setDaemon(true);
+                return t;
+            }
+        });
 
         browseDir = defaultDownloadsDir();
         activeTab = resolveInitialTab();
@@ -207,7 +222,8 @@ public final class InstallerActivity extends Activity {
         buildPersistentShell();
         showActiveSurface(false);
 
-        bgExecutor.execute(new Runnable() {
+        // Coordinate startup launcher refresh with install/uninstall/AOT tasks (P1-17).
+        taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -271,6 +287,10 @@ public final class InstallerActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (activeProgressDialog != null && activeProgressDialog.isShowing()) {
+            // Install & AOT progress dialog is strictly non-cancellable.
+            return;
+        }
         if (subpagePermissionApp != null) {
             subpagePermissionApp = null;
             subpagePermSummary = null;
@@ -287,9 +307,13 @@ public final class InstallerActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        dismissProgressDialog();
         dismissActiveDialog();
         if (bgExecutor != null) {
             bgExecutor.shutdownNow();
+        }
+        if (taskExecutor != null) {
+            taskExecutor.shutdownNow();
         }
         super.onDestroy();
     }
@@ -319,6 +343,150 @@ public final class InstallerActivity extends Activity {
             } catch (Throwable ignored) {
             }
             activeDialog = null;
+        }
+    }
+
+    private void dismissProgressDialog() {
+        if (activeProgressDialog != null) {
+            activeProgressDialog.dismiss();
+            activeProgressDialog = null;
+        }
+    }
+
+    private TaskProgressDialog showProgressDialog(String title, String subtitle, String initialDetail) {
+        dismissActiveDialog();
+        dismissProgressDialog();
+        TaskProgressDialog dlg = new TaskProgressDialog(title, subtitle, initialDetail);
+        dlg.show();
+        activeProgressDialog = dlg;
+        return dlg;
+    }
+
+    private void updateProgressUi(final TaskProgressDialog dialog, final SdAppRegistry.ProgressInfo info) {
+        if (info == null) return;
+        postSafe(new Runnable() {
+            @Override
+            public void run() {
+                busyMessage = info.detail == null ? "" : info.detail;
+                if (busy) setTextIfChanged(busyTextView, busyMessage);
+                if (dialog != null && dialog == activeProgressDialog) {
+                    dialog.update(info);
+                }
+            }
+        });
+    }
+
+    /** Non-cancellable Material 3 progress dialog for APK installation and AOT compilation. */
+    private final class TaskProgressDialog {
+        private final AlertDialog dialog;
+        private final TextView detailView;
+        private final ProgressBar progressBar;
+        private final TextView percentView;
+        private final TextView metaView;
+
+        TaskProgressDialog(String title, String subtitle, String initialDetail) {
+            LinearLayout root = new LinearLayout(InstallerActivity.this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setBackgroundColor(M3_SURFACE_CARD);
+            root.setPadding(dp(22), dp(20), dp(22), dp(18));
+
+            TextView titleTv = labelView(title, 18f, M3_ON_SURFACE, true);
+            root.addView(titleTv);
+
+            if (subtitle != null && !subtitle.isEmpty()) {
+                TextView subTv = labelView(subtitle, 12.5f, M3_ON_SURFACE_VARIANT, false);
+                subTv.setSingleLine(true);
+                subTv.setEllipsize(TextUtils.TruncateAt.END);
+                subTv.setPadding(0, dp(3), 0, 0);
+                root.addView(subTv);
+            }
+
+            detailView = labelView(initialDetail == null ? "正在准备…" : initialDetail, 13.5f, M3_ON_SURFACE, false);
+            detailView.setMaxLines(2);
+            detailView.setEllipsize(TextUtils.TruncateAt.END);
+            detailView.setPadding(0, dp(14), 0, dp(10));
+            root.addView(detailView);
+
+            LinearLayout barRow = new LinearLayout(InstallerActivity.this);
+            barRow.setOrientation(LinearLayout.HORIZONTAL);
+            barRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            progressBar = new ProgressBar(InstallerActivity.this, null, android.R.attr.progressBarStyleHorizontal);
+            progressBar.setMax(100);
+            progressBar.setProgress(0);
+            progressBar.setIndeterminate(false);
+            progressBar.setProgressTintList(ColorStateList.valueOf(M3_PRIMARY));
+            progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(M3_OUTLINE_VARIANT));
+            LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(0, dp(8), 1f);
+            pbLp.rightMargin = dp(10);
+            barRow.addView(progressBar, pbLp);
+
+            percentView = labelView("0%", 13f, M3_PRIMARY, true);
+            percentView.setGravity(Gravity.END);
+            percentView.setMinWidth(dp(40));
+            barRow.addView(percentView, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            root.addView(barRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            metaView = labelView("arm64 · 正在初始化…", 11.5f, M3_ON_SURFACE_VARIANT, false);
+            metaView.setMaxLines(2);
+            metaView.setEllipsize(TextUtils.TruncateAt.END);
+            metaView.setPadding(0, dp(8), 0, dp(12));
+            root.addView(metaView);
+
+            TextView lockHint = labelView("编译期间不可取消，请勿关闭管理中心，完成后将自动关闭", 11.5f, M3_ON_SURFACE_VARIANT, false);
+            lockHint.setBackground(roundedBg(M3_SURFACE_LOW, 10, 0, 0));
+            lockHint.setPadding(dp(10), dp(7), dp(10), dp(7));
+            root.addView(lockHint, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            dialog = new AlertDialog.Builder(InstallerActivity.this)
+                    .setView(root)
+                    .setCancelable(false)
+                    .create();
+            dialog.setCancelable(false);
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
+                @Override
+                public boolean onKey(DialogInterface d, int keyCode, KeyEvent event) {
+                    return keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_SEARCH;
+                }
+            });
+        }
+
+        void show() {
+            if (!isFinishing() && !isDestroyed()) {
+                dialog.show();
+            }
+        }
+
+        boolean isShowing() {
+            return dialog != null && dialog.isShowing();
+        }
+
+        void update(SdAppRegistry.ProgressInfo info) {
+            if (info == null) return;
+            setTextIfChanged(detailView, info.detail);
+            if (progressBar.isIndeterminate() != info.indeterminate) {
+                progressBar.setIndeterminate(info.indeterminate);
+            }
+            if (!info.indeterminate) {
+                progressBar.setProgress(info.percent);
+                setTextIfChanged(percentView, info.percent + "%");
+            } else {
+                setTextIfChanged(percentView, "…");
+            }
+            if (info.meta != null && !info.meta.isEmpty()) {
+                setTextIfChanged(metaView, info.meta);
+            }
+        }
+
+        void dismiss() {
+            try {
+                if (dialog != null && dialog.isShowing()) dialog.dismiss();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -896,14 +1064,10 @@ public final class InstallerActivity extends Activity {
 
         FrameLayout iconWrap = new FrameLayout(this);
         iconWrap.setBackground(roundedBg(M3_SURFACE_LOW, 12, M3_OUTLINE_VARIANT, 1));
-        ImageView icon = new ImageView(this);
+        final ImageView icon = new ImageView(this);
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        File iconFile = new File(app.optString("icon", ""));
-        if (iconFile.isFile()) {
-            icon.setImageURI(Uri.fromFile(iconFile));
-        } else {
-            icon.setImageDrawable(new MaterialIconDrawable(ICON_APK, M3_PRIMARY, false, dp(24)));
-        }
+        final String iconPath = app.optString("icon", "");
+        loadAppIconAsync(icon, iconPath);
         iconWrap.addView(icon, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
         LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         iconLp.rightMargin = dp(12);
@@ -1013,6 +1177,41 @@ public final class InstallerActivity extends Activity {
         card.addView(actions);
 
         return card;
+    }
+
+    private void loadAppIconAsync(final ImageView target, final String iconPath) {
+        if (iconPath == null || iconPath.isEmpty()) {
+            target.setTag(null);
+            target.setImageDrawable(new MaterialIconDrawable(ICON_APK, M3_PRIMARY, false, dp(24)));
+            return;
+        }
+        Bitmap cached = iconCache.get(iconPath);
+        if (cached != null && !cached.isRecycled()) {
+            target.setTag(iconPath);
+            target.setImageBitmap(cached);
+            return;
+        }
+        target.setTag(iconPath);
+        target.setImageDrawable(new MaterialIconDrawable(ICON_APK, M3_PRIMARY, false, dp(24)));
+        if (bgExecutor == null || bgExecutor.isShutdown()) return;
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                File f = new File(iconPath);
+                if (!f.isFile()) return;
+                final Bitmap decoded = BitmapFactory.decodeFile(iconPath);
+                if (decoded == null) return;
+                iconCache.put(iconPath, decoded);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (iconPath.equals(target.getTag())) {
+                            target.setImageBitmap(decoded);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     private void showAppMoreMenu(final JSONObject app, final AppSnapshot snap) {
@@ -1803,7 +2002,9 @@ public final class InstallerActivity extends Activity {
         subpagePermissionApp = null;
         activeTab = TAB_APPS;
         setBusy(true, "正在读取安装包并准备本地 AOT 编译…");
-        new Thread(new Runnable() {
+        final TaskProgressDialog progressDialog = showProgressDialog(
+                "正在安装应用", file.getName(), "正在读取安装包并准备本机 AOT 编译…");
+        taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -1811,12 +2012,19 @@ public final class InstallerActivity extends Activity {
                             file, new SdAppRegistry.Progress() {
                                 @Override
                                 public void update(String message) {
-                                    updateBusyMessage(message);
+                                    updateProgressUi(progressDialog, new SdAppRegistry.ProgressInfo(
+                                            "install", message, "", 0, true, 0));
+                                }
+
+                                @Override
+                                public void update(SdAppRegistry.ProgressInfo info) {
+                                    updateProgressUi(progressDialog, info);
                                 }
                             });
                     postSafe(new Runnable() {
                         @Override
                         public void run() {
+                            dismissProgressDialog();
                             setBusy(false, "");
                             JSONObject aot = installed.optJSONObject("installAot");
                             String suffix = (aot != null && "ready".equals(aot.optString("status")))
@@ -1833,6 +2041,7 @@ public final class InstallerActivity extends Activity {
                     postSafe(new Runnable() {
                         @Override
                         public void run() {
+                            dismissProgressDialog();
                             setBusy(false, "");
                             failure(error);
                             requestDashboardRefresh(false);
@@ -1840,7 +2049,7 @@ public final class InstallerActivity extends Activity {
                     });
                 }
             }
-        }, "SailDroid-Installer").start();
+        });
     }
 
     private void confirmUninstall(final String pkg, final String label) {
@@ -1861,7 +2070,7 @@ public final class InstallerActivity extends Activity {
     private void uninstallApp(final String pkg, final String label) {
         if (busy) return;
         setBusy(true, "正在卸载 " + label + "…");
-        new Thread(new Runnable() {
+        taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -1886,7 +2095,7 @@ public final class InstallerActivity extends Activity {
                     });
                 }
             }
-        }, "SailDroid-Uninstaller").start();
+        });
     }
 
     private void compileSingleAppAot(final String pkg, final String label) {
@@ -1895,7 +2104,9 @@ public final class InstallerActivity extends Activity {
             return;
         }
         setBusy(true, "正在为 " + label + " 编译本机 AOT 缓存…");
-        new Thread(new Runnable() {
+        final TaskProgressDialog progressDialog = showProgressDialog(
+                "正在编译本机 AOT 缓存", label + " (" + pkg + ")", "正在准备编译环境…");
+        taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -1903,12 +2114,19 @@ public final class InstallerActivity extends Activity {
                             pkg, new SdAppRegistry.Progress() {
                                 @Override
                                 public void update(String message) {
-                                    updateBusyMessage(label + ": " + message);
+                                    updateProgressUi(progressDialog, new SdAppRegistry.ProgressInfo(
+                                            "aot", label + ": " + message, "", 0, true, 0));
+                                }
+
+                                @Override
+                                public void update(SdAppRegistry.ProgressInfo info) {
+                                    updateProgressUi(progressDialog, info);
                                 }
                             });
                     postSafe(new Runnable() {
                         @Override
                         public void run() {
+                            dismissProgressDialog();
                             setBusy(false, "");
                             String msg = "ready".equals(aot.optString("status"))
                                     ? (label + " AOT 编译完成 (" + aot.optString("filter") + ")")
@@ -1921,6 +2139,7 @@ public final class InstallerActivity extends Activity {
                     postSafe(new Runnable() {
                         @Override
                         public void run() {
+                            dismissProgressDialog();
                             setBusy(false, "");
                             failure(error);
                             requestDashboardRefresh(false);
@@ -1928,7 +2147,7 @@ public final class InstallerActivity extends Activity {
                     });
                 }
             }
-        }, "SailDroid-SingleAOT").start();
+        });
     }
 
     private void compileAllAot(final boolean onlyMissing) {
@@ -1936,8 +2155,11 @@ public final class InstallerActivity extends Activity {
             Toast.makeText(this, "请等待当前任务完成。", Toast.LENGTH_SHORT).show();
             return;
         }
+        String subtitle = onlyMissing ? "仅编译缺失或过期的应用缓存" : "全量重编全部已安装应用缓存";
         setBusy(true, onlyMissing ? "正在检查并编译缺失的本机 AOT 缓存…" : "正在全量重编全部应用 AOT 缓存…");
-        new Thread(new Runnable() {
+        final TaskProgressDialog progressDialog = showProgressDialog(
+                "正在批量编译 AOT 缓存", subtitle, "正在扫描已安装应用…");
+        taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -1945,12 +2167,19 @@ public final class InstallerActivity extends Activity {
                             onlyMissing, new SdAppRegistry.Progress() {
                                 @Override
                                 public void update(String message) {
-                                    updateBusyMessage(message);
+                                    updateProgressUi(progressDialog, new SdAppRegistry.ProgressInfo(
+                                            "aot", message, "", 0, true, 0));
+                                }
+
+                                @Override
+                                public void update(SdAppRegistry.ProgressInfo info) {
+                                    updateProgressUi(progressDialog, info);
                                 }
                             });
                     postSafe(new Runnable() {
                         @Override
                         public void run() {
+                            dismissProgressDialog();
                             setBusy(false, "");
                             Toast.makeText(InstallerActivity.this,
                                     "AOT 完成：成功 " + summary.optInt("ready")
@@ -1964,6 +2193,7 @@ public final class InstallerActivity extends Activity {
                     postSafe(new Runnable() {
                         @Override
                         public void run() {
+                            dismissProgressDialog();
                             setBusy(false, "");
                             failure(error);
                             requestDashboardRefresh(false);
@@ -1971,7 +2201,7 @@ public final class InstallerActivity extends Activity {
                     });
                 }
             }
-        }, "SailDroid-BatchAOT").start();
+        });
     }
 
     private void reclaimMemoryNow() {

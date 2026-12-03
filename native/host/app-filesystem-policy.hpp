@@ -208,6 +208,8 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
       "/odm",        "/apex",       "/proc",     "/sys",
       "/opt/saildroid", "/home/art/current", "/home/art/lib",
       "/home/art/framework",
+      "/var/lib/saildroid-app-permissions",
+      "/home/art/data/shared-registry",
   };
   for (const char *p : ro_paths)
     add_path_rule(ruleset_fd, p, ro_dir, ro_file, handled_fs);
@@ -227,10 +229,8 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
   }
 
   const char *rw_paths[] = {
-      "/home/art/data/shared-registry",
-      "/home/art/shared",
+      "/home/art/data/shared",
       "/home/art/runtime",
-      "/home/art/profiles",
       "/dev",
       "/tmp",
       "/var/tmp",
@@ -241,10 +241,32 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
   for (const char *p : rw_paths)
     add_path_rule(ruleset_fd, p, rw_dir, rw_file, handled_fs);
 
+  // Own JIT profile directory only (sibling packages' profiles stay denied).
+  if (cfg.package_name && cfg.package_name[0] != '\0') {
+    std::string prof_dir = std::string("/home/art/data/cur_profile/") + cfg.package_name;
+    add_path_rule(ruleset_fd, prof_dir.c_str(), rw_dir, rw_file, handled_fs);
+  }
+
   if (const char *xdg = getenv("XDG_RUNTIME_DIR"); xdg && xdg[0] == '/') {
+    // Session registry stays strictly read-only so untrusted apps cannot forge
+    // org.saildroid.manager session files (P0-1).
+    std::string sessions_dir = std::string(xdg) + "/saildroid/sessions";
+    add_path_rule(ruleset_fd, sessions_dir.c_str(), ro_dir, ro_file, handled_fs);
+
+    if (cfg.package_name && cfg.package_name[0] != '\0') {
+      std::string app_rt_dir = std::string(xdg) + "/saildroid/apps/" + cfg.package_name;
+      add_path_rule(ruleset_fd, app_rt_dir.c_str(), rw_dir, rw_file, handled_fs);
+    }
+
     const char *runtime_subs[] = {
-        "/saildroid", "/pulse", "/maliit-server",
-        "/bus",       "/dbus-session", "/wayland-0",
+        "/saildroid/notif-icons",
+        "/saildroid/share-staging",
+        "/saildroid/intents",
+        "/pulse",
+        "/maliit-server",
+        "/bus",
+        "/dbus-session",
+        "/wayland-0",
     };
     for (const char *sub : runtime_subs) {
       std::string full = std::string(xdg) + sub;

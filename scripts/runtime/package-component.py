@@ -14,7 +14,10 @@ def copy(source,relative):
  target=root/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,target);target.chmod(0o644);return target
 # Current-process glibc helpers are kept separate from Android ELF libraries.
 for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so']:copy(a.product/name,'lib/'+name)
+for opt_lib in ['libsdmediaplayer-host.so','libsdcamera-host.so','libsdtexture-host.so']:
+ if (a.product/opt_lib).is_file():copy(a.product/opt_lib,'lib/'+opt_lib)
 for name in ['saildroid-app','saildroid-host','saildroid-binder-broker']:copy(a.product/name,'libexec/'+name).chmod(0o755)
+if (a.product/'sdcamera-helper').is_file():copy(a.product/'sdcamera-helper','libexec/sdcamera-helper').chmod(0o755)
 for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']:
  copy(a.product/'webview-host'/name,'libexec/'+name).chmod(0o644 if name.endswith(('.qml','.json')) else 0o755)
 copy(a.linker/'libdl_bio.so.0','lib/libdl_bio.so.0')
@@ -130,7 +133,8 @@ if a.hardware_profile:
   copy(repo/'scripts/runtime'/source,'share/build/hardware-identity/'+source)
 (root/'build.prop').write_text(properties)
 product_manifest=json.loads((a.product/'manifest.json').read_text())
-(root/'runtime.json').write_text(json.dumps(dict(schema='saildroid-api28-component-v1',api=28,version='0.3.0',boot_jars=boot,renderer='hwui-gles-wayland' if hardware else 'software-wayland',native_namespaces='application-process',native_host=True,native_nice_limit=product_manifest.get('native_nice_limit',40),native_bootstrap=product_manifest.get('native_bootstrap'),binder_device=a.binder_device,boot_image=boot_image),indent=2)+'\n')
+component_version=product_manifest.get('version','0.4.0')
+(root/'runtime.json').write_text(json.dumps(dict(schema='saildroid-api28-component-v1',api=28,version=component_version,boot_jars=boot,renderer='hwui-gles-wayland' if hardware else 'software-wayland',native_namespaces='application-process',native_host=True,native_nice_limit=product_manifest.get('native_nice_limit',40),native_bootstrap=product_manifest.get('native_bootstrap'),binder_device=a.binder_device,boot_image=boot_image),indent=2)+'\n')
 icons=root/'share/icons';icons.mkdir(parents=True);(icons/'saildroid.svg').write_text('''<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><rect x="0" y="0" width="128" height="128" rx="28" fill="#0b57d0"/><polygon points="26,82 60,24 60,82" fill="#ffffff"/><polygon points="102,82 68,24 68,82" fill="#ffffff"/><rect x="26" y="92" width="76" height="10" rx="5" fill="#7fcfff"/></svg>''')
 subprocess.run(['python3',str(repo/'scripts/runtime/make-startup-icon.py'),str(icons/'saildroid.png')],check=True)
 for source in [repo/'native/ime/LICENSE.LGPL',repo/'native/ime/UPSTREAM.md',repo/'native/window/surface-extension.xml']:copy(source,'share/licenses/'+source.name)

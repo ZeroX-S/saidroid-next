@@ -641,9 +641,10 @@ rt["native_startup"] = {
 }
 rt["art_heap_policy"] = {
     "schema": "saidroid-art-heap-policy-v1",
-    "initial_mb": 32,
-    "min_free_mb": 8,
-    "max_free_mb": 48,
+    "initial_mb": 96,
+    "min_free_mb": 12,
+    "max_free_mb": 64,
+    "max_mb": 512,
     "target_utilization": 0.75,
 }
 rt_tmp = release / "runtime.json.tmp"

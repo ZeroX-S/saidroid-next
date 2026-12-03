@@ -265,12 +265,18 @@ int32_t bionic_vkCreateAndroidSurfaceKHR(void *instance,
     wl_info.flags = 0;
     wl_info.display = wl_dpy;
     wl_info.surface = wl_surf;
-    return create_wl(instance, &wl_info, pAllocator, pSurface);
+    int32_t rc = create_wl(instance, &wl_info, pAllocator, pSurface);
+    if (rc == SD_VK_SUCCESS) {
+        typedef void (*presented_fn)(void);
+        presented_fn notify_presented = (presented_fn)dlsym(RTLD_DEFAULT, "sd_window_gpu_presented");
+        if (notify_presented) notify_presented();
+    }
+    return rc;
 }
 
 void *bionic_vkGetInstanceProcAddr(void *instance, const char *pName) {
     pthread_once(&g_vk_once, probe_vulkan_host);
-    if (!pName || !g_vk_get_proc) return NULL;
+    if (!pName) return NULL;
     if (strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0) {
         return (void *)bionic_vkEnumerateInstanceExtensionProperties;
     }
@@ -280,6 +286,7 @@ void *bionic_vkGetInstanceProcAddr(void *instance, const char *pName) {
     if (strcmp(pName, "vkCreateAndroidSurfaceKHR") == 0) {
         return g_vk_available ? (void *)bionic_vkCreateAndroidSurfaceKHR : NULL;
     }
+    if (!g_vk_get_proc) return NULL;
     return g_vk_get_proc(instance, pName);
 }
 

@@ -91,15 +91,20 @@ public final class SdRuntime {
     }
 
     public static void initializeFramework(boolean application)throws Exception{
-        initializeFramework(application,false);
+        initializeFramework(application,false,false);
     }
 
     private static void initializeFramework(boolean application,boolean deferUiBackends)throws Exception{
+        initializeFramework(application,deferUiBackends,false);
+    }
+
+    private static void initializeFramework(boolean application,boolean deferUiBackends,boolean deferWebView)throws Exception{
         System.load(System.getProperty("saidroid.bridge.library","/home/art/lib/libsdbridge.so"));
         String nativeRuntime=System.getProperty("saidroid.native.runtime",System.getenv("ANDROID_ROOT")+"/android-libs");
         if(!SdBridge.loadBionicLibrary(nativeRuntime+"/libandroid_runtime.so",nativeRuntime))throw new IllegalStateException("Android native bootstrap failed");
         SdCryptoProvider.install();
-        SdWebViewProvider.install();
+        if(deferWebView)SdWebViewProvider.installLazy();
+        else SdWebViewProvider.install();
         String driver=System.getProperty("saidroid.binder.driver");
         if(driver!=null&&!SdBridge.configurePrivateBinder(driver))throw new IllegalStateException("Private Binder setup failed");
         if(SdBridge.registerFrameworkNatives()<1)throw new IllegalStateException("Android native registration failed");
@@ -112,6 +117,9 @@ public final class SdRuntime {
             if (!SdBridge.installGraphicsEnvironment()) {
                 throw new IllegalStateException("Graphics configuration backend unavailable");
             }
+            // P1-13: Register MediaPlayer & MediaCodec JNI even in headless background
+            // processes (push/audio/transcode services).
+            SdMediaPlayer.installBackend();
             if(!deferUiBackends){
                 ensureUiBackends();
             }
@@ -139,6 +147,81 @@ public final class SdRuntime {
             reg.setAccessible(true);
             reg.invoke(null, profilePath, new String[]{app.sourceDir});
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static volatile boolean javaPathSandboxInstalled;
+
+    private static void installJavaPathSandbox() {
+        if (javaPathSandboxInstalled) return;
+        if ("org.saildroid.manager".equals(SdApkPackage.NAME)) return;
+        if ("1".equals(System.getenv("SAILDROID_DISABLE_PATH_SANDBOX"))) return;
+        try {
+            Class<?> libcoreClass = Class.forName("libcore.io.Libcore");
+            Class<?> osInterface = Class.forName("libcore.io.Os");
+            Field osField = libcoreClass.getField("os");
+            final Object delegate = osField.get(null);
+            if (delegate == null) return;
+            Object guarded = java.lang.reflect.Proxy.newProxyInstance(
+                    osInterface.getClassLoader(),
+                    new Class<?>[]{osInterface},
+                    new java.lang.reflect.InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                            String name = method.getName();
+                            if (args != null && args.length >= 1 && args[0] instanceof String) {
+                                String p0 = (String) args[0];
+                                if ("open".equals(name) && args.length >= 2 && args[1] instanceof Integer) {
+                                    int flags = ((Integer) args[1]).intValue();
+                                    int acc = flags & android.system.OsConstants.O_ACCMODE;
+                                    boolean write = acc == android.system.OsConstants.O_WRONLY
+                                            || acc == android.system.OsConstants.O_RDWR
+                                            || (flags & (android.system.OsConstants.O_CREAT
+                                            | android.system.OsConstants.O_TRUNC
+                                            | android.system.OsConstants.O_APPEND)) != 0;
+                                    if (!SdBridge.isPathSandboxAllowed(p0, write)) {
+                                        throw new android.system.ErrnoException("open", android.system.OsConstants.EACCES);
+                                    }
+                                } else if ("access".equals(name) && args.length >= 2 && args[1] instanceof Integer) {
+                                    boolean write = (((Integer) args[1]).intValue() & android.system.OsConstants.W_OK) != 0;
+                                    if (!SdBridge.isPathSandboxAllowed(p0, write)) {
+                                        throw new android.system.ErrnoException("access", android.system.OsConstants.EACCES);
+                                    }
+                                } else if ("rename".equals(name) && args.length >= 2 && args[1] instanceof String) {
+                                    if (!SdBridge.isPathSandboxAllowed(p0, true)
+                                            || !SdBridge.isPathSandboxAllowed((String) args[1], true)) {
+                                        throw new android.system.ErrnoException("rename", android.system.OsConstants.EACCES);
+                                    }
+                                } else if ("symlink".equals(name) && args.length >= 2 && args[1] instanceof String) {
+                                    if (!SdBridge.isPathSandboxAllowed((String) args[1], true)) {
+                                        throw new android.system.ErrnoException("symlink", android.system.OsConstants.EACCES);
+                                    }
+                                } else if ("remove".equals(name) || "mkdir".equals(name)
+                                        || "chmod".equals(name) || "chown".equals(name) || "lchown".equals(name)
+                                        || "setxattr".equals(name) || "removexattr".equals(name)) {
+                                    if (!SdBridge.isPathSandboxAllowed(p0, true)) {
+                                        throw new android.system.ErrnoException(name, android.system.OsConstants.EACCES);
+                                    }
+                                } else if ("stat".equals(name) || "lstat".equals(name) || "readlink".equals(name)
+                                        || "statvfs".equals(name) || "getxattr".equals(name) || "listxattr".equals(name)
+                                        || "execv".equals(name) || "execve".equals(name)) {
+                                    if (!SdBridge.isPathSandboxAllowed(p0, false)) {
+                                        throw new android.system.ErrnoException(name, android.system.OsConstants.EACCES);
+                                    }
+                                }
+                            }
+                            try {
+                                return method.invoke(delegate, args);
+                            } catch (java.lang.reflect.InvocationTargetException ite) {
+                                throw ite.getTargetException();
+                            }
+                        }
+                    });
+            osField.set(null, guarded);
+            javaPathSandboxInstalled = true;
+            System.err.println("SDRUNTIME=java_path_sandbox|package=" + SdApkPackage.NAME + "|status=active");
+        } catch (Throwable failure) {
+            System.err.println("SDRUNTIME=java_path_sandbox_error|type=" + failure.getClass().getName());
         }
     }
 
@@ -177,7 +260,7 @@ public final class SdRuntime {
         try{
             boolean serviceProcess=System.getProperty("saidroid.service")!=null||System.getProperty("saidroid.activity")!=null||System.getProperty("saidroid.provider")!=null||System.getProperty("saidroid.receiver")!=null;
             boolean headlessBackground=serviceProcess&&System.getProperty("saidroid.activity")==null&&!SdInstrumentation.requested();
-            SdStartup.phase("framework_start");initializeFramework(true,headlessBackground);SdStartup.phase("framework_ready");
+            SdStartup.phase("framework_start");initializeFramework(true,headlessBackground,true);SdStartup.phase("framework_ready");
             if(!headlessBackground)SdAudio.install();
             else SdAudio.installCore();
             SdServices.installAll();Looper.prepareMainLooper();SdStartup.phase("services_ready");
@@ -192,6 +275,7 @@ public final class SdRuntime {
             if(dalvik.system.VMRuntime.getRuntime().getTargetSdkVersion()!=targetSdk)
                 throw new IllegalStateException("ART target SDK did not match the real APK");
             System.err.println("SDRUNTIME=sdk_policy|target="+targetSdk+"|source=parsed-apk-manifest|before_apk_classloader=true");
+            installJavaPathSandbox();
             boolean debuggable=(initialApp.flags&ApplicationInfo.FLAG_DEBUGGABLE)!=0;
             if(debuggable!=Boolean.getBoolean("saidroid.package.debuggable")||debuggable!=dalvik.system.VMRuntime.getRuntime().isJavaDebuggable())
                 throw new SecurityException("Runtime debugging policy differs from actual APK manifest; refresh installed metadata");
@@ -265,6 +349,7 @@ public final class SdRuntime {
             if(SdKernelServices.enabled())SdServiceEndpoint.publish();
             Field core=ActivityThread.class.getDeclaredField("mCoreSettings");core.setAccessible(true);core.set(thread,new Bundle());
             Method bind=ActivityThread.class.getDeclaredMethod("handleBindApplication",binding);bind.setAccessible(true);SdStartup.phase("application_bind_start");bind.invoke(thread,data);SdStartup.phase("application_bind_ready");
+            SdWebViewProvider.installAfterApplicationBind();
             System.err.println("SDRUNTIME=application_ready|package="+app.packageName);
             if(serviceProcess){org.saildroid.host.HostApi.ready();System.err.println("SDRUNTIME=service_process_ready|process="+SdApkPackage.processName()+"|pid="+android.os.Process.myPid());Looper.loop();return;}
             if(SdInstrumentation.requested()){org.saildroid.host.HostApi.ready();System.err.println("SDINSTRUMENTATION=running|target="+app.packageName);Looper.loop();return;}

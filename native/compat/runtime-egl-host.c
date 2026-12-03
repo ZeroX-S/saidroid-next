@@ -245,7 +245,9 @@ EGLBoolean bionic_eglDestroyContext(EGLDisplay d,EGLContext ctx){
     wm_wrlock();
     EGLBoolean result=fn(d,ctx);
     wm_wrunlock();
-    if(result&&g_sd_bound_ctx==ctx)g_sd_bound_ctx=NULL;
+    /* Per EGL spec, destroying a currently-bound context defers deletion until
+     * eglMakeCurrent(NO_CONTEXT); keep g_sd_bound_ctx intact so follow-up GL
+     * cleanup calls (glDeleteTextures, etc.) are not dropped (P1-11). */
     return result;
 }
 EGLBoolean bionic_eglReleaseThread(void){
@@ -498,7 +500,14 @@ EGL_FORWARD(EGLint,eglClientWaitSyncKHR,(EGLDisplay d,EGLSync sync,EGLint flags,
 EGL_FORWARD(EGLBoolean,eglWaitSyncKHR,(EGLDisplay d,EGLSync sync,EGLint flags),(d,sync,flags),0)
 EGL_FORWARD(EGLBoolean,eglDestroyImageKHR,(EGLDisplay d,EGLImage image),(d,image),0)
 EGL_FORWARD(EGLint,eglDupNativeFenceFDANDROID,(EGLDisplay d,EGLSync sync),(d,sync),-1)
-EGL_FORWARD(EGLBoolean,eglSetDamageRegionKHR,(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count),(d,surface,rects,count),0)
+EGLBoolean bionic_eglSetDamageRegionKHR(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count){
+    CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSurface,const EGLint*,EGLint),fn,"eglSetDamageRegionKHR");
+    if(!fn){unsupported(0x3009);return 0;}
+    wm_rdlock();
+    EGLBoolean result=fn(d,surface,rects,count);
+    wm_rdunlock();
+    return result;
+}
 static void trace_swap_begin(EGLSurface surface) {
     if (!hwui_swap_timing_enabled || !hwui_swap_timing_enabled()) return;
 
@@ -548,7 +557,14 @@ EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,co
     return hwui_swapped(surface,result);
 }
 EGLBoolean bionic_eglSwapBuffersWithDamageEXT(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count){return bionic_eglSwapBuffersWithDamageKHR(d,surface,rects,count);}
-EGL_FORWARD(EGLBoolean,eglPresentationTimeANDROID,(EGLDisplay d,EGLSurface surface,int64_t time),(d,surface,time),0)
+EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay d,EGLSurface surface,int64_t time){
+    CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSurface,int64_t),fn,"eglPresentationTimeANDROID");
+    if(!fn){unsupported(0x3009);return 0;}
+    wm_rdlock();
+    EGLBoolean result=fn(d,surface,time);
+    wm_rdunlock();
+    return result;
+}
 EGLImage bionic_eglCreateImageKHR(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLint *attrs){if(target==0x3140){CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}}CACHED_ENTRY_OPT(EGLImage(*)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*),fn,"eglCreateImageKHR");if(!fn){unsupported(0x3009);return NULL;}return fn(d,context,target,buffer,attrs);}
 static int narrow(const EGLAttrib *attrs,EGLint *out){if(!attrs){out[0]=0x3038;return 1;}for(size_t i=0;i<510;i+=2){if(attrs[i]==0x3038){out[i]=0x3038;return 1;}if(attrs[i]<INT_MIN||attrs[i]>INT_MAX||attrs[i+1]<INT_MIN||attrs[i+1]>INT_MAX){unsupported(0x3004);return 0;}out[i]=(EGLint)attrs[i];out[i+1]=(EGLint)attrs[i+1];}unsupported(0x3004);return 0;}
 EGLSync bionic_eglCreateSync(EGLDisplay d,EGLenum type,const EGLAttrib *attrs){CACHED_ENTRY_OPT(EGLSync(*)(EGLDisplay,EGLenum,const EGLAttrib*),fn,"eglCreateSync");if(fn)return fn(d,type,attrs);EGLint copy[512];return narrow(attrs,copy)?bionic_eglCreateSyncKHR(d,type,copy):NULL;}

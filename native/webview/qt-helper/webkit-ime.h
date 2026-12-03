@@ -74,9 +74,8 @@ class WebIme {
         g_signal_emit_by_name(context,"preedit-changed");g_signal_emit_by_name(context,"preedit-finished");
     }
     bool key(quint32 symbol,bool pressed,quint32 modifiers=0){
-        auto dispatch=SdWebApi::web<void(*)(void*,const wpe_input_keyboard_event*)>("wpe_view_backend_dispatch_keyboard_event");
-        // libwpe is distinct from WebKit; resolve the function from its owner.
-        if(!dispatch)dispatch=reinterpret_cast<decltype(dispatch)>(QLibrary::resolve("/usr/lib64/libwpe-1.0.so.1","wpe_view_backend_dispatch_keyboard_event"));
+        auto dispatch=SdWebApi::wpe<void(*)(void*,const wpe_input_keyboard_event*)>("wpe_view_backend_dispatch_keyboard_event");
+        if(!dispatch)dispatch=SdWebApi::web<decltype(dispatch)>("wpe_view_backend_dispatch_keyboard_event");
         if(!dispatch||!backend)return false;
         wpe_input_keyboard_event event={0,symbol,0,pressed,modifiers};dispatch(backend,&event);return true;
     }

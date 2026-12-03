@@ -15,10 +15,25 @@ static jmethodID trim_method;
 static jmethodID host_event_method;
 static char *endpoint;
 static int awake(void){return 1;}
+static jstring jstring_from_utf8(JNIEnv *env, const char *utf8) {
+    if (!env || !utf8) return NULL;
+    jsize len = (jsize)strlen(utf8);
+    jbyteArray bytes = (*env)->NewByteArray(env, len);
+    if (!bytes) return NULL;
+    if (len > 0) (*env)->SetByteArrayRegion(env, bytes, 0, len, (const jbyte *)utf8);
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    jmethodID ctor = str_cls ? (*env)->GetMethodID(env, str_cls, "<init>", "([BLjava/lang/String;)V") : NULL;
+    jstring cs = (*env)->NewStringUTF(env, "UTF-8");
+    jstring result = (str_cls && ctor && cs) ? (jstring)(*env)->NewObject(env, str_cls, ctor, bytes, cs) : NULL;
+    if (cs) (*env)->DeleteLocalRef(env, cs);
+    if (str_cls) (*env)->DeleteLocalRef(env, str_cls);
+    (*env)->DeleteLocalRef(env, bytes);
+    return result;
+}
 static int event_runtime(const char *payload){
     if(!host_event_method||!payload)return 0;
     JNIEnv *env=NULL;if((*runtime_vm)->AttachCurrentThreadAsDaemon(runtime_vm,(void**)&env,NULL)!=JNI_OK)return 0;
-    jstring value=(*env)->NewStringUTF(env,payload);
+    jstring value=jstring_from_utf8(env,payload);
     int success=0;
     if(value){
         (*env)->CallStaticVoidMethod(env,diagnostics,host_event_method,value);

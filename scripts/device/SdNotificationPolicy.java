@@ -285,6 +285,31 @@ public final class SdNotificationPolicy implements InvocationHandler {
         return SdApkPackage.NAME;
     }
 
+    private static long lastIconPruneMs;
+    private static final long NOTIF_ICON_TTL_MS = 24L * 60L * 60L * 1000L;
+
+    private static File notifIconsDir() {
+        String runtimeDir = System.getenv("XDG_RUNTIME_DIR");
+        if (runtimeDir == null || runtimeDir.isEmpty()) {
+            runtimeDir = "/run/user/" + (android.os.Process.myUid() % 100000);
+        }
+        return new File(runtimeDir, "saildroid/notif-icons");
+    }
+
+    private static void pruneStaleNotifIcons(File dir) {
+        long now = System.currentTimeMillis();
+        if (now - lastIconPruneMs < 10L * 60L * 1000L) return;
+        lastIconPruneMs = now;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        long cutoff = now - NOTIF_ICON_TTL_MS;
+        for (File f : files) {
+            if (f.isFile() && f.lastModified() > 0 && f.lastModified() < cutoff) {
+                f.delete();
+            }
+        }
+    }
+
     private static String exportIconPath(Notification notification, String key) {
         Bitmap bmp = null;
         try {
@@ -304,12 +329,9 @@ public final class SdNotificationPolicy implements InvocationHandler {
         }
         if (bmp != null) {
             try {
-                String runtimeDir = System.getenv("XDG_RUNTIME_DIR");
-                if (runtimeDir == null || runtimeDir.isEmpty()) {
-                    runtimeDir = "/run/user/" + (android.os.Process.myUid() % 100000);
-                }
-                File dir = new File(runtimeDir, "saildroid/notif-icons");
+                File dir = notifIconsDir();
                 if (dir.isDirectory() || dir.mkdirs()) {
+                    pruneStaleNotifIcons(dir);
                     String safeName = SdApkPackage.NAME + "-" + Integer.toHexString(key.hashCode()) + ".png";
                     File target = new File(dir, safeName);
                     File tmp = new File(dir, safeName + ".tmp");
@@ -548,6 +570,11 @@ public final class SdNotificationPolicy implements InvocationHandler {
             user(args[args.length - 1]);
             String key = makeKey(tag, id);
             active.remove(key);
+            try {
+                File icon = new File(notifIconsDir(), SdApkPackage.NAME + "-" + Integer.toHexString(key.hashCode()) + ".png");
+                if (icon.isFile()) icon.delete();
+            } catch (Throwable ignored) {
+            }
             hostNotifier.cancel(pkg, key);
             return null;
         }
@@ -556,6 +583,14 @@ public final class SdNotificationPolicy implements InvocationHandler {
             user(args[1]);
             active.clear();
             hostNotifier.cancelAll((String) args[0]);
+            return null;
+        }
+        if (name.equals("canShowBadge")) {
+            own(args[0]);
+            return false;
+        }
+        if (name.equals("setShowBadge")) {
+            own(args[0]);
             return null;
         }
         if (name.equals("createNotificationChannels") || name.equals("createNotificationChannelGroups")

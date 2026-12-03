@@ -134,6 +134,7 @@ public final class SdWindowHost {
 public final class SdWindowSession {
     public static Object[] mockClients = new Object[0];
     static Object[] windowClients() { return mockClients; }
+    static Object[] coverWindowClients() { return mockClients; }
 }
 ''',
     'CoverSnapshotProbe.java': r'''

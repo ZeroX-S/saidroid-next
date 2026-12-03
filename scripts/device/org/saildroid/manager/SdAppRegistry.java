@@ -13,13 +13,121 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.*;
 import java.nio.channels.*;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.*;
 
 /** Signed APK installation and reversible updates in the ordinary user's store. */
 public final class SdAppRegistry {
-    public interface Progress { void update(String message); }
+    public static final class ProgressInfo {
+        public final String stage;
+        public final String detail;
+        public final String meta;
+        public final int percent;
+        public final boolean indeterminate;
+        public final long elapsedMs;
+
+        public ProgressInfo(String stage, String detail, String meta,
+                            int percent, boolean indeterminate, long elapsedMs) {
+            this.stage = stage == null ? "" : stage;
+            this.detail = detail == null ? "" : detail;
+            this.meta = meta == null ? "" : meta;
+            this.percent = Math.max(0, Math.min(100, percent));
+            this.indeterminate = indeterminate;
+            this.elapsedMs = Math.max(0L, elapsedMs);
+        }
+    }
+
+    public interface Progress {
+        void update(String message);
+        default void update(ProgressInfo info) {
+            if (info != null) update(info.detail);
+        }
+    }
+
+    static void emitProgress(Progress progress, String stage, String detail, String meta,
+                             int percent, boolean indeterminate, long elapsedMs) {
+        if (progress == null) return;
+        progress.update(new ProgressInfo(stage, detail, meta, percent, indeterminate, elapsedMs));
+    }
+
+    static Progress scaledProgress(final Progress delegate, final int startPct, final int endPct,
+                                   final long overallStartNs, final String detailPrefix) {
+        if (delegate == null) return null;
+        return new Progress() {
+            @Override
+            public void update(String message) {
+                long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - overallStartNs);
+                String text = (detailPrefix != null && !detailPrefix.isEmpty()) ? (detailPrefix + message) : message;
+                delegate.update(new ProgressInfo("aot", text, "", startPct, false, elapsed));
+            }
+
+            @Override
+            public void update(ProgressInfo info) {
+                if (info == null) return;
+                int mapped = startPct + (int) Math.round((endPct - startPct) * (info.percent / 100.0));
+                mapped = Math.max(startPct, Math.min(endPct, mapped));
+                long elapsed = info.elapsedMs > 0
+                        ? info.elapsedMs
+                        : TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - overallStartNs);
+                String text = (detailPrefix != null && !detailPrefix.isEmpty())
+                        ? (detailPrefix + info.detail)
+                        : info.detail;
+                delegate.update(new ProgressInfo(info.stage, text, info.meta, mapped, info.indeterminate, elapsed));
+            }
+        };
+    }
+
+    static String formatElapsed(long elapsedMs) {
+        long secs = Math.max(0L, elapsedMs / 1000L);
+        return String.format(Locale.US, "%02d:%02d", secs / 60L, secs % 60L);
+    }
+
+    private static void copyWithProgress(InputStream in, File target, long totalBytes,
+                                         Progress progress, int startPct, int endPct, long startNs) throws IOException {
+        try (OutputStream out = new FileOutputStream(target)) {
+            byte[] block = new byte[65536];
+            long copied = 0;
+            long lastEmitNs = 0;
+            int lastPct = -1;
+            int n;
+            while ((n = in.read(block)) > 0) {
+                out.write(block, 0, n);
+                copied += n;
+                if (progress != null && totalBytes > 0) {
+                    long now = System.nanoTime();
+                    int pct = startPct + (int) Math.round((endPct - startPct) * Math.min(1.0, (double) copied / (double) totalBytes));
+                    if (pct != lastPct && (pct - lastPct >= 2 || now - lastEmitNs >= 200_000_000L || copied >= totalBytes)) {
+                        lastPct = pct;
+                        lastEmitNs = now;
+                        long elapsed = TimeUnit.NANOSECONDS.toMillis(now - startNs);
+                        String meta = String.format(Locale.US, "%.1f / %.1f MB · 已耗时 %s",
+                                copied / (1024.0 * 1024.0), totalBytes / (1024.0 * 1024.0), formatElapsed(elapsed));
+                        emitProgress(progress, "copy", "正在复制安装包…", meta, pct, false, elapsed);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void cleanupOldVersions(File versionsDir, File keepDir) {
+        if (versionsDir == null || !versionsDir.isDirectory() || keepDir == null) return;
+        File[] children = versionsDir.listFiles();
+        if (children == null) return;
+        String keepName = keepDir.getName();
+        for (File child : children) {
+            if (keepName.equals(child.getName())) continue;
+            try {
+                deleteTree(child);
+            } catch (IOException ignored) {
+                System.err.println("APP_REGISTRY=old_version_cleanup_failed|dir=" + child.getName());
+            }
+        }
+    }
     private static final File APPS=new File(System.getProperty("saidroid.apps.directory","/home/art/apps"));
     private static final File DESKTOP=new File(System.getProperty("saidroid.desktop.directory",new File(System.getenv("HOME"),".local/share/applications").getAbsolutePath()));
     static final String STABLE_LAUNCHER="/home/art/current/libexec/saildroid-app";
@@ -50,28 +158,42 @@ public final class SdAppRegistry {
     }
     public static synchronized JSONObject install(File source,Progress progress)throws Exception{
         if(!source.isFile()||source.length()==0)throw new IOException("找不到 APK 文件");directory(APPS);
+        long startNs=System.nanoTime();
         File stage=child(APPS,".install-"+android.os.Process.myPid()+"-"+System.nanoTime());if(!stage.mkdir())throw new IOException("无法创建安装目录");
         try{
-            progress.update("正在读取安装包…");File apk=new File(stage,"base.apk");try(InputStream in=new FileInputStream(source)){copy(in,apk);}
+            emitProgress(progress,"copy","正在读取安装包…",String.format(Locale.US,"%.1f MB",source.length()/(1024.0*1024.0)),2,false,0);
+            File apk=new File(stage,"base.apk");try(InputStream in=new FileInputStream(source)){copyWithProgress(in,apk,source.length(),progress,2,12,startNs);}
+            emitProgress(progress,"parse","正在解析安装包清单…","",14,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
             PackageParser parser=new PackageParser();PackageParser.Package metadata=parser.parsePackage(apk,0);
             if(!validName(metadata.packageName))throw new SecurityException("此软件包名称不能安装");
-            progress.update("正在验证安装包签名…");PackageParser.collectCertificates(metadata,false);
+            emitProgress(progress,"verify","正在验证安装包签名…",metadata.packageName,17,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
+            PackageParser.collectCertificates(metadata,false);
             Signature[] signatures=metadata.mSigningDetails.signatures;List<String> identities=signers(signatures);if(identities.isEmpty())throw new SecurityException("安装包没有有效签名");
             try(StopLock stopped=new StopLock(metadata.packageName)){
                 File app=app(metadata.packageName),recordFile=child(app,"record.json");byte[] previous=recordFile.isFile()?bytes(recordFile):null;
                 if(previous!=null){JSONArray saved=new JSONObject(new String(previous,"UTF-8")).getJSONArray("signers");ArrayList<String> old=new ArrayList<String>();for(int i=0;i<saved.length();i++)old.add(saved.getString(i));Collections.sort(old);if(!old.equals(identities))throw new SecurityException("此更新的签名与已安装应用不同");}
-                progress.update("正在安装应用组件…");File libraries=new File(stage,"lib");directory(libraries);boolean nativeCode=false,arm64=false;HashSet<String> names=new HashSet<String>();
-                try(ZipFile zip=new ZipFile(apk)){Enumeration<? extends ZipEntry> entries=zip.entries();while(entries.hasMoreElements()){
-                    ZipEntry entry=entries.nextElement();String name=entry.getName();if(name.startsWith("lib/")&&name.endsWith(".so")&&!entry.isDirectory())nativeCode=true;
-                    if(!name.startsWith("lib/arm64-v8a/")||entry.isDirectory())continue;
-                    String basename=name.substring(14);if(!basename.matches("[A-Za-z0-9_+$.-]+\\.so(?:\\.[0-9]+)*")||basename.contains("..")||basename.contains("_bio.so")||!names.add(basename))throw new SecurityException("安装包包含无效或重复的组件路径");
-                    File destination=new File(libraries,basename);try(InputStream in=zip.getInputStream(entry)){copy(in,destination);}
-                    // Android extracts signed entries by ABI directory. Some
-                    // vendors keep opaque or placeholder payloads named .so;
-                    // the loader validates executable ELF when an app loads it.
-                    arm64=true;
-                }}
+                emitProgress(progress,"extract","正在提取 arm64 原生组件…",metadata.packageName,22,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
+                File libraries=new File(stage,"lib");directory(libraries);boolean nativeCode=false,arm64=false;HashSet<String> names=new HashSet<String>();
+                try(ZipFile zip=new ZipFile(apk)){
+                    ArrayList<ZipEntry> arm64Entries=new ArrayList<ZipEntry>();
+                    Enumeration<? extends ZipEntry> entries=zip.entries();
+                    while(entries.hasMoreElements()){
+                        ZipEntry entry=entries.nextElement();String name=entry.getName();
+                        if(name.startsWith("lib/")&&name.endsWith(".so")&&!entry.isDirectory())nativeCode=true;
+                        if(name.startsWith("lib/arm64-v8a/")&&!entry.isDirectory())arm64Entries.add(entry);
+                    }
+                    int totalLibs=arm64Entries.size();
+                    for(int i=0;i<totalLibs;i++){
+                        ZipEntry entry=arm64Entries.get(i);String name=entry.getName();
+                        String basename=name.substring(14);if(!basename.matches("[A-Za-z0-9_+$.-]+\\.so(?:\\.[0-9]+)*")||basename.contains("..")||basename.contains("_bio.so")||!names.add(basename))throw new SecurityException("安装包包含无效或重复的组件路径");
+                        File destination=new File(libraries,basename);try(InputStream in=zip.getInputStream(entry)){copy(in,destination);}
+                        arm64=true;
+                        int pct=22+(int)Math.round(14.0*(i+1)/Math.max(1,totalLibs));
+                        emitProgress(progress,"extract","正在提取 arm64 原生组件…",basename+" ("+(i+1)+"/"+totalLibs+")",pct,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
+                    }
+                }
                 if(nativeCode&&!arm64)throw new IllegalArgumentException("此安装包没有 arm64 组件，请选择 arm64-v8a 或纯 Java 安装包");
+                emitProgress(progress,"resources","正在提取应用图标与元数据…",metadata.packageName,38,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
                 String launcher=null;for(PackageParser.Activity activity:metadata.activities)if(activity.info.enabled)for(PackageParser.ActivityIntentInfo filter:activity.intents)if(filter.hasAction(Intent.ACTION_MAIN)&&filter.hasCategory(Intent.CATEGORY_LAUNCHER)){launcher=activity.info.name;break;}
                 String label=metadata.applicationInfo.nonLocalizedLabel==null?metadata.packageName:metadata.applicationInfo.nonLocalizedLabel.toString();
                 AssetManager assets=new AssetManager();
@@ -95,15 +217,27 @@ public final class SdAppRegistry {
                 }
                 JSONObject record=new JSONObject();record.put("package",metadata.packageName);record.put("debuggable",(metadata.applicationInfo.flags&android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0);record.put("label",label);record.put("versionName",metadata.mVersionName);record.put("versionCode",metadata.mVersionCode);record.put("apkSha256",sha(apk));record.put("signers",new JSONArray(identities));record.put("launchActivity",launcher==null?JSONObject.NULL:launcher);
                 JSONArray certificates=new JSONArray();for(Signature signature:signatures)certificates.put(Base64.encodeToString(signature.toByteArray(),Base64.NO_WRAP));record.put("certificates",certificates);
+                // Perf #7: persist requested/declared permissions so Manager dashboard avoids reopening APK AssetManager.
+                JSONArray reqPerms=new JSONArray();
+                if(metadata.requestedPermissions!=null){for(String p:metadata.requestedPermissions)if(p!=null&&!p.isEmpty())reqPerms.put(p);}
+                record.put("requestedPermissions",reqPerms);
+                JSONArray declPerms=new JSONArray();
+                if(metadata.permissions!=null){for(PackageParser.Permission p:metadata.permissions)if(p!=null&&p.info!=null&&p.info.name!=null&&!p.info.name.isEmpty())declPerms.put(p.info.name);}
+                record.put("declaredPermissions",declPerms);
                 directory(app);File versions=child(app,"versions");directory(versions);File destination=child(versions,record.getString("apkSha256")+"-"+Long.toHexString(System.nanoTime()));
                 if(destination.exists()||!stage.renameTo(destination))throw new IOException("无法保存安装包");File data=child(app,"data");directory(data);
                 record.put("apk",new File(destination,"base.apk").getAbsolutePath());record.put("native",new File(destination,"lib").getAbsolutePath());record.put("icon",new File(destination,"icon.png").getAbsolutePath());record.put("data",data.getAbsolutePath());
-                record.put("installAot",InstallAot.build(metadata,destination,record,progress));
+                emitProgress(progress,"aot","正在启动本机 AOT 编译…",label,42,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
+                record.put("installAot",InstallAot.build(metadata,destination,record,scaledProgress(progress,42,92,startNs,"")));
+                emitProgress(progress,"publish","正在注册应用与桌面启动入口…",label,94,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
                 try{write(recordFile,record);writeDesktop(record);}catch(Exception failure){if(previous==null)recordFile.delete();else atomic(recordFile,previous);throw failure;}
+                // P1-17: reclaim obsolete version directories after atomic commit.
+                cleanupOldVersions(versions,destination);
                 try{Class.forName("SdIntentRegistry").getMethod("indexPackage",PackageParser.Package.class,String.class,String.class).invoke(null,metadata,label,record.getString("apk"));}catch(Throwable ignored){}
-                progress.update("安装完成");return record;
+                emitProgress(progress,"done","安装完成",label+" · 总耗时 "+formatElapsed(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs)),100,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
+                return record;
             }
-        }finally{if(stage.exists())deleteTree(stage);}
+        }finally{if(stage.exists()||Files.isSymbolicLink(stage.toPath()))deleteTree(stage);}
     }
     private static String desktopText(String value){return value.replace("\\","\\\\").replace("\n","\\n").replace("\r","\\r");}
     public static String desktopId(String name)throws Exception{
@@ -124,10 +258,25 @@ public final class SdAppRegistry {
         String text="[Desktop Entry]\nType=Application\nName="+desktopText(record.getString("label"))+"\nExec="+launcher+" --package "+name+" --desktop-token "+name+"\nIcon="+record.getString("icon")+"\nStartupNotify=false\nX-Nemo-Single-Instance=no\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName="+service.substring("org.saildroid.app.".length())+"\n";atomic(desktop,text.getBytes("UTF-8"));if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");
     }
     public static synchronized void refreshLaunchers()throws Exception{for(JSONObject record:installed())writeDesktop(record);}
-    public static synchronized void uninstall(String name)throws Exception{get(name);try(StopLock stopped=new StopLock(name)){File entry=new File(DESKTOP,desktopId(name)+".desktop");File legacy=new File(DESKTOP,"saildroid-"+name+".desktop");if(entry.exists()&&!entry.delete())throw new IOException("无法移除启动图标");if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");File activation=legacyActivationFile(name);if(activation.exists()&&!activation.delete())throw new IOException("无法移除启动入口");deleteTree(app(name));try{Class.forName("SdIntentRegistry").getMethod("removePackage",String.class).invoke(null,name);}catch(Throwable ignored){}}}
-    static void deleteTree(File file)throws IOException{if(file.isDirectory()&&new File(file.getParentFile().getCanonicalFile(),file.getName()).getAbsolutePath().equals(file.getCanonicalPath())){File[] children=file.listFiles();if(children==null)throw new IOException("无法读取卸载目录");for(File child:children)deleteTree(child);}if(file.exists()&&!file.delete())throw new IOException("无法移除文件 "+file.getName());}
+    public static synchronized void uninstall(String name)throws Exception{get(name);try(StopLock stopped=new StopLock(name)){File entry=new File(DESKTOP,desktopId(name)+".desktop");File legacy=new File(DESKTOP,"saildroid-"+name+".desktop");if(entry.exists()&&!entry.delete())throw new IOException("无法移除启动图标");if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");File activation=legacyActivationFile(name);if(activation.exists()&&!activation.delete())throw new IOException("无法移除启动入口");deleteTree(app(name));try{AppPermissionManager.clearPermissions(name);}catch(Throwable ignored){}try{Class.forName("SdIntentRegistry").getMethod("removePackage",String.class).invoke(null,name);}catch(Throwable ignored){}}}
+    static void deleteTree(File file)throws IOException{
+        Path path=file.toPath();
+        // Handle symlinks (including dangling symlinks where File.exists() is false) without traversing targets (P1-17).
+        if(Files.isSymbolicLink(path)){
+            Files.deleteIfExists(path);
+            return;
+        }
+        if(Files.isDirectory(path,LinkOption.NOFOLLOW_LINKS)){
+            File[] children=file.listFiles();
+            if(children==null)throw new IOException("无法读取卸载目录");
+            for(File child:children)deleteTree(child);
+        }
+        Files.deleteIfExists(path);
+    }
     public static synchronized JSONObject compileAppAot(String name,Progress progress)throws Exception{
+        long startNs=System.nanoTime();
         JSONObject record=get(name);
+        String label=record.optString("label",name);
         try(StopLock stopped=new StopLock(name)){
             File appDir=app(name),recordFile=child(appDir,"record.json");
             File apk=new File(record.getString("apk")).getCanonicalFile();
@@ -135,29 +284,44 @@ public final class SdAppRegistry {
             if(!apk.isFile()||versionDir==null||!versionDir.toPath().startsWith(child(appDir,"versions").getCanonicalFile().toPath())){
                 throw new IOException("安装记录中的 APK 路径无效");
             }
+            emitProgress(progress,"parse","正在解析应用 APK…",label,3,false,0);
             PackageParser parser=new PackageParser();
             PackageParser.Package metadata=parser.parsePackage(apk,0);
-            JSONObject aot=InstallAot.build(metadata,versionDir,record,progress);
+            JSONObject aot=InstallAot.build(metadata,versionDir,record,scaledProgress(progress,5,97,startNs,""));
             record.put("installAot",aot);
             write(recordFile,record);
+            emitProgress(progress,"done","AOT 编译完成",label+" · 总耗时 "+formatElapsed(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs)),100,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
             return aot;
         }
     }
     public static synchronized JSONObject compileAllInstalledAot(boolean onlyMissing,Progress progress)throws Exception{
+        long startNs=System.nanoTime();
         List<JSONObject> apps=installed();
+        List<JSONObject> targets=new ArrayList<JSONObject>();
         int ready=0,skipped=0,failed=0;
         JSONArray details=new JSONArray();
-        for(int i=0;i<apps.size();i++){
-            JSONObject rec=apps.get(i);
-            String pkg=rec.getString("package");
-            String label=rec.optString("label",pkg);
+        for(JSONObject rec:apps){
             if(onlyMissing&&CompatStatusProbe.isAppAotReady(rec)&&"saildroid-installer".equals(rec.optJSONObject("installAot")==null?"":rec.optJSONObject("installAot").optString("generator"))){
                 skipped++;
-                continue;
+            }else{
+                targets.add(rec);
             }
-            if(progress!=null)progress.update("("+ (i+1) +"/"+ apps.size() +") 正在为 "+label+" 编译 AOT…");
+        }
+        int totalTargets=targets.size();
+        if(totalTargets==0){
+            emitProgress(progress,"done","全部应用 AOT 已就绪","共检查 "+apps.size()+" 个应用",100,false,0);
+            return new JSONObject().put("total",apps.size()).put("ready",ready).put("skipped",skipped).put("failed",failed).put("details",details);
+        }
+        for(int i=0;i<totalTargets;i++){
+            JSONObject rec=targets.get(i);
+            String pkg=rec.getString("package");
+            String label=rec.optString("label",pkg);
+            int sliceStart=(i*100)/totalTargets;
+            int sliceEnd=((i+1)*100)/totalTargets;
+            String prefix="("+(i+1)+"/"+totalTargets+") "+label+" · ";
+            emitProgress(progress,"aot",prefix+"准备编译本机 AOT 缓存…","批量进度 "+(i+1)+"/"+totalTargets,sliceStart,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
             try{
-                JSONObject aot=compileAppAot(pkg,progress);
+                JSONObject aot=compileAppAot(pkg,scaledProgress(progress,sliceStart,sliceEnd,startNs,prefix));
                 String st=aot.optString("status","failed");
                 if("ready".equals(st))ready++;
                 else if("skipped".equals(st))skipped++;
@@ -168,6 +332,7 @@ public final class SdAppRegistry {
                 details.put(new JSONObject().put("package",pkg).put("error",err.getMessage()));
             }
         }
+        emitProgress(progress,"done","批量 AOT 编译完成","成功 "+ready+" / 跳过 "+skipped+" / 失败 "+failed,100,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
         return new JSONObject().put("total",apps.size()).put("ready",ready).put("skipped",skipped).put("failed",failed).put("details",details);
     }
     public static void launch(String name)throws Exception{JSONObject record=get(name);if(record.isNull("launchActivity"))throw new IOException("此应用没有启动入口");NativeHost.open(name);}

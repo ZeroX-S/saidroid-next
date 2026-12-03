@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -6,6 +7,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,7 @@
 #endif
 static _Atomic int listening;
 static int listener=-1;
+static int wake_efd=-1;
 static pthread_t server_thread;
 static char socket_path[sizeof(((struct sockaddr_un*)0)->sun_path)];
 static int (*activate_window)(void);
@@ -27,7 +30,17 @@ static void (*gpu_timing_cb)(int);
 static void *serve(void *unused){
     (void)unused;
     while(listening){
-        struct pollfd pollfd={listener,POLLIN,0};if(poll(&pollfd,1,500)<=0)continue;
+        /* Perf #1: Zero idle wakeups via eventfd + infinite poll(-1). */
+        struct pollfd pfds[2]={{listener,POLLIN,0},{wake_efd,POLLIN,0}};
+        int nfds=(wake_efd>=0)?2:1;
+        int rc=poll(pfds,nfds,wake_efd>=0?-1:500);
+        if(rc<=0)continue;
+        if(nfds==2&&(pfds[1].revents&POLLIN)){
+            uint64_t v=0;
+            while(read(wake_efd,&v,sizeof(v))>0){}
+            if(!listening)break;
+        }
+        if(!(pfds[0].revents&POLLIN))continue;
         int client=accept4(listener,NULL,NULL,SOCK_CLOEXEC);if(client<0)continue;
         struct ucred credential;socklen_t size=sizeof(credential);
         if(getsockopt(client,SOL_SOCKET,SO_PEERCRED,&credential,&size)<0||credential.uid!=getuid()){close(client);continue;}
@@ -79,8 +92,17 @@ int sd_activation_start(const char *path,int (*request)(void),int (*close_reques
     listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);if(listener<0)return -1;
     struct sockaddr_un address={.sun_family=AF_UNIX};strcpy(address.sun_path,path);
     if(bind(listener,(struct sockaddr*)&address,sizeof(address))<0||chmod(path,0600)<0||listen(listener,4)<0){close(listener);listener=-1;return -1;}
+    wake_efd=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     strcpy(socket_path,path);activate_window=request;close_window=close_request;open_uri=open_request;dump_threads=dump_request;listening=1;
-    if(pthread_create(&server_thread,NULL,serve,NULL)){listening=0;close(listener);listener=-1;unlink(path);return -1;}
+    if(pthread_create(&server_thread,NULL,serve,NULL)){listening=0;if(wake_efd>=0){close(wake_efd);wake_efd=-1;}close(listener);listener=-1;unlink(path);return -1;}
     return 0;
 }
-void sd_activation_stop(void){if(!listening)return;listening=0;shutdown(listener,SHUT_RDWR);pthread_join(server_thread,NULL);close(listener);listener=-1;unlink(socket_path);}
+void sd_activation_stop(void){
+    if(!listening)return;
+    listening=0;
+    if(wake_efd>=0){uint64_t one=1;if(write(wake_efd,&one,sizeof(one))<0){}}
+    shutdown(listener,SHUT_RDWR);
+    pthread_join(server_thread,NULL);
+    if(wake_efd>=0){close(wake_efd);wake_efd=-1;}
+    close(listener);listener=-1;unlink(socket_path);
+}

@@ -43,7 +43,17 @@ public class ActivityTaskIdProbe {
         if (virtual.getTaskId() != -1 || hosted.getTaskId() != -1) throw new AssertionError("Unregistered Activity has a task");
         ActivityInfo info = new ActivityInfo(); info.packageName = owner.packageName; info.name = "com.tencent.mm.ui.vas.VASCommonActivity";
         backend.registerActivity(token, info, new Intent("fixture.launch"), 0);
-        if (hosted.getTaskId() != 1 || service.getTaskForActivity(token, false) != 1) throw new AssertionError("Registered task identity missing");
+        if (hosted.getTaskId() != 1 || service.getTaskForActivity(token, false) != 1 || service.getTaskForActivity(token, true) != 1)
+            throw new AssertionError("Registered root task identity missing");
+        Binder childToken = new Binder();
+        Activity childHosted = activity(childToken);
+        ActivityInfo childInfo = new ActivityInfo(); childInfo.packageName = owner.packageName; childInfo.name = "com.tencent.mm.ui.chatting.ChattingUI";
+        backend.registerActivity(childToken, childInfo, new Intent("fixture.child"), 0);
+        if (childHosted.getTaskId() != 1 || service.getTaskForActivity(childToken, false) != 1)
+            throw new AssertionError("Child Activity must share task ID 1");
+        if (service.getTaskForActivity(childToken, true) != -1)
+            throw new AssertionError("Non-root child Activity must return -1 for onlyRoot=true (isTaskRoot)");
+        service.activityDestroyed(childToken);
         try { service.getActivityDisplayId(new Binder()); throw new AssertionError("Unknown display owner accepted"); }
         catch (IllegalArgumentException expected) {}
         try { backend.registerActivity(token, info, new Intent("fixture.launch"), 0); throw new AssertionError("Duplicate token accepted"); }

@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -627,16 +628,13 @@ static void repair_libcpp_dexfile_layout_if_needed(const void *dex_file) {
         return;
     }
 
-    Dl_info vinfo;
-    memset(&vinfo, 0, sizeof(vinfo));
-    (void)dladdr((const void *)slots[0], &vinfo);
-    bool from_android_dexfile = (!vinfo.dli_fname || strstr(vinfo.dli_fname, "android-libs") != NULL);
-
-    if (from_android_dexfile) {
-        if (g_host_standard_dex_vptr)
-            slots[0] = g_host_standard_dex_vptr;
-        convert_libcpp_string_to_gnu_inplace(&slots[5]);
-    }
+    /* Guard against heap buffer overflow if a packer allocated a Bionic-sized
+     * StandardDexFile (184-192B) outside our 256B-enlarged libdexfile path (P0-9). */
+    size_t usable = malloc_usable_size((void *)(uintptr_t)dex_file);
+    /* Always convert libc++ std::string and host vptr for any Bionic DexFile layout. */
+    if (g_host_standard_dex_vptr)
+        slots[0] = g_host_standard_dex_vptr;
+    convert_libcpp_string_to_gnu_inplace(&slots[5]);
     slots[3] = begin;
     slots[4] = file_size;
     slots[9] = (uintptr_t)checksum;
@@ -646,19 +644,23 @@ static void repair_libcpp_dexfile_layout_if_needed(const void *dex_file) {
     slots[14] = meth_sz ? (begin + meth_off) : 0;
     slots[15] = proto_sz ? (begin + proto_off) : 0;
     slots[16] = cls_sz ? (begin + cls_off) : 0;
-    for (int i = 17; i <= 23; i++)
+    int max_zero_slot = (usable == 0 || usable >= 192) ? 23 : (int)(usable / sizeof(uintptr_t)) - 1;
+    if (max_zero_slot > 23) max_zero_slot = 23;
+    for (int i = 17; i <= max_zero_slot; i++)
         slots[i] = 0;
-    uint8_t *tail = (uint8_t *)&slots[24];
-    tail[0] = 0; /* is_compact_dex_ = false */
-    uint32_t domain = 2u; /* hiddenapi::Domain::kApplication */
-    memcpy(tail + 4, &domain, sizeof(domain));
+    if (usable == 0 || usable >= 200) {
+        uint8_t *tail = (uint8_t *)&slots[24];
+        tail[0] = 0; /* is_compact_dex_ = false */
+        uint32_t domain = 2u; /* hiddenapi::Domain::kApplication */
+        memcpy(tail + 4, &domain, sizeof(domain));
+    }
     /* Publish header_ == begin_ last with release semantics for lock-free readers. */
     __atomic_store_n(&slots[10], begin, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_dex_repair_lock);
 
     fprintf(stderr,
-            "SDDEX_ABI_REPAIR=converted|df=%p|begin=%p|size=%zu|cls=%u|host_vptr=%p\n",
-            dex_file, (const void *)begin, (size_t)size, cls_sz, (const void *)slots[0]);
+            "SDDEX_ABI_REPAIR=converted|df=%p|begin=%p|size=%zu|usable=%zu|cls=%u|host_vptr=%p\n",
+            dex_file, (const void *)begin, (size_t)size, usable, cls_sz, (const void *)slots[0]);
 }
 
 const void *sd_dex_find_type_id(const void *dex_file, const char *descriptor)

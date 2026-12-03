@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <jni.h>
 #include <pthread.h>
 
@@ -31,22 +32,52 @@ static jmethodID bm_width,bm_height,bm_stride,bm_config,bm_copy_to,bm_copy_from;
 static jmethodID cfg_text;
 static jclass bm_class;
 static int bitmap_methods(JNIEnv *env,jobject bitmap){
-    if(bm_width)return 1;
-    jclass local=(*env)->GetObjectClass(env,bitmap);if(!local)return 0;
+    if(__atomic_load_n(&bm_copy_from, __ATOMIC_ACQUIRE))return 1;
+    pthread_mutex_lock(&bitmap_lock_mutex);
+    if(__atomic_load_n(&bm_copy_from, __ATOMIC_RELAXED)){pthread_mutex_unlock(&bitmap_lock_mutex);return 1;}
+    jclass local=(*env)->GetObjectClass(env,bitmap);
+    if(!local){pthread_mutex_unlock(&bitmap_lock_mutex);return 0;}
     bm_class=(*env)->NewGlobalRef(env,local);(*env)->DeleteLocalRef(env,local);
     bm_width=(*env)->GetMethodID(env,bm_class,"getWidth","()I");
     bm_height=(*env)->GetMethodID(env,bm_class,"getHeight","()I");
     bm_stride=(*env)->GetMethodID(env,bm_class,"getRowBytes","()I");
     bm_config=(*env)->GetMethodID(env,bm_class,"getConfig","()Landroid/graphics/Bitmap$Config;");
     bm_copy_to=(*env)->GetMethodID(env,bm_class,"copyPixelsToBuffer","(Ljava/nio/Buffer;)V");
-    bm_copy_from=(*env)->GetMethodID(env,bm_class,"copyPixelsFromBuffer","(Ljava/nio/Buffer;)V");
-    return bm_width&&bm_height&&bm_stride&&bm_config&&bm_copy_to&&bm_copy_from;
+    jmethodID cf=(*env)->GetMethodID(env,bm_class,"copyPixelsFromBuffer","(Ljava/nio/Buffer;)V");
+    __atomic_store_n(&bm_copy_from, cf, __ATOMIC_RELEASE);
+    int ok=bm_width&&bm_height&&bm_stride&&bm_config&&bm_copy_to&&cf;
+    pthread_mutex_unlock(&bitmap_lock_mutex);
+    return ok;
 }
 int AndroidBitmap_getInfo(JNIEnv *env,jobject bitmap,struct AndroidBitmapInfo *info){
     if(!env||!bitmap||!info||!bitmap_methods(env,bitmap))return -2;
     int width=(*env)->CallIntMethod(env,bitmap,bm_width),height=(*env)->CallIntMethod(env,bitmap,bm_height),stride=(*env)->CallIntMethod(env,bitmap,bm_stride);
     jobject config=(*env)->CallObjectMethod(env,bitmap,bm_config);uint32_t format=1;
-    if(config){jclass c=(*env)->GetObjectClass(env,config);if(!cfg_text)cfg_text=(*env)->GetMethodID(env,c,"toString","()Ljava/lang/String;");jstring text=cfg_text?(jstring)(*env)->CallObjectMethod(env,config,cfg_text):NULL;const char *name=text?(*env)->GetStringUTFChars(env,text,NULL):NULL;if(name&&strstr(name,"RGB_565"))format=4;if(name&&text)(*env)->ReleaseStringUTFChars(env,text,name);if(text)(*env)->DeleteLocalRef(env,text);(*env)->DeleteLocalRef(env,c);(*env)->DeleteLocalRef(env,config);}
+    if(config){
+        jclass c=(*env)->GetObjectClass(env,config);
+        jmethodID to_str=__atomic_load_n(&cfg_text, __ATOMIC_ACQUIRE);
+        if(!to_str){
+            pthread_mutex_lock(&bitmap_lock_mutex);
+            to_str=cfg_text;
+            if(!to_str){
+                to_str=(*env)->GetMethodID(env,c,"toString","()Ljava/lang/String;");
+                __atomic_store_n(&cfg_text, to_str, __ATOMIC_RELEASE);
+            }
+            pthread_mutex_unlock(&bitmap_lock_mutex);
+        }
+        jstring text=to_str?(jstring)(*env)->CallObjectMethod(env,config,to_str):NULL;
+        const char *name=text?(*env)->GetStringUTFChars(env,text,NULL):NULL;
+        if(name){
+            if(strstr(name,"RGB_565"))format=4;
+            else if(strstr(name,"ALPHA_8"))format=8;
+            else if(strstr(name,"RGBA_4444")||strstr(name,"ARGB_4444"))format=7;
+            else if(strstr(name,"RGBA_F16"))format=9;
+        }
+        if(name&&text)(*env)->ReleaseStringUTFChars(env,text,name);
+        if(text)(*env)->DeleteLocalRef(env,text);
+        (*env)->DeleteLocalRef(env,c);
+        (*env)->DeleteLocalRef(env,config);
+    }
     if((*env)->ExceptionCheck(env)){(*env)->ExceptionClear(env);return -2;}
     info->width=width;info->height=height;info->stride=stride;info->format=format;info->flags=0;return 0;
 }
@@ -320,37 +351,124 @@ static const char *sd_resolve_exec_path(const char *pathname, char *buf, size_t 
     return pathname;
 }
 
-int bionic_execve(const char *pathname, char *const argv[], char *const envp[]) {
+static int sd_str_ends_with(const char *str, const char *suffix) {
+    if (!str || !suffix) return 0;
+    size_t slen = strlen(str), xlen = strlen(suffix);
+    return slen >= xlen && memcmp(str + slen - xlen, suffix, xlen) == 0;
+}
+
+static int sd_seg_ends_with(const char *seg, size_t len, const char *suffix) {
+    size_t xlen = strlen(suffix);
+    return len >= xlen && memcmp(seg + len - xlen, suffix, xlen) == 0;
+}
+
+static int sd_is_internal_art_binary(const char *target) {
+    if (!target) return 0;
+    return sd_str_ends_with(target, "/libexec/saildroid-host") ||
+           sd_str_ends_with(target, "/libexec/saildroid-binder-broker") ||
+           sd_str_ends_with(target, "/libexec/saildroid-app") ||
+           sd_str_ends_with(target, "/libexec/dalvikvm") ||
+           sd_str_ends_with(target, "/libexec/dalvikvm64") ||
+           sd_str_ends_with(target, "/libexec/dalvikvm-real");
+}
+
+static int sd_should_strip_ld_segment(const char *seg, size_t len,
+                                      const char *android_root, size_t root_len) {
+    if (len == 0) return 0;
+    if (len == 13 && memcmp(seg, "/home/art/lib", 13) == 0) return 1;
+    if (len == 21 && memcmp(seg, "/home/art/current/lib", 21) == 0) return 1;
+    if (len == 30 && memcmp(seg, "/home/art/current/android-libs", 30) == 0) return 1;
+    if (root_len > 1 && len > root_len &&
+        memcmp(seg, android_root, root_len) == 0 && seg[root_len] == '/') {
+        const char *sub = seg + root_len;
+        size_t sub_len = len - root_len;
+        if ((sub_len == 4 && memcmp(sub, "/lib", 4) == 0) ||
+            (sub_len == 13 && memcmp(sub, "/android-libs", 13) == 0)) {
+            return 1;
+        }
+    }
+    if (len > 15 && memcmp(seg, "/opt/saildroid/", 15) == 0) {
+        if ((sd_seg_ends_with(seg, len, "/lib") ||
+             sd_seg_ends_with(seg, len, "/android-libs")) &&
+            !sd_seg_ends_with(seg, len, "/rs/lib") &&
+            !sd_seg_ends_with(seg, len, "/compiler/lib")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *sd_find_env_value(char *const *envp, const char *key, size_t key_len) {
+    if (!envp) return NULL;
+    for (size_t i = 0; envp[i]; i++) {
+        if (strncmp(envp[i], key, key_len) == 0 && envp[i][key_len] == '=') {
+            return envp[i] + key_len + 1;
+        }
+    }
+    return NULL;
+}
+
+/* Async-signal-safe and vfork-safe execve helper: uses stack buffers and direct
+ * SYS_execve syscall so multi-threaded ART/OpenJDK forkAndExec never touches
+ * heap locks while preventing LD_PRELOAD / SailDroid LD_LIBRARY_PATH from
+ * poisoning host binaries such as /usr/sbin/ip or /bin/sh. */
+static int sd_execve_sanitized(const char *pathname, char *const argv[], char *const envp[]) {
     if (!pathname) { errno = EFAULT; return -1; }
     char rewritten[PATH_MAX];
-    const char *target = sd_resolve_exec_path(pathname, rewritten, sizeof(rewritten));
     char *const *source_env = envp ? envp : environ;
-    size_t count = 0;
-    if (source_env) {
-        while (source_env[count]) count++;
+    const char *android_root = sd_find_env_value(source_env, "ANDROID_ROOT", 12);
+    if (!android_root) android_root = getenv("ANDROID_ROOT");
+    size_t root_len = (android_root && android_root[0] == '/') ? strlen(android_root) : 0;
+    while (root_len > 1 && android_root[root_len - 1] == '/') root_len--;
+
+    const char *target = sd_resolve_exec_path(pathname, rewritten, sizeof(rewritten));
+    if (sd_is_internal_art_binary(target)) {
+        return (int)syscall(SYS_execve, target, argv, source_env);
     }
-    char **clean_env = calloc(count + 1, sizeof(char *));
-    if (!clean_env) { errno = ENOMEM; return -1; }
+
+    char *clean_env[512];
+    char ld_buf[4096];
     size_t out = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (strncmp(source_env[i], "LD_PRELOAD=", 11) == 0) continue;
-        clean_env[out++] = source_env[i];
+    if (source_env) {
+        for (size_t i = 0; source_env[i] && out + 1 < 512; i++) {
+            char *entry = source_env[i];
+            if (strncmp(entry, "LD_PRELOAD=", 11) == 0) continue;
+            if (strncmp(entry, "LD_LIBRARY_PATH=", 16) == 0) {
+                const char *val = entry + 16;
+                memcpy(ld_buf, "LD_LIBRARY_PATH=", 16);
+                size_t pos = 16;
+                int kept = 0;
+                const char *p = val;
+                while (*p) {
+                    const char *colon = strchr(p, ':');
+                    size_t seg_len = colon ? (size_t)(colon - p) : strlen(p);
+                    if (seg_len > 0 &&
+                        !sd_should_strip_ld_segment(p, seg_len, android_root, root_len) &&
+                        pos + (kept ? 1 : 0) + seg_len + 1 < sizeof(ld_buf)) {
+                        if (kept) ld_buf[pos++] = ':';
+                        memcpy(ld_buf + pos, p, seg_len);
+                        pos += seg_len;
+                        kept = 1;
+                    }
+                    if (!colon) break;
+                    p = colon + 1;
+                }
+                if (kept) {
+                    ld_buf[pos] = '\0';
+                    clean_env[out++] = ld_buf;
+                }
+                continue;
+            }
+            clean_env[out++] = entry;
+        }
     }
     clean_env[out] = NULL;
-    int rc = execve(target, argv, clean_env);
-    int saved_errno = errno;
-    free(clean_env);
-    errno = saved_errno;
-    return rc;
+    return (int)syscall(SYS_execve, target, argv, clean_env);
 }
 
-int bionic_execv(const char *pathname, char *const argv[]) {
-    return bionic_execve(pathname, argv, environ);
-}
-
-int bionic_execvp(const char *file, char *const argv[]) {
+static int sd_execvp_sanitized(const char *file, char *const argv[]) {
     if (!file) { errno = EFAULT; return -1; }
-    if (strchr(file, '/') != NULL) return bionic_execve(file, argv, environ);
+    if (strchr(file, '/') != NULL) return sd_execve_sanitized(file, argv, environ);
     const char *path_env = getenv("PATH");
     if (!path_env || !*path_env) path_env = "/usr/bin:/bin";
     const char *p = path_env;
@@ -363,7 +481,7 @@ int bionic_execvp(const char *file, char *const argv[]) {
                     ? snprintf(candidate, sizeof(candidate), "./%s", file)
                     : snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)dir_len, p, file);
         if (n > 0 && (size_t)n < sizeof(candidate)) {
-            bionic_execve(candidate, argv, environ);
+            sd_execve_sanitized(candidate, argv, environ);
             if (errno == EACCES) got_eacces = 1;
             else if (errno != ENOENT && errno != ENOTDIR) return -1;
         }
@@ -374,6 +492,30 @@ int bionic_execvp(const char *file, char *const argv[]) {
     return -1;
 }
 
+int execve(const char *pathname, char *const argv[], char *const envp[]) {
+    return sd_execve_sanitized(pathname, argv, envp);
+}
+
+int execv(const char *pathname, char *const argv[]) {
+    return sd_execve_sanitized(pathname, argv, environ);
+}
+
+int execvp(const char *file, char *const argv[]) {
+    return sd_execvp_sanitized(file, argv);
+}
+
+int bionic_execve(const char *pathname, char *const argv[], char *const envp[]) {
+    return sd_execve_sanitized(pathname, argv, envp);
+}
+
+int bionic_execv(const char *pathname, char *const argv[]) {
+    return sd_execve_sanitized(pathname, argv, environ);
+}
+
+int bionic_execvp(const char *file, char *const argv[]) {
+    return sd_execvp_sanitized(file, argv);
+}
+
 /* Android NDK libc++_shared.so (WeChat :appbrand, XWeb, Skia, V8) implements
  * C++11 thread_local destructors via __cxa_thread_atexit_impl(dtor, obj, dso).
  * glibc's __cxa_thread_atexit_impl probes its own link_map for dso_handle,
@@ -382,18 +524,55 @@ int bionic_execvp(const char *file, char *const argv[]) {
 struct sd_tls_dtor_node {
     void (*dtor)(void *);
     void *obj;
+    void *dso_handle;
+    int cancelled;
     struct sd_tls_dtor_node *next;
+    struct sd_tls_dtor_node *g_prev;
+    struct sd_tls_dtor_node *g_next;
 };
 
 static pthread_key_t g_sd_tls_dtor_key;
 static pthread_once_t g_sd_tls_dtor_once = PTHREAD_ONCE_INIT;
+static volatile int g_sd_tls_dtor_key_ready = 0;
+static pthread_mutex_t g_sd_tls_dtor_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct sd_tls_dtor_node *g_sd_tls_dtor_all = NULL;
+
+static void sd_tls_dtor_unlink_global_locked(struct sd_tls_dtor_node *node) {
+    if (node->g_prev) node->g_prev->g_next = node->g_next;
+    else if (g_sd_tls_dtor_all == node) g_sd_tls_dtor_all = node->g_next;
+    if (node->g_next) node->g_next->g_prev = node->g_prev;
+    node->g_prev = node->g_next = NULL;
+}
+
+void sd_tls_dtor_unregister_range(void *base, size_t size) {
+    if (!base || !size) return;
+    uintptr_t lo = (uintptr_t)base;
+    uintptr_t hi = lo + size;
+    pthread_mutex_lock(&g_sd_tls_dtor_lock);
+    for (struct sd_tls_dtor_node *n = g_sd_tls_dtor_all; n; n = n->g_next) {
+        uintptr_t fn_addr = (uintptr_t)n->dtor;
+        uintptr_t dso_addr = (uintptr_t)n->dso_handle;
+        if ((fn_addr >= lo && fn_addr < hi) || (dso_addr >= lo && dso_addr < hi)) {
+            n->cancelled = 1;
+            n->dtor = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_sd_tls_dtor_lock);
+}
 
 static void sd_tls_dtor_run(void *head_ptr) {
     struct sd_tls_dtor_node *node = (struct sd_tls_dtor_node *)head_ptr;
     while (node) {
         struct sd_tls_dtor_node *next = node->next;
-        void (*fn)(void *) = node->dtor;
-        void *obj = node->obj;
+        void (*fn)(void *) = NULL;
+        void *obj = NULL;
+        pthread_mutex_lock(&g_sd_tls_dtor_lock);
+        sd_tls_dtor_unlink_global_locked(node);
+        if (!node->cancelled) {
+            fn = node->dtor;
+            obj = node->obj;
+        }
+        pthread_mutex_unlock(&g_sd_tls_dtor_lock);
         free(node);
         if (fn) fn(obj);
         /* A destructor may register another thread_local destructor. */
@@ -411,19 +590,40 @@ static void sd_tls_dtor_run(void *head_ptr) {
 }
 
 static void sd_tls_dtor_init(void) {
-    (void)pthread_key_create(&g_sd_tls_dtor_key, sd_tls_dtor_run);
+    if (pthread_key_create(&g_sd_tls_dtor_key, sd_tls_dtor_run) == 0) {
+        g_sd_tls_dtor_key_ready = 1;
+    }
+}
+
+__attribute__((noreturn)) void bionic_pthread_exit(void *retval) {
+    if (g_sd_tls_dtor_key_ready) {
+        void *head = pthread_getspecific(g_sd_tls_dtor_key);
+        if (head) {
+            pthread_setspecific(g_sd_tls_dtor_key, NULL);
+            sd_tls_dtor_run(head);
+        }
+    }
+    pthread_exit(retval);
 }
 
 int bionic___cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso_handle) {
-    (void)dso_handle;
     if (!dtor) return 0;
     pthread_once(&g_sd_tls_dtor_once, sd_tls_dtor_init);
-    struct sd_tls_dtor_node *node = (struct sd_tls_dtor_node *)malloc(sizeof(*node));
+    struct sd_tls_dtor_node *node = (struct sd_tls_dtor_node *)calloc(1, sizeof(*node));
     if (!node) return -1;
     node->dtor = dtor;
     node->obj = obj;
+    node->dso_handle = dso_handle;
     node->next = (struct sd_tls_dtor_node *)pthread_getspecific(g_sd_tls_dtor_key);
+    pthread_mutex_lock(&g_sd_tls_dtor_lock);
+    node->g_next = g_sd_tls_dtor_all;
+    if (g_sd_tls_dtor_all) g_sd_tls_dtor_all->g_prev = node;
+    g_sd_tls_dtor_all = node;
+    pthread_mutex_unlock(&g_sd_tls_dtor_lock);
     if (pthread_setspecific(g_sd_tls_dtor_key, node) != 0) {
+        pthread_mutex_lock(&g_sd_tls_dtor_lock);
+        sd_tls_dtor_unlink_global_locked(node);
+        pthread_mutex_unlock(&g_sd_tls_dtor_lock);
         free(node);
         return -1;
     }

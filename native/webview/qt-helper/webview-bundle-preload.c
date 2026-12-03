@@ -48,10 +48,10 @@ void *g_subprocess_launcher_spawnv(void *launcher, const char *const *argv, void
         if (!real_fn) {
             void *gio = dlopen("libgio-2.0.so.0", RTLD_LAZY | RTLD_NOLOAD);
             if (!gio)
-                gio = dlopen("libgio-2.0.so.0", RTLD_LAZY);
+                gio = dlopen("libgio-2.0.so.0", RTLD_LAZY | RTLD_NODELETE);
             if (gio) {
+                /* Keep libgio resident so real_fn never dangles (P1-5). */
                 real_fn = (g_subprocess_launcher_spawnv_fn)dlsym(gio, "g_subprocess_launcher_spawnv");
-                dlclose(gio);
             }
         }
     }
@@ -77,6 +77,111 @@ void *g_subprocess_launcher_spawnv(void *launcher, const char *const *argv, void
     return real_fn(launcher, argv, error);
 }
 
+static bool is_our_preload_token(const char *tok, size_t len) {
+    static const char kName[] = "libsdwebview-preload.so";
+    static const char kAltName[] = "webview-bundle-preload.so";
+    if (len >= sizeof(kName) - 1 &&
+        memcmp(tok + len - (sizeof(kName) - 1), kName, sizeof(kName) - 1) == 0) {
+        return true;
+    }
+    if (len >= sizeof(kAltName) - 1 &&
+        memcmp(tok + len - (sizeof(kAltName) - 1), kAltName, sizeof(kAltName) - 1) == 0) {
+        return true;
+    }
+    return false;
+}
+
+/* Strip our preload shim from LD_PRELOAD when executing non-WPE child processes
+ * so unrelated child binaries do not inherit WPE-specific wrappers (P1-5). */
+static char *strip_preload_value(const char *val) {
+    if (!val || !val[0])
+        return NULL;
+    char *out = (char *)malloc(strlen(val) + 1);
+    if (!out)
+        return NULL;
+    size_t used = 0;
+    const char *p = val;
+    while (*p) {
+        while (*p == ':' || *p == ' ')
+            p++;
+        if (!*p)
+            break;
+        const char *start = p;
+        while (*p && *p != ':' && *p != ' ')
+            p++;
+        size_t len = (size_t)(p - start);
+        if (len > 0 && !is_our_preload_token(start, len)) {
+            if (used > 0)
+                out[used++] = ':';
+            memcpy(out + used, start, len);
+            used += len;
+        }
+    }
+    out[used] = '\0';
+    return out;
+}
+
+static char **build_clean_envp(char *const envp[], char **owned_entry) {
+    *owned_entry = NULL;
+    if (!envp)
+        return NULL;
+    size_t count = 0;
+    int preload_idx = -1;
+    while (envp[count] != NULL) {
+        if (strncmp(envp[count], "LD_PRELOAD=", 11) == 0)
+            preload_idx = (int)count;
+        count++;
+    }
+    if (preload_idx < 0)
+        return NULL;
+    char *stripped = strip_preload_value(envp[preload_idx] + 11);
+    if (!stripped)
+        return NULL;
+    if (strcmp(stripped, envp[preload_idx] + 11) == 0) {
+        free(stripped);
+        return NULL;
+    }
+    char **copy = (char **)calloc(count + 1, sizeof(char *));
+    if (!copy) {
+        free(stripped);
+        return NULL;
+    }
+    size_t out_idx = 0;
+    for (size_t i = 0; i < count; i++) {
+        if ((int)i == preload_idx) {
+            if (stripped[0] != '\0') {
+                size_t len = 11 + strlen(stripped) + 1;
+                char *entry = (char *)malloc(len);
+                if (entry) {
+                    snprintf(entry, len, "LD_PRELOAD=%s", stripped);
+                    *owned_entry = entry;
+                    copy[out_idx++] = entry;
+                }
+            }
+        } else {
+            copy[out_idx++] = envp[i];
+        }
+    }
+    copy[out_idx] = NULL;
+    free(stripped);
+    return copy;
+}
+
+static void strip_ld_preload_in_current_env(void) {
+    const char *cur = getenv("LD_PRELOAD");
+    if (!cur || !cur[0])
+        return;
+    char *stripped = strip_preload_value(cur);
+    if (!stripped)
+        return;
+    if (stripped[0] == '\0') {
+        unsetenv("LD_PRELOAD");
+    } else if (strcmp(stripped, cur) != 0) {
+        setenv("LD_PRELOAD", stripped, 1);
+    }
+    free(stripped);
+}
+
 int execv(const char *path, char *const argv[]) {
     static int (*real_execv)(const char *, char *const *) = NULL;
     if (!real_execv)
@@ -85,6 +190,7 @@ int execv(const char *path, char *const argv[]) {
     if (rewrite_wpe_exec_path(path, rewritten, sizeof(rewritten))) {
         return real_execv(rewritten, argv);
     }
+    strip_ld_preload_in_current_env();
     return real_execv(path, argv);
 }
 
@@ -96,7 +202,12 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
     if (rewrite_wpe_exec_path(path, rewritten, sizeof(rewritten))) {
         return real_execve(rewritten, argv, envp);
     }
-    return real_execve(path, argv, envp);
+    char *owned_entry = NULL;
+    char **clean_env = build_clean_envp(envp, &owned_entry);
+    int rc = real_execve(path, argv, clean_env ? clean_env : envp);
+    free(clean_env);
+    free(owned_entry);
+    return rc;
 }
 
 int execvp(const char *file, char *const argv[]) {
@@ -107,6 +218,7 @@ int execvp(const char *file, char *const argv[]) {
     if (rewrite_wpe_exec_path(file, rewritten, sizeof(rewritten))) {
         return real_execvp(rewritten, argv);
     }
+    strip_ld_preload_in_current_env();
     return real_execvp(file, argv);
 }
 
@@ -124,7 +236,12 @@ int posix_spawn(pid_t *pid, const char *path,
     if (rewrite_wpe_exec_path(path, rewritten, sizeof(rewritten))) {
         return real_spawn(pid, rewritten, file_actions, attrp, argv, envp);
     }
-    return real_spawn(pid, path, file_actions, attrp, argv, envp);
+    char *owned_entry = NULL;
+    char **clean_env = build_clean_envp(envp, &owned_entry);
+    int rc = real_spawn(pid, path, file_actions, attrp, argv, clean_env ? clean_env : envp);
+    free(clean_env);
+    free(owned_entry);
+    return rc;
 }
 
 int posix_spawnp(pid_t *pid, const char *file,
@@ -141,5 +258,10 @@ int posix_spawnp(pid_t *pid, const char *file,
     if (rewrite_wpe_exec_path(file, rewritten, sizeof(rewritten))) {
         return real_spawnp(pid, rewritten, file_actions, attrp, argv, envp);
     }
-    return real_spawnp(pid, file, file_actions, attrp, argv, envp);
+    char *owned_entry = NULL;
+    char **clean_env = build_clean_envp(envp, &owned_entry);
+    int rc = real_spawnp(pid, file, file_actions, attrp, argv, clean_env ? clean_env : envp);
+    free(clean_env);
+    free(owned_entry);
+    return rc;
 }

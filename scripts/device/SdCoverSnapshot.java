@@ -261,7 +261,7 @@ final class SdCoverSnapshot {
         long started = android.os.SystemClock.uptimeMillis();
         try {
             ArrayList<Layer> layers = new ArrayList<Layer>();
-            for (Object client : SdWindowSession.windowClients()) {
+            for (Object client : SdWindowSession.coverWindowClients()) {
                 Object root = root(client);
                 if (root == null) continue;
                 ensureRootFields(root.getClass());

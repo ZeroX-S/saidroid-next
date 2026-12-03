@@ -154,6 +154,28 @@ public final class SdWindowSession implements InvocationHandler {
             return clients;
         }
     }
+    /**
+     * Cover-snapshot candidates: only visible, drawn, non-exiting windows (and only the
+     * topmost drawn Activity's base window, avoiding unsynced RenderNodes on RenderThread
+     * and redundant composition of stopped back-stack Activities).
+     */
+    static Object[] coverWindowClients(){
+        synchronized(instance){
+            IBinder topActivity=SdActivityHost.topDrawnOrActiveToken();
+            ArrayList<Object> active=new ArrayList<Object>(instance.windows.size());
+            for(Window w:instance.windows.values()){
+                if(w.visibility!=View.VISIBLE||!w.drawn)continue;
+                if(w.attributes.token!=null&&instance.exitingActivities.contains(w.attributes.token))continue;
+                boolean isAppBase=w.attributes.type==WindowManager.LayoutParams.TYPE_BASE_APPLICATION
+                        ||w.attributes.type==WindowManager.LayoutParams.TYPE_APPLICATION;
+                if(isAppBase&&topActivity!=null&&w.attributes.token!=null&&w.attributes.token!=topActivity){
+                    continue;
+                }
+                active.add(w.client);
+            }
+            return active.toArray();
+        }
+    }
     private Window window(Object client){if(!(client instanceof IWindow))throw new IllegalArgumentException("Unregistered window");Window result=windows.get(((IWindow)client).asBinder());if(result==null)throw new IllegalArgumentException("Unregistered window");return result;}
     private Window windowOrNull(Object client){return client instanceof IWindow?windows.get(((IWindow)client).asBinder()):null;}
     private int add(Object[] args,boolean display,boolean input)throws Exception{
@@ -306,8 +328,9 @@ public final class SdWindowSession implements InvocationHandler {
         }
         int bar=statusBarHeightPx();
         if(bar<=0)return 0;
-        if(w.frame.bottom>0&&w.frame.top>=bar)return 0;
-        return Math.max(0,bar-Math.max(0,w.frame.top));
+        Rect ref=(w.baseFrame!=null&&!w.baseFrame.isEmpty())?w.baseFrame:w.frame;
+        if(ref.bottom>0&&ref.top>=bar)return 0;
+        return Math.max(0,bar-Math.max(0,ref.top));
     }
     /** Compute Maliit IME anti-occlusion frame shift & insets for Activity, Dialog, and BottomSheet windows. */
     static void computeImeLayout(WindowManager.LayoutParams attrs,Rect baseFrame,int displayHeight,
@@ -457,6 +480,8 @@ public final class SdWindowSession implements InvocationHandler {
             }
             case "performDeferredDestroy":{Window w=windowOrNull(a[0]);if(w!=null&&w.visibility!=View.VISIBLE)SdSurfaceStore.layout(w.surface,w.frame,false);return null;}
             case "onRectangleOnScreenRequested":return null; /* Entire Android display is inside this one host window. */
+            case "prepareToReplaceWindows":return null;
+            case "performDrag":return null;
             default:throw SdRuntimeDiagnostics.unsupported("Local WindowSession",m);
         }
     }

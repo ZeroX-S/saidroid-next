@@ -260,6 +260,19 @@ public final class SdExternalIntents {
         return null;
     }
 
+    private static final long STAGING_TTL_MS = 30L * 60L * 1000L;
+
+    private static void pruneStaleStagingFiles(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        long cutoff = System.currentTimeMillis() - STAGING_TTL_MS;
+        for (File f : files) {
+            if (f.isFile() && f.lastModified() > 0 && f.lastModified() < cutoff) {
+                f.delete();
+            }
+        }
+    }
+
     private static File stagingDir() {
         String rt = System.getenv("XDG_RUNTIME_DIR");
         if (rt == null || rt.isEmpty()) {
@@ -271,6 +284,8 @@ public final class SdExternalIntents {
             dir.setReadable(true, true);
             dir.setWritable(true, true);
             dir.setExecutable(true, true);
+        } else {
+            pruneStaleStagingFiles(dir);
         }
         return dir;
     }

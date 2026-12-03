@@ -21,18 +21,20 @@ final class SdQqListPrefetch {
         if (root == null || started.get() || !enabled()) return;
         Handler handler = root.getHandler();
         if (handler == null) return;
-        // Defer until initial drawing is complete. A login or background window
-        // can later become the list, so check again while the view is attached.
+        // Defer until initial drawing is complete. Bound retries to avoid infinite
+        // 1Hz polling if the user stays outside the recent-conversations list (Perf #5).
+        final int[] attempts = new int[]{0};
         handler.postDelayed(new Runnable() {
             public void run() {
                 if (started.get() || !root.isAttachedToWindow() || !enabled()) return;
+                if (++attempts[0] > 15) return;
                 Looper.myQueue().addIdleHandler(() -> {
                     if (started.get() || !root.isAttachedToWindow()) return false;
                     if (root.hasWindowFocus() && eligible(root) && started.compareAndSet(false, true)) {
                         Thread worker = new Thread(SdQqListPrefetch::readPages, "QQ list prefetch");
                         worker.setDaemon(true);
                         worker.start();
-                    } else if (!started.get()) {
+                    } else if (!started.get() && attempts[0] < 15) {
                         handler.postDelayed(this, 1000);
                     }
                     return false;
@@ -67,7 +69,7 @@ final class SdQqListPrefetch {
                 for (int i = 0; i < group.getChildCount(); i++) views.addLast(group.getChildAt(i));
             }
         }
-        return views.isEmpty() && hasRow;
+        return hasRow;
     }
 
     private static void readPages() {

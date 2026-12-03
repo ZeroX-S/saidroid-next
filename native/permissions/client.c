@@ -140,6 +140,30 @@ JNIEXPORT jboolean JNICALL Java_org_saildroid_manager_AppPermissionManager_nativ
     return call_set_permissions(env, package, keys, values) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL Java_org_saildroid_manager_AppPermissionManager_nativeClearPermissions(
+        JNIEnv *env, jclass type, jstring package) {
+    (void)type;
+    if (!package) return JNI_FALSE;
+    const char *app = (*env)->GetStringUTFChars(env, package, NULL);
+    if (!app) return JNI_FALSE;
+    GError *error = NULL;
+    GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+    GVariant *reply = connection ? g_dbus_connection_call_sync(
+        connection, "org.saildroid.Permissions", "/org/saildroid/Permissions",
+        "org.saildroid.Permissions", "ClearPermissions",
+        g_variant_new("(s)", app),
+        G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error) : NULL;
+    gboolean ok = FALSE;
+    if (reply) {
+        g_variant_get(reply, "(b)", &ok);
+        g_variant_unref(reply);
+    }
+    if (connection) g_object_unref(connection);
+    g_clear_error(&error);
+    (*env)->ReleaseStringUTFChars(env, package, app);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jboolean JNICALL Java_org_saildroid_manager_AppPermissionManager_nativeBrokerActive(
         JNIEnv *env, jclass type) {
     (void)env;

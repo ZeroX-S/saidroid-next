@@ -450,8 +450,14 @@ static void notify_state_changed(const std::string &key) {
                                 "StateChanged", g_variant_new("(s)", key.c_str()),
                                 nullptr);
 }
+static fs::path sessions_dir() {
+  fs::path dir = runtime_dir() / "sessions";
+  fs::create_directories(dir);
+  chmod(dir.c_str(), 0700);
+  return dir;
+}
 static void publish(const std::string &key, bool sync = true) {
-  save_json(runtime_dir() / (key + ".json"), entries.at(key).record, sync);
+  save_json(sessions_dir() / (key + ".json"), entries.at(key).record, sync);
   notify_state_changed(key);
 }
 static bool valid_package(const std::string &s) {
@@ -668,12 +674,15 @@ static bool reclaim_idle_zygote_if_low_mem() {
     return false;
   std::ifstream in(pid_path);
   pid_t zpid = 0;
-  in >> zpid;
+  uint64_t zticks = 0;
+  in >> zpid >> zticks;
   if (zpid <= 1)
     return false;
   std::error_code ec;
   if (fs::canonical("/proc/" + std::to_string(zpid) + "/exe", ec) !=
       component / "libexec/saildroid-host")
+    return false;
+  if (zticks > 0 && start_ticks(zpid) != zticks)
     return false;
   kill(zpid, SIGTERM);
   unlink((runtime_dir() / "zygote.sock").c_str());
@@ -704,10 +713,11 @@ static bool try_zygote_launch(const std::vector<std::string> &args) {
   }
   ucred peer{};
   socklen_t len = sizeof(peer);
+  std::error_code ec;
   if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) != 0 ||
       peer.uid != getuid() || peer.pid <= 1 ||
-      fs::canonical("/proc/" + std::to_string(peer.pid) + "/exe") !=
-          component / "libexec/saildroid-host") {
+      fs::canonical("/proc/" + std::to_string(peer.pid) + "/exe", ec) !=
+          component / "libexec/saildroid-host" || ec) {
     close(fd);
     return false;
   }
@@ -896,7 +906,8 @@ static void retire_entry(const std::string &key) {
     if (r.contains(field) && r.at(field).is_string()) {
       fs::path path = r.at(field).get<std::string>();
       struct stat info;
-      if (path.parent_path() == runtime_dir() &&
+      fs::path app_rt = runtime_dir() / "apps" / package;
+      if ((path.parent_path() == runtime_dir() || (!package.empty() && path.parent_path() == app_rt)) &&
           !lstat(path.c_str(), &info) && info.st_uid == getuid() &&
           ((std::string(field) == "socket" && S_ISSOCK(info.st_mode)) ||
            (std::string(field) == "ready_file" && S_ISREG(info.st_mode))))
@@ -940,7 +951,7 @@ static bool write_cgroup_value(const std::string &path, const std::string &val) 
   return n == static_cast<ssize_t>(val.size());
 }
 
-static bool try_cgroup_freeze_entry(Entry &e, const std::string &package) {
+static bool try_cgroup_freeze_entry(Entry &e, const std::string &instance_key) {
   const auto &caps = sd_kernel_caps();
   if (!caps.has_cgroup_v2_freeze || caps.cgroup_v2_freeze_path.empty())
     return false;
@@ -950,12 +961,17 @@ static bool try_cgroup_freeze_entry(Entry &e, const std::string &package) {
   if (pid <= 1)
     return false;
   fs::path parent = fs::path(caps.cgroup_v2_freeze_path).parent_path();
-  std::string safe_pkg = package;
-  for (char &ch : safe_pkg) {
+  // Create a per-instance leaf cgroup so thawing/reaping a child service never
+  // unfreezes a backgrounded main activity process in the same package (P1-1).
+  std::string safe_key = instance_key;
+  for (char &ch : safe_key) {
     if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '_' || ch == '-'))
       ch = '_';
   }
-  fs::path app_cg = parent / ("saildroid-app-" + safe_pkg);
+  if (safe_key.size() > 96) {
+    safe_key = safe_key.substr(0, 64) + "-" + sha(instance_key).substr(0, 16);
+  }
+  fs::path app_cg = parent / ("saildroid-inst-" + safe_key);
   std::error_code ec;
   if (!fs::exists(app_cg, ec) && !fs::create_directory(app_cg, ec))
     return false;
@@ -979,15 +995,17 @@ static bool try_cgroup_freeze_entry(Entry &e, const std::string &package) {
   std::string freeze_file = (app_cg / "cgroup.freeze").string();
   if (!write_cgroup_value(freeze_file, "1"))
     return false;
-  e.cgroup_freeze_file = std::move(freeze_file);
+  e.cgroup_freeze_file = freeze_file;
+  e.record["cgroup_freeze_file"] = freeze_file;
   return true;
 }
 
-static void freeze_entry(Entry &e, const std::string &package) {
-  if (try_cgroup_freeze_entry(e, package)) {
+static void freeze_entry(Entry &e, const std::string &instance_key) {
+  if (try_cgroup_freeze_entry(e, instance_key)) {
     e.record["freeze_backend"] = "cgroup-v2";
   } else {
     e.cgroup_freeze_file.clear();
+    e.record.erase("cgroup_freeze_file");
     signal_owned(e.record, SIGSTOP);
     e.record["freeze_backend"] = "sigstop";
   }
@@ -996,9 +1014,15 @@ static void freeze_entry(Entry &e, const std::string &package) {
 }
 
 static void thaw_entry(Entry &e) {
-  if (!e.cgroup_freeze_file.empty()) {
-    write_cgroup_value(e.cgroup_freeze_file, "0");
+  std::string cg_file = e.cgroup_freeze_file;
+  if (cg_file.empty() && e.record.contains("cgroup_freeze_file") &&
+      e.record.at("cgroup_freeze_file").is_string()) {
+    cg_file = e.record.at("cgroup_freeze_file").get<std::string>();
+  }
+  if (!cg_file.empty()) {
+    write_cgroup_value(cg_file, "0");
     e.cgroup_freeze_file.clear();
+    e.record.erase("cgroup_freeze_file");
   }
   signal_owned(e.record, SIGCONT);
   e.frozen = false;
@@ -1150,7 +1174,7 @@ static void evaluate_freeze(const std::string &package) {
     auto &e = entries.at(key);
     if (e.cleaned || !alive(e.record))
       continue;
-    freeze_entry(e, package);
+    freeze_entry(e, key);
     if (e.wayland_fd >= 0 && !e.wayland_watch) {
       e.wayland_watch = g_unix_fd_add_full(
           G_PRIORITY_DEFAULT, e.wayland_fd,
@@ -1208,8 +1232,8 @@ static bool arm_app_tombstone_marker(const std::string &package) {
 
 static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombstone) {
   gint64 trim_floor_mb = std::max<gint64>(
-      explicit_target_mb, env_ms("SAILDROID_LOWMEM_TRIM_MB", 450));
-  gint64 tombstone_floor_mb = env_ms("SAILDROID_LOWMEM_TOMBSTONE_MB", 170);
+      explicit_target_mb, env_ms("SAILDROID_LOWMEM_TRIM_MB", 750));
+  gint64 tombstone_floor_mb = env_ms("SAILDROID_LOWMEM_TOMBSTONE_MB", 420);
   gint64 avail_mb = read_available_memory_mb();
   if (avail_mb >= trim_floor_mb)
     return 0;
@@ -1356,16 +1380,39 @@ static bool host_notifications_available() {
   return false;
 }
 
-static bool valid_notif_icon_path(const std::string &path) {
+static bool path_has_dir_prefix(const std::string &canon, const std::string &prefix) {
+  if (prefix.empty() || canon.size() < prefix.size())
+    return false;
+  if (canon.compare(0, prefix.size(), prefix) != 0)
+    return false;
+  return canon.size() == prefix.size() || canon[prefix.size()] == '/';
+}
+
+static bool valid_notif_icon_path(const std::string &path, const std::string &owner_pkg = "") {
   if (path.empty() || path.size() > 512)
     return false;
   if (path.find("..") != std::string::npos || path.find('\n') != std::string::npos)
     return false;
-  std::string run_prefix = runtime_dir().string() + "/notif-icons/";
-  if (path.rfind(run_prefix, 0) == 0 ||
-      path.rfind("/home/art/apps/", 0) == 0 ||
-      path.rfind("/usr/share/icons/", 0) == 0 ||
-      path.rfind("icon-", 0) == 0) {
+  if (path.rfind("icon-", 0) == 0 && path.find('/') == std::string::npos) {
+    return true;
+  }
+  if (path[0] != '/')
+    return false;
+  std::error_code ec;
+  fs::path canon_p = fs::canonical(path, ec);
+  if (ec)
+    return false;
+  std::string canon = canon_p.string();
+  std::string run_prefix = (runtime_dir() / "notif-icons").string();
+  if (path_has_dir_prefix(canon, run_prefix) ||
+      path_has_dir_prefix(canon, "/usr/share/icons")) {
+    return true;
+  }
+  if (!owner_pkg.empty()) {
+    std::string pkg_prefix = "/home/art/apps/" + owner_pkg;
+    if (path_has_dir_prefix(canon, pkg_prefix))
+      return true;
+  } else if (path_has_dir_prefix(canon, "/home/art/apps")) {
     return true;
   }
   return false;
@@ -1693,10 +1740,27 @@ static std::string start_cross_app_intent(const std::string &caller_pkg,
 
   gint64 now = g_get_monotonic_time();
   for (auto it = cross_intents.begin(); it != cross_intents.end();) {
-    if (now - it->second.created_us > 300 * G_USEC_PER_SEC)
+    if (now - it->second.created_us > 300 * G_USEC_PER_SEC) {
+      std::error_code ec;
+      fs::remove(cross_intent_dir() / (it->first + ".json"), ec);
+      fs::remove(cross_intent_dir() / ("res-" + it->first + ".json"), ec);
       it = cross_intents.erase(it);
-    else
+    } else {
       ++it;
+    }
+  }
+  // Perf #8: prune orphaned tmpfs intent payload files older than 10 minutes.
+  {
+    std::error_code ec;
+    time_t now_wall = time(nullptr);
+    for (const auto &entry : fs::directory_iterator(cross_intent_dir(), ec)) {
+      if (ec) break;
+      struct stat st{};
+      if (lstat(entry.path().c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+          now_wall - st.st_mtime > 600) {
+        unlink(entry.path().c_str());
+      }
+    }
   }
   if (cross_intents.size() >= 64)
     cross_intents.erase(cross_intents.begin());
@@ -1780,10 +1844,45 @@ static bool deliver_cross_app_result(const std::string &token, int32_t result_co
   return true;
 }
 
+static bool allowed_share_path(const std::string &raw_path, const std::string &caller_pkg,
+                               std::string &canon_out) {
+  if (raw_path.empty() || raw_path[0] != '/' || raw_path.size() > 1024)
+    return false;
+  std::error_code ec;
+  fs::path canon_p = fs::canonical(raw_path, ec);
+  if (ec || !fs::is_regular_file(canon_p, ec) || ec)
+    return false;
+  std::string canon = canon_p.string();
+  if (access(canon.c_str(), R_OK) != 0)
+    return false;
+  std::vector<std::string> allowed_roots = {
+      (runtime_dir() / "share-staging").string(),
+      "/home/art/data/shared",
+  };
+  if (!caller_pkg.empty()) {
+    allowed_roots.push_back("/home/art/apps/" + caller_pkg + "/data");
+  }
+  if (const char *home = getenv("HOME"); home && home[0] == '/') {
+    std::string hs(home);
+    for (const char *sub : {"/Pictures", "/Videos", "/Downloads", "/Music", "/Documents", "/android_storage"}) {
+      allowed_roots.push_back(hs + sub);
+    }
+  }
+  for (const auto &root : allowed_roots) {
+    fs::path root_canon = fs::weakly_canonical(root, ec);
+    if (!ec && path_has_dir_prefix(canon, root_canon.string())) {
+      canon_out = std::move(canon);
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool share_to_sailfish_host(const std::string &title,
                                    const std::string &mime_type,
                                    const std::string &text,
-                                   const std::string &files_json) {
+                                   const std::string &files_json,
+                                   const std::string &caller_pkg) {
   if (!connection)
     return false;
   std::vector<std::string> files;
@@ -1794,10 +1893,9 @@ static bool share_to_sailfish_host(const std::string &title,
         for (const auto &item : arr) {
           if (!item.is_string())
             continue;
-          std::string p = item.get<std::string>();
-          if (!p.empty() && p[0] == '/' && p.find("..") == std::string::npos &&
-              access(p.c_str(), R_OK) == 0) {
-            files.push_back(std::move(p));
+          std::string canon;
+          if (allowed_share_path(item.get<std::string>(), caller_pkg, canon)) {
+            files.push_back(std::move(canon));
           }
         }
       }
@@ -1877,15 +1975,20 @@ static bool notify_tracker3_media_file(const std::string &path) {
   const char *home = getenv("HOME");
   if (!home || !*home)
     return false;
+  std::error_code ec;
+  fs::path canon_p = fs::canonical(path, ec);
+  if (ec)
+    return false;
+  std::string canon = canon_p.string();
   std::string home_str(home);
-  if (path.rfind(home_str + "/Pictures", 0) != 0 &&
-      path.rfind(home_str + "/Videos", 0) != 0 &&
-      path.rfind(home_str + "/Music", 0) != 0 &&
-      path.rfind(home_str + "/Downloads", 0) != 0 &&
-      path.rfind("/home/art/shared/", 0) != 0) {
+  if (!path_has_dir_prefix(canon, home_str + "/Pictures") &&
+      !path_has_dir_prefix(canon, home_str + "/Videos") &&
+      !path_has_dir_prefix(canon, home_str + "/Music") &&
+      !path_has_dir_prefix(canon, home_str + "/Downloads") &&
+      !path_has_dir_prefix(canon, "/home/art/data/shared")) {
     return false;
   }
-  std::string uri = percent_encode_file_uri(path);
+  std::string uri = percent_encode_file_uri(canon);
   GVariantBuilder graphs, flags;
   g_variant_builder_init(&graphs, G_VARIANT_TYPE("as"));
   g_variant_builder_init(&flags, G_VARIANT_TYPE("as"));
@@ -1899,6 +2002,36 @@ static bool notify_tracker3_media_file(const std::string &path) {
   return true;
 }
 
+static std::string caller_package_for_pid(pid_t pid, bool *can_read_clipboard_out = nullptr) {
+  if (can_read_clipboard_out)
+    *can_read_clipboard_out = false;
+  bool any_window_focus = false;
+  for (const auto &[k, e] : entries) {
+    if (!e.cleaned && alive(e.record) &&
+        (has_focused_app(e) || e.record.value("window_focus", false))) {
+      any_window_focus = true;
+      break;
+    }
+  }
+  for (const auto &[key, entry] : entries) {
+    if (entry.cleaned || !alive(entry.record))
+      continue;
+    if (entry.record.value("pid", -1) == pid) {
+      if (can_read_clipboard_out) {
+        bool focused = has_focused_app(entry) || entry.record.value("window_focus", false);
+        bool backgrounded = entry.frozen || entry.record.value("task_background", false);
+        *can_read_clipboard_out = any_window_focus ? focused : !backgrounded;
+      }
+      return entry.record.value("package", "");
+    }
+  }
+  return "";
+}
+
+static bool is_privileged_host_caller(const std::string &caller_pkg) {
+  return caller_pkg.empty() || caller_pkg == "org.saildroid.manager";
+}
+
 static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
                      const gchar *, const gchar *method, GVariant *params,
                      GDBusMethodInvocation *reply, gpointer) {
@@ -1907,6 +2040,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
     if (caller.uid != getuid())
       throw std::runtime_error("Caller UID differs");
     pid_t pid = caller.pid;
+    bool caller_focused = false;
+    std::string caller_pkg = caller_package_for_pid(pid, &caller_focused);
     const char *a = "", *b = "", *c = "";
     std::string m = method;
     Json out;
@@ -1918,6 +2053,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       std::string pkg = origin;
       if (!pkg.empty() && !valid_package(pkg))
         throw std::runtime_error("Invalid clipboard origin package");
+      if (!is_privileged_host_caller(caller_pkg) && !pkg.empty() && pkg != caller_pkg)
+        throw std::runtime_error("Clipboard origin package differs from caller");
       std::string t = clip_text, h = clip_html;
       if (t.size() + h.size() > kMaxClipboardBytes)
         throw std::runtime_error("Clipboard payload exceeds 1 MiB");
@@ -1937,6 +2074,11 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       return;
     }
     if (m == "ClipboardGet") {
+      if (!is_privileged_host_caller(caller_pkg) && !caller_focused) {
+        g_dbus_method_invocation_return_value(
+            reply, g_variant_new("(tss)", (guint64)0, "", ""));
+        return;
+      }
       g_dbus_method_invocation_return_value(
           reply, g_variant_new("(tss)", (guint64)session_clipboard.seq,
                                session_clipboard.text.c_str(),
@@ -2090,24 +2232,33 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       g_variant_get(params, "(&s&s&si&s&s&s&s&siiib)", &pkg, &nkey, &ntag,
                     &aid, &app_name, &title, &body, &icon_path, &chan, &prio,
                     &prog, &prog_max, &ongoing);
+      if (!is_privileged_host_caller(caller_pkg) && caller_pkg != pkg)
+        throw std::runtime_error("Notification package differs from caller");
+      std::string checked_icon = valid_notif_icon_path(icon_path, pkg) ? icon_path : "";
       guint32 hid = post_host_notification(
-          pkg, nkey, ntag, aid, app_name, title, body, icon_path, chan, prio,
+          pkg, nkey, ntag, aid, app_name, title, body, checked_icon, chan, prio,
           prog, prog_max, ongoing != FALSE);
       g_dbus_method_invocation_return_value(reply, g_variant_new("(u)", hid));
       return;
     } else if (m == "CancelNotification") {
       g_variant_get(params, "(&s&s)", &a, &b);
+      if (!is_privileged_host_caller(caller_pkg) && caller_pkg != a)
+        throw std::runtime_error("Notification package differs from caller");
       cancel_host_notification(a, b);
     } else if (m == "CancelAllNotifications") {
       g_variant_get(params, "(&s)", &a);
+      if (!is_privileged_host_caller(caller_pkg) && caller_pkg != a)
+        throw std::runtime_error("Notification package differs from caller");
       cancel_all_host_notifications(a);
     } else if (m == "StartCrossAppIntent") {
-      const char *caller_pkg = "", *target_pkg = "", *target_cls = "",
+      const char *caller_pkg_arg = "", *target_pkg = "", *target_cls = "",
                  *intent_json = "", *req_tok = "";
-      g_variant_get(params, "(&s&s&s&s&s)", &caller_pkg, &target_pkg,
+      g_variant_get(params, "(&s&s&s&s&s)", &caller_pkg_arg, &target_pkg,
                     &target_cls, &intent_json, &req_tok);
+      if (!is_privileged_host_caller(caller_pkg) && caller_pkg != caller_pkg_arg)
+        throw std::runtime_error("Cross-app intent caller differs");
       std::string tok = start_cross_app_intent(
-          caller_pkg, target_pkg, target_cls, intent_json, req_tok);
+          caller_pkg_arg, target_pkg, target_cls, intent_json, req_tok);
       g_dbus_method_invocation_return_value(reply,
                                             g_variant_new("(s)", tok.c_str()));
       return;
@@ -2129,7 +2280,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       const char *title = "", *mime = "", *text = "", *files_json = "";
       g_variant_get(params, "(&s&s&s&s)", &title, &mime, &text, &files_json);
       gboolean ok =
-          share_to_sailfish_host(title, mime, text, files_json) ? TRUE : FALSE;
+          share_to_sailfish_host(title, mime, text, files_json, caller_pkg) ? TRUE : FALSE;
       g_dbus_method_invocation_return_value(reply, g_variant_new("(b)", ok));
       return;
     } else if (m == "NotifyMediaFile") {
@@ -2235,6 +2386,9 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         publish(a, false);
         control(host.record, "activate");
       } else if (m == "Close") {
+        if (!is_privileged_host_caller(caller_pkg) &&
+            host.record.value("package", "") != caller_pkg)
+          throw std::runtime_error("Cannot close another application");
         thaw_family(host.record.value("package", ""), "close", false);
         host.record["close_requested"] = true;
         host.record["state"] = "closing";
@@ -2498,8 +2652,8 @@ int sd_manager_main(const fs::path &root) {
                  {"role", "session"}},
             true);
   // Re-adopt only matching host identities from this component after a manager
-  // restart.
-  for (auto &p : fs::directory_iterator(runtime_dir()))
+  // restart (read exclusively from manager-owned sessions/ directory).
+  for (auto &p : fs::directory_iterator(sessions_dir()))
     if (p.path().extension() == ".json")
       try {
         auto r = read_json(p.path());
@@ -2510,6 +2664,14 @@ int sd_manager_main(const fs::path &root) {
           entry.record = r;
           entry.lease = acquire_lease(key);
           entry.frozen = r.value("frozen", false);
+          if (r.contains("cgroup_freeze_file") && r.at("cgroup_freeze_file").is_string()) {
+            entry.cgroup_freeze_file = r.at("cgroup_freeze_file").get<std::string>();
+          }
+          uint64_t serial = r.value("activation_serial", uint64_t(0));
+          if (serial > activation_serial) {
+            activation_serial = serial;
+            latest_activation = key;
+          }
           entries[key] = std::move(entry);
           attach_pidfd(key);
         }

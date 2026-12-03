@@ -171,6 +171,9 @@ int main(int argc, char **argv) {
   struct rlimit current;
   if (getrlimit(RLIMIT_NICE, &current))
     return 125;
+  /* Android Process.THREAD_PRIORITY_AUDIO (-16) and THREAD_PRIORITY_URGENT_AUDIO (-19),
+   * as well as app startup perf hooks (e.g. Zhihu), require RLIMIT_NICE=40 while all
+   * Linux capabilities are dropped and PR_SET_NO_NEW_PRIVS is locked before exec. */
   if (current.rlim_cur < 40) {
     struct rlimit limit = {40, 40};
     if (setrlimit(RLIMIT_NICE, &limit)) {

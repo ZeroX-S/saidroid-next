@@ -53,6 +53,117 @@ public final class SdSensorService extends Binder {
         return unmodifiable;
     }
 
+    public static final class HostSensorDescriptor {
+        public final int handle;
+        public final int type;
+        public final String name;
+        public final String stringType;
+        public final float maxRange;
+        public final float resolution;
+        public final float powerMa;
+        public final int minDelayUs;
+        public final int maxDelayUs;
+        public final int flags;
+
+        HostSensorDescriptor(int handle, int type, String name, String stringType,
+                             float maxRange, float resolution, float powerMa,
+                             int minDelayUs, int maxDelayUs, int flags) {
+            this.handle = handle;
+            this.type = type;
+            this.name = name;
+            this.stringType = stringType;
+            this.maxRange = maxRange;
+            this.resolution = resolution;
+            this.powerMa = powerMa;
+            this.minDelayUs = minDelayUs;
+            this.maxDelayUs = maxDelayUs;
+            this.flags = flags;
+        }
+    }
+
+    /** Map live Sailfish OS sensorfw plugin inventory to Android API 28 Sensor descriptors. */
+    public static List<HostSensorDescriptor> advertisedSensors() {
+        List<String> plugins = availableHostSensors();
+        if (plugins.isEmpty()) return Collections.emptyList();
+        List<HostSensorDescriptor> list = new ArrayList<HostSensorDescriptor>();
+        for (String raw : plugins) {
+            String p = raw.toLowerCase(Locale.US);
+            if (p.contains("accelerometer")) {
+                list.add(new HostSensorDescriptor(1, 1, "Sailfish Accelerometer", "android.sensor.accelerometer",
+                        39.24f, 0.001f, 0.25f, 10000, 1000000, 0));
+            } else if (p.contains("magnetometer")) {
+                list.add(new HostSensorDescriptor(2, 2, "Sailfish Magnetometer", "android.sensor.magnetic_field",
+                        4900.0f, 0.1f, 0.5f, 20000, 1000000, 0));
+            } else if (p.contains("gyroscope")) {
+                list.add(new HostSensorDescriptor(4, 4, "Sailfish Gyroscope", "android.sensor.gyroscope",
+                        34.906f, 0.001f, 0.6f, 10000, 1000000, 0));
+            } else if (p.contains("als") || p.contains("light")) {
+                list.add(new HostSensorDescriptor(5, 5, "Sailfish Ambient Light", "android.sensor.light",
+                        65535.0f, 1.0f, 0.1f, 0, 0, 2 /* REPORTING_MODE_ON_CHANGE */));
+            } else if (p.contains("proximity")) {
+                list.add(new HostSensorDescriptor(8, 8, "Sailfish Proximity", "android.sensor.proximity",
+                        5.0f, 5.0f, 0.2f, 0, 0, 3 /* WAKE_UP | ON_CHANGE */));
+            } else if (p.contains("orientation")) {
+                list.add(new HostSensorDescriptor(3, 3, "Sailfish Orientation", "android.sensor.orientation",
+                        360.0f, 0.1f, 0.5f, 20000, 1000000, 0));
+            } else if (p.contains("stepcounter")) {
+                list.add(new HostSensorDescriptor(19, 19, "Sailfish Step Counter", "android.sensor.step_counter",
+                        1000000.0f, 1.0f, 0.1f, 0, 0, 2 /* ON_CHANGE */));
+            }
+        }
+        return Collections.unmodifiableList(list);
+    }
+
+    private static void putIntLE(ByteArrayOutputStream out, int v) {
+        out.write(v & 0xff);
+        out.write((v >>> 8) & 0xff);
+        out.write((v >>> 16) & 0xff);
+        out.write((v >>> 24) & 0xff);
+    }
+
+    private static void putFloatLE(ByteArrayOutputStream out, float f) {
+        putIntLE(out, Float.floatToRawIntBits(f));
+    }
+
+    private static void flattenString8(ByteArrayOutputStream out, String s) {
+        byte[] bytes = s == null ? new byte[0] : s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        putIntLE(out, bytes.length);
+        out.write(bytes, 0, bytes.length);
+        int pad = (4 - (bytes.length & 3)) & 3;
+        for (int i = 0; i < pad; i++) out.write(0);
+    }
+
+    private static void writeFlattenedSensor(Parcel reply, HostSensorDescriptor s) {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(192);
+        flattenString8(buf, s.name);
+        flattenString8(buf, "Sailfish OS sensorfw");
+        putIntLE(buf, 1); // mVersion
+        putIntLE(buf, s.handle);
+        putIntLE(buf, s.type);
+        putFloatLE(buf, 0.0f); // mMinValue
+        putFloatLE(buf, s.maxRange);
+        putFloatLE(buf, s.resolution);
+        putFloatLE(buf, s.powerMa);
+        putIntLE(buf, s.minDelayUs);
+        putIntLE(buf, 0); // mFifoReservedEventCount
+        putIntLE(buf, 0); // mFifoMaxEventCount
+        flattenString8(buf, s.stringType);
+        flattenString8(buf, ""); // mRequiredPermission
+        putIntLE(buf, s.maxDelayUs);
+        putIntLE(buf, s.flags);
+        putIntLE(buf, 0); // mId
+        byte[] raw = buf.toByteArray();
+        // Parcel::write(LightFlattenable) writes byte size followed by 4-byte-aligned payload.
+        reply.writeByteArray(raw);
+    }
+
+    private static boolean hasAdvertisedHandle(int handle) {
+        for (HostSensorDescriptor s : advertisedSensors()) {
+            if (s.handle == handle) return true;
+        }
+        return false;
+    }
+
     private static void checkUid(){if(Binder.getCallingUid()!=android.os.Process.myUid())throw new SecurityException("Sensor caller UID differs");}
     private static void skipString8(Parcel data){
         int length=data.readInt();long end=(long)data.dataPosition()+(((long)length+1+3)&~3L);
@@ -64,7 +175,16 @@ public final class SdSensorService extends Binder {
         if(code<1||code>6)return super.onTransact(code,data,reply,flags);
         checkUid();data.enforceInterface(SERVER);
         // These native interfaces use raw replies, without a Java exception header.
-        if(code==1||code==4){data.readString();reply.writeInt(0);return true;}
+        if(code==1){
+            data.readString();
+            List<HostSensorDescriptor> sensors=advertisedSensors();
+            reply.writeInt(sensors.size());
+            for(HostSensorDescriptor s:sensors){
+                writeFlattenedSensor(reply,s);
+            }
+            return true;
+        }
+        if(code==4){data.readString();reply.writeInt(0);return true;}
         if(code==2){
             skipString8(data);int mode=data.readInt();data.readString();
             IBinder endpoint=registry.endpointForPid(Binder.getCallingPid());
@@ -81,6 +201,7 @@ public final class SdSensorService extends Binder {
     private final class Connection extends Binder implements IBinder.DeathRecipient {
         final int pid;final IBinder endpoint;
         final FileDescriptor receive=new FileDescriptor(),send=new FileDescriptor();
+        final Set<Integer> enabledHandles=new HashSet<Integer>();
         boolean closed;
         Connection(int pid,IBinder endpoint)throws IOException,RemoteException{
             this.pid=pid;this.endpoint=endpoint;attachInterface(null,EVENT);
@@ -104,6 +225,7 @@ public final class SdSensorService extends Binder {
         public void binderDied(){close();}
         private synchronized void close(){
             if(closed)return;closed=true;
+            enabledHandles.clear();
             endpoint.unlinkToDeath(this,0);
             for(FileDescriptor descriptor:new FileDescriptor[]{receive,send})try{Os.close(descriptor);}catch(ErrnoException ignored){}
             synchronized(connections){connections.remove(this);}
@@ -116,7 +238,21 @@ public final class SdSensorService extends Binder {
             if(code==6){close();return true;}
             data.enforceInterface(EVENT);
             if(code==1){if(closed)throw new IllegalStateException("Sensor channel closed");reply.writeFileDescriptor(receive);return true;}
-            // The advertised inventory is empty, so every handle is invalid.
+            if(code==2){
+                int handle=data.readInt();
+                int enabled=data.readInt();
+                if(!hasAdvertisedHandle(handle)){reply.writeInt(-22);return true;}
+                if(enabled!=0)enabledHandles.add(Integer.valueOf(handle));
+                else enabledHandles.remove(Integer.valueOf(handle));
+                reply.writeInt(0);return true;
+            }
+            if(code==3){
+                int handle=data.readInt();
+                reply.writeInt(hasAdvertisedHandle(handle)?0:-22);return true;
+            }
+            if(code==4){
+                reply.writeInt(enabledHandles.isEmpty()?-22:0);return true;
+            }
             reply.writeInt(-22);return true;
         }
     }

@@ -1,16 +1,32 @@
 // Public opaque WebKit/GLib/libsoup C APIs. Qt and ART objects never cross ABI.
 #pragma once
-#include <QHash>
-#include <QPointer>
-#include <QJsonArray>
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QHash>
+#include <QJsonArray>
+#include <QLibrary>
+#include <QPointer>
+#include <dlfcn.h>
 #include <functional>
 
 namespace SdWebApi {
-template<class T> T web(const char *name){return reinterpret_cast<T>(QLibrary::resolve("/usr/lib64/libWPEWebKit-2.0.so.1",name));}
-template<class T> T glib(const char *name){return reinterpret_cast<T>(QLibrary::resolve("/usr/lib64/libglib-2.0.so.0",name));}
-template<class T> T object(const char *name){return reinterpret_cast<T>(QLibrary::resolve("/usr/lib64/libgobject-2.0.so.0",name));}
-template<class T> T soup(const char *name){return reinterpret_cast<T>(QLibrary::resolve("libsoup-3.0.so.0",name));}
+inline QFunctionPointer resolveRaw(const char *soname, const char *name) {
+    if (void *sym = dlsym(RTLD_DEFAULT, name))
+        return reinterpret_cast<QFunctionPointer>(sym);
+    const QString bundled = QCoreApplication::applicationDirPath() + "/../lib/webview/" + QString::fromLatin1(soname);
+    if (QFunctionPointer p = QLibrary::resolve(bundled, name))
+        return p;
+    if (QFunctionPointer p = QLibrary::resolve(QString::fromLatin1(soname), name))
+        return p;
+    return QLibrary::resolve(QString("/usr/lib64/") + QString::fromLatin1(soname), name);
+}
+template<class T> T sym(const char *soname, const char *name){return reinterpret_cast<T>(resolveRaw(soname,name));}
+template<class T> T web(const char *name){return sym<T>("libWPEWebKit-2.0.so.1",name);}
+template<class T> T qtwpe(const char *name){return sym<T>("libqtwpe.so",name);}
+template<class T> T wpe(const char *name){return sym<T>("libwpe-1.0.so.1",name);}
+template<class T> T glib(const char *name){return sym<T>("libglib-2.0.so.0",name);}
+template<class T> T object(const char *name){return sym<T>("libgobject-2.0.so.0",name);}
+template<class T> T soup(const char *name){return sym<T>("libsoup-3.0.so.0",name);}
 struct List {void *data;List *next,*previous;};
 using Async=void(*)(void*,void*,void*);
 }

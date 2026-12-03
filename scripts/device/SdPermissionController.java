@@ -28,7 +28,6 @@ public final class SdPermissionController {
 
     private static native boolean nativeDecision(String packageName, String permission);
     private static native int nativePromptBatch(String packageName, String[] permissions);
-    private static native boolean nativeSetPermissions(String packageName, String[] keys, String[] values);
 
     private static boolean ensureNativeLoaded() {
         int current = nativeState;
@@ -56,26 +55,6 @@ public final class SdPermissionController {
             hostApi.getMethod("setProcessFlag", String.class, boolean.class).invoke(null, flag, active);
         } catch (Throwable ignored) {
         }
-    }
-
-    private static void syncBrokerBestEffort(Map<String, Boolean> choices) {
-        if (choices == null || choices.isEmpty() || !ensureNativeLoaded()) return;
-        final String[] keys = new String[choices.size()];
-        final String[] vals = new String[choices.size()];
-        int i = 0;
-        for (Map.Entry<String, Boolean> entry : choices.entrySet()) {
-            keys[i] = entry.getKey();
-            vals[i] = Boolean.TRUE.equals(entry.getValue()) ? "granted" : "denied";
-            i++;
-        }
-        Thread syncWorker = new Thread(() -> {
-            try {
-                nativeSetPermissions(SdApkPackage.NAME, keys, vals);
-            } catch (Throwable ignored) {
-            }
-        }, "SailDroid permission sync");
-        syncWorker.setDaemon(true);
-        syncWorker.start();
     }
 
     public static boolean accepts(Intent intent) {
@@ -257,6 +236,9 @@ public final class SdPermissionController {
                         } else if (finalStatus == 0) {
                             System.err.println("SDPERMISSION=sfos_decision|choice=deny|request_code=" + code);
                             finish(false, true, false);
+                        } else if (finalStatus == 3) {
+                            System.err.println("SDPERMISSION=sfos_decision|choice=cancelled|request_code=" + code);
+                            finish(false, false, false);
                         } else {
                             showFallbackDialog(toPrompt);
                         }
@@ -295,14 +277,14 @@ public final class SdPermissionController {
         }
 
         @Override public void onClick(DialogInterface dialog, int button) {
-            finish(button == DialogInterface.BUTTON_POSITIVE, true, true);
+            finish(button == DialogInterface.BUTTON_POSITIVE, true, false);
         }
 
         @Override public void onCancel(DialogInterface dialog) {
-            finish(false, true, true);
+            finish(false, false, false);
         }
 
-        void finish(boolean grant, boolean save, boolean syncBroker) {
+        void finish(boolean grant, boolean save, boolean unusedSyncBroker) {
             if (completed || !pending.containsKey(token)) return;
             completed = true;
             pending.remove(token);
@@ -314,7 +296,6 @@ public final class SdPermissionController {
                 if (!choices.isEmpty()) {
                     try {
                         state.decide(choices);
-                        if (syncBroker) syncBrokerBestEffort(choices);
                     } catch (RuntimeException failure) {
                         System.err.println("SDPERMISSION=save_failed|type=" + failure.getClass().getName());
                     }
@@ -375,7 +356,6 @@ public final class SdPermissionController {
                         }
                         try {
                             state.decide(choices);
-                            syncBrokerBestEffort(choices);
                             System.err.println("SDPERMISSION=settings_saved|count=" + choices.size());
                         } catch (RuntimeException failure) {
                             System.err.println("SDPERMISSION=save_failed|type=" + failure.getClass().getName());

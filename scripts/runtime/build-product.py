@@ -67,6 +67,7 @@ sources.append(repo/'scripts/device/SdTls.java')
 sources.append(repo/'scripts/device/SdDownloadsProvider.java')
 sources.append(repo/'native/media/gstreamer-player/SdMediaDataSource.java')
 sources.append(repo/'scripts/device/SdMediaCodec.java')
+sources.append(repo/'scripts/device/com/android/webview/chromium/WebViewChromiumFactoryProviderForP.java')
 with (args.output / 'javac.log').open('xb') as log:
     subprocess.run([str(java / 'javac'), '--release', '8', '-encoding', 'UTF-8', '-nowarn',
                     '-cp', os.pathsep.join([str(voip_references / 'references.jar'), str(fw)]),

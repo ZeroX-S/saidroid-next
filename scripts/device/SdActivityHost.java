@@ -15,7 +15,7 @@ public final class SdActivityHost {
     // Process-local endpoint for PackageManager.buildRequestPermissionsIntent.
     static final String PERMISSION_CONTROLLER_PACKAGE="org.saildroid.permissioncontroller";
     static final long TRANSITION_DRAW_TIMEOUT_MS=5000L;
-    private static final ArrayList<Entry> stack=new ArrayList<Entry>();
+    private static final List<Entry> stack=Collections.synchronizedList(new ArrayList<Entry>());
     private static final ArrayList<Entry> pendingStops=new ArrayList<Entry>();
     private static final ArrayList<Entry> pendingDestroys=new ArrayList<Entry>();
     private static Handler transitionHandler;
@@ -155,6 +155,35 @@ public final class SdActivityHost {
     }
     public static void requireActivity(IBinder token){find(token);}
     public static boolean isTop(IBinder token){return !stack.isEmpty()&&stack.get(stack.size()-1).token==token;}
+    public static IBinder topDrawnOrActiveToken(){
+        synchronized(stack){
+            for(int i=stack.size()-1;i>=0;i--){
+                Entry e=stack.get(i);
+                if(e.activity!=null&&e.activity.isFinishing())continue;
+                if(SdWindowSession.hasDrawnWindow(e.token))return e.token;
+            }
+            for(int i=stack.size()-1;i>=0;i--){
+                Entry e=stack.get(i);
+                if(e.activity==null||!e.activity.isFinishing())return e.token;
+            }
+            return null;
+        }
+    }
+    public static boolean isTaskRootToken(IBinder token,java.util.Set<IBinder> fallbackOrderedTokens){
+        if(token==null)return false;
+        synchronized(stack){
+            if(!stack.isEmpty()){
+                for(int i=0;i<stack.size();i++){
+                    Entry e=stack.get(i);
+                    if(e.activity!=null&&e.activity.isFinishing())continue;
+                    return e.token==token;
+                }
+                return stack.get(0).token==token;
+            }
+        }
+        return fallbackOrderedTokens!=null&&!fallbackOrderedTokens.isEmpty()
+                &&fallbackOrderedTokens.iterator().next()==token;
+    }
     public static ComponentName component(IBinder token){Entry e=find(token);return new ComponentName(e.info.packageName,e.info.name);}
     public static String packageNameForToken(IBinder token){Entry e=findOrNull(token);return e==null?null:e.info.packageName;}
     public static ComponentName callingActivity(IBinder token){
@@ -776,6 +805,16 @@ public final class SdActivityHost {
         if(intent==null)return;
         post(new Runnable(){public void run(){
             try{
+                if(callerPackage==null||!SdApkPackage.NAME.equals(callerPackage)){
+                    List<ResolveInfo> resolved=SdApkPackage.resolveActivities(intent,intent.getType(),0);
+                    if(resolved.isEmpty()||resolved.get(0)==null||resolved.get(0).activityInfo==null){
+                        throw new SecurityException("Cross-app target Activity not found");
+                    }
+                    ActivityInfo target=resolved.get(0).activityInfo;
+                    if(!target.enabled||!target.exported||(target.permission!=null&&!target.permission.isEmpty())){
+                        throw new SecurityException("Cross-app target Activity is not exported or requires permission: "+target.name);
+                    }
+                }
                 int before=stack.size();
                 launch(intent,null,null,-1,null,callerPackage!=null&&!callerPackage.isEmpty()?callerPackage:SdApkPackage.NAME);
                 if(token!=null&&!token.isEmpty()&&stack.size()>before){

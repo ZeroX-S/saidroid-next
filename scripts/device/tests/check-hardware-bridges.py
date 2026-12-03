@@ -199,7 +199,7 @@ public final class HardwareBridgesProbe {
         try {
             require(mgr.isEnabled(), "BT manager should report enabled");
             require(mgr.getState() == BluetoothAdapter.STATE_ON, "BT state should be ON");
-            require("AA:BB:CC:DD:EE:FF".equals(mgr.getAddress()), "BT address mismatch");
+            require("02:00:00:00:00:00".equals(mgr.getAddress()), "BT address mismatch: expected API 28 placeholder MAC");
             require("Pixel3a-SFOS".equals(mgr.getName()), "BT name mismatch");
 
             IBluetooth adapter = mgr.registerAdapter(null);

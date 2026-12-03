@@ -414,6 +414,12 @@ static void environment(const fs::path &root) {
 static bool valid(const std::string &s) {
   return valid_package_ident(s);
 }
+static fs::path app_runtime_dir(const std::string &package) {
+  fs::path dir = runtime_dir() / "apps" / package;
+  fs::create_directories(dir);
+  chmod(dir.c_str(), 0700);
+  return dir;
+}
 static std::string prepare_app_jit_profile(const std::string &package) {
   try {
     fs::path prof_dir = fs::path("/home/art/data/cur_profile") / package;
@@ -632,6 +638,7 @@ int sd_host_post_fork_setup(
                 role = process.empty() ? "activity" : "service";
     if (setsid() < 0 && getpgrp() != getpid())
       throw std::runtime_error("Cannot establish host process group");
+    fs::path app_rt = app_runtime_dir(package);
     Json record = {{"package", package},
                    {"role", role},
                    {"service", service},
@@ -643,7 +650,7 @@ int sd_host_post_fork_setup(
                    {"owner_launch_id", owner},
                    {"component", root.string()},
                    {"app_id", id},
-                   {"socket", (runtime_dir() /
+                   {"socket", (app_rt /
                                ("window-" + launch.substr(0, 20) + ".sock"))
                                   .string()}};
     fs::path logdir = "/home/art/data/logs/" + package;
@@ -704,7 +711,7 @@ int sd_host_post_fork_setup(
       fs::create_directories(data / child);
       chmod((data / child).c_str(), 0700);
     }
-    for (auto key : {"SAILDROID_HEADLESS", "SAILDROID_STARTUP_ICON",
+    for (auto key : {"LD_PRELOAD", "SAILDROID_HEADLESS", "SAILDROID_STARTUP_ICON",
                      "SAILDROID_DESKTOP_ID"})
       unsetenv(key);
     env("SAILDROID_PACKAGE", package);
@@ -813,7 +820,7 @@ static std::vector<std::string> build_common_art_args(const fs::path &root,
       "-Dsaidroid.ime.library=" + (root / "lib/libsdmaliit.so").string(),
       "-Dsaidroid.native.runtime=" + (root / "android-libs").string()};
   if (app_heap_policy) {
-    int initial_mb = 32, min_free_mb = 8, max_free_mb = 48;
+    int initial_mb = 96, min_free_mb = 12, max_free_mb = 64, max_mb = 512;
     double target = 0.75;
     const char *source = "default";
     if (manifest.contains("art_heap_policy")) {
@@ -823,27 +830,42 @@ static std::vector<std::string> build_common_art_args(const fs::path &root,
       initial_mb = policy.at("initial_mb").get<int>();
       min_free_mb = policy.at("min_free_mb").get<int>();
       max_free_mb = policy.at("max_free_mb").get<int>();
+      if (policy.contains("max_mb"))
+        max_mb = policy.at("max_mb").get<int>();
       target = policy.at("target_utilization").get<double>();
       source = "runtime-json";
     }
-    if (initial_mb < 2 || initial_mb > 64 || min_free_mb < 1 ||
-        max_free_mb < min_free_mb || max_free_mb > 64 || target < 0.1 ||
-        target > 0.95)
+    if (initial_mb < 2 || initial_mb > 128 || min_free_mb < 1 ||
+        max_free_mb < min_free_mb || max_free_mb > 128 ||
+        max_mb < 128 || max_mb > 1024 || max_mb < initial_mb ||
+        target < 0.1 || target > 0.95)
       throw std::runtime_error("Unsupported ART heap policy values");
     char utilization[32];
     snprintf(utilization, sizeof(utilization), "%.2f", target);
+    long ncpu = std::max(sysconf(_SC_NPROCESSORS_CONF),
+                         sysconf(_SC_NPROCESSORS_ONLN));
+    unsigned par_gc = (ncpu >= 6) ? 4u : (ncpu >= 4 ? 3u : 2u);
+    unsigned conc_gc = (ncpu >= 6) ? 2u : 1u;
     args.push_back("-Xms" + std::to_string(initial_mb) + "m");
+    args.push_back("-Xmx" + std::to_string(max_mb) + "m");
     args.push_back("-XX:HeapMinFree=" + std::to_string(min_free_mb) + "m");
     args.push_back("-XX:HeapMaxFree=" + std::to_string(max_free_mb) + "m");
     args.push_back(std::string("-XX:HeapTargetUtilization=") + utilization);
+    args.push_back("-XX:ParallelGCThreads=" + std::to_string(par_gc));
+    args.push_back("-XX:ConcGCThreads=" + std::to_string(conc_gc));
+    args.push_back("-XX:FastClassNotFoundException=true");
     args.push_back("-Xjitthreshold:2500");
     args.push_back("-Xjitwarmupthreshold:1250");
     args.push_back("-Xjitmaxsize:32m");
     args.push_back("-Xjitsaveprofilinginfo");
     std::cerr << "SDHOST=heap_policy|initial_mb=" << initial_mb
               << "|min_free_mb=" << min_free_mb
-              << "|max_free_mb=" << max_free_mb << "|target=" << utilization
-              << "|max_heap=unchanged|source=" << source << '\n';
+              << "|max_free_mb=" << max_free_mb
+              << "|max_mb=" << max_mb
+              << "|par_gc=" << par_gc
+              << "|conc_gc=" << conc_gc
+              << "|target=" << utilization
+              << "|source=" << source << '\n';
   }
   if (manifest.contains("private_art_agent")) {
     auto art_library = fs::canonical(root / "lib/libart.so");
@@ -881,8 +903,16 @@ int main(int argc, char **argv) {
       int idx = (std::string(argv[2]) == "--") ? 3 : 2;
       if (idx >= argc)
         throw std::runtime_error("Missing command for --aot-idle");
+      auto root = own_root();
+      std::error_code ec;
+      fs::path expected = fs::canonical(root / "compiler/bin/dex2oat", ec);
+      fs::path requested = fs::canonical(fs::path(argv[idx]), ec);
+      if (ec || expected.empty() || requested != expected)
+        throw std::runtime_error("AOT idle only allows built-in dex2oat");
+      struct rlimit zero_nice = {0, 0};
+      (void)setrlimit(RLIMIT_NICE, &zero_nice);
       sd_sched_apply_tier(0, TIER_AOT_IDLE, false);
-      execvp(argv[idx], &argv[idx]);
+      execv(expected.c_str(), &argv[idx]);
       throw std::runtime_error("AOT idle exec failed");
     }
     auto root = own_root();
@@ -983,6 +1013,7 @@ int main(int argc, char **argv) {
       Json manifest = read_json(root / "runtime.json");
       std::vector<std::string> args =
           build_common_art_args(root, manifest, true, nullptr);
+      args.push_back("-Xzygote");
       args.push_back("-cp");
       args.push_back((root / "lib/runtime.jar").string());
       args.push_back("SdRuntime");
@@ -1060,6 +1091,7 @@ int main(int argc, char **argv) {
                   launch = nonce();
       if (setsid() < 0 && getpgrp() != getpid())
         throw std::runtime_error("Cannot establish host process group");
+      fs::path app_rt = app_runtime_dir(package);
       Json record = {{"package", package},
                      {"role", "broker"},
                      {"service", ""},
@@ -1071,11 +1103,11 @@ int main(int argc, char **argv) {
                      {"owner_launch_id", ""},
                      {"component", root.string()},
                      {"app_id", id},
-                     {"socket", (runtime_dir() /
+                     {"socket", (app_rt /
                                  ("window-" + launch.substr(0, 20) + ".sock"))
                                     .string()},
                      {"ready_file",
-                      (runtime_dir() /
+                      (app_rt /
                        ("registry-ready-" + launch.substr(0, 20)))
                           .string()}};
       fs::path logdir = "/home/art/data/logs/" + package;
@@ -1218,6 +1250,7 @@ int main(int argc, char **argv) {
                                          : "service";
     if (setsid() < 0 && getpgrp() != getpid())
       throw std::runtime_error("Cannot establish host process group");
+    fs::path app_rt = app_runtime_dir(package);
     Json record = {{"package", package},
                    {"role", role},
                    {"service", service},
@@ -1229,7 +1262,7 @@ int main(int argc, char **argv) {
                    {"owner_launch_id", owner},
                    {"component", root.string()},
                    {"app_id", id},
-                   {"socket", (runtime_dir() /
+                   {"socket", (app_rt /
                                ("window-" + launch.substr(0, 20) + ".sock"))
                                   .string()}};
     fs::path logdir = "/home/art/data/logs/" + package;
@@ -1241,7 +1274,7 @@ int main(int argc, char **argv) {
       record["app_record_sha256"] = app.at("_record_sha256");
     if (broker)
       record["ready_file"] =
-          (runtime_dir() / ("registry-ready-" + launch.substr(0, 20))).string();
+          (app_rt / ("registry-ready-" + launch.substr(0, 20))).string();
     auto v =
         call(bus, "RegisterHost",
              g_variant_new("(ss)", instance.c_str(), record.dump().c_str()));

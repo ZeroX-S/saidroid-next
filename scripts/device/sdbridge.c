@@ -295,7 +295,14 @@ Java_SdBridge_loadBionicLibrary(JNIEnv* env, jclass cls, jstring jpath, jstring 
                     (*env)->ReleaseStringUTFChars(env, jdirs, dirs);
                     return JNI_FALSE;
                 }
-                set_paths(private_system_font_path);
+                void (*set_font_hook)(bool (*)(char **)) = dlsym(RTLD_DEFAULT, "sd_path_sandbox_set_font_override");
+                bool (*combined_override)(char **) = dlsym(RTLD_DEFAULT, "sd_bionic_path_override");
+                if (set_font_hook && combined_override) {
+                    set_font_hook(private_system_font_path);
+                    set_paths(combined_override);
+                } else {
+                    set_paths(private_system_font_path);
+                }
                 if (sd_import_host_product_properties(gh) < 0) {
                     (*env)->ReleaseStringUTFChars(env, jpath, path);
                     (*env)->ReleaseStringUTFChars(env, jdirs, dirs);
@@ -833,4 +840,25 @@ JNIEXPORT jlong JNICALL Java_SdBridge_lastThawMonoMs(JNIEnv *env, jclass cls) {
     (void)cls;
     int64_t (*fn)(void) = (int64_t (*)(void))dlsym(RTLD_DEFAULT, "sd_last_thaw_mono_ms");
     return fn ? (jlong)fn() : 0;
+}
+
+JNIEXPORT jboolean JNICALL Java_SdBridge_isPathSandboxAllowed(JNIEnv *env, jclass cls, jstring jpath, jboolean writeMode) {
+    (void)cls;
+    if (!jpath) return JNI_TRUE;
+    typedef int (*check_fn)(const char *);
+    static check_fn read_check = NULL;
+    static check_fn write_check = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        read_check = (check_fn)dlsym(RTLD_DEFAULT, "sd_path_sandbox_allowed");
+        write_check = (check_fn)dlsym(RTLD_DEFAULT, "sd_path_sandbox_allowed_write");
+        resolved = 1;
+    }
+    check_fn fn = writeMode ? (write_check ? write_check : read_check) : read_check;
+    if (!fn) return JNI_TRUE;
+    const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
+    if (!path) return JNI_FALSE;
+    int allowed = fn(path);
+    (*env)->ReleaseStringUTFChars(env, jpath, path);
+    return allowed ? JNI_TRUE : JNI_FALSE;
 }

@@ -37,8 +37,16 @@ if arguments.check:
     assert sorted(actual) == sorted(expected), (
         'Core JNI linker mappings differ from release '+arguments.release_id+
         '. Run prepare-core-linker.py before sealing the payload')
+    for line in original_lines:
+        m = re.search(r'/opt/saildroid/releases/([a-z0-9][a-z0-9.-]*)', line)
+        assert not m or m.group(1) == arguments.release_id, (
+            f'Stale release path in runtime.cfg: {line} (expected {arguments.release_id})')
     print('API28_CORE_LINKER_VERIFIED', arguments.release_id)
     raise SystemExit(0)
+lines = [
+    re.sub(r'/opt/saildroid/releases/[a-z0-9][a-z0-9.-]*', installed, line)
+    for line in lines
+]
 lines.extend(mappings)
 config.write_text('\n'.join(lines)+'\n')
 config.chmod(0o644)

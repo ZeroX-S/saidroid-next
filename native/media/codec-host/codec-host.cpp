@@ -100,8 +100,22 @@ static const SdCodecInventory &cached_inventory() {
   return inv;
 }
 
+static std::string bytes_to_hex(const std::vector<uint8_t> &bytes) {
+  static const char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (uint8_t b : bytes) {
+    out.push_back(kHex[(b >> 4) & 0xf]);
+    out.push_back(kHex[b & 0xf]);
+  }
+  return out;
+}
+
 static std::string input_caps_for_mime(const std::string &mime, int width, int height,
-                                       int sample_rate, int channels) {
+                                       int sample_rate, int channels,
+                                       const std::vector<uint8_t> &csd,
+                                       bool *csd_embedded) {
+  if (csd_embedded) *csd_embedded = false;
   if (mime == "video/avc") {
     return "video/x-h264,stream-format=byte-stream,alignment=au";
   }
@@ -125,16 +139,26 @@ static std::string input_caps_for_mime(const std::string &mime, int width, int h
   }
   if (mime == "audio/mp4a-latm") {
     std::ostringstream oss;
-    oss << "audio/mpeg,mpegversion=4";
+    oss << "audio/mpeg,mpegversion=4,stream-format=raw";
     if (sample_rate > 0) oss << ",rate=" << sample_rate;
     if (channels > 0) oss << ",channels=" << channels;
+    if (!csd.empty()) {
+      oss << ",codec_data=(buffer)" << bytes_to_hex(csd);
+      if (csd_embedded) *csd_embedded = true;
+    }
     return oss.str();
   }
   if (mime == "audio/mpeg") {
     return "audio/mpeg,mpegversion=1,layer=3";
   }
   if (mime == "audio/opus") {
-    return "audio/x-opus";
+    std::ostringstream oss;
+    oss << "audio/x-opus";
+    if (!csd.empty()) {
+      oss << ",codec_data=(buffer)" << bytes_to_hex(csd);
+      if (csd_embedded) *csd_embedded = true;
+    }
+    return oss.str();
   }
   return "";
 }
@@ -166,11 +190,49 @@ static std::string software_fallback_factory(const std::string &mime) {
 
 struct OutputFrame {
   std::vector<uint8_t> data;
+  GstSample *sample = nullptr; // Zero-copy Surface render sample (Perf #2)
+  size_t logical_size = 0;
   int width = 0;
   int height = 0;
   int stride = 0;
   int64_t pts_us = 0;
   bool eos = false;
+
+  OutputFrame() = default;
+  OutputFrame(const OutputFrame &) = delete;
+  OutputFrame &operator=(const OutputFrame &) = delete;
+  OutputFrame(OutputFrame &&o) noexcept
+      : data(std::move(o.data)),
+        sample(o.sample),
+        logical_size(o.logical_size),
+        width(o.width),
+        height(o.height),
+        stride(o.stride),
+        pts_us(o.pts_us),
+        eos(o.eos) {
+    o.sample = nullptr;
+  }
+  OutputFrame &operator=(OutputFrame &&o) noexcept {
+    if (this != &o) {
+      if (sample) gst_sample_unref(sample);
+      data = std::move(o.data);
+      sample = o.sample;
+      logical_size = o.logical_size;
+      width = o.width;
+      height = o.height;
+      stride = o.stride;
+      pts_us = o.pts_us;
+      eos = o.eos;
+      o.sample = nullptr;
+    }
+    return *this;
+  }
+  ~OutputFrame() {
+    if (sample) {
+      gst_sample_unref(sample);
+      sample = nullptr;
+    }
+  }
 };
 
 } // namespace
@@ -188,14 +250,17 @@ struct SdCodecSession {
   int channels = 2;
   std::vector<uint8_t> csd;
   bool csd_sent = false;
+  bool csd_in_caps = false;
   void *window = nullptr;
   int last_geom_w = 0;
   int last_geom_h = 0;
   std::string active_factory;
 
   std::mutex lock;
+  std::mutex surface_lock;
   std::condition_variable input_cv;
   std::condition_variable output_cv;
+  std::condition_variable space_cv;
   bool started = false;
   bool stopping = false;
   bool format_changed_pending = false;
@@ -205,6 +270,7 @@ struct SdCodecSession {
   std::vector<std::vector<uint8_t>> input_slots;
   std::vector<bool> input_owned_by_client;
   std::vector<std::vector<uint8_t>> output_slots;
+  std::vector<size_t> output_slot_sizes;
   std::vector<bool> output_owned_by_client;
   std::vector<OutputFrame> output_slot_frames;
   std::deque<OutputFrame> ready_frames;
@@ -221,6 +287,7 @@ struct SdCodecSession {
     input_slots.resize(kNumSlots);
     input_owned_by_client.assign(kNumSlots, false);
     output_slots.resize(kNumSlots);
+    output_slot_sizes.assign(kNumSlots, 0);
     output_owned_by_client.assign(kNumSlots, false);
     output_slot_frames.resize(kNumSlots);
     for (int i = 0; i < kNumSlots; ++i) {
@@ -230,6 +297,7 @@ struct SdCodecSession {
 
   ~SdCodecSession() {
     teardown_pipeline();
+    std::lock_guard<std::mutex> sg(surface_lock);
     if (window && g_window_release) {
       g_window_release(window);
       window = nullptr;
@@ -244,6 +312,7 @@ struct SdCodecSession {
     }
     input_cv.notify_all();
     output_cv.notify_all();
+    space_cv.notify_all();
     if (pipeline) {
       gst_element_set_state(pipeline, GST_STATE_NULL);
       gst_object_unref(pipeline);
@@ -254,10 +323,15 @@ struct SdCodecSession {
     std::lock_guard<std::mutex> g(lock);
     stopping = false;
     ready_frames.clear();
+    for (auto &f : output_slot_frames) f = OutputFrame();
     std::fill(input_owned_by_client.begin(), input_owned_by_client.end(), false);
     std::fill(output_owned_by_client.begin(), output_owned_by_client.end(), false);
+    std::fill(output_slot_sizes.begin(), output_slot_sizes.end(), 0);
   }
 };
+
+static void post_async_input_available(SdCodecSession *s);
+static void post_async_output_available(SdCodecSession *s);
 
 static GstFlowReturn on_codec_sample(GstAppSink *sink, gpointer user_data) {
   auto *s = static_cast<SdCodecSession *>(user_data);
@@ -276,91 +350,106 @@ static GstFlowReturn on_codec_sample(GstAppSink *sink, gpointer user_data) {
                      ? static_cast<int64_t>(GST_BUFFER_PTS(buf) / GST_USECOND)
                      : 0;
 
-  if (s->desc.is_video) {
+  bool kept_sample = false;
+  if (s->desc.is_encoder) {
+    GstMapInfo map;
+    if (gst_buffer_map(buf, &map, GST_MAP_READ)) {
+      frame.data.assign(map.data, map.data + map.size);
+      frame.logical_size = map.size;
+      gst_buffer_unmap(buf, &map);
+    }
+  } else if (s->desc.is_video) {
     GstVideoInfo vinfo;
-    GstVideoFrame vframe;
-    if (gst_video_info_from_caps(&vinfo, caps) &&
-        gst_video_frame_map(&vframe, &vinfo, buf, GST_MAP_READ)) {
+    if (gst_video_info_from_caps(&vinfo, caps)) {
       frame.width = GST_VIDEO_INFO_WIDTH(&vinfo);
       frame.height = GST_VIDEO_INFO_HEIGHT(&vinfo);
       if (s->window) {
-        // RGBA tight or row-strided copy for ANativeWindow_lock
-        int stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 0);
+        // Perf #2: hold GstSample directly for Surface mode; map straight into
+        // ANativeWindow_lock on releaseOutputBuffer(render=true) (saves 2x 8MB/frame).
         frame.stride = frame.width * 4;
-        frame.data.resize(static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height));
-        const uint8_t *src = static_cast<const uint8_t *>(GST_VIDEO_FRAME_PLANE_DATA(&vframe, 0));
-        for (int y = 0; y < frame.height; ++y) {
-          memcpy(frame.data.data() + static_cast<size_t>(y) * frame.stride,
-                 src + static_cast<size_t>(y) * stride,
-                 static_cast<size_t>(frame.stride));
-        }
+        frame.logical_size = static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height);
+        frame.sample = sample;
+        kept_sample = true;
       } else {
-        // NV12 planar copy (Y + interleaved UV) for ByteBuffer callers
-        int y_stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 0);
-        int uv_stride = GST_VIDEO_FRAME_N_PLANES(&vframe) > 1
-                            ? GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 1)
-                            : 0;
-        frame.stride = frame.width;
-        size_t y_bytes = static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height);
-        size_t uv_bytes = y_bytes / 2;
-        frame.data.resize(y_bytes + uv_bytes);
-        const uint8_t *y_src = static_cast<const uint8_t *>(GST_VIDEO_FRAME_PLANE_DATA(&vframe, 0));
-        for (int y = 0; y < frame.height; ++y) {
-          memcpy(frame.data.data() + static_cast<size_t>(y) * frame.width,
-                 y_src + static_cast<size_t>(y) * y_stride,
-                 static_cast<size_t>(frame.width));
-        }
-        if (uv_stride > 0 && GST_VIDEO_FRAME_N_PLANES(&vframe) > 1) {
-          const uint8_t *uv_src =
-              static_cast<const uint8_t *>(GST_VIDEO_FRAME_PLANE_DATA(&vframe, 1));
-          int uv_h = frame.height / 2;
-          for (int y = 0; y < uv_h; ++y) {
-            memcpy(frame.data.data() + y_bytes + static_cast<size_t>(y) * frame.width,
-                   uv_src + static_cast<size_t>(y) * uv_stride,
+        GstVideoFrame vframe;
+        if (gst_video_frame_map(&vframe, &vinfo, buf, GST_MAP_READ)) {
+          int y_stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 0);
+          int uv_stride = GST_VIDEO_FRAME_N_PLANES(&vframe) > 1
+                              ? GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 1)
+                              : 0;
+          frame.stride = frame.width;
+          size_t y_bytes = static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height);
+          size_t uv_bytes = y_bytes / 2;
+          frame.data.resize(y_bytes + uv_bytes);
+          frame.logical_size = frame.data.size();
+          const uint8_t *y_src = static_cast<const uint8_t *>(GST_VIDEO_FRAME_PLANE_DATA(&vframe, 0));
+          for (int y = 0; y < frame.height; ++y) {
+            memcpy(frame.data.data() + static_cast<size_t>(y) * frame.width,
+                   y_src + static_cast<size_t>(y) * y_stride,
                    static_cast<size_t>(frame.width));
           }
+          if (uv_stride > 0 && GST_VIDEO_FRAME_N_PLANES(&vframe) > 1) {
+            const uint8_t *uv_src =
+                static_cast<const uint8_t *>(GST_VIDEO_FRAME_PLANE_DATA(&vframe, 1));
+            int uv_h = frame.height / 2;
+            for (int y = 0; y < uv_h; ++y) {
+              memcpy(frame.data.data() + y_bytes + static_cast<size_t>(y) * frame.width,
+                     uv_src + static_cast<size_t>(y) * uv_stride,
+                     static_cast<size_t>(frame.width));
+            }
+          }
+          gst_video_frame_unmap(&vframe);
         }
       }
-      gst_video_frame_unmap(&vframe);
     }
   } else {
     GstMapInfo map;
     if (gst_buffer_map(buf, &map, GST_MAP_READ)) {
       frame.data.assign(map.data, map.data + map.size);
+      frame.logical_size = map.size;
       gst_buffer_unmap(buf, &map);
     }
   }
-  gst_sample_unref(sample);
+  if (!kept_sample) {
+    gst_sample_unref(sample);
+  }
 
+  bool async_cb = false;
   {
-    std::lock_guard<std::mutex> g(s->lock);
-    if (s->stopping) return GST_FLOW_FLUSHING;
-    if (s->desc.is_video && frame.width > 0 && frame.height > 0 &&
+    std::unique_lock<std::mutex> g(s->lock);
+    // Backpressure instead of silently dropping decoded frames (P1-6).
+    s->space_cv.wait(g, [&]() {
+      return s->stopping || !s->started || s->ready_frames.size() < 16;
+    });
+    if (s->stopping || !s->started) return GST_FLOW_FLUSHING;
+    if (s->desc.is_video && !s->desc.is_encoder && frame.width > 0 && frame.height > 0 &&
         (frame.width != s->out_width || frame.height != s->out_height)) {
       s->out_width = frame.width;
       s->out_height = frame.height;
       s->out_stride = frame.stride;
       s->format_changed_pending = true;
     }
-    if (s->ready_frames.size() >= 16) {
-      s->ready_frames.pop_front();
-    }
     s->ready_frames.push_back(std::move(frame));
+    async_cb = s->async_callback;
   }
   s->output_cv.notify_one();
+  if (async_cb) post_async_output_available(s);
   return GST_FLOW_OK;
 }
 
 static void on_codec_eos(GstAppSink *, gpointer user_data) {
   auto *s = static_cast<SdCodecSession *>(user_data);
+  bool async_cb = false;
   {
     std::lock_guard<std::mutex> g(s->lock);
     s->eos_received = true;
     OutputFrame eos_frame;
     eos_frame.eos = true;
     s->ready_frames.push_back(std::move(eos_frame));
+    async_cb = s->async_callback;
   }
   s->output_cv.notify_all();
+  if (async_cb) post_async_output_available(s);
 }
 
 SdCodecInventory sd_probe_codec_inventory() {
@@ -389,9 +478,13 @@ SdCodecInventory sd_probe_codec_inventory() {
       {"audio/opus", "opus", "opusparse", "", "", "opusdec", "avdec_opus", false},
   };
 
-  bool has_droid_vdec = allow_hw && has_gst_factory("droidvdec");
-  bool has_droid_venc = allow_hw && has_gst_factory("droidvenc");
-  bool has_droid_adec = allow_hw && has_gst_factory("droidadec");
+  // In-process gst-droid conflicts with SailDroid's libhybris/EGL bridge unless
+  // explicitly opted in via SAILDROID_CODEC_ENABLE_DROID=1 (P1-6).
+  const char *enable_droid = getenv("SAILDROID_CODEC_ENABLE_DROID");
+  bool allow_droid = allow_hw && enable_droid && strcmp(enable_droid, "1") == 0;
+  bool has_droid_vdec = allow_droid && has_gst_factory("droidvdec");
+  bool has_droid_venc = allow_droid && has_gst_factory("droidvenc");
+  bool has_droid_adec = allow_droid && has_gst_factory("droidadec");
   bool any_v4l2 = false;
 
   for (const auto &sp : kDecoders) {
@@ -560,21 +653,40 @@ int sd_codec_session_configure(SdCodecSession *s, const char *mime, int width, i
 
 static bool build_and_start_pipeline(SdCodecSession *s, const std::string &factory_name) {
   if (!gst_ready()) return false;
-  std::string in_caps_str =
-      input_caps_for_mime(s->mime, s->width, s->height, s->sample_rate, s->channels);
   std::ostringstream desc;
-  desc << "appsrc name=src is-live=false format=time block=false";
-  if (!in_caps_str.empty()) desc << " caps=\"" << in_caps_str << "\"";
-  if (!s->desc.gst_parser.empty() && has_gst_factory(s->desc.gst_parser.c_str())) {
-    desc << " ! " << s->desc.gst_parser;
-  }
-  desc << " ! " << factory_name;
-  if (s->desc.is_video) {
-    desc << " ! videoconvert ! video/x-raw,format=" << (s->window ? "RGBA" : "NV12");
+  s->csd_in_caps = false;
+  if (s->desc.is_encoder) {
+    // Incomplete #1: Video encoder pipeline branch (raw NV12 -> encoder -> bitstream).
+    int enc_w = s->width > 0 ? s->width : 640;
+    int enc_h = s->height > 0 ? s->height : 480;
+    desc << "appsrc name=src is-live=false format=time block=true max-bytes=8388608"
+         << " caps=\"video/x-raw,format=NV12,width=" << enc_w
+         << ",height=" << enc_h << ",framerate=30/1\""
+         << " ! videoconvert ! " << factory_name;
+    if (factory_name == "x264enc") {
+      desc << " tune=zerolatency byte-stream=true";
+    }
+    if (!s->desc.gst_parser.empty() && has_gst_factory(s->desc.gst_parser.c_str())) {
+      desc << " ! " << s->desc.gst_parser;
+    }
+    desc << " ! appsink name=sink sync=false emit-signals=false drop=false max-buffers=8";
   } else {
-    desc << " ! audioconvert ! audio/x-raw,format=S16LE";
+    std::string in_caps_str =
+        input_caps_for_mime(s->mime, s->width, s->height, s->sample_rate, s->channels,
+                            s->csd, &s->csd_in_caps);
+    desc << "appsrc name=src is-live=false format=time block=true max-bytes=8388608";
+    if (!in_caps_str.empty()) desc << " caps=\"" << in_caps_str << "\"";
+    if (!s->desc.gst_parser.empty() && has_gst_factory(s->desc.gst_parser.c_str())) {
+      desc << " ! " << s->desc.gst_parser;
+    }
+    desc << " ! " << factory_name;
+    if (s->desc.is_video) {
+      desc << " ! videoconvert ! video/x-raw,format=" << (s->window ? "RGBA" : "NV12");
+    } else {
+      desc << " ! audioconvert ! audio/x-raw,format=S16LE";
+    }
+    desc << " ! appsink name=sink sync=false emit-signals=false drop=false max-buffers=8";
   }
-  desc << " ! appsink name=sink sync=false emit-signals=false drop=false max-buffers=8";
 
   GError *err = nullptr;
   GstElement *pipe = gst_parse_launch(desc.str().c_str(), &err);
@@ -633,16 +745,29 @@ int sd_codec_session_start(SdCodecSession *s) {
     fprintf(stderr, "SDCODEC=hw_fallback_sw|codec=%s|from=%s|to=%s\n",
             s->desc.android_name.c_str(), s->desc.gst_factory.c_str(), sw.c_str());
   }
+  bool async_cb = false;
   {
     std::lock_guard<std::mutex> g(s->lock);
     s->started = true;
     s->eos_pushed = false;
     s->eos_received = false;
-    s->csd_sent = false;
+    s->csd_sent = s->csd_in_caps;
     s->format_changed_pending = false;
     s->out_width = 0;
     s->out_height = 0;
+    // Pre-allocate stable output slot buffers so legacy getOutputBuffers() after start()
+    // returns valid ByteBuffers (P1-6).
+    size_t pre_cap = s->desc.is_video
+                         ? std::max<size_t>(256 * 1024, static_cast<size_t>(std::max(1, s->width)) *
+                                                            static_cast<size_t>(std::max(1, s->height)) * 3 / 2)
+                         : 64 * 1024;
+    for (int i = 0; i < kNumSlots; ++i) {
+      if (s->output_slots[i].size() < pre_cap) s->output_slots[i].resize(pre_cap);
+      s->output_slot_sizes[i] = 0;
+    }
+    async_cb = s->async_callback;
   }
+  if (async_cb) post_async_input_available(s);
   fprintf(stderr, "SDCODEC=started|codec=%s|mime=%s|factory=%s|surface=%s\n",
           s->desc.android_name.c_str(), s->mime.c_str(), s->active_factory.c_str(),
           s->window ? "yes" : "bytebuffer");
@@ -657,15 +782,43 @@ int sd_codec_session_stop(SdCodecSession *s) {
 
 int sd_codec_session_flush(SdCodecSession *s) {
   if (!s) return -22;
+  GstElement *src = nullptr;
   bool was_started = false;
+  bool async_cb = false;
   {
     std::lock_guard<std::mutex> g(s->lock);
     was_started = s->started;
+    async_cb = s->async_callback;
+    if (was_started && s->appsrc) {
+      src = static_cast<GstElement *>(gst_object_ref(s->appsrc));
+    }
   }
-  if (was_started) {
-    return sd_codec_session_start(s);
+  if (!was_started) return 0;
+  // Perf #2: lightweight GStreamer flush events avoid full pipeline teardown/recreate on seek.
+  if (src) {
+    bool ok = gst_element_send_event(src, gst_event_new_flush_start()) != FALSE &&
+              gst_element_send_event(src, gst_event_new_flush_stop(TRUE)) != FALSE;
+    gst_object_unref(src);
+    if (ok) {
+      {
+        std::lock_guard<std::mutex> g(s->lock);
+        s->ready_frames.clear();
+        for (auto &f : s->output_slot_frames) f = OutputFrame();
+        std::fill(s->input_owned_by_client.begin(), s->input_owned_by_client.end(), false);
+        std::fill(s->output_owned_by_client.begin(), s->output_owned_by_client.end(), false);
+        std::fill(s->output_slot_sizes.begin(), s->output_slot_sizes.end(), 0);
+        s->eos_pushed = false;
+        s->eos_received = false;
+        s->csd_sent = s->csd_in_caps;
+      }
+      s->input_cv.notify_all();
+      s->output_cv.notify_all();
+      s->space_cv.notify_all();
+      if (async_cb) post_async_input_available(s);
+      return 0;
+    }
   }
-  return 0;
+  return sd_codec_session_start(s);
 }
 
 int sd_codec_session_dequeue_input(SdCodecSession *s, int64_t timeout_us) {
@@ -706,6 +859,7 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
   bool send_eos = (flags & kFlagEndOfStream) != 0;
   bool is_csd = (flags & kFlagCodecConfig) != 0;
 
+  bool async_cb = false;
   {
     std::lock_guard<std::mutex> g(s->lock);
     if (!s->started || !s->appsrc) {
@@ -713,30 +867,38 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
       s->input_cv.notify_one();
       return -38;
     }
-    src = s->appsrc;
+    src = static_cast<GstElement *>(gst_object_ref(s->appsrc));
     auto &slot = s->input_slots[idx];
     if (offset + size > slot.size()) {
       s->input_owned_by_client[idx] = false;
       s->input_cv.notify_one();
+      gst_object_unref(src);
       return -22;
     }
     if (is_csd && size > 0) {
-      s->csd.insert(s->csd.end(), slot.begin() + offset, slot.begin() + offset + size);
-      s->csd_sent = false;
+      if (!s->csd_in_caps) {
+        s->csd.insert(s->csd.end(), slot.begin() + offset, slot.begin() + offset + size);
+        s->csd_sent = false;
+      }
     } else if (size > 0) {
-      if (!s->csd_sent && !s->csd.empty()) {
+      if (!s->csd_in_caps && !s->csd_sent && !s->csd.empty()) {
         payload.insert(payload.end(), s->csd.begin(), s->csd.end());
         s->csd_sent = true;
       }
       payload.insert(payload.end(), slot.begin() + offset, slot.begin() + offset + size);
     }
     s->input_owned_by_client[idx] = false;
+    async_cb = s->async_callback && !send_eos;
   }
   s->input_cv.notify_one();
 
+  int rc = 0;
   if (!payload.empty()) {
     GstBuffer *buf = gst_buffer_new_allocate(nullptr, payload.size(), nullptr);
-    if (!buf) return -12;
+    if (!buf) {
+      gst_object_unref(src);
+      return -12;
+    }
     GstMapInfo map;
     if (gst_buffer_map(buf, &map, GST_MAP_WRITE)) {
       memcpy(map.data, payload.data(), payload.size());
@@ -746,17 +908,19 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
                                       : GST_CLOCK_TIME_NONE;
     GstFlowReturn fr = gst_app_src_push_buffer(GST_APP_SRC(src), buf);
     if (fr != GST_FLOW_OK && fr != GST_FLOW_FLUSHING) {
-      return -5;
+      rc = -5;
     }
   }
-  if (send_eos) {
+  if (rc == 0 && send_eos) {
     {
       std::lock_guard<std::mutex> g(s->lock);
       s->eos_pushed = true;
     }
     gst_app_src_end_of_stream(GST_APP_SRC(src));
   }
-  return 0;
+  gst_object_unref(src);
+  if (rc == 0 && async_cb) post_async_input_available(s);
+  return rc;
 }
 
 int sd_codec_session_dequeue_output(SdCodecSession *s, SdCodecBufferInfo *info, int64_t timeout_us) {
@@ -794,58 +958,94 @@ int sd_codec_session_dequeue_output(SdCodecSession *s, SdCodecBufferInfo *info, 
 
   OutputFrame f = std::move(s->ready_frames.front());
   s->ready_frames.pop_front();
+  s->space_cv.notify_one();
   s->output_owned_by_client[idx] = true;
   info->offset = 0;
-  info->size = static_cast<int32_t>(f.data.size());
+  info->size = static_cast<int32_t>(f.logical_size > 0 ? f.logical_size : f.data.size());
   info->pts_us = f.pts_us;
   info->flags = f.eos ? kFlagEndOfStream : 0;
-  s->output_slots[idx] = f.data;
+  if (!f.data.empty()) {
+    if (s->output_slots[idx].size() < f.data.size()) {
+      s->output_slots[idx].resize(f.data.size());
+    }
+    memcpy(s->output_slots[idx].data(), f.data.data(), f.data.size());
+    s->output_slot_sizes[idx] = f.data.size();
+  } else {
+    s->output_slot_sizes[idx] = 0;
+  }
   s->output_slot_frames[idx] = std::move(f);
   return idx;
 }
 
 uint8_t *sd_codec_session_output_buffer(SdCodecSession *s, int idx, size_t *out_cap) {
   if (!s || idx < 0 || idx >= kNumSlots) return nullptr;
-  if (out_cap) *out_cap = s->output_slots[idx].size();
-  return s->output_slots[idx].empty() ? nullptr : s->output_slots[idx].data();
+  std::lock_guard<std::mutex> g(s->lock);
+  size_t sz = s->output_owned_by_client[idx] ? s->output_slot_sizes[idx] : s->output_slots[idx].size();
+  if (out_cap) *out_cap = sz;
+  return (sz == 0 || s->output_slots[idx].empty()) ? nullptr : s->output_slots[idx].data();
 }
 
 int sd_codec_session_release_output(SdCodecSession *s, int idx, bool render) {
   if (!s || idx < 0 || idx >= kNumSlots) return -22;
   OutputFrame frame;
   void *win = nullptr;
+  bool async_more = false;
   {
     std::lock_guard<std::mutex> g(s->lock);
     if (!s->output_owned_by_client[idx]) return 0;
-    if (render && s->window && !s->output_slot_frames[idx].eos) {
-      frame = std::move(s->output_slot_frames[idx]);
-      win = s->window;
-    }
+    frame = std::move(s->output_slot_frames[idx]);
+    win = s->window;
     s->output_owned_by_client[idx] = false;
+    s->output_slot_sizes[idx] = 0;
+    async_more = s->async_callback && (!s->ready_frames.empty() || s->format_changed_pending);
   }
-  if (render && win && frame.width > 0 && frame.height > 0 && !frame.data.empty() &&
+  if (render && !frame.eos && frame.width > 0 && frame.height > 0 &&
+      (frame.sample != nullptr || !frame.data.empty()) &&
       g_window_geometry && g_window_lock && g_window_post) {
-    bool geom_ok = (s->last_geom_w == frame.width && s->last_geom_h == frame.height);
-    if (!geom_ok && g_window_geometry(win, frame.width, frame.height, 1 /* RGBA_8888 */) == 0) {
-      s->last_geom_w = frame.width;
-      s->last_geom_h = frame.height;
-      geom_ok = true;
-    }
-    if (geom_ok) {
-      WindowBuffer out{};
-      if (g_window_lock(win, &out, nullptr) == 0) {
-        int rows = std::min(frame.height, out.height);
-        int cols = std::min(frame.width, out.width);
-        int dst_stride = out.stride * 4;
-        for (int y = 0; y < rows; ++y) {
-          memcpy(static_cast<uint8_t *>(out.bits) + static_cast<size_t>(y) * dst_stride,
-                 frame.data.data() + static_cast<size_t>(y) * frame.stride,
-                 static_cast<size_t>(cols) * 4);
+    std::lock_guard<std::mutex> sg(s->surface_lock);
+    win = s->window;
+    if (win) {
+      bool geom_ok = (s->last_geom_w == frame.width && s->last_geom_h == frame.height);
+      if (!geom_ok && g_window_geometry(win, frame.width, frame.height, 1 /* RGBA_8888 */) == 0) {
+        s->last_geom_w = frame.width;
+        s->last_geom_h = frame.height;
+        geom_ok = true;
+      }
+      if (geom_ok) {
+        WindowBuffer out{};
+        if (g_window_lock(win, &out, nullptr) == 0) {
+          int rows = std::min(frame.height, out.height);
+          int cols = std::min(frame.width, out.width);
+          int dst_stride = out.stride * 4;
+          if (frame.sample) {
+            GstCaps *caps = gst_sample_get_caps(frame.sample);
+            GstBuffer *buf = gst_sample_get_buffer(frame.sample);
+            GstVideoInfo vinfo;
+            GstVideoFrame vframe;
+            if (caps && buf && gst_video_info_from_caps(&vinfo, caps) &&
+                gst_video_frame_map(&vframe, &vinfo, buf, GST_MAP_READ)) {
+              int src_stride = GST_VIDEO_FRAME_PLANE_STRIDE(&vframe, 0);
+              const uint8_t *src = static_cast<const uint8_t *>(GST_VIDEO_FRAME_PLANE_DATA(&vframe, 0));
+              for (int y = 0; y < rows; ++y) {
+                memcpy(static_cast<uint8_t *>(out.bits) + static_cast<size_t>(y) * dst_stride,
+                       src + static_cast<size_t>(y) * src_stride,
+                       static_cast<size_t>(cols) * 4);
+              }
+              gst_video_frame_unmap(&vframe);
+            }
+          } else {
+            for (int y = 0; y < rows; ++y) {
+              memcpy(static_cast<uint8_t *>(out.bits) + static_cast<size_t>(y) * dst_stride,
+                     frame.data.data() + static_cast<size_t>(y) * frame.stride,
+                     static_cast<size_t>(cols) * 4);
+            }
+          }
+          g_window_post(win);
         }
-        g_window_post(win);
       }
     }
   }
+  if (async_more) post_async_output_available(s);
   return 0;
 }
 
@@ -877,10 +1077,17 @@ const char *sd_codec_session_backend(SdCodecSession *s) {
 // ---------------------------------------------------------------------------
 namespace {
 
-static SdCodecSession *session_of(JNIEnv *e, jobject self) {
+static std::mutex g_codec_registry_lock;
+static std::atomic<jlong> g_next_codec_handle{1};
+static std::map<jlong, std::shared_ptr<SdCodecSession>> g_codec_registry;
+
+static std::shared_ptr<SdCodecSession> session_of(JNIEnv *e, jobject self) {
   if (!self || !g_mc_context_field) return nullptr;
-  return reinterpret_cast<SdCodecSession *>(
-      static_cast<intptr_t>(e->GetLongField(self, g_mc_context_field)));
+  jlong id = e->GetLongField(self, g_mc_context_field);
+  if (id <= 0) return nullptr;
+  std::lock_guard<std::mutex> g(g_codec_registry_lock);
+  auto it = g_codec_registry.find(id);
+  return it != g_codec_registry.end() ? it->second : nullptr;
 }
 
 static std::string jstr_to_utf8(JNIEnv *e, jstring s) {
@@ -1005,37 +1212,55 @@ static void jni_mc_init(JNIEnv *, jclass) { (void)cached_inventory(); }
 static void jni_mc_setup(JNIEnv *e, jobject self, jstring jname, jboolean by_type,
                          jboolean encoder) {
   std::string name = jstr_to_utf8(e, jname);
-  SdCodecSession *s = sd_codec_session_create(name.c_str(), by_type == JNI_TRUE, encoder == JNI_TRUE);
-  if (!s) {
+  SdCodecSession *raw = sd_codec_session_create(name.c_str(), by_type == JNI_TRUE, encoder == JNI_TRUE);
+  if (!raw) {
     jclass cls = e->FindClass("java/io/IOException");
     if (cls) e->ThrowNew(cls, ("Failed to initialize codec: " + name).c_str());
     return;
   }
+  std::shared_ptr<SdCodecSession> s(raw, sd_codec_session_destroy);
   s->java_self_weak = e->NewWeakGlobalRef(self);
-  e->SetLongField(self, g_mc_context_field, reinterpret_cast<jlong>(s));
+  jlong id = g_next_codec_handle.fetch_add(1, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> g(g_codec_registry_lock);
+    g_codec_registry.emplace(id, std::move(s));
+  }
+  e->SetLongField(self, g_mc_context_field, id);
 }
 
 static void jni_mc_release(JNIEnv *e, jobject self) {
-  SdCodecSession *s = session_of(e, self);
-  if (!s) return;
+  if (!self || !g_mc_context_field) return;
+  jlong id = e->GetLongField(self, g_mc_context_field);
   e->SetLongField(self, g_mc_context_field, 0);
+  if (id <= 0) return;
+  std::shared_ptr<SdCodecSession> s;
+  {
+    std::lock_guard<std::mutex> g(g_codec_registry_lock);
+    auto it = g_codec_registry.find(id);
+    if (it != g_codec_registry.end()) {
+      s = std::move(it->second);
+      g_codec_registry.erase(it);
+    }
+  }
+  if (!s) return;
   if (s->java_self_weak) {
     e->DeleteWeakGlobalRef(s->java_self_weak);
     s->java_self_weak = nullptr;
   }
-  sd_codec_session_destroy(s);
+  // Wake any blocked dequeue/queue callers safely; destructor runs only when last ref drops (P0-10).
+  s->teardown_pipeline();
 }
 
 static void jni_mc_reset(JNIEnv *e, jobject self) {
-  SdCodecSession *s = session_of(e, self);
-  if (s) sd_codec_session_stop(s);
+  auto s = session_of(e, self);
+  if (s) sd_codec_session_stop(s.get());
 }
 
 static void jni_mc_set_surface(JNIEnv *e, jobject self, jobject surface) {
-  SdCodecSession *s = session_of(e, self);
+  auto s = session_of(e, self);
   if (!s) return;
   void *win = (surface && g_from_surface) ? g_from_surface(e, surface) : nullptr;
-  std::lock_guard<std::mutex> g(s->lock);
+  std::lock_guard<std::mutex> sg(s->surface_lock);
   if (s->window && s->window != win && g_window_release) g_window_release(s->window);
   s->window = win;
   s->last_geom_w = 0;
@@ -1043,13 +1268,13 @@ static void jni_mc_set_surface(JNIEnv *e, jobject self, jobject surface) {
 }
 
 static void jni_mc_set_callback(JNIEnv *e, jobject self, jobject cb) {
-  SdCodecSession *s = session_of(e, self);
+  auto s = session_of(e, self);
   if (s) s->async_callback = (cb != nullptr);
 }
 
 static void jni_mc_configure(JNIEnv *e, jobject self, jobjectArray keys, jobjectArray values,
                              jobject surface, jobject, jobject, jint flags) {
-  SdCodecSession *s = session_of(e, self);
+  auto s = session_of(e, self);
   if (!s) {
     throw_ise(e, "MediaCodec released");
     return;
@@ -1098,47 +1323,47 @@ static void jni_mc_configure(JNIEnv *e, jobject self, jobjectArray keys, jobject
     }
   }
   void *win = (surface && g_from_surface) ? g_from_surface(e, surface) : nullptr;
-  sd_codec_session_configure(s, mime.c_str(), width, height, rate, channels,
+  sd_codec_session_configure(s.get(), mime.c_str(), width, height, rate, channels,
                              csd0.data(), csd0.size(), csd1.data(), csd1.size(),
                              win, static_cast<uint32_t>(flags));
 }
 
 static void jni_mc_start(JNIEnv *e, jobject self) {
-  SdCodecSession *s = session_of(e, self);
-  if (!s || sd_codec_session_start(s) != 0) throw_ise(e, "MediaCodec start failed");
+  auto s = session_of(e, self);
+  if (!s || sd_codec_session_start(s.get()) != 0) throw_ise(e, "MediaCodec start failed");
 }
 static void jni_mc_stop(JNIEnv *e, jobject self) {
-  SdCodecSession *s = session_of(e, self);
-  if (s) sd_codec_session_stop(s);
+  auto s = session_of(e, self);
+  if (s) sd_codec_session_stop(s.get());
 }
 static void jni_mc_flush(JNIEnv *e, jobject self) {
-  SdCodecSession *s = session_of(e, self);
-  if (s) sd_codec_session_flush(s);
+  auto s = session_of(e, self);
+  if (s) sd_codec_session_flush(s.get());
 }
 
 static jint jni_mc_dequeue_input(JNIEnv *e, jobject self, jlong timeout_us) {
-  SdCodecSession *s = session_of(e, self);
-  return s ? sd_codec_session_dequeue_input(s, timeout_us) : kInfoTryAgainLater;
+  auto s = session_of(e, self);
+  return s ? sd_codec_session_dequeue_input(s.get(), timeout_us) : kInfoTryAgainLater;
 }
 
 static void jni_mc_queue_input(JNIEnv *e, jobject self, jint idx, jint offset, jint size,
                                jlong pts_us, jint flags) {
-  SdCodecSession *s = session_of(e, self);
+  auto s = session_of(e, self);
   if (!s) {
     throw_ise(e, "MediaCodec released");
     return;
   }
-  int rc = sd_codec_session_queue_input(s, idx, static_cast<size_t>(std::max(0, offset)),
+  int rc = sd_codec_session_queue_input(s.get(), idx, static_cast<size_t>(std::max(0, offset)),
                                         static_cast<size_t>(std::max(0, size)), pts_us,
                                         static_cast<uint32_t>(flags));
   if (rc != 0) throw_ise(e, "MediaCodec queueInputBuffer failed");
 }
 
 static jint jni_mc_dequeue_output(JNIEnv *e, jobject self, jobject jinfo, jlong timeout_us) {
-  SdCodecSession *s = session_of(e, self);
+  auto s = session_of(e, self);
   if (!s) return kInfoTryAgainLater;
   SdCodecBufferInfo info{};
-  int idx = sd_codec_session_dequeue_output(s, &info, timeout_us);
+  int idx = sd_codec_session_dequeue_output(s.get(), &info, timeout_us);
   if (idx >= 0 && jinfo && g_bi_offset) {
     e->SetIntField(jinfo, g_bi_offset, info.offset);
     e->SetIntField(jinfo, g_bi_size, info.size);
@@ -1150,14 +1375,102 @@ static jint jni_mc_dequeue_output(JNIEnv *e, jobject self, jobject jinfo, jlong 
 
 static void jni_mc_release_output(JNIEnv *e, jobject self, jint idx, jboolean render, jboolean,
                                   jlong) {
-  SdCodecSession *s = session_of(e, self);
-  if (s) sd_codec_session_release_output(s, idx, render == JNI_TRUE);
+  auto s = session_of(e, self);
+  if (s) sd_codec_session_release_output(s.get(), idx, render == JNI_TRUE);
 }
 
 static void jni_mc_signal_eos(JNIEnv *e, jobject self) {
-  SdCodecSession *s = session_of(e, self);
-  if (s && s->appsrc) gst_app_src_end_of_stream(GST_APP_SRC(s->appsrc));
+  auto s = session_of(e, self);
+  if (!s) return;
+  GstElement *src = nullptr;
+  {
+    std::lock_guard<std::mutex> g(s->lock);
+    if (s->appsrc) src = static_cast<GstElement *>(gst_object_ref(s->appsrc));
+  }
+  if (src) {
+    gst_app_src_end_of_stream(GST_APP_SRC(src));
+    gst_object_unref(src);
+  }
 }
+
+static jobject build_format_map(JNIEnv *e, SdCodecSession *s, bool input);
+
+} // namespace
+
+// Incomplete #2: Async MediaCodec.Callback delivery via MediaCodec.postEventFromNative.
+static void post_async_input_available(SdCodecSession *s) {
+  if (!s || !g_vm || !g_mc_post_event || !s->java_self_weak) return;
+  JNIEnv *env = nullptr;
+  bool detach = false;
+  jint st = g_vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+  if (st == JNI_EDETACHED) {
+    void *raw_env = nullptr;
+    if (g_vm->AttachCurrentThread(&raw_env, nullptr) != JNI_OK || !raw_env) return;
+    env = static_cast<JNIEnv *>(raw_env);
+    detach = true;
+  } else if (st != JNI_OK || !env) {
+    return;
+  }
+  jobject self = env->NewLocalRef(s->java_self_weak);
+  if (self) {
+    for (;;) {
+      int idx = sd_codec_session_dequeue_input(s, 0);
+      if (idx < 0) break;
+      env->CallVoidMethod(self, g_mc_post_event, 1 /* EVENT_CALLBACK */,
+                          1 /* CB_INPUT_AVAILABLE */, idx, nullptr);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    env->DeleteLocalRef(self);
+  }
+  if (detach) g_vm->DetachCurrentThread();
+}
+
+static void post_async_output_available(SdCodecSession *s) {
+  if (!s || !g_vm || !g_mc_post_event || !s->java_self_weak || !g_bufinfo_class) return;
+  JNIEnv *env = nullptr;
+  bool detach = false;
+  jint st = g_vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+  if (st == JNI_EDETACHED) {
+    void *raw_env = nullptr;
+    if (g_vm->AttachCurrentThread(&raw_env, nullptr) != JNI_OK || !raw_env) return;
+    env = static_cast<JNIEnv *>(raw_env);
+    detach = true;
+  } else if (st != JNI_OK || !env) {
+    return;
+  }
+  jobject self = env->NewLocalRef(s->java_self_weak);
+  if (self) {
+    jmethodID bi_ctor = env->GetMethodID(g_bufinfo_class, "<init>", "()V");
+    for (;;) {
+      SdCodecBufferInfo info{};
+      int idx = sd_codec_session_dequeue_output(s, &info, 0);
+      if (idx == kInfoOutputFormatChanged) {
+        jobject fmt = build_format_map(env, s, false);
+        env->CallVoidMethod(self, g_mc_post_event, 1 /* EVENT_CALLBACK */,
+                            4 /* CB_OUTPUT_FORMAT_CHANGED */, 0, fmt);
+        if (fmt) env->DeleteLocalRef(fmt);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        continue;
+      }
+      if (idx < 0) break;
+      jobject jinfo = bi_ctor ? env->NewObject(g_bufinfo_class, bi_ctor) : nullptr;
+      if (jinfo && g_bi_offset) {
+        env->SetIntField(jinfo, g_bi_offset, info.offset);
+        env->SetIntField(jinfo, g_bi_size, info.size);
+        env->SetLongField(jinfo, g_bi_pts, info.pts_us);
+        env->SetIntField(jinfo, g_bi_flags, static_cast<jint>(info.flags));
+      }
+      env->CallVoidMethod(self, g_mc_post_event, 1 /* EVENT_CALLBACK */,
+                          2 /* CB_OUTPUT_AVAILABLE */, idx, jinfo);
+      if (jinfo) env->DeleteLocalRef(jinfo);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    env->DeleteLocalRef(self);
+  }
+  if (detach) g_vm->DetachCurrentThread();
+}
+
+namespace {
 
 static jobject build_format_map(JNIEnv *e, SdCodecSession *s, bool input) {
   jclass map_cls = e->FindClass("java/util/HashMap");
@@ -1195,20 +1508,20 @@ static jobject build_format_map(JNIEnv *e, SdCodecSession *s, bool input) {
 }
 
 static jobject jni_mc_get_format(JNIEnv *e, jobject self, jboolean input) {
-  SdCodecSession *s = session_of(e, self);
-  return s ? build_format_map(e, s, input == JNI_TRUE) : nullptr;
+  auto s = session_of(e, self);
+  return s ? build_format_map(e, s.get(), input == JNI_TRUE) : nullptr;
 }
 static jobject jni_mc_get_out_format(JNIEnv *e, jobject self, jint) {
-  SdCodecSession *s = session_of(e, self);
-  return s ? build_format_map(e, s, false) : nullptr;
+  auto s = session_of(e, self);
+  return s ? build_format_map(e, s.get(), false) : nullptr;
 }
 
 static jobject jni_mc_get_buffer(JNIEnv *e, jobject self, jboolean input, jint idx) {
-  SdCodecSession *s = session_of(e, self);
+  auto s = session_of(e, self);
   if (!s) return nullptr;
   size_t cap = 0;
-  uint8_t *ptr = input == JNI_TRUE ? sd_codec_session_input_buffer(s, idx, &cap)
-                                   : sd_codec_session_output_buffer(s, idx, &cap);
+  uint8_t *ptr = input == JNI_TRUE ? sd_codec_session_input_buffer(s.get(), idx, &cap)
+                                   : sd_codec_session_output_buffer(s.get(), idx, &cap);
   if (!ptr || cap == 0) return nullptr;
   return e->NewDirectByteBuffer(ptr, static_cast<jlong>(cap));
 }
@@ -1227,12 +1540,12 @@ static jobjectArray jni_mc_get_buffers(JNIEnv *e, jobject self, jboolean input) 
 }
 
 static jstring jni_mc_get_name(JNIEnv *e, jobject self) {
-  SdCodecSession *s = session_of(e, self);
+  auto s = session_of(e, self);
   return e->NewStringUTF(s ? s->desc.android_name.c_str() : "");
 }
 
 static jobject jni_mc_get_own_info(JNIEnv *e, jobject self) {
-  SdCodecSession *s = session_of(e, self);
+  auto s = session_of(e, self);
   if (!s) return nullptr;
   jclass mcl = e->FindClass("android/media/MediaCodecList");
   if (!mcl) return nullptr;
@@ -1446,5 +1759,60 @@ uint8_t *sd_AMediaCodec_getOutputBuffer(void *c, size_t idx, size_t *out_size) {
 }
 int sd_AMediaCodec_releaseOutputBuffer(void *c, size_t idx, bool render) {
   return sd_codec_session_release_output(static_cast<SdCodecSession *>(c), static_cast<int>(idx), render);
+}
+
+// Incomplete #3: Bionic NDK libmediandk.so symbol aliases for third-party native video SDKs.
+void *bionic_AMediaFormat_new(void) { return sd_AMediaFormat_new(); }
+int bionic_AMediaFormat_delete(void *f) { sd_AMediaFormat_delete(f); return 0; }
+void bionic_AMediaFormat_setString(void *f, const char *k, const char *v) { sd_AMediaFormat_setString(f, k, v); }
+void bionic_AMediaFormat_setInt32(void *f, const char *k, int32_t v) { sd_AMediaFormat_setInt32(f, k, v); }
+void bionic_AMediaFormat_setBuffer(void *f, const char *k, const void *d, size_t sz) { sd_AMediaFormat_setBuffer(f, k, d, sz); }
+bool bionic_AMediaFormat_getInt32(void *f, const char *k, int32_t *out) {
+  const auto *mf = static_cast<const SdNdkMediaFormat *>(f);
+  if (!mf || !k || !out) return false;
+  if (strcmp(k, "width") == 0) { *out = mf->width; return true; }
+  if (strcmp(k, "height") == 0) { *out = mf->height; return true; }
+  if (strcmp(k, "sample-rate") == 0) { *out = mf->sample_rate; return true; }
+  if (strcmp(k, "channel-count") == 0) { *out = mf->channels; return true; }
+  return false;
+}
+bool bionic_AMediaFormat_getString(void *f, const char *k, const char **out) {
+  const auto *mf = static_cast<const SdNdkMediaFormat *>(f);
+  if (!mf || !k || !out) return false;
+  if (strcmp(k, "mime") == 0) { *out = mf->mime.c_str(); return true; }
+  return false;
+}
+void *bionic_AMediaCodec_createDecoderByType(const char *mime) { return sd_AMediaCodec_createDecoderByType(mime); }
+void *bionic_AMediaCodec_createEncoderByType(const char *mime) { return sd_AMediaCodec_createEncoderByType(mime); }
+void *bionic_AMediaCodec_createCodecByName(const char *name) { return sd_AMediaCodec_createCodecByName(name); }
+int bionic_AMediaCodec_delete(void *c) { return sd_AMediaCodec_delete(c); }
+int bionic_AMediaCodec_configure(void *c, const void *fmt, void *surface, void *crypto, uint32_t flags) {
+  return sd_AMediaCodec_configure(c, fmt, surface, crypto, flags);
+}
+int bionic_AMediaCodec_start(void *c) { return sd_AMediaCodec_start(c); }
+int bionic_AMediaCodec_stop(void *c) { return sd_AMediaCodec_stop(c); }
+int bionic_AMediaCodec_flush(void *c) { return sd_AMediaCodec_flush(c); }
+ssize_t bionic_AMediaCodec_dequeueInputBuffer(void *c, int64_t t) { return sd_AMediaCodec_dequeueInputBuffer(c, t); }
+uint8_t *bionic_AMediaCodec_getInputBuffer(void *c, size_t idx, size_t *sz) { return sd_AMediaCodec_getInputBuffer(c, idx, sz); }
+int bionic_AMediaCodec_queueInputBuffer(void *c, size_t idx, size_t off, size_t sz, uint64_t pts, uint32_t flags) {
+  return sd_AMediaCodec_queueInputBuffer(c, idx, off, sz, pts, flags);
+}
+ssize_t bionic_AMediaCodec_dequeueOutputBuffer(void *c, SdCodecBufferInfo *info, int64_t t) {
+  return sd_AMediaCodec_dequeueOutputBuffer(c, info, t);
+}
+uint8_t *bionic_AMediaCodec_getOutputBuffer(void *c, size_t idx, size_t *sz) { return sd_AMediaCodec_getOutputBuffer(c, idx, sz); }
+int bionic_AMediaCodec_releaseOutputBuffer(void *c, size_t idx, bool render) { return sd_AMediaCodec_releaseOutputBuffer(c, idx, render); }
+void *bionic_AMediaCodec_getOutputFormat(void *c) {
+  auto *s = static_cast<SdCodecSession *>(c);
+  if (!s) return nullptr;
+  auto *mf = new SdNdkMediaFormat();
+  int w = 0, h = 0, st = 0, cf = 21, sr = 44100, ch = 2;
+  sd_codec_session_output_format(s, &w, &h, &st, &cf, &sr, &ch);
+  mf->mime = s->desc.is_video ? "video/raw" : "audio/raw";
+  mf->width = w;
+  mf->height = h;
+  mf->sample_rate = sr;
+  mf->channels = ch;
+  return mf;
 }
 }

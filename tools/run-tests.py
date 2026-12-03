@@ -245,12 +245,14 @@ def main() -> None:
             'check-clipboard.py',
             'check-connectivity-callbacks.py',
             'check-connectivity-snapshot.py',
+            'check-coolapk-compat-and-exec.py',
             'check-cover-snapshot.py',
             'check-foreign-broadcast.py',
             'check-full-stack-audit-regressions.py',
             'check-hardware-bridges.py',
             'check-ime-insets-pan.py',
             'check-input-method-finish.py',
+            'check-manager-progress-and-lifecycle.py',
             'check-package-safe-mode.py',
             'check-text-services.py',
             'check-track-b-contracts.py',
@@ -259,6 +261,7 @@ def main() -> None:
         device_tests_framework_only = {
             'check-app-widgets.py',
             'check-cross-app-intent.py',
+            'check-mediastore-security.py',
             'check-mediastore-write.py',
             'check-notification-channel-arguments.py',
             'check-notification-delivery.py',
@@ -273,6 +276,13 @@ def main() -> None:
                 cmd.extend(['--framework', str(framework)])
             run_step(f'device-{script.name}', cmd, env=env)
             passed += 1
+
+        run_step(
+            'rpm-lifecycle-and-whitelist',
+            [sys.executable, 'scripts/packaging/test-rpm-lifecycle-and-whitelist.py'],
+            env=env,
+        )
+        passed += 1
 
         print('==> [packaging-syntax-and-scripts]', flush=True)
         for pkg_py in sorted((REPO / 'scripts/packaging').glob('*.py')):

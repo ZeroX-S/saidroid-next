@@ -1204,6 +1204,161 @@ public final class SdWebViewProvider {
                 });
     }
 
+    private static android.os.IBinder updateBinder;
+
+    static android.content.pm.PackageInfo webViewPackageInfo() {
+        android.content.pm.PackageInfo pi = SdPackageManagerService.service() != null
+                ? buildAndroidWebViewPackageInfo() : null;
+        return pi;
+    }
+
+    private static android.content.pm.PackageInfo buildAndroidWebViewPackageInfo() {
+        android.content.pm.ApplicationInfo ai = new android.content.pm.ApplicationInfo();
+        ai.packageName = "android";
+        ai.name = ai.className = "android.app.Application";
+        ai.processName = "android";
+        ai.uid = android.os.Process.SYSTEM_UID;
+        String root = System.getenv("ANDROID_ROOT");
+        ai.sourceDir = ai.publicSourceDir = (root != null ? root : "/system") + "/framework/framework-res.apk";
+        ai.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM | android.content.pm.ApplicationInfo.FLAG_INSTALLED;
+        ai.targetSdkVersion = 28;
+        ai.enabled = true;
+        android.os.Bundle meta = new android.os.Bundle();
+        meta.putString("com.android.webview.WebViewLibrary", "webviewchromium");
+        ai.metaData = meta;
+        android.content.pm.PackageInfo pi = new android.content.pm.PackageInfo();
+        pi.packageName = "android";
+        pi.versionCode = 28;
+        pi.versionName = "9";
+        pi.applicationInfo = ai;
+        pi.signatures = SdPackageManagerService.platformSignatures();
+        return pi;
+    }
+
+    public static synchronized android.os.IBinder updateServiceBinder() {
+        if (updateBinder != null) return updateBinder;
+        final android.os.Binder binder = new android.os.Binder();
+        android.webkit.IWebViewUpdateService impl = (android.webkit.IWebViewUpdateService) Proxy.newProxyInstance(
+                android.webkit.IWebViewUpdateService.class.getClassLoader(),
+                new Class<?>[]{android.webkit.IWebViewUpdateService.class},
+                new InvocationHandler() {
+                    public Object invoke(Object proxy, Method m, Object[] args) {
+                        String n = m.getName();
+                        if ("asBinder".equals(n)) return binder;
+                        if ("toString".equals(n)) return "SdWebViewUpdateService";
+                        if ("hashCode".equals(n)) return Integer.valueOf(System.identityHashCode(proxy));
+                        if ("equals".equals(n)) return Boolean.valueOf(proxy == args[0]);
+                        if ("waitForAndGetProvider".equals(n)) {
+                            return new android.webkit.WebViewProviderResponse(
+                                    buildAndroidWebViewPackageInfo(), WebViewFactory.LIBLOAD_SUCCESS);
+                        }
+                        if ("getCurrentWebViewPackage".equals(n)) {
+                            return buildAndroidWebViewPackageInfo();
+                        }
+                        if ("getCurrentWebViewPackageName".equals(n) || "changeProviderAndSetting".equals(n)) {
+                            return "android";
+                        }
+                        if ("getValidWebViewPackages".equals(n) || "getAllWebViewPackages".equals(n)) {
+                            return new android.webkit.WebViewProviderInfo[0];
+                        }
+                        if ("isFallbackPackage".equals(n) || "isMultiProcessEnabled".equals(n)) {
+                            return Boolean.FALSE;
+                        }
+                        return defaultValue(m.getReturnType());
+                    }
+                });
+        binder.attachInterface(impl, "android.webkit.IWebViewUpdateService");
+        updateBinder = binder;
+        return binder;
+    }
+
+    public static synchronized WebViewFactoryProvider createFactoryProvider() {
+        WebViewFactoryProvider instance = (WebViewFactoryProvider) Proxy.newProxyInstance(
+                WebViewFactoryProvider.class.getClassLoader(),
+                new Class<?>[]{WebViewFactoryProvider.class}, new InvocationHandler() {
+                    public Object invoke(Object p, Method m, Object[] args) {
+                        String n = m.getName();
+                        if (n.equals("toString")) return "SdWebViewProvider";
+                        if (n.equals("hashCode")) return Integer.valueOf(System.identityHashCode(p));
+                        if (n.equals("equals")) return Boolean.valueOf(p == args[0]);
+                        if (n.equals("createWebView")) {
+                            SdViewRepair.enable();
+                            WebView created = (WebView) args[0];
+                            try {
+                                created.setWillNotDraw(false);
+                            } catch (Throwable t) {
+                                log("set_will_not_draw_failed|" + t.getClass().getName());
+                            }
+                            return provider(created, (WebView.PrivateAccess) args[1]);
+                        }
+                        if (n.equals("getCookieManager")) return cookies();
+                        if (n.equals("getWebViewClassLoader")) return SdWebViewProvider.class.getClassLoader();
+                        if (n.equals("getStatics")) return statics();
+                        if (n.equals("getWebStorage")) { try { return new WebStorage(); } catch (Throwable ignored) { return null; } }
+                        if (n.equals("getGeolocationPermissions")) { try { return new GeolocationPermissions(); } catch (Throwable ignored) { return null; } }
+                        if (n.equals("getWebViewDatabase")) { try { return new EmptyWebViewDatabase(); } catch (Throwable ignored) { return null; } }
+                        if (n.equals("getServiceWorkerController")) { try { return new EmptyServiceWorkerController(); } catch (Throwable ignored) { return null; } }
+                        if (n.startsWith("get")) return defaultValue(m.getReturnType());
+                        return defaultValue(m.getReturnType());
+                    }
+                });
+        String suffix = null;
+        try {
+            Class<?> factory = Class.forName("android.webkit.WebViewFactory");
+            Field pkgField = factory.getDeclaredField("sPackageInfo");
+            pkgField.setAccessible(true);
+            if (pkgField.get(null) == null) pkgField.set(null, buildAndroidWebViewPackageInfo());
+            Field sufField = factory.getDeclaredField("sDataDirectorySuffix");
+            sufField.setAccessible(true);
+            Object rawSuf = sufField.get(null);
+            if (rawSuf instanceof String) suffix = (String) rawSuf;
+        } catch (Throwable ignored) {
+        }
+        log("provider_installed|mode=" + (SdWebEngine.available() ? "isolated-qt-wpe" : "diagnostic-only")
+                + (suffix != null ? "|suffix=" + suffix : "") + "|ua=" + DEFAULT_UA);
+        return instance;
+    }
+
+    /**
+     * Marks WebView as supported while leaving {@code sProviderInstance == null}
+     * so {@code Application.onCreate()} callers can invoke
+     * {@code WebView.setDataDirectorySuffix(...)} or {@code WebView.disableWebView()}
+     * without hitting {@code IllegalStateException: WebView already initialized}.
+     */
+    public static void installLazy() {
+        try {
+            Class<?> factory = Class.forName("android.webkit.WebViewFactory");
+            Field supported = factory.getDeclaredField("sWebViewSupported");
+            supported.setAccessible(true);
+            supported.set(null, Boolean.TRUE);
+        } catch (Throwable failure) {
+            log("provider_lazy_failed|type=" + failure.getClass().getName() + "|msg=" + failure.getMessage());
+        }
+    }
+
+    /**
+     * Binds {@code sProviderInstance} after {@code Application.onCreate()} completes,
+     * unless the application explicitly called {@code WebView.disableWebView()} or
+     * already triggered lazy provider creation during {@code onCreate()}.
+     */
+    public static void installAfterApplicationBind() {
+        try {
+            Class<?> factory = Class.forName("android.webkit.WebViewFactory");
+            Field disabled = factory.getDeclaredField("sWebViewDisabled");
+            disabled.setAccessible(true);
+            if (Boolean.TRUE.equals(disabled.get(null))) {
+                log("provider_skipped|reason=disabled_by_app");
+                return;
+            }
+            Field field = factory.getDeclaredField("sProviderInstance");
+            field.setAccessible(true);
+            if (field.get(null) != null) return;
+            install();
+        } catch (Throwable failure) {
+            log("provider_post_bind_failed|type=" + failure.getClass().getName());
+        }
+    }
+
     /** Installs the provider once. Never throws: a failure is logged, not swallowed silently. */
     public static void install() {
         try {
@@ -1214,36 +1369,8 @@ public final class SdWebViewProvider {
                 log("provider_present|action=none");
                 return;
             }
-            Object instance = Proxy.newProxyInstance(WebViewFactoryProvider.class.getClassLoader(),
-                    new Class<?>[]{WebViewFactoryProvider.class}, new InvocationHandler() {
-                        public Object invoke(Object p, Method m, Object[] args) {
-                            String n = m.getName();
-                            if (n.equals("toString")) return "SdWebViewProvider";
-                            if (n.equals("hashCode")) return Integer.valueOf(System.identityHashCode(p));
-                            if (n.equals("equals")) return Boolean.valueOf(p == args[0]);
-                            if (n.equals("createWebView")) {
-                SdViewRepair.enable();
-                WebView created = (WebView) args[0];
-                try {
-                    created.setWillNotDraw(false);
-                } catch (Throwable t) {
-                    log("set_will_not_draw_failed|" + t.getClass().getName());
-                }
-                return provider(created,(WebView.PrivateAccess)args[1]);
-            }
-                            if (n.equals("getCookieManager")) return cookies();
-                            if (n.equals("getWebViewClassLoader")) return SdWebViewProvider.class.getClassLoader();
-                            if (n.equals("getStatics")) return statics();
-                            if (n.equals("getWebStorage")) { try { return new WebStorage(); } catch (Throwable ignored) { return null; } }
-                            if (n.equals("getGeolocationPermissions")) { try { return new GeolocationPermissions(); } catch (Throwable ignored) { return null; } }
-                            if (n.equals("getWebViewDatabase")) { try { return new EmptyWebViewDatabase(); } catch (Throwable ignored) { return null; } }
-                            if (n.equals("getServiceWorkerController")) { try { return new EmptyServiceWorkerController(); } catch (Throwable ignored) { return null; } }
-                            if (n.startsWith("get")) return defaultValue(m.getReturnType());
-                            return defaultValue(m.getReturnType());
-                        }
-                    });
+            Object instance = createFactoryProvider();
             field.set(null, instance);
-            log("provider_installed|mode="+(SdWebEngine.available()?"isolated-qt-wpe":"diagnostic-only")+"|ua="+DEFAULT_UA);
         } catch (Throwable failure) {
             log("provider_failed|type=" + failure.getClass().getName() + "|msg=" + failure.getMessage());
         }

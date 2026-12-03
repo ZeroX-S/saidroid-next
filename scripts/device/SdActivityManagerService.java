@@ -39,8 +39,8 @@ public final class SdActivityManagerService implements InvocationHandler {
     private android.app.IApplicationThread applicationThread;
     private long applicationStartSequence;
     private int nextTaskId = 1;
-    private final IdentityHashMap<IBinder, HostedActivity> activities =
-            new IdentityHashMap<IBinder, HostedActivity>();
+    private final java.util.LinkedHashMap<IBinder, HostedActivity> activities =
+            new java.util.LinkedHashMap<IBinder, HostedActivity>();
 
     private static final class HostedActivity {
         final ActivityInfo info;
@@ -530,15 +530,28 @@ public final class SdActivityManagerService implements InvocationHandler {
             return null;
         }
         if ("activityDestroyed".equals(name)) {activity((IBinder)args[0]);activities.remove((IBinder)args[0]);return null;}
+        if ("reportActivityFullyDrawn".equals(name)) {
+            IBinder token=(IBinder)args[0];
+            activity(token);
+            System.err.println("SDACTIVITY=fully_drawn|token="+token);
+            return null;
+        }
         if ("getActivityDisplayId".equals(name)) return activity((IBinder) args[0]).displayId;
         if ("reportSizeConfigurations".equals(name)) {
             HostedActivity current=activity((IBinder)args[0]);current.horizontalConfigurations=args[1]==null?null:((int[])args[1]).clone();current.verticalConfigurations=args[2]==null?null:((int[])args[2]).clone();current.smallestConfigurations=args[3]==null?null:((int[])args[3]).clone();return null;
         }
         if ("getTaskForActivity".equals(name)) {
+            IBinder token = (IBinder) args[0];
+            boolean onlyRoot = args != null && args.length > 1 && Boolean.TRUE.equals(args[1]);
             synchronized (this) {
-                // Android returns -1 for an Activity outside its task registry.
-                HostedActivity current = activities.get((IBinder) args[0]);
-                return current == null ? -1 : current.taskId;
+                // Android returns -1 for an Activity outside its task registry,
+                // and also -1 when onlyRoot==true (Activity.isTaskRoot()) for non-root Activities.
+                HostedActivity current = activities.get(token);
+                if (current == null) return -1;
+                if (onlyRoot && !SdActivityHost.isTaskRootToken(token, activities.keySet())) {
+                    return -1;
+                }
+                return current.taskId;
             }
         }
         if ("setTaskDescription".equals(name)) {
@@ -598,7 +611,8 @@ public final class SdActivityManagerService implements InvocationHandler {
             return false;
         }
         if ("unstableProviderDied".equals(name) || "noteWakeupAlarm".equals(name)
-                || "noteAlarmStart".equals(name) || "noteAlarmFinish".equals(name)) {
+                || "noteAlarmStart".equals(name) || "noteAlarmFinish".equals(name)
+                || "addPackageDependency".equals(name)) {
             return null;
         }
         if ("handleApplicationWtf".equals(name)) {

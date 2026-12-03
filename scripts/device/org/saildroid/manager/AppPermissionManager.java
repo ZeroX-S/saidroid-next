@@ -47,6 +47,7 @@ public final class AppPermissionManager {
     private static volatile int nativeLoadedState; // 0 = unloaded, 1 = ok, -1 = failed
 
     private static native boolean nativeSetPermissions(String packageName, String[] keys, String[] values);
+    private static native boolean nativeClearPermissions(String packageName);
     private static native boolean nativeBrokerActive();
 
     public static final class PermissionEntry {
@@ -110,6 +111,15 @@ public final class AppPermissionManager {
         }
     }
 
+    public static boolean clearPermissions(String packageName) {
+        if (packageName == null || packageName.isEmpty() || !ensureNativeLoaded()) return false;
+        try {
+            return nativeClearPermissions(packageName);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static boolean isBrokerActive() {
         if (!ensureNativeLoaded()) return false;
         try {
@@ -148,6 +158,10 @@ public final class AppPermissionManager {
         if (READ_STORAGE.equals(perm)) return "映射至 SFOS 用户共享存储目录 · Lipstick 原生确认";
         if (WRITE_STORAGE.equals(perm)) return "映射至 SFOS 用户共享存储写入 · Lipstick 原生确认";
         if ("android.permission.USE_SIP".equals(perm)) return "映射至 SailDroid RTP/SIP 语音桥 · Lipstick 原生确认";
+        if ("android.permission.ACCESS_FINE_LOCATION".equals(perm)
+                || "android.permission.ACCESS_COARSE_LOCATION".equals(perm)) {
+            return "映射至 SFOS Geoclue 定位服务 · Lipstick 原生确认";
+        }
         return "SFOS 权限受控桥接";
     }
 
@@ -161,6 +175,10 @@ public final class AppPermissionManager {
         }
         if ("android.permission.USE_SIP".equals(perm)) {
             return root != null && new File(root, "lib/libsdvoip.so").isFile();
+        }
+        if ("android.permission.ACCESS_FINE_LOCATION".equals(perm)
+                || "android.permission.ACCESS_COARSE_LOCATION".equals(perm)) {
+            return root != null && new File(root, "lib/libsdhostapi.so").isFile();
         }
         if (READ_STORAGE.equals(perm) || WRITE_STORAGE.equals(perm)) {
             String ext = System.getenv("EXTERNAL_STORAGE");
@@ -237,12 +255,27 @@ public final class AppPermissionManager {
         return created;
     }
 
-    private static Properties readMergedDecisions(String pkg, String expectedSha, File dataDir) {
+    private static String canonicalSigners(JSONObject appRecord) {
+        org.json.JSONArray arr = appRecord != null ? appRecord.optJSONArray("signers") : null;
+        if (arr == null || arr.length() == 0) return "";
+        List<String> list = new ArrayList<String>(arr.length());
+        for (int i = 0; i < arr.length(); i++) {
+            String item = arr.optString(i, "").trim().toLowerCase(java.util.Locale.US);
+            if (!item.isEmpty()) list.add(item);
+        }
+        Collections.sort(list);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(list.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static Properties readMergedDecisions(String pkg, String expectedSigners, String expectedSha, File dataDir) {
         Properties local = new Properties();
-        long localMtime = 0L;
         File localFile = new File(dataDir, "saildroid-runtime-permissions.properties");
         if (Files.isRegularFile(localFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            localMtime = localFile.lastModified();
             try (FileInputStream in = new FileInputStream(localFile)) {
                 local.load(in);
             } catch (IOException ignored) {
@@ -250,15 +283,18 @@ public final class AppPermissionManager {
         }
 
         Properties sfos = new Properties();
-        long sfosMtime = 0L;
         File sfosFile = new File("/var/lib/saildroid-app-permissions", pkg + ".properties");
         if (Files.isRegularFile(sfosFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             Properties raw = new Properties();
             try (FileInputStream in = new FileInputStream(sfosFile)) {
                 raw.load(in);
-                if (pkg.equals(raw.getProperty("package"))
-                        && (expectedSha == null || expectedSha.equals(raw.getProperty("apk.sha256")))) {
-                    sfosMtime = sfosFile.lastModified();
+                String storedSigners = raw.getProperty("signers", "").trim().toLowerCase(java.util.Locale.US);
+                String storedSha = raw.getProperty("apk.sha256", "").trim().toLowerCase(java.util.Locale.US);
+                boolean identityMatches = pkg.equals(raw.getProperty("package"))
+                        && ((!storedSigners.isEmpty() && storedSigners.equals(expectedSigners))
+                            || (storedSigners.isEmpty()
+                                && (expectedSha == null || expectedSha.equalsIgnoreCase(storedSha))));
+                if (identityMatches) {
                     for (String k : raw.stringPropertyNames()) {
                         if (k.startsWith("android.permission.")) {
                             String v = raw.getProperty(k);
@@ -270,29 +306,52 @@ public final class AppPermissionManager {
             }
         }
 
+        // Root-owned SFOS broker store is authoritative over app-writable local properties.
         Properties merged = new Properties();
-        if (sfosMtime > localMtime) {
-            merged.putAll(local);
-            merged.putAll(sfos);
-        } else {
-            merged.putAll(sfos);
-            merged.putAll(local);
-        }
+        merged.putAll(local);
+        merged.putAll(sfos);
         return merged;
+    }
+
+    private static ManifestPerms loadManifestFromRecordOrApk(JSONObject appRecord, String apkPath, String expectedPkg) throws Exception {
+        // Perf #7: prefer persisted permission metadata from record.json to avoid
+        // repeatedly opening AssetManager during dashboard refreshes.
+        org.json.JSONArray reqArr = appRecord != null ? appRecord.optJSONArray("requestedPermissions") : null;
+        if (reqArr != null) {
+            Set<String> requested = new LinkedHashSet<String>(reqArr.length());
+            for (int i = 0; i < reqArr.length(); i++) {
+                String p = reqArr.optString(i, "");
+                if (!p.isEmpty()) requested.add(p);
+            }
+            if (requested.contains(WRITE_STORAGE)) requested.add(READ_STORAGE);
+            Map<String, Integer> appDecls = new HashMap<String, Integer>();
+            org.json.JSONArray declArr = appRecord.optJSONArray("declaredPermissions");
+            if (declArr != null) {
+                for (int i = 0; i < declArr.length(); i++) {
+                    String p = declArr.optString(i, "");
+                    if (!p.isEmpty()) appDecls.put(p, 0);
+                }
+            }
+            return new ManifestPerms(
+                    Collections.unmodifiableMap(appDecls),
+                    Collections.unmodifiableSet(requested));
+        }
+        return loadManifestCached(apkPath, expectedPkg);
     }
 
     public static AppPermissionSummary inspect(JSONObject appRecord) throws Exception {
         String pkg = appRecord.getString("package");
         String apkPath = appRecord.getString("apk");
         String apkSha = appRecord.optString("apkSha256", null);
+        String signers = canonicalSigners(appRecord);
         File dataDir = new File(appRecord.getString("data"));
 
-        ManifestPerms manifest = loadManifestCached(apkPath, pkg);
+        ManifestPerms manifest = loadManifestFromRecordOrApk(appRecord, apkPath, pkg);
         Map<String, Integer> appDecls = manifest.declared;
         Set<String> requested = manifest.requested;
 
         Map<String, Integer> platform = loadPlatformDeclarations();
-        Properties decisions = readMergedDecisions(pkg, apkSha, dataDir);
+        Properties decisions = readMergedDecisions(pkg, signers, apkSha, dataDir);
 
         Set<String> dangerous = new TreeSet<String>();
         for (String perm : requested) {

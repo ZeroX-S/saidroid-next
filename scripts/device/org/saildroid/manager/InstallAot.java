@@ -35,6 +35,9 @@ final class InstallAot {
 
     static JSONObject build(PackageParser.Package pkg, File version, JSONObject record,
                             SdAppRegistry.Progress progress) throws Exception {
+        long buildStartNs = System.nanoTime();
+        SdAppRegistry.emitProgress(progress, "aot", "正在准备本机 AOT 编译环境…",
+                "arm64 · 回收后台内存", 2, false, 0);
         NativeHost.reclaimBackgroundMemorySafe(320);
         System.gc();
 
@@ -78,13 +81,18 @@ final class InstallAot {
 
         JSONObject result = runCompileAttempt(pkg, version, apk, dexSize, root, compiler, runtime, image,
                 record, preferredFilter, "speed-profile".equals(preferredFilter) ? profileFile : null,
-                false, progress);
+                false, buildStartNs, progress);
         if (!"ready".equals(result.optString("status")) && !"quicken".equals(preferredFilter)) {
             System.err.println("INSTALLER_AOT=fallback_quicken|package=" + pkg.packageName
                     + "|from=" + preferredFilter);
+            long elapsedFallback = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - buildStartNs);
+            SdAppRegistry.emitProgress(progress, "aot",
+                    "自动切换至 quicken 模式继续编译 AOT…",
+                    "arm64 · quicken 回退 · 已耗时 " + SdAppRegistry.formatElapsed(elapsedFallback),
+                    10, false, elapsedFallback);
             boolean lowMem = availableMemory() < 360 * MIB;
             result = runCompileAttempt(pkg, version, apk, dexSize, root, compiler, runtime, image,
-                    record, "quicken", null, lowMem, progress);
+                    record, "quicken", null, lowMem, buildStartNs, progress);
         }
         return result;
     }
@@ -93,7 +101,7 @@ final class InstallAot {
             PackageParser.Package pkg, File version, File apk, long dexSize,
             File root, File compiler, JSONObject runtime, JSONObject image,
             JSONObject record, String filter, File profileFile, boolean conservative,
-            SdAppRegistry.Progress progress) throws Exception {
+            long buildStartNs, SdAppRegistry.Progress progress) throws Exception {
         File scratch = null;
         Process child = null;
         try {
@@ -202,17 +210,41 @@ final class InstallAot {
             env.put("ANDROID_DATA", data.getPath());
             env.put("SD_BUILD_PROP", runtimeFile(root, "build.prop").getPath());
 
-            if (progress != null) {
-                progress.update("speed".equals(filter)
-                        ? "正在在本机全量预编译 AOT (speed)…"
-                        : ("speed-profile".equals(filter)
-                            ? "正在按热点配置预编译 AOT (speed-profile)…"
-                            : "正在由安装器编译本机 AOT 缓存 (quicken)…"));
-            }
+            String compileTitle = "speed".equals(filter)
+                    ? "正在在本机全量预编译 AOT (speed)…"
+                    : ("speed-profile".equals(filter)
+                        ? "正在按热点配置预编译 AOT (speed-profile)…"
+                        : "正在由安装器编译本机 AOT 缓存 (quicken)…");
             long started = System.nanoTime();
+            long estMs = "speed".equals(filter)
+                    ? Math.max(12_000L, dexMiB * 2200L)
+                    : ("speed-profile".equals(filter)
+                        ? Math.max(10_000L, dexMiB * 1400L)
+                        : Math.max(6_000L, dexMiB * 650L));
+            double expectedOutBytes = Math.max(dexSize * ("quicken".equals(filter) ? 1.1 : 1.8), 256.0 * 1024.0);
+            int lastPct = 8;
+            long initElapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - buildStartNs);
+            SdAppRegistry.emitProgress(progress, "aot", compileTitle,
+                    "arm64 · " + filter + " · " + threads + " 线程 · DEX " + dexMiB + " MB · 已耗时 "
+                            + SdAppRegistry.formatElapsed(initElapsed),
+                    lastPct, false, initElapsed);
+
             child = builder.start();
             long deadline = started + TimeUnit.MINUTES.toNanos(6);
             while (!child.waitFor(1, TimeUnit.SECONDS)) {
+                long attemptElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                long totalElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - buildStartNs);
+                long outBytes = odex.length() + vdex.length();
+                double timeFrac = 1.0 - Math.exp(-(double) attemptElapsedMs / (double) estMs);
+                double ioFrac = Math.min(1.0, (double) outBytes / expectedOutBytes);
+                double blended = Math.min(0.96, 0.55 * timeFrac + 0.45 * ioFrac);
+                int pct = Math.max(lastPct, Math.min(88, 8 + (int) Math.round(blended * 80.0)));
+                lastPct = pct;
+                SdAppRegistry.emitProgress(progress, "aot", compileTitle,
+                        "arm64 · " + filter + " · " + threads + " 线程 · DEX " + dexMiB + " MB · 已耗时 "
+                                + SdAppRegistry.formatElapsed(totalElapsedMs),
+                        pct, false, totalElapsedMs);
+
                 if (availableMemory() < MIN_ABORT_AVAILABLE) {
                     NativeHost.reclaimBackgroundMemorySafe(160);
                     if (availableMemory() < MIN_ABORT_AVAILABLE) {
@@ -228,6 +260,10 @@ final class InstallAot {
                 return outcome(pkg.packageName, "failed", "compiler");
             }
 
+            long verifyElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - buildStartNs);
+            SdAppRegistry.emitProgress(progress, "verify-aot", "正在校验 ODEX/VDEX 头部与类加载上下文…",
+                    "arm64 · " + filter + " · 已耗时 " + SdAppRegistry.formatElapsed(verifyElapsedMs),
+                    91, false, verifyElapsedMs);
             String emitted = verifyCache(odex, vdex, context, libraryInfo);
             String vdexSha = writeManifest(cache, root, installedImage, bootOrder, locations, sealedInputs,
                     libraryInfo, context, emitted, filter, apk, record);
@@ -237,10 +273,18 @@ final class InstallAot {
                 }
             }
 
+            long pubElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - buildStartNs);
+            SdAppRegistry.emitProgress(progress, "publish-aot", "正在原子写入 AOT 缓存清单…",
+                    "arm64 · " + filter + " · 已耗时 " + SdAppRegistry.formatElapsed(pubElapsedMs),
+                    96, false, pubElapsedMs);
             publishCacheAtomically(version, cache);
             syncOptionalPrefetchMarker(pkg.packageName, record, vdexSha);
 
             long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            long totalDoneMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - buildStartNs);
+            SdAppRegistry.emitProgress(progress, "aot-done", "本机 AOT 缓存编译完成 (" + filter + ")",
+                    "arm64 · " + filter + " · " + threads + " 线程 · 耗时 " + SdAppRegistry.formatElapsed(totalDoneMs),
+                    100, false, totalDoneMs);
             System.err.println("INSTALLER_AOT=ready|package=" + pkg.packageName + "|isa=arm64|filter="
                     + filter + "|threads=" + threads + "|elapsed_ms=" + elapsed
                     + "|heap_mb=" + heapMb + "|compiler=saildroid-installer");

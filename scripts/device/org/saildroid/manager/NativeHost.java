@@ -1,21 +1,38 @@
 package org.saildroid.manager;
 
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 
 /** Installer-only bridge to the runtime's system-loader native API.
  * Android's APK loader keeps its normal boot parent; it must not gain the
  * entire private runtime class path just to open another application. */
 final class NativeHost {
+    private static volatile Class<?> cachedHostApi;
+    private static volatile Method mOpenApplication;
+    private static volatile Method mState;
+    private static volatile Method mNetworkSnapshot;
+    private static volatile Method mAudioSnapshot;
+    private static volatile Method mReclaimMemory;
+    private static volatile Method mKernelCaps;
+    private static volatile Method mLocationAvailable;
+    private static volatile Method mSensorsAvailable;
+    private static volatile Method mBluetoothSnapshot;
+    private static volatile Method mNgfAvailable;
+
     private NativeHost() {}
 
     private static Class<?> hostApiClass() throws ClassNotFoundException {
-        return Class.forName("org.saildroid.host.HostApi", true, ClassLoader.getSystemClassLoader());
+        Class<?> api = cachedHostApi;
+        if (api == null) {
+            api = Class.forName("org.saildroid.host.HostApi", true, ClassLoader.getSystemClassLoader());
+            cachedHostApi = api;
+        }
+        return api;
     }
 
-    private static Object invoke(String method, String name) throws Exception {
-        Class<?> api = hostApiClass();
+    private static Object invokeCached(Method method, Object... args) throws Exception {
         try {
-            return api.getMethod(method, String.class).invoke(null, name);
+            return method.invoke(null, args);
         } catch (InvocationTargetException failure) {
             Throwable cause = failure.getCause();
             if (cause instanceof Exception) throw (Exception) cause;
@@ -24,16 +41,31 @@ final class NativeHost {
     }
 
     static void open(String name) throws Exception {
-        invoke("openApplication", name);
+        Method m = mOpenApplication;
+        if (m == null) {
+            m = hostApiClass().getMethod("openApplication", String.class);
+            mOpenApplication = m;
+        }
+        invokeCached(m, name);
     }
 
     static String state(String name) throws Exception {
-        return (String) invoke("state", name);
+        Method m = mState;
+        if (m == null) {
+            m = hostApiClass().getMethod("state", String.class);
+            mState = m;
+        }
+        return (String) invokeCached(m, name);
     }
 
     static String networkSnapshotSafe() {
         try {
-            return (String) hostApiClass().getMethod("networkSnapshot").invoke(null);
+            Method m = mNetworkSnapshot;
+            if (m == null) {
+                m = hostApiClass().getMethod("networkSnapshot");
+                mNetworkSnapshot = m;
+            }
+            return (String) m.invoke(null);
         } catch (Throwable ignored) {
             return null;
         }
@@ -41,7 +73,12 @@ final class NativeHost {
 
     static String audioSnapshotSafe() {
         try {
-            return (String) hostApiClass().getMethod("audioSnapshot").invoke(null);
+            Method m = mAudioSnapshot;
+            if (m == null) {
+                m = hostApiClass().getMethod("audioSnapshot");
+                mAudioSnapshot = m;
+            }
+            return (String) m.invoke(null);
         } catch (Throwable ignored) {
             return null;
         }
@@ -49,7 +86,12 @@ final class NativeHost {
 
     static int reclaimBackgroundMemorySafe(int targetFreeMb) {
         try {
-            Object res = hostApiClass().getMethod("reclaimMemory", int.class).invoke(null, targetFreeMb);
+            Method m = mReclaimMemory;
+            if (m == null) {
+                m = hostApiClass().getMethod("reclaimMemory", int.class);
+                mReclaimMemory = m;
+            }
+            Object res = m.invoke(null, targetFreeMb);
             return res instanceof Integer ? (Integer) res : 0;
         } catch (Throwable ignored) {
             return 0;
@@ -58,7 +100,12 @@ final class NativeHost {
 
     static String kernelCapsSafe() {
         try {
-            Object res = hostApiClass().getMethod("kernelCaps").invoke(null);
+            Method m = mKernelCaps;
+            if (m == null) {
+                m = hostApiClass().getMethod("kernelCaps");
+                mKernelCaps = m;
+            }
+            Object res = m.invoke(null);
             return res instanceof String ? (String) res : null;
         } catch (Throwable ignored) {
             return null;
@@ -67,7 +114,12 @@ final class NativeHost {
 
     static boolean locationAvailableSafe() {
         try {
-            return Boolean.TRUE.equals(hostApiClass().getMethod("locationAvailable").invoke(null));
+            Method m = mLocationAvailable;
+            if (m == null) {
+                m = hostApiClass().getMethod("locationAvailable");
+                mLocationAvailable = m;
+            }
+            return Boolean.TRUE.equals(m.invoke(null));
         } catch (Throwable ignored) {
             return false;
         }
@@ -75,7 +127,12 @@ final class NativeHost {
 
     static String[] sensorsAvailableSafe() {
         try {
-            Object res = hostApiClass().getMethod("sensorsAvailable").invoke(null);
+            Method m = mSensorsAvailable;
+            if (m == null) {
+                m = hostApiClass().getMethod("sensorsAvailable");
+                mSensorsAvailable = m;
+            }
+            Object res = m.invoke(null);
             return res instanceof String[] ? (String[]) res : new String[0];
         } catch (Throwable ignored) {
             return new String[0];
@@ -84,7 +141,12 @@ final class NativeHost {
 
     static String bluetoothSnapshotSafe() {
         try {
-            Object res = hostApiClass().getMethod("bluetoothSnapshot").invoke(null);
+            Method m = mBluetoothSnapshot;
+            if (m == null) {
+                m = hostApiClass().getMethod("bluetoothSnapshot");
+                mBluetoothSnapshot = m;
+            }
+            Object res = m.invoke(null);
             return res instanceof String ? (String) res : null;
         } catch (Throwable ignored) {
             return null;
@@ -93,7 +155,12 @@ final class NativeHost {
 
     static boolean ngfAvailableSafe() {
         try {
-            return Boolean.TRUE.equals(hostApiClass().getMethod("ngfAvailable").invoke(null));
+            Method m = mNgfAvailable;
+            if (m == null) {
+                m = hostApiClass().getMethod("ngfAvailable");
+                mNgfAvailable = m;
+            }
+            return Boolean.TRUE.equals(m.invoke(null));
         } catch (Throwable ignored) {
             return false;
         }

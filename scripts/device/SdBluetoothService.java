@@ -205,6 +205,19 @@ public final class SdBluetoothService {
         return s.devices.get(addr.toUpperCase(Locale.US));
     }
 
+    private static void enforceBluetoothPermission() {
+        try {
+            if (SdPackageManagerService.service().checkPermission(
+                    "android.permission.BLUETOOTH", SdApkPackage.NAME, android.os.Process.myUid() / 100000)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                throw new SecurityException("Need BLUETOOTH permission");
+            }
+        } catch (SecurityException denied) {
+            throw denied;
+        } catch (Throwable ignored) {
+        }
+    }
+
     private final class ManagerHandler implements InvocationHandler {
         @Override public Object invoke(Object proxy, Method method, Object[] args) {
             String n = method.getName();
@@ -223,12 +236,23 @@ public final class SdBluetoothService {
                     || "unbindBluetoothProfileService".equals(n)) {
                 return null;
             }
-            if ("isEnabled".equals(n)) return s.available && s.powered;
+            if ("isEnabled".equals(n)) {
+                enforceBluetoothPermission();
+                return s.available && s.powered;
+            }
             if ("getState".equals(n)) {
+                enforceBluetoothPermission();
                 return (s.available && s.powered) ? BluetoothAdapter.STATE_ON : BluetoothAdapter.STATE_OFF;
             }
-            if ("getAddress".equals(n)) return s.address.isEmpty() ? null : s.address;
-            if ("getName".equals(n)) return s.name;
+            // API 28 restricts BluetoothAdapter.getAddress() to the constant placeholder MAC.
+            if ("getAddress".equals(n)) {
+                enforceBluetoothPermission();
+                return "02:00:00:00:00:00";
+            }
+            if ("getName".equals(n)) {
+                enforceBluetoothPermission();
+                return s.name;
+            }
             if ("isBleScanAlwaysAvailable".equals(n) || "isBleAppPresent".equals(n)) return false;
             if ("getBluetoothGatt".equals(n)) return null;
             return safeDefault(method.getReturnType());
@@ -244,19 +268,35 @@ public final class SdBluetoothService {
             if ("equals".equals(n)) return proxy == args[0];
 
             Snapshot s = snapshot();
-            if ("isEnabled".equals(n)) return s.available && s.powered;
+            if ("isEnabled".equals(n)) {
+                enforceBluetoothPermission();
+                return s.available && s.powered;
+            }
             if ("getState".equals(n)) {
+                enforceBluetoothPermission();
                 return (s.available && s.powered) ? BluetoothAdapter.STATE_ON : BluetoothAdapter.STATE_OFF;
             }
-            if ("getAddress".equals(n)) return s.address.isEmpty() ? "02:00:00:00:00:00" : s.address;
-            if ("getName".equals(n)) return s.name;
-            if ("isDiscovering".equals(n)) return s.discovering;
+            // API 28 restricts BluetoothAdapter.getAddress() to the constant placeholder MAC.
+            if ("getAddress".equals(n)) {
+                enforceBluetoothPermission();
+                return "02:00:00:00:00:00";
+            }
+            if ("getName".equals(n)) {
+                enforceBluetoothPermission();
+                return s.name;
+            }
+            if ("isDiscovering".equals(n)) {
+                enforceBluetoothPermission();
+                return s.discovering;
+            }
             if ("getScanMode".equals(n)) {
+                enforceBluetoothPermission();
                 return (s.available && s.powered)
                         ? BluetoothAdapter.SCAN_MODE_CONNECTABLE
                         : BluetoothAdapter.SCAN_MODE_NONE;
             }
             if ("getBondedDevices".equals(n)) {
+                enforceBluetoothPermission();
                 List<BluetoothDevice> list = new ArrayList<BluetoothDevice>();
                 for (DeviceInfo d : s.devices.values()) {
                     if (!d.paired) continue;
@@ -266,6 +306,7 @@ public final class SdBluetoothService {
                 return list.toArray(new BluetoothDevice[list.size()]);
             }
             if ("getAdapterConnectionState".equals(n)) {
+                enforceBluetoothPermission();
                 for (DeviceInfo d : s.devices.values()) {
                     if (d.connected) return BluetoothAdapter.STATE_CONNECTED;
                 }

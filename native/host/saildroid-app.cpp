@@ -284,20 +284,27 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
   auto allow = art ? reinterpret_cast<void (*)(bool)>(
                          dlsym(art, "_ZN3art3Dbg14SetJdwpAllowedEb"))
                    : nullptr;
-  auto pre_fork = art ? reinterpret_cast<void (*)(void *)>(
-                            dlsym(art, "_ZN3art7Runtime13PreZygoteForkEv"))
-                      : nullptr;
-  auto post_fork = art ? reinterpret_cast<void (*)(void *, JNIEnv *, bool, const char *)>(
-                             dlsym(art, "_ZN3art7Runtime17DidForkFromZygoteEP7_JNIEnvbPKc"))
-                       : nullptr;
-  auto runtime_instance_ptr =
-      art ? reinterpret_cast<void **>(dlsym(art, "_ZN3art7Runtime9instance_E"))
-          : nullptr;
   if (!allow) {
     fprintf(stderr, "SDZYGOTE=debug_policy_unavailable\n");
     return 125;
   }
   allow(false);
+
+  // Use Android's standard dalvik.system.ZygoteHooks so preFork/postForkChild/postForkCommon
+  // cleanly stops/restarts ART daemon threads, refreshes TID, restores JIT, and applies debuggable.
+  jclass hooks_cls = env->FindClass("dalvik/system/ZygoteHooks");
+  jmethodID hooks_ctor = hooks_cls ? env->GetMethodID(hooks_cls, "<init>", "()V") : nullptr;
+  jmethodID hooks_pre_fork = hooks_cls ? env->GetMethodID(hooks_cls, "preFork", "()V") : nullptr;
+  jmethodID hooks_post_fork_child =
+      hooks_cls ? env->GetMethodID(hooks_cls, "postForkChild", "(IZLjava/lang/String;)V") : nullptr;
+  jmethodID hooks_post_fork_common =
+      hooks_cls ? env->GetMethodID(hooks_cls, "postForkCommon", "()V") : nullptr;
+  jobject hooks_obj = (hooks_cls && hooks_ctor) ? env->NewObject(hooks_cls, hooks_ctor) : nullptr;
+  if (env->ExceptionCheck() || !hooks_obj || !hooks_pre_fork || !hooks_post_fork_child || !hooks_post_fork_common) {
+    if (env->ExceptionCheck()) env->ExceptionDescribe();
+    fprintf(stderr, "SDZYGOTE=zygote_hooks_unavailable\n");
+    return 125;
+  }
 
   // Preload app-agnostic framework classes before opening zygote.sock for CoW sharing.
   if (jclass rt_cls = env->FindClass("SdRuntime")) {
@@ -349,7 +356,7 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
   {
     int pfd = open(pid_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (pfd >= 0) {
-      std::string pstr = std::to_string(getpid()) + "\n";
+      std::string pstr = std::to_string(getpid()) + " " + std::to_string(start_ticks(getpid())) + "\n";
       (void)write(pfd, pstr.data(), pstr.size());
       close(pfd);
     }
@@ -398,17 +405,28 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
       continue;
     }
 
-    if (pre_fork && runtime_instance_ptr && *runtime_instance_ptr)
-      pre_fork(*runtime_instance_ptr);
+    env->CallVoidMethod(hooks_obj, hooks_pre_fork);
+    if (env->ExceptionCheck()) {
+      env->ExceptionDescribe();
+      env->ExceptionClear();
+      const char *err_msg = "err\n";
+      (void)send(client, err_msg, 4, MSG_NOSIGNAL);
+      close(client);
+      continue;
+    }
 
     pid_t child = fork();
     if (child < 0) {
+      env->CallVoidMethod(hooks_obj, hooks_post_fork_common);
+      if (env->ExceptionCheck()) env->ExceptionClear();
       const char *err_msg = "err\n";
       (void)send(client, err_msg, 4, MSG_NOSIGNAL);
       close(client);
       continue;
     }
     if (child > 0) {
+      env->CallVoidMethod(hooks_obj, hooks_post_fork_common);
+      if (env->ExceptionCheck()) env->ExceptionClear();
       const char *ok_msg = "ok\n";
       (void)send(client, ok_msg, 3, MSG_NOSIGNAL);
       close(client);
@@ -439,8 +457,19 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
       }
       prctl(PR_SET_NAME, short_name.c_str(), 0, 0, 0);
     }
-    if (post_fork && runtime_instance_ptr && *runtime_instance_ptr) {
-      post_fork(*runtime_instance_ptr, env, false, "arm64");
+    jstring jisa = env->NewStringUTF("arm64");
+    // DEBUG_ENABLE_JDWP = 1 in ART ZygoteHooks sets Runtime::SetJavaDebuggable(true).
+    env->CallVoidMethod(hooks_obj, hooks_post_fork_child,
+                        static_cast<jint>(debuggable ? 1 : 0), JNI_FALSE, jisa);
+    if (jisa) env->DeleteLocalRef(jisa);
+    if (env->ExceptionCheck()) {
+      env->ExceptionDescribe();
+      _exit(125);
+    }
+    env->CallVoidMethod(hooks_obj, hooks_post_fork_common);
+    if (env->ExceptionCheck()) {
+      env->ExceptionDescribe();
+      _exit(125);
     }
 
     allow(debuggable);

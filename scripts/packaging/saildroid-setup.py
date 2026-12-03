@@ -40,27 +40,68 @@ PACKAGE = re.compile(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\Z')
 def rpm_install_scripts(release_id):
     require(ID.fullmatch(release_id), 'Unsafe release id')
     release = RELEASES + '/' + release_id
-    preflight = '''import os
+    preflight = '''import os, shutil, subprocess
 from pathlib import Path
 release = %r
 roots = (str(Path(release).parent) + '/', %r + '/')
+if shutil.which('systemctl'):
+    prompt_active = False
+    self_pid = str(os.getpid())
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit() or proc.name == self_pid:
+            continue
+        try:
+            parts = (proc / 'cmdline').read_bytes().split(bytes([0]))
+            if parts and parts[0].endswith(b'/saildroid-permission-broker') and b'--prompt' in parts[1:]:
+                prompt_active = True
+                break
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            pass
+    if not prompt_active:
+        subprocess.run(['systemctl', 'stop', 'saildroid-permissions.service'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+managed_names = (
+    'saildroid-host', 'saildroid-app', 'saildroid-binder-broker',
+    'dalvikvm', 'dalvikvm-real', 'sdwebviewd', 'sdwebview-host',
+    'sdcamera-helper', 'saildroid-permission-broker',
+    'WPEWebProcess', 'WPENetworkProcess',
+)
 busy = []
 for process in Path('/proc').iterdir():
     if not process.name.isdigit():
         continue
     try:
+        st = (process / 'stat').read_text()
+        if st[st.rfind(') ') + 2:].split()[0] in ('Z', 'X'):
+            continue
         executable = os.readlink(process / 'exe').removesuffix(' (deleted)')
         if executable.startswith(release + '/') or (
                 executable.startswith(roots)
-                and Path(executable).name in ('saildroid-host', 'saildroid-app', 'saildroid-binder-broker', 'dalvikvm', 'dalvikvm-real')):
+                and Path(executable).name in managed_names):
             busy.append(process.name)
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         pass
 if busy:
     raise SystemExit('Close SailDroid before updating this runtime. Processes: ' + ', '.join(busy))
 ''' % (release, LEGACY_RELEASES)
+    setup_bin = shlex.quote(release + '/bin/saildroid-setup')
+    rel_arg = shlex.quote(release_id)
+    preun = (
+        'if [ "$1" -eq 0 ] && [ -x ' + setup_bin + ' ]; then\n'
+        '  ' + setup_bin + ' deactivate ' + rel_arg + ' || true\n'
+        'fi'
+    )
+    postun = (
+        'if [ "$1" -eq 0 ]; then\n'
+        '  if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload || true; fi\n'
+        '  if command -v gdbus >/dev/null 2>&1; then gdbus call --system --dest org.freedesktop.DBus '
+        '--object-path /org/freedesktop/DBus --method org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true; fi\n'
+        'fi'
+    )
     return {'preinstall': '/usr/bin/python3 -c ' + shlex.quote(preflight),
-            'posttrans': shlex.quote(release + '/bin/saildroid-setup') + ' activate ' + shlex.quote(release_id)}
+            'posttrans': setup_bin + ' activate ' + rel_arg,
+            'preuninstall': preun,
+            'postuninstall': postun}
 
 
 def rpm_activation_enabled(runtime, release_id):
@@ -361,8 +402,45 @@ class Platform:
                     and digest(path) == expected_hash,
                     'Unrecognized legacy capability bootstrap: ' + relative)
 
+    def stop_permissions_if_idle(self):
+        if self.fixture or not shutil.which('systemctl'):
+            return
+        for p in Path('/proc').iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                cmd = (p / 'cmdline').read_bytes()
+                if b'saildroid-permission-broker' in cmd and b'--prompt' in cmd:
+                    return
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        self.run(['systemctl', 'stop', 'saildroid-permissions.service'])
+
+    def remove_permissions_service(self):
+        if not self.fixture and shutil.which('systemctl'):
+            self.run(['systemctl', 'stop', 'saildroid-permissions.service'])
+            self.run(['systemctl', 'disable', 'saildroid-permissions.service'])
+        for target in (
+            self.path('/etc/systemd/system/saildroid-permissions.service'),
+            self.path('/etc/dbus-1/system.d/org.saildroid.Permissions.conf'),
+        ):
+            if target.exists() or target.is_symlink():
+                target.unlink()
+        if not self.fixture and shutil.which('systemctl'):
+            self.run(['systemctl', 'daemon-reload'])
+        if not self.fixture and shutil.which('gdbus'):
+            self.run(['gdbus', 'call', '--system', '--dest', 'org.freedesktop.DBus',
+                      '--object-path', '/org/freedesktop/DBus',
+                      '--method', 'org.freedesktop.DBus.ReloadConfig'])
+
     def busy(self):
         result = []
+        managed_names = (
+            'saildroid-host', 'saildroid-app', 'saildroid-binder-broker',
+            'dalvikvm', 'dalvikvm-real', 'sdwebviewd', 'sdwebview-host',
+            'sdcamera-helper', 'saildroid-permission-broker',
+            'WPEWebProcess', 'WPENetworkProcess',
+        )
         for p in Path('/proc').iterdir():
             if not p.name.isdigit() or int(p.name) == os.getpid():
                 continue
@@ -375,7 +453,7 @@ class Platform:
                     exe = exe[:-10]
                 command = (p / 'cmdline').read_bytes()
                 scoped = any(exe.startswith(root + '/') for root in (RELEASES, LEGACY_RELEASES))
-                if ((scoped and Path(exe).name in ('saildroid-host', 'saildroid-app', 'saildroid-binder-broker', 'dalvikvm', 'dalvikvm-real'))
+                if ((scoped and Path(exe).name in managed_names)
                     or exe == '/home/art/bin/dalvikvm'
                     or b'current/lib/runtime.jar' in command
                     or (LEGACY_LINK_NAME + '/lib/runtime.jar').encode() in command
@@ -780,6 +858,8 @@ class Setup:
         # Provisioning must also be able to finish a previous partial attempt.
         self.prepare(binder=False)
         self.check_pending()
+        if hasattr(self.host, 'stop_permissions_if_idle'):
+            self.host.stop_permissions_if_idle()
         self.quiet()
         self.host.prepare_binder(self.account, release)
         self.make_directory('/home/art/runtime/binder', self.account['uid'], 0o700)
@@ -840,6 +920,8 @@ class Setup:
         self.host.check_session(self.account)
         self.prepare()
         self.check_pending()
+        if hasattr(self.host, 'stop_permissions_if_idle'):
+            self.host.stop_permissions_if_idle()
         self.quiet()
         history = self.history()
         require(history, 'No activation to roll back')
@@ -884,7 +966,42 @@ class Setup:
             (self.state / 'pending.json').unlink()
             fsync_directory(self.state)
             raise
+        if previous and hasattr(self.host, 'prepare_permissions'):
+            self.host.prepare_permissions(self.account, Path(previous['path']))
+        elif not previous and hasattr(self.host, 'remove_permissions_service'):
+            self.host.remove_permissions_service()
         return dict(status='rolled-back', release=previous, app_data_preserved=True, launcher_refresh='restored-legacy-snapshot-open-manager-for-new-apps' if previous and previous['legacy'] else 'registry' if previous else 'unconfigured')
+
+    def deactivate(self, release_id):
+        require(ID.fullmatch(release_id), 'Unsafe release id')
+        target_path = str(self.host.path(RELEASES + '/' + release_id))
+        self.prepare(binder=False)
+        if hasattr(self.host, 'stop_permissions_if_idle'):
+            self.host.stop_permissions_if_idle()
+        link = self.read_link()
+        matches_active = False
+        if link is not None:
+            resolved = (self.link.parent / link).resolve() if not Path(link).is_absolute() else self.host.path(link)
+            if self.host.fixture and str(link).startswith(str(self.host.prefix)):
+                resolved = Path(link)
+            matches_active = (str(resolved) == target_path)
+        if matches_active:
+            self.switch(None)
+            wrapper = self.host.path('/home/art/bin/saildroid-open')
+            if wrapper.is_symlink():
+                wrapper.unlink()
+            if hasattr(self.host, 'remove_permissions_service'):
+                self.host.remove_permissions_service()
+            try:
+                self.host.user_files(self.account, 'restore', {
+                    '.local/share/applications/' + MANAGER_ID + '.desktop': None,
+                    '.local/share/applications/saildroid-' + MANAGER + '.desktop': None,
+                    '.local/share/dbus-1/services/' + MANAGER_ID + '.service': None,
+                })
+            except Exception:
+                pass
+        return dict(status='deactivated' if matches_active else 'inactive',
+                    release_id=release_id, app_data_preserved=True)
 
     def recover(self):
         self.host.check_session(self.account)
@@ -955,6 +1072,8 @@ def main():
     sub.add_parser('status')
     activate = sub.add_parser('activate')
     activate.add_argument('release')
+    deactivate = sub.add_parser('deactivate')
+    deactivate.add_argument('release')
     sub.add_parser('rollback')
     sub.add_parser('recover')
     sub.add_parser('migrate')
@@ -967,6 +1086,9 @@ def main():
         if args.command == 'activate':
             require(ID.fullmatch(args.release), 'Unsafe release id')
             result = setup.change(args.release)
+        elif args.command == 'deactivate':
+            require(ID.fullmatch(args.release), 'Unsafe release id')
+            result = setup.deactivate(args.release)
         else:
             result = getattr(setup, args.command)()
         print(json.dumps(result, indent=2, sort_keys=True))

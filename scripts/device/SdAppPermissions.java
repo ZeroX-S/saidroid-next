@@ -14,13 +14,19 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeSet;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
 
 /** Narrow local-app grants derived from the actual binary APK manifest.
@@ -30,22 +36,69 @@ public final class SdAppPermissions {
     private static final String ANDROID = "http://schemas.android.com/apk/res/android";
     private static final String READ_STORAGE = "android.permission.READ_EXTERNAL_STORAGE";
     private static final String WRITE_STORAGE = "android.permission.WRITE_EXTERNAL_STORAGE";
+    private static final String FINE_LOCATION = "android.permission.ACCESS_FINE_LOCATION";
+    private static final String COARSE_LOCATION = "android.permission.ACCESS_COARSE_LOCATION";
     private static final int CACHE_MAGIC = 0x5344504D; // "SDPM"
     private static final int CACHE_VERSION = 1;
     private static final Object DECISION_LOCK = new Object();
     private static volatile String cachedFrameworkKey;
     private static volatile Map<String, Integer> cachedFrameworkDeclarations;
+    private static volatile int cachedLocationAvail = -1;
+    private static volatile long cachedLocationAvailAtNs = 0L;
+
+    private static final class FileStamp {
+        final boolean exists;
+        final long size;
+        final long mtimeNanos;
+        final Object fileKey;
+
+        FileStamp(boolean exists, long size, long mtimeNanos, Object fileKey) {
+            this.exists = exists;
+            this.size = size;
+            this.mtimeNanos = mtimeNanos;
+            this.fileKey = fileKey;
+        }
+
+        boolean matches(FileStamp other) {
+            if (other == null || exists != other.exists || size != other.size || mtimeNanos != other.mtimeNanos) {
+                return false;
+            }
+            return fileKey == null ? other.fileKey == null : fileKey.equals(other.fileKey);
+        }
+    }
+
+    private static final class DecisionCacheEntry {
+        final FileStamp localStamp;
+        final FileStamp sfosStamp;
+        final Properties merged;
+
+        DecisionCacheEntry(FileStamp localStamp, FileStamp sfosStamp, Properties merged) {
+            this.localStamp = localStamp;
+            this.sfosStamp = sfosStamp;
+            this.merged = merged;
+        }
+    }
+
+    private static final class RecordIdentity {
+        final String signers;
+        final String apkSha256;
+
+        RecordIdentity(String signers, String apkSha256) {
+            this.signers = signers;
+            this.apkSha256 = apkSha256;
+        }
+    }
+
+    private static final Map<String, DecisionCacheEntry> SHARED_DECISION_CACHE =
+            new HashMap<String, DecisionCacheEntry>();
+    private static final Map<String, RecordIdentity> RECORD_IDENTITY_CACHE =
+            new HashMap<String, RecordIdentity>();
 
     private final String owner;
     private final Map<String, Integer> declarations = new HashMap<String, Integer>();
     private final Map<String, Integer> platformDeclarations = new HashMap<String, Integer>();
     private final Set<String> requested = new HashSet<String>();
     private static final Set<String> SESSION_GRANTS = Collections.synchronizedSet(new HashSet<String>());
-    private Properties cachedDecisions;
-    private long cachedDecisionsMtime = Long.MIN_VALUE;
-    private long cachedDecisionsLength = -1L;
-    private long cachedSfosMtime = Long.MIN_VALUE;
-    private long cachedSfosLength = -1L;
 
     public SdAppPermissions(String apk, String expectedPackage) throws Exception {
         if (apk == null) throw new IllegalArgumentException("APK path is required");
@@ -277,6 +330,75 @@ public final class SdAppPermissions {
         return new File("/var/lib/saildroid-app-permissions", owner + ".properties");
     }
 
+    private static FileStamp statFile(Path path, boolean rejectNonRegular) {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+            return new FileStamp(false, 0L, 0L, null);
+        }
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile()) {
+                if (rejectNonRegular) {
+                    throw new IllegalStateException("Runtime permission record must be a regular file");
+                }
+                return new FileStamp(false, 0L, 0L, null);
+            }
+            long nanos = attrs.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS);
+            return new FileStamp(true, attrs.size(), nanos, attrs.fileKey());
+        } catch (IOException ignored) {
+            if (rejectNonRegular) {
+                throw new IllegalStateException("Cannot stat runtime permission record");
+            }
+            return new FileStamp(false, 0L, 0L, null);
+        }
+    }
+
+    private static RecordIdentity loadRecordIdentity(String expectedOwner) {
+        synchronized (RECORD_IDENTITY_CACHE) {
+            if (RECORD_IDENTITY_CACHE.containsKey(expectedOwner)) {
+                return RECORD_IDENTITY_CACHE.get(expectedOwner);
+            }
+        }
+        RecordIdentity resolved = null;
+        try {
+            File dataDir = new File(SdApkPackage.DATA);
+            File candidate = dataDir.getParentFile() != null
+                    ? new File(dataDir.getParentFile(), "record.json") : null;
+            if (candidate == null || !candidate.isFile()) {
+                candidate = new File("/home/art/apps/" + expectedOwner, "record.json");
+            }
+            if (candidate.isFile() && !Files.isSymbolicLink(candidate.toPath())) {
+                byte[] raw = Files.readAllBytes(candidate.toPath());
+                JSONObject json = new JSONObject(new String(raw, "UTF-8"));
+                if (expectedOwner.equals(json.optString("package", ""))) {
+                    String sha = json.optString("apkSha256", "");
+                    JSONArray arr = json.optJSONArray("signers");
+                    String signers = "";
+                    if (arr != null && arr.length() > 0) {
+                        List<String> list = new ArrayList<String>(arr.length());
+                        for (int i = 0; i < arr.length(); i++) {
+                            String item = arr.optString(i, "").trim().toLowerCase(Locale.US);
+                            if (!item.isEmpty()) list.add(item);
+                        }
+                        Collections.sort(list);
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < list.size(); i++) {
+                            if (i > 0) sb.append(',');
+                            sb.append(list.get(i));
+                        }
+                        signers = sb.toString();
+                    }
+                    resolved = new RecordIdentity(signers, sha);
+                }
+            }
+        } catch (Throwable ignored) {
+            resolved = null;
+        }
+        synchronized (RECORD_IDENTITY_CACHE) {
+            RECORD_IDENTITY_CACHE.put(expectedOwner, resolved);
+        }
+        return resolved;
+    }
+
     private static Properties readSfosProperties(File sfosFile, String expectedOwner) {
         if (sfosFile == null) return null;
         Path sfosPath = sfosFile.toPath();
@@ -293,6 +415,20 @@ public final class SdAppPermissions {
         if (!expectedOwner.equals(loaded.getProperty("package"))) {
             return null;
         }
+        RecordIdentity identity = loadRecordIdentity(expectedOwner);
+        if (identity != null) {
+            String storedSigners = loaded.getProperty("signers", "").trim().toLowerCase(Locale.US);
+            String storedSha = loaded.getProperty("apk.sha256", "").trim().toLowerCase(Locale.US);
+            boolean match;
+            if (!storedSigners.isEmpty()) {
+                match = !identity.signers.isEmpty() && storedSigners.equals(identity.signers);
+            } else {
+                match = !identity.apkSha256.isEmpty() && storedSha.equals(identity.apkSha256.toLowerCase(Locale.US));
+            }
+            if (!match) {
+                return null;
+            }
+        }
         Properties filtered = new Properties();
         for (String name : loaded.stringPropertyNames()) {
             if (name.startsWith("android.permission.")) {
@@ -305,62 +441,69 @@ public final class SdAppPermissions {
         return filtered;
     }
 
-    private synchronized Properties decisions() {
+    private Properties decisions() {
         if (!SdApkPackage.NAME.equals(owner)) return new Properties();
         File rawFile = decisionFile();
-        Path path = rawFile.toPath();
-        boolean rawExists = Files.exists(path, LinkOption.NOFOLLOW_LINKS);
-        if (rawExists && !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IllegalStateException("Runtime permission record must be a regular file");
-        }
-        long len = rawExists ? rawFile.length() : 0L;
-        long mtime = rawExists ? rawFile.lastModified() : 0L;
+        FileStamp localStamp = statFile(rawFile.toPath(), true);
 
         File sfosFile = sfosDecisionFile();
-        Path sfosPath = sfosFile.toPath();
-        boolean sfosExists = Files.exists(sfosPath, LinkOption.NOFOLLOW_LINKS)
-                && Files.isRegularFile(sfosPath, LinkOption.NOFOLLOW_LINKS);
-        long sfosLen = sfosExists ? sfosFile.length() : 0L;
-        long sfosMtime = sfosExists ? sfosFile.lastModified() : 0L;
+        FileStamp sfosStamp = statFile(sfosFile.toPath(), false);
 
-        if (cachedDecisions != null && len == cachedDecisionsLength && mtime == cachedDecisionsMtime
-                && sfosLen == cachedSfosLength && sfosMtime == cachedSfosMtime) {
-            return cachedDecisions;
+        synchronized (SHARED_DECISION_CACHE) {
+            DecisionCacheEntry cached = SHARED_DECISION_CACHE.get(owner);
+            if (cached != null && cached.localStamp.matches(localStamp) && cached.sfosStamp.matches(sfosStamp)) {
+                return cached.merged;
+            }
         }
 
         Properties localProps = new Properties();
-        if (rawExists) {
+        if (localStamp.exists) {
             try (FileInputStream input = new FileInputStream(rawFile)) {
                 localProps.load(input);
             } catch (IOException failure) {
                 throw new IllegalStateException("Cannot read runtime grants", failure);
             }
         }
-        Properties sfosProps = sfosExists ? readSfosProperties(sfosFile, owner) : null;
+        Properties sfosProps = sfosStamp.exists ? readSfosProperties(sfosFile, owner) : null;
 
+        // Root-owned SFOS broker decisions are authoritative over app-writable local files.
         Properties result = new Properties();
-        if (sfosProps != null && (!rawExists || sfosMtime > mtime)) {
-            result.putAll(localProps);
+        result.putAll(localProps);
+        if (sfosProps != null) {
             result.putAll(sfosProps);
-        } else {
-            if (sfosProps != null) result.putAll(sfosProps);
-            result.putAll(localProps);
         }
 
-        cachedDecisions = result;
-        cachedDecisionsLength = len;
-        cachedDecisionsMtime = mtime;
-        cachedSfosLength = sfosLen;
-        cachedSfosMtime = sfosMtime;
+        synchronized (SHARED_DECISION_CACHE) {
+            SHARED_DECISION_CACHE.put(owner, new DecisionCacheEntry(localStamp, sfosStamp, result));
+        }
         return result;
     }
 
-    private synchronized void invalidateDecisionsCache() {
-        cachedDecisions = null;
-        cachedDecisionsLength = -1L;
-        cachedDecisionsMtime = Long.MIN_VALUE;
-        cachedSfosLength = -1L;
-        cachedSfosMtime = Long.MIN_VALUE;
+    private void invalidateDecisionsCache() {
+        synchronized (SHARED_DECISION_CACHE) {
+            SHARED_DECISION_CACHE.remove(owner);
+        }
+    }
+
+    private static boolean locationBackendAvailable() {
+        String testProp = System.getProperty("test.location");
+        if (testProp != null) return Boolean.parseBoolean(testProp);
+        long now = System.nanoTime();
+        int cached = cachedLocationAvail;
+        if (cached >= 0 && (now - cachedLocationAvailAtNs) < 5_000_000_000L) {
+            return cached == 1;
+        }
+        boolean ok = false;
+        try {
+            Class<?> hostApi = Class.forName("org.saildroid.host.HostApi");
+            Object res = hostApi.getMethod("locationAvailable").invoke(null);
+            ok = Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            ok = false;
+        }
+        cachedLocationAvail = ok ? 1 : 0;
+        cachedLocationAvailAtNs = now;
+        return ok;
     }
 
     public boolean canRequest(String name) {
@@ -380,6 +523,7 @@ public final class SdAppPermissions {
         if ("android.permission.CAMERA".equals(name)) return SdCamera.available();
         if ("android.permission.RECORD_AUDIO".equals(name)) return SdAudio.recordingAvailable();
         if ("android.permission.USE_SIP".equals(name)) return android.os.Build.VERSION.SDK_INT == 28 && SdSipService.available();
+        if (FINE_LOCATION.equals(name) || COARSE_LOCATION.equals(name)) return locationBackendAvailable();
         boolean write = "android.permission.WRITE_EXTERNAL_STORAGE".equals(name);
         if (!write && !"android.permission.READ_EXTERNAL_STORAGE".equals(name)) return false;
         String shared = System.getenv("EXTERNAL_STORAGE");

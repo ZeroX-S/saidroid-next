@@ -47,10 +47,18 @@ public final class SdInputMethods implements InvocationHandler,SdMaliit.Listener
         return false;
     }
     private void removeDismiss(){
+        if(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper()){
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable(){public void run(){removeDismiss();}});
+            return;
+        }
         if(dismissRoot!=null){dismissRoot.removeOnLayoutChangeListener(dismissLayout);if(dismissButton!=null)dismissRoot.removeView(dismissButton);}
         dismissRoot=null;dismissButton=null;dismissClient=null;
     }
     private void syncDismiss(){
+        if(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper()){
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable(){public void run(){syncDismiss();}});
+            return;
+        }
         final Client c=focused;
         View root=c==null?null:WindowManagerGlobal.getInstance().getWindowView(c.window);
         if(!hostActive||keyboardHeight==0||c==null||c.editor==null||!(root instanceof FrameLayout)){removeDismiss();return;}
@@ -93,7 +101,7 @@ public final class SdInputMethods implements InvocationHandler,SdMaliit.Listener
         final Binder token=new Binder();IInputMethodSession proxy=(IInputMethodSession)Proxy.newProxyInstance(IInputMethodSession.class.getClassLoader(),new Class<?>[]{IInputMethodSession.class},new InvocationHandler(){
             public Object invoke(Object p,Method m,Object[] a)throws Throwable{
                 String n=m.getName();if(n.equals("asBinder"))return token;if(n.equals("toString"))return "Sailfish keyboard session";if(n.equals("hashCode"))return System.identityHashCode(p);if(n.equals("equals"))return p==a[0];
-                if(n.equals("finishSession")){if(focused==c)finish(c);return null;}
+                if(n.equals("finishSession")||n.equals("finishInput")){if(focused==c)finish(c);return null;}
                 if(focused!=c||c.editor==null)return null;
                 if(n.equals("updateSelection")){c.start=(Integer)a[2];c.end=(Integer)a[3];c.composingStart=(Integer)a[4];extract(c);return null;}
                 if(n.equals("updateExtractedText")){updateExtracted(c,(ExtractedText)a[1]);return null;}

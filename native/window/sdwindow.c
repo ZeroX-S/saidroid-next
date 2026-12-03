@@ -564,7 +564,11 @@ static void gpu_apply_layout(void) {
     ensure_gpu_graveyard_locked();
     int changed=0;
     if(hardware_mode()){
-        for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->color_layer&&!p->retired&&p->color_pending){if(color_present(p)!=0){fprintf(stderr,"SDSURFACEVIEW=color_shm_failed|id=%d\n",p->id);_exit(125);}p->pending=1;}
+        for(struct gpu_layer *p=gpu_layers;p;p=p->next)if(p->color_layer&&!p->retired&&p->color_pending){
+            if(p->width<=0||p->height<=0){p->color_pending=0;continue;}
+            if(color_present(p)!=0){fprintf(stderr,"SDSURFACEVIEW=color_shm_failed|id=%d|size=%dx%d\n",p->id,p->width,p->height);p->color_pending=0;continue;}
+            p->pending=1;
+        }
         void (*resize)(void*,int,int,int,int)=NULL;
         void (*notify_egl_resize)(void*)=NULL;
         int notify_egl_checked=0;
@@ -751,8 +755,9 @@ void sd_window_gpu_layout(int id,int x,int y,int w,int h,int visible) {
 }
 void *sd_window_gpu_window_acquire(int id,uint64_t *gen_out){
     if(gen_out)*gen_out=0;
-    if(!hardware_mode()||id<1||!surface)return NULL;
+    if(!hardware_mode()||id<1)return NULL;
     pthread_mutex_lock(&lock);
+    if(teardown_requested||teardown_done||!surface||!display){pthread_mutex_unlock(&lock);return NULL;}
     ensure_gpu_graveyard_locked();
     struct gpu_layer *p=gpu_layer(id);
     if(!p||p->color_layer){pthread_mutex_unlock(&lock);return NULL;}
@@ -1332,7 +1337,32 @@ static void keyboard_leave(void *data,struct wl_keyboard *key,uint32_t serial,st
 static void keyboard_key(void *data,struct wl_keyboard *key,uint32_t serial,uint32_t time,uint32_t code,uint32_t state){(void)data;(void)key;(void)time;(void)code;(void)state;sd_clipboard_note_serial(serial,0);}
 static void keyboard_modifiers(void *data,struct wl_keyboard *key,uint32_t serial,uint32_t depressed,uint32_t latched,uint32_t locked,uint32_t group){(void)data;(void)key;(void)serial;(void)depressed;(void)latched;(void)locked;(void)group;}
 static const struct wl_keyboard_listener keyboard_listener={.keymap=keyboard_keymap,.enter=keyboard_enter,.leave=keyboard_leave,.key=keyboard_key,.modifiers=keyboard_modifiers};
-static void seat_caps(void*d,struct wl_seat*s,uint32_t caps){(void)d;fprintf(stderr,"SDINPUT=seat_caps|caps=%u|touch=%d|pointer=%d\n",caps,(caps&WL_SEAT_CAPABILITY_TOUCH)?1:0,(caps&WL_SEAT_CAPABILITY_POINTER)?1:0);fflush(stderr);if(caps&WL_SEAT_CAPABILITY_TOUCH){struct wl_touch*t=wl_seat_get_touch(s);wl_touch_add_listener(t,&touch_listener,NULL);}if(caps&WL_SEAT_CAPABILITY_POINTER){struct wl_pointer*p=wl_seat_get_pointer(s);wl_pointer_add_listener(p,&pointer_listener,NULL);}if((caps&WL_SEAT_CAPABILITY_KEYBOARD)&&!keyboard){keyboard=wl_seat_get_keyboard(s);wl_keyboard_add_listener(keyboard,&keyboard_listener,NULL);}else if(!(caps&WL_SEAT_CAPABILITY_KEYBOARD)&&keyboard){wl_keyboard_destroy(keyboard);keyboard=NULL;keyboard_focus_known=0;}sd_clipboard_ensure_device(display,s,(caps&WL_SEAT_CAPABILITY_KEYBOARD)!=0);}
+static struct wl_touch *seat_touch = NULL;
+static struct wl_pointer *seat_pointer = NULL;
+static void seat_caps(void*d,struct wl_seat*s,uint32_t caps){
+    (void)d;
+    fprintf(stderr,"SDINPUT=seat_caps|caps=%u|touch=%d|pointer=%d\n",caps,(caps&WL_SEAT_CAPABILITY_TOUCH)?1:0,(caps&WL_SEAT_CAPABILITY_POINTER)?1:0);
+    fflush(stderr);
+    if((caps&WL_SEAT_CAPABILITY_TOUCH)&&!seat_touch){
+        seat_touch=wl_seat_get_touch(s);
+        if(seat_touch)wl_touch_add_listener(seat_touch,&touch_listener,NULL);
+    }else if(!(caps&WL_SEAT_CAPABILITY_TOUCH)&&seat_touch){
+        wl_touch_destroy(seat_touch);seat_touch=NULL;
+    }
+    if((caps&WL_SEAT_CAPABILITY_POINTER)&&!seat_pointer){
+        seat_pointer=wl_seat_get_pointer(s);
+        if(seat_pointer)wl_pointer_add_listener(seat_pointer,&pointer_listener,NULL);
+    }else if(!(caps&WL_SEAT_CAPABILITY_POINTER)&&seat_pointer){
+        wl_pointer_destroy(seat_pointer);seat_pointer=NULL;
+    }
+    if((caps&WL_SEAT_CAPABILITY_KEYBOARD)&&!keyboard){
+        keyboard=wl_seat_get_keyboard(s);
+        wl_keyboard_add_listener(keyboard,&keyboard_listener,NULL);
+    }else if(!(caps&WL_SEAT_CAPABILITY_KEYBOARD)&&keyboard){
+        wl_keyboard_destroy(keyboard);keyboard=NULL;keyboard_focus_known=0;
+    }
+    sd_clipboard_ensure_device(display,s,(caps&WL_SEAT_CAPABILITY_KEYBOARD)!=0);
+}
 static void seat_name(void*d,struct wl_seat*s,const char*n){(void)d;(void)s;(void)n;}
 static const struct wl_seat_listener seat_listener={seat_caps,seat_name};
 static void shm_format(void*d,struct wl_shm*s,uint32_t format){(void)d;(void)s;if(format==WL_SHM_FORMAT_ABGR8888)shm_has_abgr8888=1;else if(format==WL_SHM_FORMAT_XBGR8888)shm_has_xbgr8888=1;}
@@ -1682,20 +1712,21 @@ static void *run_window(void *unused) {
         }
         wl_display_flush(display);
         struct pollfd fds[] = {{wl_display_get_fd(display), POLLIN, 0}, {wake_fd, POLLIN, 0}};
-        int wait_ms = 1000;
+        /* Perf #1: sleep indefinitely (-1) when no timer is armed (0 idle wakeups/sec). */
+        int wait_ms = -1;
         pthread_mutex_lock(&lock);
         int bg_poll = (cached_visibility == 0 || cached_visibility == 3) && cached_focus != 1 && (gpu_parent_mapped || software_first_frame);
         if (((hardware_mode() && !gpu_parent_mapped) || bg_poll) && want_frame) {
             int64_t left = bootstrap_next_ns - monotonic_ns();
             int ms = left > 0 ? (int)((left + 999999) / 1000000) : 0;
-            if (ms < wait_ms) wait_ms = ms;
+            if (wait_ms < 0 || ms < wait_ms) wait_ms = ms;
         }
         if (frame_callback && frame_callback_armed_ns > 0) {
             int64_t cb_left = (frame_callback_armed_ns + 48000000LL) - monotonic_ns();
             int cb_ms = cb_left > 0 ? (int)((cb_left + 999999) / 1000000) : 0;
-            if (cb_ms < wait_ms) wait_ms = cb_ms;
+            if (wait_ms < 0 || cb_ms < wait_ms) wait_ms = cb_ms;
         }
-        if (graveyard_timeout_ms >= 0 && graveyard_timeout_ms < wait_ms) {
+        if (graveyard_timeout_ms >= 0 && (wait_ms < 0 || graveyard_timeout_ms < wait_ms)) {
             wait_ms = graveyard_timeout_ms;
         }
         pthread_mutex_unlock(&lock);
@@ -1726,6 +1757,20 @@ done:
     if (hardware_mode() || sd_gpu_graveyard_has_pending(&gpu_graveyard)) {
         gpu_safe_teardown();
     }
+    /* Mark teardown under &lock before destroying Wayland globals so RenderThread
+     * callers of sd_window_gpu_window_acquire cannot race against disconnect (P0-10). */
+    pthread_mutex_lock(&lock);
+    teardown_done = 1;
+    running = 0;
+    struct wl_surface *old_surface = surface;
+    struct wl_display *old_display = display;
+    surface = NULL;
+    display = NULL;
+    if (seat_touch) { wl_touch_destroy(seat_touch); seat_touch = NULL; }
+    if (seat_pointer) { wl_pointer_destroy(seat_pointer); seat_pointer = NULL; }
+    if (keyboard) { wl_keyboard_destroy(keyboard); keyboard = NULL; keyboard_focus_known = 0; }
+    pthread_mutex_unlock(&lock);
+
     if (frame_callback) {
         wl_callback_destroy(frame_callback);
         frame_callback = NULL;
@@ -1741,13 +1786,12 @@ done:
     }
     if (toplevel) { xdg_toplevel_destroy(toplevel); toplevel = NULL; }
     if (xdg_surface) { xdg_surface_destroy(xdg_surface); xdg_surface = NULL; }
-    if (surface) { wl_surface_destroy(surface); surface = NULL; }
+    if (old_surface) { wl_surface_destroy(old_surface); }
     if (parent_backdrop) { wl_buffer_destroy(parent_backdrop); parent_backdrop = NULL; }
     sd_clipboard_shutdown();
-    if (display) {
-        wl_display_flush(display);
-        wl_display_disconnect(display);
-        display = NULL;
+    if (old_display) {
+        wl_display_flush(old_display);
+        wl_display_disconnect(old_display);
     }
     int requested = 0;
     pthread_mutex_lock(&lock);

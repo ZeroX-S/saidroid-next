@@ -82,7 +82,7 @@ temporary=desktop.with_suffix('.desktop.new');temporary.write_text(text);os.chow
 if legacy_desktop.exists():legacy_desktop.unlink()
 # Confirm privilege scope through the real phone user's exec path.
 limits=subprocess.run([str(cap_entry),'--print-limits'],user=account.pw_uid,group=account.pw_gid,extra_groups=os.getgrouplist(account.pw_name,account.pw_gid),capture_output=True,text=True,timeout=5);assert limits.returncode==0,limits.stderr
-scope=json.loads(limits.stdout);assert scope['uid']==account.pw_uid and scope['nice_limit']==json.loads((release/'runtime.json').read_text()).get('native_nice_limit',28) and scope['effective_capabilities']==0 and scope['no_new_privs']==1
+scope=json.loads(limits.stdout);assert scope['uid']==account.pw_uid and scope['nice_limit']==json.loads((release/'runtime.json').read_text()).get('native_nice_limit',40) and scope['effective_capabilities']==0 and scope['no_new_privs']==1
 assert boot==Path('/proc/sys/kernel/random/boot_id').read_text().strip()and lipstick==subprocess.check_output(['pidof','lipstick'],text=True).strip()
 before.update(scope=scope,archive_sha256=CONFIG['sha256'],desktop=str(desktop),capabilities=cap)
 (stage/'installation.json').write_text(json.dumps(before,indent=2)+'\n');print(json.dumps(dict(result='SDCOMPONENT=installed',**before)))

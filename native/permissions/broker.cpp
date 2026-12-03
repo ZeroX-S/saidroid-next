@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
@@ -20,17 +21,43 @@
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
+#include <cerrno>
 #include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 #include "decision.h"
 
-static QByteArray readAllBytes(const QString &path) {
-    QFile file(path);
-    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+static QByteArray readAllBytes(const QString &path, size_t maxBytes = 1024 * 1024) {
+    const QByteArray encoded = path.toLocal8Bit();
+    const int fd = open(encoded.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return QByteArray();
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return QByteArray();
+    }
+    QByteArray out;
+    char buf[16384];
+    while (static_cast<size_t>(out.size()) < maxBytes) {
+        const size_t want = std::min(sizeof(buf), maxBytes - static_cast<size_t>(out.size()));
+        const ssize_t n = read(fd, buf, want);
+        if (n > 0) {
+            out.append(buf, static_cast<int>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            out.clear();
+            break;
+        }
+    }
+    close(fd);
+    return out;
 }
 
 struct StatDigestEntry {
@@ -45,19 +72,37 @@ struct StatDigestEntry {
 static QMap<QString, StatDigestEntry> g_digestCache;
 
 static QString cachedDigest(const QString &path) {
-    struct stat st;
     const QByteArray encoded = path.toLocal8Bit();
-    if (lstat(encoded.constData(), &st) != 0 || !S_ISREG(st.st_mode)) return QString();
+    const int fd = open(encoded.constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return QString();
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return QString();
+    }
     auto it = g_digestCache.find(path);
     if (it != g_digestCache.end() && it->dev == st.st_dev && it->ino == st.st_ino
         && it->size == st.st_size && it->mtimeSec == st.st_mtim.tv_sec
         && it->mtimeNsec == st.st_mtim.tv_nsec) {
+        close(fd);
         return it->sha256;
     }
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return QString();
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    while (!file.atEnd()) hash.addData(file.read(1024 * 1024));
+    QByteArray chunk(1024 * 1024, Qt::Uninitialized);
+    for (;;) {
+        const ssize_t n = read(fd, chunk.data(), static_cast<size_t>(chunk.size()));
+        if (n > 0) {
+            hash.addData(chunk.constData(), static_cast<int>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            close(fd);
+            return QString();
+        }
+    }
+    close(fd);
     const QString result = QString::fromLatin1(hash.result().toHex());
     if (g_digestCache.size() >= 128) g_digestCache.clear();
     StatDigestEntry entry;
@@ -77,7 +122,9 @@ static const QMap<QString, QString> &supportedPermissions() {
         {"android.permission.RECORD_AUDIO", QString::fromUtf8("使用麦克风录音")},
         {"android.permission.READ_EXTERNAL_STORAGE", QString::fromUtf8("读取共享照片和媒体文件")},
         {"android.permission.WRITE_EXTERNAL_STORAGE", QString::fromUtf8("写入与保存共享文件")},
-        {"android.permission.USE_SIP", QString::fromUtf8("使用网络语音通话 (SIP)")}
+        {"android.permission.USE_SIP", QString::fromUtf8("使用网络语音通话 (SIP)")},
+        {"android.permission.ACCESS_FINE_LOCATION", QString::fromUtf8("获取精确位置信息 (GPS)")},
+        {"android.permission.ACCESS_COARSE_LOCATION", QString::fromUtf8("获取大致位置信息 (网络)")}
     };
     return map;
 }
@@ -94,7 +141,7 @@ static bool trustedDirectory(const QString &path) {
 }
 
 struct Identity {
-    QString package, label, iconUrl, apk, sha, root;
+    QString package, label, iconUrl, apk, sha, signers, root;
     uint pid = 0;
     uid_t uid = 0;
     qulonglong start = 0;
@@ -113,6 +160,22 @@ static bool processMatches(const Identity &owner) {
         && QFileInfo(proc + "/exe").canonicalFilePath() == owner.root + "/libexec/saildroid-host";
 }
 
+static QString parseSignersCanonical(const QJsonValue &val) {
+    if (!val.isArray()) return QString();
+    const QJsonArray arr = val.toArray();
+    if (arr.isEmpty() || arr.size() > 32) return QString();
+    QStringList list;
+    const QRegExp hex64("^[0-9a-f]{64}$");
+    for (const QJsonValue &entry : arr) {
+        const QString s = entry.toString().trimmed().toLower();
+        if (!hex64.exactMatch(s)) return QString();
+        list.append(s);
+    }
+    list.sort();
+    list.removeDuplicates();
+    return list.join(',');
+}
+
 static bool resolveInstalledApp(const QString &package, Identity &owner) {
     if (!validPackageName(package)) return false;
     const QString folder = "/home/art/apps/" + package;
@@ -126,6 +189,8 @@ static bool resolveInstalledApp(const QString &package, Identity &owner) {
     }
     owner.sha = cachedDigest(owner.apk);
     if (owner.sha.size() != 64 || owner.sha != app["apkSha256"].toString(QString())) return false;
+    owner.signers = parseSignersCanonical(app["signers"]);
+    if (owner.signers.isEmpty()) return false;
     const QString label = app["label"].toString(QString()).trimmed();
     owner.label = label.isEmpty() ? package : label;
     const QFileInfo iconInfo(app["icon"].toString(QString()));
@@ -148,7 +213,9 @@ static bool verifyRunningSession(const QDBusMessage &message, const QDBusConnect
     owner.root = QFileInfo("/home/art/current").canonicalFilePath();
     if (!owner.root.startsWith("/opt/saildroid/releases/")) return false;
     const QString boot = QString::fromLatin1(readAllBytes("/proc/sys/kernel/random/boot_id")).trimmed();
-    const QDir states("/run/user/" + QString::number(owner.uid) + "/saildroid");
+    // Read exclusively from the manager-owned sessions registry directory,
+    // which is mounted read-only to sandboxed apps under Landlock.
+    const QDir states("/run/user/" + QString::number(owner.uid) + "/saildroid/sessions");
     for (const QString &entry : states.entryList({expectedPackage + "*.json"}, QDir::Files)) {
         const QJsonObject record = QJsonDocument::fromJson(readAllBytes(states.filePath(entry))).object();
         if (record["pid"].toInt() != int(owner.pid)
@@ -168,14 +235,29 @@ static bool identify(const QDBusMessage &message, const QDBusConnection &bus,
     return verifyRunningSession(message, bus, package, owner) && resolveInstalledApp(package, owner);
 }
 
-static bool identifyCallerOrManager(const QDBusMessage &message, const QDBusConnection &bus,
-                                    const QString &targetPackage, Identity &targetOwner) {
-    if (identify(message, bus, targetPackage, targetOwner)) return true;
+static bool identifyManagerOrRoot(const QDBusMessage &message, const QDBusConnection &bus,
+                                  const QString &targetPackage, Identity &targetOwner,
+                                  bool requireInstalled) {
+    if (!validPackageName(targetPackage)) return false;
+    const auto uid = bus.interface()->serviceUid(message.service());
+    if (uid.isValid() && uid.value() == 0) {
+        targetOwner.uid = 0;
+        targetOwner.root = QFileInfo("/home/art/current").canonicalFilePath();
+        targetOwner.package = targetPackage;
+        return requireInstalled ? resolveInstalledApp(targetPackage, targetOwner) : true;
+    }
     Identity managerOwner;
     if (!verifyRunningSession(message, bus, "org.saildroid.manager", managerOwner)) return false;
     targetOwner.uid = managerOwner.uid;
     targetOwner.root = managerOwner.root;
-    return resolveInstalledApp(targetPackage, targetOwner);
+    targetOwner.package = targetPackage;
+    return requireInstalled ? resolveInstalledApp(targetPackage, targetOwner) : true;
+}
+
+static bool identifyCallerOrManager(const QDBusMessage &message, const QDBusConnection &bus,
+                                    const QString &targetPackage, Identity &targetOwner) {
+    if (identify(message, bus, targetPackage, targetOwner)) return true;
+    return identifyManagerOrRoot(message, bus, targetPackage, targetOwner, true);
 }
 
 static int acquireStoreLock() {
@@ -214,7 +296,11 @@ static bool readStoreUnlocked(const Identity &owner, QMap<QString, QString> &out
                 QString::fromUtf8(row.mid(divider + 1)).trimmed();
         }
     }
-    if (loaded.value("package") == owner.package && loaded.value("apk.sha256") == owner.sha) {
+    const QString storedSigners = loaded.value("signers");
+    const bool identityMatches = loaded.value("package") == owner.package
+        && ((!storedSigners.isEmpty() && storedSigners == owner.signers)
+            || (storedSigners.isEmpty() && loaded.value("apk.sha256") == owner.sha));
+    if (identityMatches) {
         for (auto it = loaded.constBegin(); it != loaded.constEnd(); ++it) {
             if (supportedPermissions().contains(it.key())
                 && (it.value() == "granted" || it.value() == "denied")) {
@@ -242,6 +328,7 @@ static bool saveDecisions(const Identity &owner, const QMap<QString, QString> &u
         }
     }
     values.insert("package", owner.package);
+    values.insert("signers", owner.signers);
     values.insert("apk.sha256", owner.sha);
 
     const QString path = "/var/lib/saildroid-app-permissions/" + owner.package + ".properties";
@@ -259,16 +346,39 @@ static bool saveDecisions(const Identity &owner, const QMap<QString, QString> &u
     return ok;
 }
 
+static bool clearDecisions(const QString &package) {
+    if (!validPackageName(package)) return false;
+    const int lock = acquireStoreLock();
+    if (lock < 0) return false;
+    const QString path = "/var/lib/saildroid-app-permissions/" + package + ".properties";
+    const QByteArray encoded = path.toLocal8Bit();
+    struct stat status;
+    bool ok = true;
+    if (lstat(encoded.constData(), &status) == 0) {
+        if (!S_ISREG(status.st_mode) || status.st_uid != 0) {
+            ok = false;
+        } else {
+            ok = (unlink(encoded.constData()) == 0 || errno == ENOENT);
+        }
+    } else if (errno != ENOENT) {
+        ok = false;
+    }
+    close(lock);
+    return ok;
+}
+
 class Prompt : public QProcess {
     void setupChildProcess() override {
-        passwd *account = getpwuid(uid);
-        if (!account || initgroups(account->pw_name, account->pw_gid)
-            || setgid(account->pw_gid) || setuid(uid)) {
+        // Strictly async-signal-safe: all NSS/group lookups happened before fork().
+        if (setgroups(groups.size(), groups.empty() ? nullptr : groups.data()) != 0
+            || setgid(gid) != 0 || setuid(uid) != 0) {
             _exit(125);
         }
     }
 public:
     uid_t uid = 0;
+    gid_t gid = 0;
+    std::vector<gid_t> groups;
 };
 
 struct QueuedPrompt {
@@ -313,6 +423,21 @@ class Broker : public QDBusVirtualObject {
         activePrompt = true;
         Prompt *child = new Prompt;
         child->uid = job.owner.uid;
+        child->gid = pw->pw_gid;
+        int ngroups = 32;
+        std::vector<gid_t> resolvedGroups(static_cast<size_t>(ngroups));
+        if (getgrouplist(pw->pw_name, pw->pw_gid, resolvedGroups.data(), &ngroups) < 0 && ngroups > 0) {
+            resolvedGroups.resize(static_cast<size_t>(ngroups));
+            if (getgrouplist(pw->pw_name, pw->pw_gid, resolvedGroups.data(), &ngroups) < 0) {
+                ngroups = 0;
+            }
+        }
+        if (ngroups > 0) {
+            resolvedGroups.resize(static_cast<size_t>(ngroups));
+            child->groups = std::move(resolvedGroups);
+        } else {
+            child->groups = {pw->pw_gid};
+        }
         QProcessEnvironment env;
         env.insert("PATH", "/usr/bin:/bin");
         env.insert("HOME", QString::fromLocal8Bit(pw->pw_dir));
@@ -347,8 +472,8 @@ class Broker : public QDBusVirtualObject {
                         // Granted once for the current app session without permanent store write.
                         status = 2;
                     } else if (code == 5) {
-                        // Dismissed / canceled without permanent denial.
-                        status = 0;
+                        // Dismissed / canceled without permanent denial (distinct from explicit deny=0).
+                        status = 3;
                     } else {
                         status = -1;
                     }
@@ -402,6 +527,9 @@ public:
                "<arg type='as' direction='out'/></method>"
                "<method name='SetPermissions'>"
                "<arg type='s' direction='in'/><arg type='as' direction='in'/><arg type='as' direction='in'/>"
+               "<arg type='b' direction='out'/></method>"
+               "<method name='ClearPermissions'>"
+               "<arg type='s' direction='in'/>"
                "<arg type='b' direction='out'/></method>"
                "</interface>";
     }
@@ -482,8 +610,9 @@ public:
             const QStringList keys = request.arguments()[1].toStringList();
             const QStringList vals = request.arguments()[2].toStringList();
             Identity owner;
+            // Strictly restrict direct permission writes to SailDroid Manager or root CLI.
             if (keys.size() != vals.size() || keys.size() > 32
-                || !identifyCallerOrManager(request, bus, package, owner)) {
+                || !identifyManagerOrRoot(request, bus, package, owner, true)) {
                 bus.send(request.createReply(false));
                 return true;
             }
@@ -502,6 +631,20 @@ public:
             const bool ok = saveDecisions(owner, updates);
             qInfo("SDPERMISSION_HOST=updated|package=%s|count=%d|ok=%d",
                   qPrintable(package), updates.size(), ok);
+            bus.send(request.createReply(ok));
+            return true;
+        }
+
+        if (member == "ClearPermissions" && request.signature() == "s") {
+            const QString package = request.arguments()[0].toString();
+            Identity owner;
+            if (!identifyManagerOrRoot(request, bus, package, owner, false)) {
+                bus.send(request.createReply(false));
+                return true;
+            }
+            const bool ok = clearDecisions(package);
+            qInfo("SDPERMISSION_HOST=cleared|package=%s|ok=%d",
+                  qPrintable(package), ok);
             bus.send(request.createReply(ok));
             return true;
         }

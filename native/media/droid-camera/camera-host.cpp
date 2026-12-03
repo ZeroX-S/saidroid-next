@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <poll.h>
 #include <unistd.h>
@@ -171,8 +172,16 @@ struct Client{
   fd=pair[0];timeval timeout{3,0};setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout));setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout));
   const char*root=getenv("ANDROID_ROOT");if(!root){close(pair[0]);close(pair[1]);fd=-1;return false;}
   std::string executable=std::string(root)+"/libexec/sdcamera-helper";
-  posix_spawn_file_actions_t actions;posix_spawn_file_actions_init(&actions);posix_spawn_file_actions_adddup2(&actions,pair[1],3);
-  DIR*directory=opendir("/proc/self/fd");if(!directory){close(pair[0]);close(pair[1]);fd=-1;posix_spawn_file_actions_destroy(&actions);return false;}
+  /* When pair[1]==3, dup2(3,3) is a no-op that preserves FD_CLOEXEC; move it
+   * off fd 3 first or clear CLOEXEC so the helper inherits fd 3 cleanly (P1-7). */
+  int helper_fd = pair[1];
+  if (helper_fd == 3) {
+   int moved = fcntl(helper_fd, F_DUPFD_CLOEXEC, 4);
+   if (moved >= 0) { close(helper_fd); helper_fd = moved; }
+   else { fcntl(helper_fd, F_SETFD, 0); }
+  }
+  posix_spawn_file_actions_t actions;posix_spawn_file_actions_init(&actions);posix_spawn_file_actions_adddup2(&actions,helper_fd,3);
+  DIR*directory=opendir("/proc/self/fd");if(!directory){close(pair[0]);close(helper_fd);fd=-1;posix_spawn_file_actions_destroy(&actions);return false;}
   for(dirent*entry;(entry=readdir(directory));){int n=atoi(entry->d_name);if(n>=4&&n!=dirfd(directory))posix_spawn_file_actions_addclose(&actions,n);}closedir(directory);
   std::vector<std::string>values;for(char**p=environ;*p;p++){
    std::string value=*p;auto equal=value.find('=');std::string key=value.substr(0,equal);
@@ -181,7 +190,7 @@ struct Client{
   }
   std::vector<char*>environment;for(auto&value:values)environment.push_back(value.data());environment.push_back(nullptr);char*argv[]={executable.data(),nullptr};
   posix_spawnattr_t attr;posix_spawnattr_init(&attr);posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP);posix_spawnattr_setpgroup(&attr,0);
-  int rc=posix_spawn(&child,executable.c_str(),&actions,&attr,argv,environment.data());posix_spawnattr_destroy(&attr);posix_spawn_file_actions_destroy(&actions);close(pair[1]);
+  int rc=posix_spawn(&child,executable.c_str(),&actions,&attr,argv,environment.data());posix_spawnattr_destroy(&attr);posix_spawn_file_actions_destroy(&actions);close(helper_fd);
   if(rc){fprintf(stderr,"SDCAMERA=helper_spawn_failed|error=%d\n",rc);close(fd);fd=-1;child=-1;return false;}
   reader=std::thread([this]{loop();});return true;
  }
@@ -242,7 +251,7 @@ struct Client{
  void shutdown(){
   if(!quit&&fd>=0){Reply reply;call(CLOSE,reply);}quit=true;if(fd>=0)::shutdown(fd,SHUT_RDWR);reply_ready.notify_all();if(reader.joinable())reader.join();if(fd>=0){close(fd);fd=-1;}
   if(child>0){int status;bool exited=false;for(int i=0;i<20;i++){pid_t rc=waitpid(child,&status,WNOHANG);if(rc==child||(rc<0&&errno==ECHILD)){exited=true;break;}usleep(10000);}if(!exited){kill(child,SIGTERM);for(int i=0;i<30;i++){if(waitpid(child,&status,WNOHANG)==child){exited=true;break;}usleep(10000);}if(!exited){kill(child,SIGKILL);waitpid(child,&status,0);}}child=-1;}
-  {std::lock_guard<std::mutex>g(surface_mutex);if(notifications){release_texture_notifications(notifications);notifications=nullptr;}if(window){window_release(window);window=nullptr;}}
+  {std::lock_guard<std::mutex>g(surface_mutex);gpu.reset();if(notifications){release_texture_notifications(notifications);notifications=nullptr;}if(window){window_release(window);window=nullptr;}}
   Env env;if(env.e){std::lock_guard<std::mutex>g(buffer_mutex);for(auto array:buffers)env.e->DeleteGlobalRef(array);buffers.clear();if(weak){env.e->DeleteGlobalRef(weak);weak=nullptr;}}
  }
  ~Client(){shutdown();}
@@ -287,6 +296,7 @@ static void attach_surface(JNIEnv*e,jobject self,jobject value,jobject texture=n
  void*window=value?from_surface(e,value):nullptr;
  if(value&&!window){if(!e->ExceptionCheck())fail(e,"java/io/IOException","Invalid camera preview surface");return;}
  std::lock_guard<std::mutex>g(client->surface_mutex);
+ client->gpu.reset();
  if(client->notifications){release_texture_notifications(client->notifications);client->notifications=nullptr;}
  if(client->window)window_release(client->window);
  client->window=window;

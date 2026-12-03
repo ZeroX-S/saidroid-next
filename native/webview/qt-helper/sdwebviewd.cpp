@@ -229,9 +229,9 @@ class WebHost : public QObject {
             using Getter = void *(*)(const void *);
             using SettingsGetter = void *(*)(void *);
             using ObjectSet = void (*)(void *,const char *,...);
-            static Getter getter = reinterpret_cast<Getter>(QLibrary::resolve("/usr/lib64/libqtwpe.so","_ZNK9WPEQtView7webViewEv"));
-            static SettingsGetter settingsGetter = reinterpret_cast<SettingsGetter>(QLibrary::resolve("/usr/lib64/libWPEWebKit-2.0.so.1","webkit_web_view_get_settings"));
-            static ObjectSet objectSet = reinterpret_cast<ObjectSet>(QLibrary::resolve("/usr/lib64/libgobject-2.0.so.0","g_object_set"));
+            static Getter getter = SdWebApi::qtwpe<Getter>("_ZNK9WPEQtView7webViewEv");
+            static SettingsGetter settingsGetter = SdWebApi::web<SettingsGetter>("webkit_web_view_get_settings");
+            static ObjectSet objectSet = SdWebApi::object<ObjectSet>("g_object_set");
             QObject *web = webObject();
             void *view = getter && web ? getter(web) : nullptr;
             void *settings = view && settingsGetter ? settingsGetter(view) : nullptr;
@@ -249,7 +249,7 @@ class WebHost : public QObject {
             }
             if (!terminationHooked) {
                 using Connect = unsigned long (*)(void *,const char *,void (*)(),void *,void *,int);
-                static Connect hook = reinterpret_cast<Connect>(QLibrary::resolve("/usr/lib64/libgobject-2.0.so.0","g_signal_connect_data"));
+                static Connect hook = SdWebApi::object<Connect>("g_signal_connect_data");
                 if (!hook) { packet(QJsonObject{{"event","error"},{"message","termination hook unavailable"}});return; }
                 hook(view,"web-process-terminated",reinterpret_cast<void (*)()>(+[](void *,int reason,void *data) {
                     auto *host=static_cast<WebHost *>(data);
@@ -281,7 +281,7 @@ class WebHost : public QObject {
                 watchdog.stop();
             }
             using Visibility = void (*)(void *,bool);
-            static Visibility setVisible=reinterpret_cast<Visibility>(QLibrary::resolve("/usr/lib64/libqtwpe.so","_ZN9WPEQtView16setWebKitVisibleEb"));
+            static Visibility setVisible=SdWebApi::qtwpe<Visibility>("_ZN9WPEQtView16setWebKitVisibleEb");
             QObject *web=webObject();
             if (!setVisible || !web) {packet(QJsonObject{{"event","error"},{"message","visibility ABI unavailable"}});return;}
             setVisible(web,active);
@@ -298,10 +298,10 @@ class WebHost : public QObject {
             using Getter=void *(*)(const void *);
             using GetObject=void *(*)(void *);
             using Dispatch=void (*)(void *,const struct wpe_input_touch_event *);
-            static Getter getView=reinterpret_cast<Getter>(QLibrary::resolve("/usr/lib64/libqtwpe.so","_ZNK9WPEQtView7webViewEv"));
-            static GetObject getBackend=reinterpret_cast<GetObject>(QLibrary::resolve("/usr/lib64/libWPEWebKit-2.0.so.1","webkit_web_view_get_backend"));
-            static GetObject getWpeBackend=reinterpret_cast<GetObject>(QLibrary::resolve("/usr/lib64/libWPEWebKit-2.0.so.1","webkit_web_view_backend_get_wpe_backend"));
-            static Dispatch dispatchTouch=reinterpret_cast<Dispatch>(QLibrary::resolve("/usr/lib64/libwpe-1.0.so.1","wpe_view_backend_dispatch_touch_event"));
+            static Getter getView=SdWebApi::qtwpe<Getter>("_ZNK9WPEQtView7webViewEv");
+            static GetObject getBackend=SdWebApi::web<GetObject>("webkit_web_view_get_backend");
+            static GetObject getWpeBackend=SdWebApi::web<GetObject>("webkit_web_view_backend_get_wpe_backend");
+            static Dispatch dispatchTouch=SdWebApi::wpe<Dispatch>("wpe_view_backend_dispatch_touch_event");
             if (!cachedWpeBackend) {
                 QObject *web=webObject();
                 void *view=getView&&web?getView(web):nullptr;

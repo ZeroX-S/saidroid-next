@@ -94,6 +94,24 @@ public final class SdIntentRegistry {
         entry.put("label", label != null && !label.isEmpty() ? label : pkg.packageName);
         entry.put("apk", apkPath != null ? apkPath : "");
         entry.put("mtime", apkPath != null ? new File(apkPath).lastModified() : 0L);
+        entry.put("versionName", pkg.mVersionName != null ? pkg.mVersionName : "");
+        entry.put("versionCode", pkg.mVersionCode);
+        entry.put("targetSdk", pkg.applicationInfo != null && pkg.applicationInfo.targetSdkVersion > 0
+                ? pkg.applicationInfo.targetSdkVersion : 28);
+        try {
+            if (pkg.mSigningDetails != null
+                    && pkg.mSigningDetails != PackageParser.SigningDetails.UNKNOWN
+                    && pkg.mSigningDetails.signatures != null) {
+                JSONArray certs = new JSONArray();
+                for (android.content.pm.Signature sig : pkg.mSigningDetails.signatures) {
+                    if (sig != null) {
+                        certs.put(android.util.Base64.encodeToString(sig.toByteArray(), android.util.Base64.NO_WRAP));
+                    }
+                }
+                if (certs.length() > 0) entry.put("certificates", certs);
+            }
+        } catch (Throwable ignored) {
+        }
         JSONArray activities = new JSONArray();
         if (pkg.activities != null) {
             for (PackageParser.Activity act : pkg.activities) {
@@ -187,6 +205,11 @@ public final class SdIntentRegistry {
         }
     }
 
+    private static boolean canWriteSharedRegistry() {
+        return "org.saildroid.manager".equals(System.getProperty("saidroid.package", ""))
+                || Boolean.getBoolean("saidroid.cli.offline");
+    }
+
     private static JSONObject loadRootLocked() {
         long nowNs = System.nanoTime();
         if (cachedRoot != null && cachedStatNs != 0L && (nowNs - cachedStatNs) < 500_000_000L) {
@@ -205,7 +228,7 @@ public final class SdIntentRegistry {
             cachedStatNs = nowNs;
             return cachedRoot;
         }
-        if (!scannedOnce) {
+        if (!scannedOnce && canWriteSharedRegistry()) {
             scannedOnce = true;
             try {
                 JSONObject built = scanInstalledApps();
@@ -227,6 +250,7 @@ public final class SdIntentRegistry {
     }
 
     private static JSONObject scanInstalledApps() {
+        if (!canWriteSharedRegistry()) return null;
         File apps = appsDir();
         if (!apps.isDirectory()) return null;
         File[] dirs = apps.listFiles();
@@ -253,22 +277,53 @@ public final class SdIntentRegistry {
                     if (!apkFile.isFile()) continue;
                     PackageParser.Package parsed = parser.parsePackage(apkFile, 0);
                     if (parsed != null && pkgName.equals(parsed.packageName)) {
-                        packages.put(pkgName, buildPackageEntry(parsed, label, apkPath));
+                        JSONObject built = buildPackageEntry(parsed, label, apkPath);
+                        JSONArray recCerts = rec.optJSONArray("certificates");
+                        if (recCerts != null && recCerts.length() > 0 && !built.has("certificates")) {
+                            built.put("certificates", recCerts);
+                        }
+                        packages.put(pkgName, built);
                     }
                 } catch (Throwable ignored) {
                 }
             }
-            try {
-                File regFile = registryFile();
-                File parent = regFile.getParentFile();
-                if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
+            File regFile = registryFile();
+            File parent = regFile.getParentFile();
+            if (parent != null && (parent.isDirectory() || parent.mkdirs())) {
+                File lockFile = new File(parent, "intents.lock");
+                try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(lockFile, "rw");
+                     java.nio.channels.FileLock fl = raf.getChannel().lock()) {
                     writeFileAtomicUnlocked(regFile, root);
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
             return root;
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    public static JSONObject packageSnapshot(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return null;
+        synchronized (LOCK) {
+            JSONObject root = loadRootLocked();
+            JSONObject pkgs = root != null ? root.optJSONObject("packages") : null;
+            return pkgs != null ? pkgs.optJSONObject(packageName) : null;
+        }
+    }
+
+    public static List<String> installedPackageNames() {
+        synchronized (LOCK) {
+            JSONObject root = loadRootLocked();
+            JSONObject pkgs = root != null ? root.optJSONObject("packages") : null;
+            if (pkgs == null) return Collections.emptyList();
+            ArrayList<String> out = new ArrayList<String>();
+            Iterator<String> keys = pkgs.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                if (k != null && !k.isEmpty()) out.add(k);
+            }
+            return out;
         }
     }
 

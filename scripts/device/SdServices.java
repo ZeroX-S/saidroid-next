@@ -74,6 +74,7 @@ public final class SdServices {
         register("telephony.registry", SdTelephonyRegistry.binder());
         register("shortcut", SdShortcuts.binder());
         register("device_identifiers", SdDeviceIdentifiers.binder());
+        register("webviewupdate", SdWebViewProvider.updateServiceBinder());
         registerOptionalStub("appops", "com.android.internal.app.IAppOpsService");
         registerOptionalStub("android.security.keystore", "android.security.IKeystoreService");
         registerOptionalStub("netpolicy", "android.net.INetworkPolicyManager");

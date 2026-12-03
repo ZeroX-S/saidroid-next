@@ -14,6 +14,8 @@ import java.util.*;
 public final class SdMediaProvider extends ContentProvider {
     private SQLiteDatabase db;
     private final HashMap<String, Stamp> indexed = new HashMap<String, Stamp>();
+    private static final long SCAN_TTL_NS = 3_000_000_000L;
+    private long lastRefreshNs;
     private static final class Stamp {
         final long size, modified;
         Stamp(File file) { size = file.length(); modified = file.lastModified(); }
@@ -109,6 +111,7 @@ public final class SdMediaProvider extends ContentProvider {
         }
         indexed.clear();
         indexed.putAll(next);
+        lastRefreshNs = System.nanoTime();
     }
 
     private long allocateIdLocked(String canonicalPath) {
@@ -187,6 +190,12 @@ public final class SdMediaProvider extends ContentProvider {
             if (dot < 0) continue;
             String extension = name.substring(dot + 1).toLowerCase(Locale.ROOT);
             String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+            if (mime == null) {
+                if ("heic".equals(extension) || "heif".equals(extension)) mime = "image/heic";
+                else if ("avif".equals(extension)) mime = "image/avif";
+                else if ("webp".equals(extension)) mime = "image/webp";
+                else if ("dng".equals(extension)) mime = "image/x-adobe-dng";
+            }
             int kind = mime != null && mime.startsWith("image/") ? 1
                     : mime != null && mime.startsWith("video/") ? 3 : 0;
             if (kind == 0) continue;
@@ -200,8 +209,14 @@ public final class SdMediaProvider extends ContentProvider {
             }
             long id = allocateIdLocked(path);
             ContentValues row = buildRowForFile(root, file, id, mime, kind, 0);
-            if (db.insertWithOnConflict("media", null, row, SQLiteDatabase.CONFLICT_REPLACE) < 0) {
-                throw new SQLiteException("Cannot update media metadata");
+            // Preserve user-set metadata (is_pending, is_favorite, title) on incremental rescan.
+            if (db.insertWithOnConflict("media", null, row, SQLiteDatabase.CONFLICT_IGNORE) < 0) {
+                ContentValues updateRow = new ContentValues(row);
+                updateRow.remove("_id");
+                updateRow.remove("is_pending");
+                updateRow.remove("is_favorite");
+                updateRow.remove("title");
+                db.update("media", updateRow, "_id=?", new String[]{Long.toString(id)});
             }
             count++;
         }
@@ -318,9 +333,73 @@ public final class SdMediaProvider extends ContentProvider {
         return kind == 3 ? "mp4" : "jpg";
     }
 
+    private static void validateSelectionClause(String selection) {
+        if (selection == null || selection.trim().isEmpty()) return;
+        int depth = 0;
+        boolean inSingle = false;
+        boolean inDouble = false;
+        for (int i = 0; i < selection.length(); i++) {
+            char ch = selection.charAt(i);
+            if (inSingle) {
+                if (ch == '\'') inSingle = false;
+                continue;
+            }
+            if (inDouble) {
+                if (ch == '"') inDouble = false;
+                continue;
+            }
+            if (ch == '\'') {
+                inSingle = true;
+            } else if (ch == '"') {
+                inDouble = true;
+            } else if (ch == '(') {
+                depth++;
+            } else if (ch == ')') {
+                depth--;
+                if (depth < 0) throw new IllegalArgumentException("Unbalanced selection parentheses");
+            } else if (ch == ';') {
+                throw new IllegalArgumentException("Invalid semicolon in selection");
+            } else if (ch == '-' && i + 1 < selection.length() && selection.charAt(i + 1) == '-') {
+                throw new IllegalArgumentException("Invalid SQL comment in selection");
+            } else if (ch == '/' && i + 1 < selection.length() && selection.charAt(i + 1) == '*') {
+                throw new IllegalArgumentException("Invalid SQL block comment in selection");
+            }
+        }
+        if (inSingle || inDouble || depth != 0) {
+            throw new IllegalArgumentException("Malformed selection clause");
+        }
+    }
+
+    private static final Set<String> ALLOWED_ORDER_COLUMNS;
+    static {
+        HashSet<String> set = new HashSet<String>(Arrays.asList(COLUMNS));
+        set.add("latitude");
+        set.add("longitude");
+        ALLOWED_ORDER_COLUMNS = Collections.unmodifiableSet(set);
+    }
+
+    private static String validateOrderClause(String order) {
+        if (order == null || order.trim().isEmpty()) return null;
+        String trimmed = order.trim();
+        String[] terms = trimmed.split(",");
+        for (String rawTerm : terms) {
+            String term = rawTerm.trim();
+            if (!term.matches("[A-Za-z_][A-Za-z0-9_]*(\\s+(?i)COLLATE\\s+(?i)(NOCASE|BINARY|RTRIM))?(\\s+(?i)(ASC|DESC))?")) {
+                throw new IllegalArgumentException("Invalid media sort order");
+            }
+            String col = term.split("\\s+")[0];
+            if (!ALLOWED_ORDER_COLUMNS.contains(col)) {
+                throw new IllegalArgumentException("Unknown media sort column: " + col);
+            }
+        }
+        return trimmed;
+    }
+
     private File resolveTargetDirectory(int kind, ContentValues values) throws IOException {
         String rel = values != null ? values.getAsString("relative_path") : null;
-        File base = (kind == 3) ? new File(homeVideosRoot, "SailDroid") : new File(homePicturesRoot, "SailDroid");
+        File chosenRoot = (kind == 3) ? homeVideosRoot : homePicturesRoot;
+        List<String> segments = new ArrayList<String>();
+        segments.add("SailDroid");
         if (rel != null && !rel.trim().isEmpty()) {
             String cleaned = rel.trim().replace('\\', '/');
             while (cleaned.startsWith("/")) cleaned = cleaned.substring(1);
@@ -328,34 +407,54 @@ public final class SdMediaProvider extends ContentProvider {
             if (!cleaned.contains("..") && !cleaned.contains("\0")) {
                 String[] parts = cleaned.split("/");
                 String top = parts[0];
-                File chosenRoot = null;
-                if ("Pictures".equalsIgnoreCase(top)) chosenRoot = homePicturesRoot;
-                else if ("Videos".equalsIgnoreCase(top)) chosenRoot = homeVideosRoot;
-                else if ("DCIM".equalsIgnoreCase(top)) chosenRoot = new File(sharedRoot, "DCIM");
-                else if ("Movies".equalsIgnoreCase(top)) chosenRoot = new File(sharedRoot, "Movies");
-                if (chosenRoot != null) {
-                    File sub = chosenRoot;
+                File customRoot = null;
+                if ("Pictures".equalsIgnoreCase(top)) customRoot = homePicturesRoot;
+                else if ("Videos".equalsIgnoreCase(top)) customRoot = homeVideosRoot;
+                else if ("DCIM".equalsIgnoreCase(top)) customRoot = new File(sharedRoot, "DCIM");
+                else if ("Movies".equalsIgnoreCase(top)) customRoot = new File(sharedRoot, "Movies");
+                if (customRoot != null) {
+                    chosenRoot = customRoot;
+                    segments.clear();
                     for (int i = 1; i < parts.length; i++) {
                         String seg = parts[i].trim();
                         if (seg.isEmpty() || seg.startsWith(".") || seg.contains("..")) continue;
-                        sub = new File(sub, seg);
+                        segments.add(seg);
                     }
-                    base = sub;
                 }
             }
         }
-        if (!base.isDirectory() && !base.mkdirs()) {
-            throw new IOException("Cannot create media directory: " + base);
+        // Validate canonical root and walk/create each segment without traversing symlinks.
+        if (java.nio.file.Files.isSymbolicLink(chosenRoot.toPath())) {
+            throw new SecurityException("Media root cannot be a symbolic link");
+        }
+        if (!chosenRoot.isDirectory() && !chosenRoot.mkdirs()) {
+            throw new IOException("Cannot create media root: " + chosenRoot);
+        }
+        File rootCanon = chosenRoot.getCanonicalFile();
+        File current = rootCanon;
+        for (String seg : segments) {
+            File next = new File(current, seg);
+            if (java.nio.file.Files.isSymbolicLink(next.toPath())) {
+                throw new SecurityException("Target media subdirectory cannot be a symbolic link");
+            }
+            if (!next.exists() && !next.mkdir()) {
+                throw new IOException("Cannot create media directory: " + next);
+            }
+            File nextCanon = next.getCanonicalFile();
+            if (!nextCanon.getPath().startsWith(rootCanon.getPath() + File.separator)) {
+                throw new SecurityException("Target media directory escaped allowed root");
+            }
+            current = nextCanon;
         }
         // Ensure parent root is registered in roots (e.g. if Pictures didn't exist at startup).
-        File parentRoot = findRootFor(new File(base, "probe"));
+        File parentRoot = findRootFor(new File(current, "probe"));
         if (parentRoot == null) {
             File cand = (kind == 3) ? homeVideosRoot : homePicturesRoot;
             if (cand.isDirectory() && cand.getAbsoluteFile().equals(cand.getCanonicalFile()) && !roots.contains(cand)) {
                 roots.add(cand);
             }
         }
-        return base.getCanonicalFile();
+        return current;
     }
 
     private File uniqueTargetFile(File dir, String desiredName) throws IOException {
@@ -375,7 +474,11 @@ public final class SdMediaProvider extends ContentProvider {
         readPermission();
         String where = uriWhere(uri);
         try {
-            refresh();
+            // Perf #4: throttle full directory rescans to 3s TTL on burst queries.
+            long now = System.nanoTime();
+            if (lastRefreshNs == 0L || (now - lastRefreshNs) >= SCAN_TTL_NS) {
+                refresh();
+            }
         } catch (IOException failure) {
             throw new IllegalStateException("Cannot refresh host media", failure);
         }
@@ -391,7 +494,9 @@ public final class SdMediaProvider extends ContentProvider {
                 if (Long.parseLong(value) > Integer.MAX_VALUE) throw new IllegalArgumentException("Media limit exceeds API 28 bounds");
             }
         }
-        Cursor result = query.query(db, columns == null ? COLUMNS : columns, selection, args, null, null, order, limit);
+        validateSelectionClause(selection);
+        String safeOrder = validateOrderClause(order);
+        Cursor result = query.query(db, columns == null ? COLUMNS : columns, selection, args, null, null, safeOrder, limit);
         System.err.println("SDMEDIASTORE=query|collection=" + uri.getPathSegments().get(1)
                 + "|columns=" + Arrays.toString(columns) + "|rows=" + result.getCount());
         return result;
@@ -475,6 +580,7 @@ public final class SdMediaProvider extends ContentProvider {
     @Override public synchronized int update(Uri uri, ContentValues values, String selection, String[] args) {
         writePermission();
         if (values == null) return 0;
+        validateSelectionClause(selection);
         String baseWhere = uriWhere(uri);
         String combinedWhere = (selection == null || selection.trim().isEmpty())
                 ? baseWhere : ("(" + baseWhere + ") AND (" + selection + ")");
@@ -530,6 +636,7 @@ public final class SdMediaProvider extends ContentProvider {
 
     @Override public synchronized int delete(Uri uri, String selection, String[] args) {
         writePermission();
+        validateSelectionClause(selection);
         String baseWhere = uriWhere(uri);
         String combinedWhere = (selection == null || selection.trim().isEmpty())
                 ? baseWhere : ("(" + baseWhere + ") AND (" + selection + ")");

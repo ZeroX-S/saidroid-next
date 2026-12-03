@@ -5,37 +5,57 @@
 #include <cstdio>
 #include <cstring>
 #include <gio/gio.h>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace {
 
+static std::mutex g_bus_lock;
+static GDBusConnection *g_session_bus = nullptr;
+static GDBusConnection *g_system_bus = nullptr;
+
+// Persistent singleton GDBusConnection cache (Perf #3) — avoids reconnecting
+// on every JNI call and guarantees async calls like ngfStop are never dropped.
 static GDBusConnection *get_bus(GBusType type) {
+  std::lock_guard<std::mutex> g(g_bus_lock);
+  GDBusConnection **slot = (type == G_BUS_TYPE_SESSION) ? &g_session_bus : &g_system_bus;
+  if (*slot && !g_dbus_connection_is_closed(*slot)) {
+    return static_cast<GDBusConnection *>(g_object_ref(*slot));
+  }
+  if (*slot) {
+    g_object_unref(*slot);
+    *slot = nullptr;
+  }
   GError *e = nullptr;
   GDBusConnection *c = g_bus_get_sync(type, nullptr, &e);
   if (!c) {
     g_clear_error(&e);
     return nullptr;
   }
-  return c;
+  *slot = c;
+  return static_cast<GDBusConnection *>(g_object_ref(c));
 }
 
-static bool bus_has_or_activatable(GDBusConnection *bus, const char *name) {
-  if (!bus || !name) return false;
+// Single-pass NameHasOwner + single ListActivatableNames check (Perf #3).
+static bool bus_has_any_or_activatable(GDBusConnection *bus, const char *const *names, size_t count) {
+  if (!bus || !names || count == 0) return false;
   GError *e = nullptr;
-  GVariant *res = g_dbus_connection_call_sync(
-      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-      "org.freedesktop.DBus", "NameHasOwner", g_variant_new("(s)", name),
-      G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &e);
-  if (res) {
-    gboolean owned = FALSE;
-    g_variant_get(res, "(b)", &owned);
-    g_variant_unref(res);
-    if (owned) return true;
-  } else {
-    g_clear_error(&e);
+  for (size_t i = 0; i < count; ++i) {
+    GVariant *res = g_dbus_connection_call_sync(
+        bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "NameHasOwner", g_variant_new("(s)", names[i]),
+        G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &e);
+    if (res) {
+      gboolean owned = FALSE;
+      g_variant_get(res, "(b)", &owned);
+      g_variant_unref(res);
+      if (owned) return true;
+    } else {
+      g_clear_error(&e);
+    }
   }
-  res = g_dbus_connection_call_sync(
+  GVariant *res = g_dbus_connection_call_sync(
       bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
       "org.freedesktop.DBus", "ListActivatableNames", nullptr,
       G_VARIANT_TYPE("(as)"), G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &e);
@@ -45,10 +65,14 @@ static bool bus_has_or_activatable(GDBusConnection *bus, const char *name) {
     const char *item = nullptr;
     bool found = false;
     while (iter && g_variant_iter_loop(iter, "&s", &item)) {
-      if (item && strcmp(item, name) == 0) {
-        found = true;
-        break;
+      if (!item) continue;
+      for (size_t i = 0; i < count; ++i) {
+        if (strcmp(item, names[i]) == 0) {
+          found = true;
+          break;
+        }
       }
+      if (found) break;
     }
     if (iter) g_variant_iter_free(iter);
     g_variant_unref(res);
@@ -67,13 +91,64 @@ static std::string jstr(JNIEnv *e, jstring s) {
   return out;
 }
 
+// Convert standard UTF-8 (including 4-byte Emoji) safely without triggering
+// ART's CheckJNI Modified-UTF-8 abort in NewStringUTF().
+static jstring jstring_from_utf8(JNIEnv *e, const std::string &utf8) {
+  if (!e) return nullptr;
+  jbyteArray bytes = e->NewByteArray(static_cast<jsize>(utf8.size()));
+  if (!bytes) return nullptr;
+  if (!utf8.empty()) {
+    e->SetByteArrayRegion(bytes, 0, static_cast<jsize>(utf8.size()),
+                          reinterpret_cast<const jbyte *>(utf8.data()));
+  }
+  jclass str_cls = e->FindClass("java/lang/String");
+  jmethodID ctor = str_cls ? e->GetMethodID(str_cls, "<init>", "([BLjava/lang/String;)V") : nullptr;
+  jstring charset = e->NewStringUTF("UTF-8");
+  jstring result = (str_cls && ctor && charset)
+                       ? static_cast<jstring>(e->NewObject(str_cls, ctor, bytes, charset))
+                       : nullptr;
+  if (charset) e->DeleteLocalRef(charset);
+  if (str_cls) e->DeleteLocalRef(str_cls);
+  e->DeleteLocalRef(bytes);
+  return result;
+}
+
 static bool query_geoclue_provider(GDBusConnection *bus, const char *service,
-                                   const char *path, double out[6]) {
+                                   const char *path, bool fine, double out[6]) {
   GError *e = nullptr;
+  // Geoclue 0.12 requires AddReference + optional SetOptions before GetPosition
+  // so Hybris/Mlsdb activates GPS/network location instead of staying dormant (Incomplete #6).
+  bool added_ref = false;
+  GVariant *ref_res = g_dbus_connection_call_sync(
+      bus, service, path, "org.freedesktop.Geoclue", "AddReference",
+      nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &e);
+  if (ref_res) {
+    added_ref = true;
+    g_variant_unref(ref_res);
+  } else {
+    g_clear_error(&e);
+  }
+  if (added_ref) {
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&opts, "{sv}", "UpdateInterval", g_variant_new_uint32(1000));
+    g_variant_builder_add(&opts, "{sv}", "AccuracyLevel", g_variant_new_int32(fine ? 6 : 4));
+    GVariant *opt_res = g_dbus_connection_call_sync(
+        bus, service, path, "org.freedesktop.Geoclue", "SetOptions",
+        g_variant_new("(a{sv})", &opts), nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, &e);
+    if (opt_res) g_variant_unref(opt_res);
+    else g_clear_error(&e);
+  }
+
   GVariant *res = g_dbus_connection_call_sync(
       bus, service, path, "org.freedesktop.Geoclue.Position", "GetPosition",
       nullptr, G_VARIANT_TYPE("(iiddd(idd))"), G_DBUS_CALL_FLAGS_NONE, 2000,
       nullptr, &e);
+  if (added_ref) {
+    g_dbus_connection_call(
+        bus, service, path, "org.freedesktop.Geoclue", "RemoveReference",
+        nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, nullptr, nullptr);
+  }
   if (!res) {
     g_clear_error(&e);
     return false;
@@ -104,9 +179,12 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_org_saildroid_host_HostApi_locationAvailable(JNIEnv *, jclass) {
   GDBusConnection *bus = get_bus(G_BUS_TYPE_SESSION);
   if (!bus) return JNI_FALSE;
-  bool ok = bus_has_or_activatable(bus, "org.freedesktop.Geoclue.Providers.Hybris") ||
-            bus_has_or_activatable(bus, "org.freedesktop.Geoclue.Providers.Mlsdb") ||
-            bus_has_or_activatable(bus, "org.freedesktop.Geoclue.Master");
+  static const char *const kProviders[] = {
+      "org.freedesktop.Geoclue.Providers.Hybris",
+      "org.freedesktop.Geoclue.Providers.Mlsdb",
+      "org.freedesktop.Geoclue.Master",
+  };
+  bool ok = bus_has_any_or_activatable(bus, kProviders, 3);
   g_object_unref(bus);
   return ok ? JNI_TRUE : JNI_FALSE;
 }
@@ -121,12 +199,12 @@ Java_org_saildroid_host_HostApi_locationGetPosition(JNIEnv *e, jclass,
   if (fine == JNI_TRUE) {
     got = query_geoclue_provider(
         bus, "org.freedesktop.Geoclue.Providers.Hybris",
-        "/org/freedesktop/Geoclue/Providers/Hybris", pos);
+        "/org/freedesktop/Geoclue/Providers/Hybris", true, pos);
   }
   if (!got) {
     got = query_geoclue_provider(
         bus, "org.freedesktop.Geoclue.Providers.Mlsdb",
-        "/org/freedesktop/Geoclue/Providers/Mlsdb", pos);
+        "/org/freedesktop/Geoclue/Providers/Mlsdb", false, pos);
   }
   g_object_unref(bus);
   if (!got) return nullptr;
@@ -166,9 +244,9 @@ Java_org_saildroid_host_HostApi_sensorsAvailable(JNIEnv *e, jclass) {
   }
   jobjectArray out = e->NewObjectArray(static_cast<jsize>(plugins.size()), str_cls, nullptr);
   for (size_t i = 0; i < plugins.size(); ++i) {
-    jstring js = e->NewStringUTF(plugins[i].c_str());
+    jstring js = jstring_from_utf8(e, plugins[i]);
     e->SetObjectArrayElement(out, static_cast<jsize>(i), js);
-    e->DeleteLocalRef(js);
+    if (js) e->DeleteLocalRef(js);
   }
   return out;
 }
@@ -249,7 +327,7 @@ Java_org_saildroid_host_HostApi_bluetoothSnapshot(JNIEnv *e, jclass) {
     g_object_unref(bus);
   }
   std::string dumped = out.dump();
-  return e->NewStringUTF(dumped.c_str());
+  return jstring_from_utf8(e, dumped);
 }
 
 // ---------------------------------------------------------------------------

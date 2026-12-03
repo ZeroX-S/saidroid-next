@@ -103,7 +103,9 @@ def private_names(prefix, recursive=False):
 provided_runtime = private_names('lib/')
 provided_compiler = private_names('compiler/lib/')
 provided_webview = provided_runtime | private_names('lib/webview/', recursive=True)
-requirements = {'glibc >= 2.38', 'libstdc++ >= 13.2'}
+# Derive exact ABI requirements from ELF GLIBC/GLIBCXX/CXXABI symbol tables rather
+# than hardcoding distro-specific package version floors (P0-12).
+requirements = set()
 if 'bin/saildroid-setup' in expected['files']:
     # Python's actual file provider is portable across python3/python3-base
     # package naming. The helper independently checks its supported version.
@@ -178,14 +180,55 @@ for relative in expected['files']:
         if match and current and current not in provided:
             requirements.add(current + '(' + match.group(1) + ')(64bit)')
 
+# Explicit Sailfish OS 5.2/5.3 base system shared-library whitelist (P0-12).
+# Any bundled self-contained RPM dependency outside this whitelist must be
+# shipped privately under lib/ or lib/webview/ rather than leaking host deps.
+SFOS_BASE_SONAMES = {
+    'ld-linux-aarch64.so.1',
+    'libc.so.6', 'libm.so.6', 'libdl.so.2', 'libpthread.so.0', 'librt.so.1',
+    'libresolv.so.2', 'libutil.so.1', 'libcrypt.so.1', 'libcrypt.so.2',
+    'libgcc_s.so.1', 'libstdc++.so.6', 'libatomic.so.1',
+    'libz.so.1', 'libbz2.so.1', 'liblzma.so.5', 'libexpat.so.1', 'libffi.so.6',
+    'libffi.so.7', 'libffi.so.8', 'libpcre.so.1', 'libpcre2-8.so.0',
+    'libglib-2.0.so.0', 'libgobject-2.0.so.0', 'libgio-2.0.so.0',
+    'libgmodule-2.0.so.0', 'libgthread-2.0.so.0', 'libdbus-1.so.3',
+    'libsystemd.so.0', 'libudev.so.1', 'libselinux.so.1', 'libcap.so.2',
+    'libmount.so.1', 'libblkid.so.1', 'libuuid.so.1',
+    'libwayland-client.so.0', 'libwayland-server.so.0', 'libwayland-egl.so.1',
+    'libEGL.so.1', 'libGLESv2.so.2', 'libGL.so.1', 'libdrm.so.2', 'libgbm.so.1',
+    'libhybris-common.so.1', 'libandroid-properties.so.1', 'libhardware.so.1',
+    'libpulse.so.0', 'libpulse-simple.so.0', 'libpulse-mainloop-glib.so.0',
+    'libpng16.so.16', 'libjpeg.so.62', 'libjpeg.so.8', 'libfreetype.so.6',
+    'libfontconfig.so.1', 'libharfbuzz.so.0', 'libsqlite3.so.0', 'libxml2.so.2',
+    'libssl.so.1.1', 'libcrypto.so.1.1', 'libssl.so.3', 'libcrypto.so.3',
+    'libgstreamer-1.0.so.0', 'libgstbase-1.0.so.0', 'libgstapp-1.0.so.0',
+    'libgstvideo-1.0.so.0', 'libgstaudio-1.0.so.0', 'libgstpbutils-1.0.so.0',
+    'libgsttag-1.0.so.0', 'libgstgl-1.0.so.0', 'libgstallocators-1.0.so.0',
+    'libgstfft-1.0.so.0', 'libgstrtp-1.0.so.0', 'libgstsdp-1.0.so.0', 'libgstwebrtc-1.0.so.0',
+    'libQt5Core.so.5', 'libQt5Gui.so.5', 'libQt5Qml.so.5', 'libQt5Quick.so.5',
+    'libQt5DBus.so.5', 'libQt5Network.so.5', 'libQt5WaylandClient.so.5',
+    'libQt5Positioning.so.5', 'libQt5Sensors.so.5',
+    'libxkbcommon.so.0',
+    'libicuuc.so.70', 'libicui18n.so.70', 'libicudata.so.70',
+    'libicuuc.so.73', 'libicui18n.so.73', 'libicudata.so.73',
+    'libelf.so.1', 'libgcrypt.so.20', 'libgpg-error.so.0', 'liblz4.so.1',
+    'libnghttp2.so.14', 'libpsl.so.5', 'libseccomp.so.2', 'libtasn1.so.6',
+    'libsharpyuv.so.0', 'libwebp.so.7', 'libwebpdemux.so.2', 'libwebpmux.so.3',
+}
+
 if webview_bundled:
-    forbidden_prefixes = (
-        'libepoxy', 'libwpe', 'wpebackend-fdo', 'wpewebkit2',
-        'libWPEWebKit', 'libWPEBackend', 'libqtwpe', 'libsoup-3.0',
-        'libavif', 'libdav1d', 'libenchant', 'libhunspell', 'libbrotli', 'libwoff2',
+    leaked = []
+    for req in sorted(requirements):
+        if req.startswith('/'):
+            continue
+        soname = req.split('(', 1)[0]
+        if soname.endswith('.so') or '.so.' in soname:
+            if soname not in SFOS_BASE_SONAMES:
+                leaked.append(req)
+    assert not leaked, (
+        'Self-contained RPM leaked non-SFOS-base external dependencies (bundle privately under lib/webview/): '
+        + ', '.join(leaked)
     )
-    leaked = [r for r in sorted(requirements) if r.startswith(forbidden_prefixes)]
-    assert not leaked, 'Self-contained RPM leaked external WebView dependencies: ' + ', '.join(leaked)
 
 a.output.mkdir(parents=True)
 top = a.output.resolve() / 'rpmbuild'
@@ -229,8 +272,16 @@ for relative, value in expected['files'].items():
     lines.append(capability + '%%attr(%04o,root,root) ' % value['mode'] + installed + '/' + relative)
 for relative in expected['symlinks']:
     lines.append(installed + '/' + relative)
+SCRIPT_SECTION_MAP = {
+    'preinstall': '%pre',
+    'posttrans': '%posttrans',
+    'preuninstall': '%preun',
+    'postuninstall': '%postun',
+}
 for script_name, body in scripts_expected.items():
-    lines.extend(['', '%pre' if script_name == 'preinstall' else '%posttrans', body])
+    section = SCRIPT_SECTION_MAP.get(script_name)
+    assert section, 'Unsupported RPM scriptlet: ' + script_name
+    lines.extend(['', section, body])
 spec = top / 'SPECS' / (name + '.spec')
 spec.write_text('\n'.join(lines) + '\n')
 command = ['rpmbuild', '-bb', '--define', '_topdir ' + str(top), str(spec)]
