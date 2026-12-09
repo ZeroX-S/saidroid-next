@@ -20,12 +20,14 @@ __thread void *__sd_bionic_tls_guard[6]
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <memory>
 #include <poll.h>
 #include <string>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -228,6 +230,61 @@ int sd_art_main(int argc, char **argv) {
   return rc;
 }
 
+static int sd_count_self_tasks(std::string *comms_out) {
+  DIR *dir = opendir("/proc/self/task");
+  if (!dir)
+    return 1;
+  int count = 0;
+  if (comms_out)
+    comms_out->clear();
+  while (struct dirent *ent = readdir(dir)) {
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9')
+      continue;
+    ++count;
+    if (comms_out) {
+      std::string comm_path = std::string("/proc/self/task/") + ent->d_name + "/comm";
+      FILE *fp = fopen(comm_path.c_str(), "r");
+      char comm[64] = {};
+      if (fp) {
+        if (fgets(comm, sizeof(comm), fp)) {
+          size_t len = strlen(comm);
+          while (len > 0 && (comm[len - 1] == '\n' || comm[len - 1] == '\r'))
+            comm[--len] = '\0';
+        }
+        fclose(fp);
+      }
+      if (!comms_out->empty())
+        comms_out->push_back(',');
+      comms_out->append(ent->d_name);
+      comms_out->push_back(':');
+      comms_out->append(comm[0] ? comm : "?");
+    }
+  }
+  closedir(dir);
+  return count;
+}
+
+static int64_t sd_zygote_mono_ms() {
+  timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
+static bool sd_wait_single_threaded(int timeout_ms, int *final_count,
+                                    std::string *lingering_comms) {
+  int64_t deadline = sd_zygote_mono_ms() + timeout_ms;
+  int count = sd_count_self_tasks(nullptr);
+  while (count > 1 && sd_zygote_mono_ms() < deadline) {
+    usleep(500);
+    count = sd_count_self_tasks(nullptr);
+  }
+  if (count > 1)
+    count = sd_count_self_tasks(lingering_comms);
+  if (final_count)
+    *final_count = count;
+  return count <= 1;
+}
+
 int sd_zygote_main(const fs::path &root, int argc, char **argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   std::string library = window_library(argc, argv);
@@ -290,17 +347,27 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
   }
   allow(false);
 
-  // Use Android's standard dalvik.system.ZygoteHooks so preFork/postForkChild/postForkCommon
-  // cleanly stops/restarts ART daemon threads, refreshes TID, restores JIT, and applies debuggable.
+  // Resolve Daemons.stop() and ZygoteHooks native hooks directly.
+  // Android 9's ZygoteHooks.preFork() spins in waitUntilAllThreadsStopped() BEFORE
+  // calling nativePreFork(), which deadlocks at 100% CPU + continuous GC when ART
+  // JIT is enabled in zygote because Jit thread pool is only torn down inside
+  // nativePreFork() (Runtime::PreZygoteFork -> Jit::PreZygoteFork).
+  jclass daemons_cls = env->FindClass("java/lang/Daemons");
+  jmethodID daemons_stop =
+      daemons_cls ? env->GetStaticMethodID(daemons_cls, "stop", "()V") : nullptr;
   jclass hooks_cls = env->FindClass("dalvik/system/ZygoteHooks");
   jmethodID hooks_ctor = hooks_cls ? env->GetMethodID(hooks_cls, "<init>", "()V") : nullptr;
-  jmethodID hooks_pre_fork = hooks_cls ? env->GetMethodID(hooks_cls, "preFork", "()V") : nullptr;
+  jfieldID hooks_token = hooks_cls ? env->GetFieldID(hooks_cls, "token", "J") : nullptr;
+  jmethodID hooks_native_pre_fork =
+      hooks_cls ? env->GetStaticMethodID(hooks_cls, "nativePreFork", "()J") : nullptr;
   jmethodID hooks_post_fork_child =
       hooks_cls ? env->GetMethodID(hooks_cls, "postForkChild", "(IZLjava/lang/String;)V") : nullptr;
   jmethodID hooks_post_fork_common =
       hooks_cls ? env->GetMethodID(hooks_cls, "postForkCommon", "()V") : nullptr;
   jobject hooks_obj = (hooks_cls && hooks_ctor) ? env->NewObject(hooks_cls, hooks_ctor) : nullptr;
-  if (env->ExceptionCheck() || !hooks_obj || !hooks_pre_fork || !hooks_post_fork_child || !hooks_post_fork_common) {
+  if (env->ExceptionCheck() || !daemons_cls || !daemons_stop || !hooks_obj ||
+      !hooks_token || !hooks_native_pre_fork || !hooks_post_fork_child ||
+      !hooks_post_fork_common) {
     if (env->ExceptionCheck()) env->ExceptionDescribe();
     fprintf(stderr, "SDZYGOTE=zygote_hooks_unavailable\n");
     return 125;
@@ -405,15 +472,47 @@ int sd_zygote_main(const fs::path &root, int argc, char **argv) {
       continue;
     }
 
-    env->CallVoidMethod(hooks_obj, hooks_pre_fork);
+    // Stop Java daemons, then call nativePreFork() so ART stops the JIT thread pool
+    // and prepares the zygote heap, then wait in native C++ (zero Java allocations,
+    // bounded timeout) until /proc/self/task drops to 1 thread.
+    env->CallStaticVoidMethod(daemons_cls, daemons_stop);
     if (env->ExceptionCheck()) {
       env->ExceptionDescribe();
       env->ExceptionClear();
+      env->CallVoidMethod(hooks_obj, hooks_post_fork_common);
+      if (env->ExceptionCheck()) env->ExceptionClear();
       const char *err_msg = "err\n";
       (void)send(client, err_msg, 4, MSG_NOSIGNAL);
       close(client);
       continue;
     }
+    jlong pre_fork_token = env->CallStaticLongMethod(hooks_cls, hooks_native_pre_fork);
+    if (env->ExceptionCheck() || pre_fork_token == 0) {
+      if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+      }
+      env->CallVoidMethod(hooks_obj, hooks_post_fork_common);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      const char *err_msg = "err\n";
+      (void)send(client, err_msg, 4, MSG_NOSIGNAL);
+      close(client);
+      continue;
+    }
+    int lingering_tasks = 0;
+    std::string lingering_comms;
+    if (!sd_wait_single_threaded(1500, &lingering_tasks, &lingering_comms)) {
+      fprintf(stderr,
+              "SDZYGOTE=prefork_threads_lingering|count=%d|comms=%s|action=abort_fork\n",
+              lingering_tasks, lingering_comms.c_str());
+      env->CallVoidMethod(hooks_obj, hooks_post_fork_common);
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      const char *err_msg = "err\n";
+      (void)send(client, err_msg, 4, MSG_NOSIGNAL);
+      close(client);
+      continue;
+    }
+    env->SetLongField(hooks_obj, hooks_token, pre_fork_token);
 
     pid_t child = fork();
     if (child < 0) {

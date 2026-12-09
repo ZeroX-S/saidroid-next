@@ -1,5 +1,6 @@
 #include "foreground-decoder-affinity.hpp"
 #include "host-common.hpp"
+#include "host-memory-policy.hpp"
 #include "host-props.hpp"
 #include "kernel-caps.hpp"
 #include "sched-policy.hpp"
@@ -9,6 +10,7 @@
 #include <map>
 #include <poll.h>
 #include <sys/syscall.h>
+#include <set>
 #include <unordered_map>
 
 #ifndef __NR_pidfd_open
@@ -52,6 +54,8 @@ struct Entry {
   gint64 background_since_us = 0;
   gint64 temp_thaw_until_us = 0;
   gint64 permission_prompt_until_us = 0;
+  gint64 last_fg_trim_us = 0;
+  int last_fg_trim_level = 0;
   SdForegroundDecoderAffinity decoder_affinity;
 };
 static std::map<std::string, Entry> entries;
@@ -209,7 +213,8 @@ static bool has_focused_app(const Entry &entry) {
 }
 static gboolean refresh_foreground_decoders(gpointer) {
   const auto online = sd_sched_read_online_mask();
-  if (!CPU_EQUAL(&online, &decoder_online)) {
+  const bool online_changed = !CPU_EQUAL(&online, &decoder_online);
+  if (online_changed) {
     cpu_set_t eligible{}, unknown{};
     CPU_AND(&eligible, &online, &host_topology.hotplug_allowed);
     CPU_AND(&unknown, &eligible, &decoder_topology.all_online);
@@ -233,6 +238,15 @@ static gboolean refresh_foreground_decoders(gpointer) {
     const auto pid = entry.record.at("pid").get<pid_t>();
     if (focused) {
       watch = true;
+      if (online_changed) {
+        cpu_set_t current_allowed{};
+        const auto desired = sd_sched_effective_tier_mask(
+            TIER_FOREGROUND_UI, host_topology.fg_mask, online, host_topology);
+        if (sd_sched_detail::read_tid_cpus_allowed(pid, &current_allowed) &&
+            !sd_sched_detail::mask_contains(current_allowed, desired)) {
+          sd_sched_apply_tier_with_topology(pid, TIER_FOREGROUND_UI, true, host_topology);
+        }
+      }
       entry.decoder_affinity.refresh(pid, now, decoder_topology, online);
     } else {
       const auto tier = is_entry_backgrounded(entry) ? TIER_BACKGROUND : TIER_FOREGROUND_UI;
@@ -376,6 +390,14 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='OpenApplication'><arg type='s' direction='in'/></method>
  <method name='OpenExternalUrl'><arg type='s' direction='in'/></method>
  <method name='OpenHostSettings'><arg type='s' direction='in'/></method>
+ <method name='OpenInstaller'><arg type='s' direction='in'/></method>
+ <method name='NotifyPackageChanged'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='b' direction='in'/></method>
+ <method name='ForceStopPackage'><arg type='s' direction='in'/><arg type='i' direction='out'/></method>
+ <method name='UpdateMediaSession'>
+  <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
+  <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='i' direction='in'/>
+  <arg type='x' direction='in'/><arg type='x' direction='in'/><arg type='x' direction='in'/>
+ </method>
  <method name='KernelCaps'><arg type='s' direction='out'/></method>
  <method name='NotificationsAvailable'><arg type='b' direction='out'/></method>
  <method name='PostNotification'>
@@ -483,7 +505,6 @@ static bool valid_process_name(const char *s) {
   return valid_part(s, static_cast<size_t>(colon - s)) &&
          valid_part(colon + 1, strlen(colon + 1));
 }
-static gint64 read_available_memory_mb();
 static bool zygote_enabled() {
   const char *v = getenv("SAILDROID_USE_ZYGOTE");
   // Default-enabled in M4; set SAILDROID_USE_ZYGOTE=0 to force direct cold launches.
@@ -507,7 +528,60 @@ static bool valid_external_url(const std::string &url) {
       ch = static_cast<char>(ch - 'A' + 'a');
   if (scheme == "http" || scheme == "https")
     return url.size() > colon + 3 && url[colon + 1] == '/' && url[colon + 2] == '/';
+  if (scheme == "file")
+    return url.size() > colon + 4 && url[colon + 1] == '/' &&
+           url[colon + 2] == '/' && url[colon + 3] == '/';
   return scheme == "mailto" || scheme == "tel" || scheme == "sms" || scheme == "smsto";
+}
+static std::string decode_file_uri_path(const std::string &url) {
+  if (url.size() < 8 || strncasecmp(url.c_str(), "file://", 7) != 0)
+    return "";
+  std::string raw = url.substr(7);
+  std::string out;
+  out.reserve(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '%' && i + 2 < raw.size() &&
+        std::isxdigit(static_cast<unsigned char>(raw[i + 1])) &&
+        std::isxdigit(static_cast<unsigned char>(raw[i + 2]))) {
+      auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        return 10 + (c - 'A');
+      };
+      char ch = static_cast<char>((hex(raw[i + 1]) << 4) | hex(raw[i + 2]));
+      if (ch == '\0') return "";
+      out.push_back(ch);
+      i += 2;
+    } else {
+      out.push_back(raw[i]);
+    }
+  }
+  return out;
+}
+static bool allowed_host_file_open(const std::string &url, std::string *canon_out) {
+  std::string path = decode_file_uri_path(url);
+  if (path.empty() || path[0] != '/')
+    return false;
+  std::error_code ec;
+  fs::path canon = fs::canonical(path, ec);
+  if (ec || !fs::is_regular_file(canon, ec))
+    return false;
+  std::string s = canon.string();
+  std::string lower = s;
+  for (char &c : lower)
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".apk") == 0)
+    return false;
+  std::string staging = (runtime_dir() / "share-staging").string() + "/";
+  const char *home_env = getenv("HOME");
+  std::string home_prefix = (home_env && home_env[0] == '/')
+                                ? (std::string(home_env) + "/")
+                                : std::string("/home/defaultuser/");
+  bool ok = s.rfind(staging, 0) == 0 ||
+            s.rfind("/home/art/data/shared/", 0) == 0 ||
+            s.rfind(home_prefix, 0) == 0;
+  if (ok && canon_out) *canon_out = s;
+  return ok;
 }
 static bool valid_settings_page(const std::string &page) {
   if (page.size() > 128)
@@ -550,6 +624,14 @@ static void spawn_host_browser(const std::string &url) {
 static void open_external_url_on_host(const std::string &url) {
   if (!valid_external_url(url))
     throw std::runtime_error("Unsupported or invalid external URL");
+  if (url.size() >= 7 && strncasecmp(url.c_str(), "file://", 7) == 0) {
+    std::string canon;
+    if (!allowed_host_file_open(url, &canon))
+      throw std::runtime_error("File URI outside allowed host viewer locations");
+    spawn_xdg_open(canon);
+    std::cerr << "SDHOST_MANAGER=external_url|backend=xdg-open-file\n";
+    return;
+  }
   bool is_http = (url.size() >= 7 &&
                   (strncasecmp(url.c_str(), "http://", 7) == 0 ||
                    strncasecmp(url.c_str(), "https://", 8) == 0));
@@ -634,39 +716,7 @@ static void launch(std::vector<std::string> args) {
     throw std::runtime_error(s);
   }
 }
-static void ensure_zygote() {
-  if (!zygote_enabled())
-    return;
-  if (access((component / "libexec/saildroid-app").c_str(), X_OK) != 0)
-    return;
-  fs::path sock_path = runtime_dir() / "zygote.sock";
-  struct stat st{};
-  if (lstat(sock_path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) &&
-      st.st_uid == getuid())
-    return;
-  gint64 min_mem_mb = env_ms("SAILDROID_ZYGOTE_MIN_MEM_MB", 380);
-  if (read_available_memory_mb() < min_mem_mb)
-    return;
-  static gint64 last_spawn_us = 0;
-  gint64 now = g_get_monotonic_time();
-  if (now - last_spawn_us < 2000000)
-    return;
-  last_spawn_us = now;
-  try {
-    launch({"--zygote"});
-  } catch (...) {
-  }
-}
-
-static bool reclaim_idle_zygote_if_low_mem() {
-  gint64 floor_mb = env_ms("SAILDROID_ZYGOTE_RECLAIM_MB", 350);
-  gint64 avail_mb = read_available_memory_mb();
-  if (avail_mb >= floor_mb)
-    return false;
-  for (const auto &[k, e] : entries) {
-    if (!e.cleaned && e.record.value("role", "") != "broker" && alive(e.record))
-      return false;
-  }
+static bool zygote_process_alive(pid_t *out_pid = nullptr) {
   fs::path pid_path = runtime_dir() / "zygote.pid";
   struct stat st{};
   if (lstat(pid_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -680,15 +730,89 @@ static bool reclaim_idle_zygote_if_low_mem() {
     return false;
   std::error_code ec;
   if (fs::canonical("/proc/" + std::to_string(zpid) + "/exe", ec) !=
-      component / "libexec/saildroid-host")
+          component / "libexec/saildroid-host" ||
+      ec)
     return false;
   if (zticks > 0 && start_ticks(zpid) != zticks)
     return false;
+  if (out_pid)
+    *out_pid = zpid;
+  return true;
+}
+
+static bool zygote_socket_connectable(const fs::path &sock_path) {
+  if (sock_path.string().size() >= sizeof(sockaddr_un::sun_path))
+    return false;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return false;
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  strcpy(addr.sun_path, sock_path.c_str());
+  int rc = connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+  int err = errno;
+  close(fd);
+  return rc == 0 || err == EINPROGRESS || err == EAGAIN;
+}
+
+static void ensure_zygote() {
+  if (!zygote_enabled())
+    return;
+  if (access((component / "libexec/saildroid-app").c_str(), X_OK) != 0)
+    return;
+  fs::path sock_path = runtime_dir() / "zygote.sock";
+  fs::path pid_path = runtime_dir() / "zygote.pid";
+  struct stat st{};
+  if (lstat(sock_path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) &&
+      st.st_uid == getuid()) {
+    if (zygote_process_alive() && zygote_socket_connectable(sock_path))
+      return;
+    // Remove stale/unresponsive socket from a crashed or exited zygote so it respawns cleanly.
+    unlink(sock_path.c_str());
+    unlink(pid_path.c_str());
+    std::cerr << "SDHOST_MANAGER=zygote_stale_socket_cleaned\n";
+  }
+  SdHostMemoryThresholds mem_t = sd_compute_host_memory_thresholds(sd_read_meminfo());
+  gint64 min_mem_mb = env_ms("SAILDROID_ZYGOTE_MIN_MEM_MB", mem_t.zygote_min_mem_mb);
+  if (mem_t.effective_avail_mb < min_mem_mb)
+    return;
+  static gint64 last_spawn_us = 0;
+  gint64 now = g_get_monotonic_time();
+  if (now - last_spawn_us < 2000000)
+    return;
+  last_spawn_us = now;
+  try {
+    launch({"--zygote"});
+  } catch (...) {
+  }
+}
+
+static bool reclaim_idle_zygote_if_low_mem() {
+  SdHostMemoryThresholds mem_t = sd_compute_host_memory_thresholds(sd_read_meminfo());
+  gint64 floor_mb = env_ms("SAILDROID_ZYGOTE_RECLAIM_MB", mem_t.zygote_reclaim_mb);
+  bool critical_pressure =
+      (mem_t.ram_avail_mb < mem_t.critical_ram_floor_mb ||
+       mem_t.effective_avail_mb < mem_t.tombstone_floor_mb);
+  if (mem_t.effective_avail_mb >= floor_mb && !critical_pressure)
+    return false;
+  for (const auto &[k, e] : entries) {
+    if (e.cleaned || e.record.value("role", "") == "broker" || !alive(e.record))
+      continue;
+    // Under critical pressure, still reclaim an idle Zygote template (children
+    // already forked out of it) unless an app launch is actively in progress.
+    if (!critical_pressure || e.heavy)
+      return false;
+  }
+  pid_t zpid = 0;
+  if (!zygote_process_alive(&zpid))
+    return false;
   kill(zpid, SIGTERM);
   unlink((runtime_dir() / "zygote.sock").c_str());
-  unlink(pid_path.c_str());
+  unlink((runtime_dir() / "zygote.pid").c_str());
   std::cerr << "SDHOST_MANAGER=zygote_reclaimed|pid=" << zpid
-            << "|avail_mb=" << avail_mb << '\n';
+            << "|avail_mb=" << mem_t.ram_avail_mb
+            << "|eff_avail_mb=" << mem_t.effective_avail_mb
+            << "|swap_free_mb=" << mem_t.swap_free_mb << '\n';
   return true;
 }
 static bool try_zygote_launch(const std::vector<std::string> &args) {
@@ -700,14 +824,19 @@ static bool try_zygote_launch(const std::vector<std::string> &args) {
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0)
     return false;
-  timeval timeout{1, 0};
+  timeval timeout{2, 0};
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   strcpy(addr.sun_path, sock_path.c_str());
   if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+    int err = errno;
     close(fd);
+    if (err == ECONNREFUSED || err == EPIPE) {
+      unlink(sock_path.c_str());
+      unlink((runtime_dir() / "zygote.pid").c_str());
+    }
     ensure_zygote();
     return false;
   }
@@ -728,7 +857,16 @@ static bool try_zygote_launch(const std::vector<std::string> &args) {
   ssize_t got = (sent == static_cast<ssize_t>(line.size()))
                     ? read(fd, reply, sizeof(reply) - 1)
                     : -1;
+  int read_err = errno;
   close(fd);
+  if (got < 0 && (read_err == EAGAIN || read_err == EWOULDBLOCK)) {
+    // An unresponsive/spinning zygote must be recycled rather than left burning CPU.
+    std::cerr << "SDHOST_MANAGER=zygote_unresponsive_recycled|pid=" << peer.pid << '\n';
+    kill(peer.pid, SIGTERM);
+    unlink(sock_path.c_str());
+    unlink((runtime_dir() / "zygote.pid").c_str());
+    return false;
+  }
   return got > 0 && strncmp(reply, "ok", 2) == 0;
 }
 struct RetiringFamily {
@@ -871,6 +1009,7 @@ static gboolean exit_recheck_monitor(gpointer) {
 
 static void thaw_entry(Entry &e);
 static void cancel_ongoing_host_notifications(const std::string &package);
+static void clear_mpris_for_package(const std::string &pkg);
 
 static void retire_entry(const std::string &key) {
   auto it = entries.find(key);
@@ -937,6 +1076,7 @@ static void retire_entry(const std::string &key) {
     if (!any_live) {
       cancel_freeze_timer(package);
       cancel_ongoing_host_notifications(package);
+      clear_mpris_for_package(package);
     } else
       evaluate_freeze(package);
   }
@@ -1192,19 +1332,6 @@ static void evaluate_freeze(const std::string &package) {
   }
 }
 
-static gint64 read_available_memory_mb() {
-  std::ifstream mem("/proc/meminfo");
-  std::string key;
-  long long kb = 0;
-  std::string unit;
-  while (mem >> key >> kb) {
-    std::getline(mem, unit);
-    if (key == "MemAvailable:")
-      return static_cast<gint64>(kb / 1024);
-  }
-  return 4096;
-}
-
 static bool arm_app_tombstone_marker(const std::string &package) {
   if (!valid_package(package))
     return false;
@@ -1231,11 +1358,14 @@ static bool arm_app_tombstone_marker(const std::string &package) {
 }
 
 static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombstone) {
+  SdHostMemoryThresholds mem_t = sd_compute_host_memory_thresholds(sd_read_meminfo());
   gint64 trim_floor_mb = std::max<gint64>(
-      explicit_target_mb, env_ms("SAILDROID_LOWMEM_TRIM_MB", 750));
-  gint64 tombstone_floor_mb = env_ms("SAILDROID_LOWMEM_TOMBSTONE_MB", 420);
-  gint64 avail_mb = read_available_memory_mb();
-  if (avail_mb >= trim_floor_mb)
+      explicit_target_mb, env_ms("SAILDROID_LOWMEM_TRIM_MB", mem_t.trim_floor_mb));
+  gint64 tombstone_floor_mb =
+      env_ms("SAILDROID_LOWMEM_TOMBSTONE_MB", mem_t.tombstone_floor_mb);
+  gint64 avail_mb = mem_t.ram_avail_mb;
+  gint64 eff_avail_mb = mem_t.effective_avail_mb;
+  if (eff_avail_mb >= trim_floor_mb && avail_mb >= mem_t.critical_ram_floor_mb)
     return 0;
 
   int actions = 0;
@@ -1303,16 +1433,22 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
     it->second.record["memory_trimmed"] = true;
     publish(cand.key, false);
     std::cerr << "SDHOST_MANAGER=lowmem_trimmed|package=" << cand.package
-              << "|avail_mb=" << avail_mb << '\n';
+              << "|avail_mb=" << avail_mb
+              << "|eff_avail_mb=" << eff_avail_mb
+              << "|swap_free_mb=" << mem_t.swap_free_mb
+              << "|trim_floor_mb=" << trim_floor_mb << '\n';
     ++actions;
     if (explicit_target_mb <= 0)
       break; // Pace background trims one family per tick unless explicitly requested.
   }
 
-  // Step 3 (Tier B Emergency Tombstone): Only when MemAvailable < tombstone_floor_mb
-  // and at least one already-trimmed frozen background app can hibernate cleanly.
-  avail_mb = read_available_memory_mb();
-  if (allow_tombstone && actions == 0 && avail_mb < tombstone_floor_mb &&
+  // Step 3 (Tier B Emergency Tombstone): Only when effective headroom < tombstone_floor_mb
+  // (or physical RAM drops below critical floor) and an already-trimmed frozen app can hibernate cleanly.
+  mem_t = sd_compute_host_memory_thresholds(sd_read_meminfo());
+  avail_mb = mem_t.ram_avail_mb;
+  eff_avail_mb = mem_t.effective_avail_mb;
+  if (allow_tombstone && actions == 0 &&
+      (eff_avail_mb < tombstone_floor_mb || avail_mb < mem_t.critical_ram_floor_mb) &&
       candidates.size() >= 1) {
     const auto &oldest = candidates.front();
     auto it = entries.find(oldest.key);
@@ -1330,8 +1466,52 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
       }
       std::cerr << "SDHOST_MANAGER=lowmem_tombstoned|package=" << oldest.package
                 << "|armed=" << (armed ? "true" : "false")
-                << "|avail_mb=" << avail_mb << '\n';
+                << "|avail_mb=" << avail_mb
+                << "|eff_avail_mb=" << eff_avail_mb
+                << "|swap_free_mb=" << mem_t.swap_free_mb
+                << "|tombstone_floor_mb=" << tombstone_floor_mb << '\n';
       ++actions;
+    }
+  }
+  return actions;
+}
+
+static int reclaim_foreground_memory() {
+  SdHostMemoryThresholds mem_t = sd_compute_host_memory_thresholds(sd_read_meminfo());
+  int level = sd_foreground_trim_level(mem_t);
+  if (level <= 0) {
+    for (auto &[k, e] : entries) {
+      e.last_fg_trim_level = 0;
+    }
+    return 0;
+  }
+  gint64 now = g_get_monotonic_time();
+  gint64 cooldown_us = (level >= 15)
+                           ? env_ms("SAILDROID_FG_TRIM_CRITICAL_COOLDOWN_MS", 8000) * 1000
+                           : env_ms("SAILDROID_FG_TRIM_LOW_COOLDOWN_MS", 15000) * 1000;
+  int actions = 0;
+  for (auto &[k, e] : entries) {
+    std::string pkg = e.record.value("package", "");
+    if (e.cleaned || e.frozen || is_unfreezable_package(pkg))
+      continue;
+    if (e.record.value("role", "") != "activity" || !alive(e.record))
+      continue;
+    if (e.record.value("state", "") != "art-running")
+      continue;
+    bool escalating = (level > e.last_fg_trim_level);
+    if (!escalating && e.last_fg_trim_us > 0 && (now - e.last_fg_trim_us) < cooldown_us)
+      continue;
+    try {
+      control(e.record, "trim " + std::to_string(level));
+      e.last_fg_trim_us = now;
+      e.last_fg_trim_level = level;
+      std::cerr << "SDHOST_MANAGER=lowmem_fg_trimmed|package=" << pkg
+                << "|level=" << level
+                << "|avail_mb=" << mem_t.ram_avail_mb
+                << "|eff_avail_mb=" << mem_t.effective_avail_mb
+                << "|swap_free_mb=" << mem_t.swap_free_mb << '\n';
+      ++actions;
+    } catch (...) {
     }
   }
   return actions;
@@ -1346,10 +1526,13 @@ static gboolean memory_pressure_monitor(gpointer) {
         break;
       }
     }
+    int bg_actions = 0;
     if (any_frozen_app) {
-      reclaim_background_memory(0, true);
-    } else {
-      reclaim_idle_zygote_if_low_mem();
+      bg_actions = reclaim_background_memory(0, true);
+    }
+    reclaim_idle_zygote_if_low_mem();
+    if (bg_actions == 0) {
+      reclaim_foreground_memory();
     }
   } catch (const std::exception &ex) {
     std::cerr << "SDHOST_MANAGER=lowmem_monitor_error|" << ex.what() << '\n';
@@ -1489,6 +1672,18 @@ static void flush_pending_host_events(const std::string &package) {
   }
 }
 
+static std::unordered_map<std::string, gint64> notif_last_preview_us;
+
+static bool is_package_focused(const std::string &package) {
+  for (const auto &[k, e] : entries) {
+    if (e.cleaned || e.record.value("package", "") != package || !alive(e.record))
+      continue;
+    if (has_focused_app(e) || e.record.value("window_focus", false))
+      return true;
+  }
+  return false;
+}
+
 static uint32_t post_host_notification(
     const std::string &package, const std::string &key, const std::string &tag,
     int32_t android_id, const std::string &app_name, const std::string &title,
@@ -1507,6 +1702,27 @@ static uint32_t post_host_notification(
   if (existing != notif_key_to_host_id.end())
     replaces_id = existing->second;
 
+  const bool is_update = (replaces_id != 0);
+  const bool is_progress = (progress_max > 0);
+  const bool app_focused = is_package_focused(package);
+  const gint64 now_us = g_get_monotonic_time();
+
+  // Only show intrusive Lipstick top popups for genuinely new, non-ongoing,
+  // non-progress, normal/high-priority notifications from background apps.
+  // Ongoing services, download progress updates, in-place refreshes, low
+  // priority alerts, and notifications from the currently focused app go
+  // silently to Sailfish Events View so they never obstruct active app UI.
+  bool show_preview = !ongoing && !is_progress && !is_update && priority >= 0 && !app_focused;
+  if (show_preview) {
+    auto last_it = notif_last_preview_us.find(package);
+    if (last_it != notif_last_preview_us.end() && priority < 1 &&
+        (now_us - last_it->second) < 6 * G_USEC_PER_SEC) {
+      show_preview = false;
+    } else {
+      notif_last_preview_us[package] = now_us;
+    }
+  }
+
   std::string safe_app = sanitize_notif_text(app_name.empty() ? package : app_name, 128);
   std::string safe_title = sanitize_notif_text(title, 256);
   std::string safe_body = sanitize_notif_text(body, 1024);
@@ -1524,21 +1740,27 @@ static uint32_t post_host_notification(
 
   GVariantBuilder hints;
   g_variant_builder_init(&hints, G_VARIANT_TYPE("a{sv}"));
-  const char *category = ongoing ? "x-nemo.transfer"
-                                 : (priority >= 0 ? "x-nemo.messaging.im"
-                                                  : "x-nemo.system.update");
+  const char *category = (ongoing || is_progress)
+                             ? "x-nemo.transfer"
+                             : ((priority >= 1 && show_preview)
+                                    ? "x-nemo.messaging.im"
+                                    : "x-nemo.system-update");
   g_variant_builder_add(&hints, "{sv}", "category", g_variant_new_string(category));
-  g_variant_builder_add(&hints, "{sv}", "x-nemo-preview-summary",
-                        g_variant_new_string(safe_title.c_str()));
-  g_variant_builder_add(&hints, "{sv}", "x-nemo-preview-body",
-                        g_variant_new_string(safe_body.c_str()));
-  if (!ongoing && priority >= 0) {
-    g_variant_builder_add(&hints, "{sv}", "x-nemo-feedback",
-                          g_variant_new_string("chat_exists"));
-  }
-  if (priority >= 1 && !ongoing) {
-    g_variant_builder_add(&hints, "{sv}", "x-nemo-display-on",
-                          g_variant_new_boolean(TRUE));
+  g_variant_builder_add(&hints, "{sv}", "x-nemo-priority",
+                        g_variant_new_int32(show_preview ? (priority >= 1 ? 100 : 50) : 10));
+  if (show_preview) {
+    g_variant_builder_add(&hints, "{sv}", "x-nemo-preview-summary",
+                          g_variant_new_string(safe_title.c_str()));
+    if (!safe_body.empty()) {
+      g_variant_builder_add(&hints, "{sv}", "x-nemo-preview-body",
+                            g_variant_new_string(safe_body.c_str()));
+    }
+    if (priority >= 1) {
+      g_variant_builder_add(&hints, "{sv}", "x-nemo-feedback",
+                            g_variant_new_string("chat_exists"));
+      g_variant_builder_add(&hints, "{sv}", "x-nemo-display-on",
+                            g_variant_new_boolean(TRUE));
+    }
   }
   if (progress_max > 0) {
     double ratio = std::clamp(static_cast<double>(progress) /
@@ -1547,15 +1769,16 @@ static uint32_t post_host_notification(
     g_variant_builder_add(&hints, "{sv}", "x-nemo-progress",
                           g_variant_new_double(ratio));
   }
-  guchar urgency = priority < 0 ? 0 : (priority >= 1 ? 2 : 1);
+  guchar urgency = (!show_preview || priority < 0) ? 0 : (priority >= 1 ? 2 : 1);
   g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(urgency));
   g_variant_builder_add(&hints, "{sv}", "resident",
-                        g_variant_new_boolean(ongoing ? TRUE : FALSE));
+                        g_variant_new_boolean((ongoing || is_progress) ? TRUE : FALSE));
   if (!channel_id.empty() && channel_id.size() <= 128) {
     g_variant_builder_add(&hints, "{sv}", "x-saildroid-channel",
                           g_variant_new_string(channel_id.c_str()));
   }
 
+  gint32 expire_timeout = show_preview ? (priority >= 1 ? 3000 : 2500) : -1;
   GError *e = nullptr;
   GVariant *res = g_dbus_connection_call_sync(
       connection, "org.freedesktop.Notifications",
@@ -1563,7 +1786,7 @@ static uint32_t post_host_notification(
       "Notify",
       g_variant_new("(susssasa{sv}i)", safe_app.c_str(), replaces_id,
                     safe_icon.c_str(), safe_title.c_str(), safe_body.c_str(),
-                    &actions, &hints, -1),
+                    &actions, &hints, expire_timeout),
       G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &e);
   if (!res) {
     std::string msg = e ? e->message : "Host Notify failed";
@@ -1594,6 +1817,9 @@ static uint32_t post_host_notification(
   defer_evaluate_freeze(package);
   std::cerr << "SDNOTIF=posted|package=" << package << "|id=" << android_id
             << "|host_id=" << host_id << "|ongoing=" << (ongoing ? "true" : "false")
+            << "|preview=" << (show_preview ? "true" : "false")
+            << "|focused=" << (app_focused ? "true" : "false")
+            << "|update=" << (is_update ? "true" : "false")
             << '\n';
   return host_id;
 }
@@ -1792,6 +2018,458 @@ static std::string start_cross_app_intent(const std::string &caller_pkg,
   std::cerr << "SDCROSS_INTENT=started|caller=" << caller_pkg
             << "|target=" << target_pkg << "|token=" << token << '\n';
   return token;
+}
+
+static void open_installer_on_host(const std::string &apk_path,
+                                   const std::string &caller_pkg,
+                                   bool privileged) {
+  if (apk_path.empty() || apk_path[0] != '/' || apk_path.size() > 4096)
+    throw std::runtime_error("Invalid APK path");
+  for (unsigned char ch : apk_path) {
+    if (ch < 0x20 || ch == 0x7f)
+      throw std::runtime_error("Invalid control character in APK path");
+  }
+  std::error_code ec;
+  fs::path canonical = fs::canonical(apk_path, ec);
+  if (ec || !fs::is_regular_file(canonical, ec))
+    throw std::runtime_error("APK file is not a regular file");
+  std::string canon_str = canonical.string();
+  const std::string apps_prefix = "/home/art/apps/";
+  if (!privileged && canon_str.rfind(apps_prefix, 0) == 0) {
+    std::string own_prefix = apps_prefix + caller_pkg + "/";
+    if (caller_pkg.empty() || canon_str.rfind(own_prefix, 0) != 0)
+      throw std::runtime_error("APK path belongs to another application");
+  }
+  uintmax_t sz = fs::file_size(canonical, ec);
+  if (ec || sz < 64 || sz > (2ULL << 30))
+    throw std::runtime_error("Invalid APK file size");
+  unsigned char magic[4] = {};
+  {
+    std::ifstream in(canonical, std::ios::binary);
+    if (!in || !in.read(reinterpret_cast<char *>(magic), 4))
+      throw std::runtime_error("Cannot read APK header");
+  }
+  if (!(magic[0] == 0x50 && magic[1] == 0x4b && magic[2] == 0x03 && magic[3] == 0x04))
+    throw std::runtime_error("File is not a valid APK archive");
+  thaw_family("org.saildroid.manager", "open-installer", true);
+  auto mgr_it = entries.find("org.saildroid.manager");
+  if (mgr_it != entries.end() && !mgr_it->second.cleaned &&
+      alive(mgr_it->second.record)) {
+    GError *uri_err = nullptr;
+    gchar *uri = g_filename_to_uri(canon_str.c_str(), nullptr, &uri_err);
+    if (uri) {
+      std::string req = "open " + std::string(uri);
+      g_free(uri);
+      bool delivered = false;
+      try {
+        delivered = (control(mgr_it->second.record, req) == "requested\n");
+      } catch (...) {
+      }
+      if (delivered) {
+        latest_activation = "org.saildroid.manager";
+        mgr_it->second.record["activation_serial"] = ++activation_serial;
+        publish("org.saildroid.manager", false);
+        try {
+          control(mgr_it->second.record, "activate");
+        } catch (...) {
+        }
+        std::cerr << "SDHOST_MANAGER=open_installer|mode=warm|caller="
+                  << (caller_pkg.empty() ? "unknown" : caller_pkg)
+                  << "|path=" << canon_str << '\n';
+        return;
+      }
+    } else {
+      g_clear_error(&uri_err);
+    }
+  }
+  std::vector<std::string> req = {"--manager", "--install", canon_str};
+  launch(std::move(req));
+  std::cerr << "SDHOST_MANAGER=open_installer|mode=cold|caller="
+            << (caller_pkg.empty() ? "unknown" : caller_pkg)
+            << "|path=" << canon_str << '\n';
+}
+
+static void notify_package_changed_on_host(const std::string &pkg,
+                                           const std::string &action,
+                                           bool replacing) {
+  if (!valid_package(pkg) || pkg.rfind("org.saildroid.", 0) == 0)
+    throw std::runtime_error("Invalid changed package");
+  if (action != "android.intent.action.PACKAGE_ADDED" &&
+      action != "android.intent.action.PACKAGE_REPLACED" &&
+      action != "android.intent.action.PACKAGE_REMOVED") {
+    throw std::runtime_error("Unsupported package broadcast action");
+  }
+  std::string payload = "pkg_changed:" + action + ":" + (replacing ? "1:" : "0:") + pkg;
+  std::set<std::string> targets;
+  for (const auto &[key, entry] : entries) {
+    if (entry.cleaned || !alive(entry.record))
+      continue;
+    std::string p = entry.record.value("package", "");
+    if (p.empty() || p == pkg || p.rfind("org.saildroid.", 0) == 0)
+      continue;
+    targets.insert(p);
+  }
+  for (const std::string &target : targets) {
+    thaw_family(target, "pkg-changed", false);
+    gint64 now = g_get_monotonic_time();
+    for (auto &[k, entry] : entries) {
+      if (!entry.cleaned && entry.record.value("package", "") == target) {
+        entry.temp_thaw_until_us = std::max(entry.temp_thaw_until_us, now + 2500000);
+      }
+    }
+    queue_or_send_host_event(target, payload, false);
+    defer_evaluate_freeze(target);
+  }
+  std::cerr << "SDHOST_MANAGER=pkg_changed|action=" << action
+            << "|package=" << pkg << "|replacing=" << (replacing ? "true" : "false")
+            << "|targets=" << targets.size() << '\n';
+}
+
+// ---------------------------------------------------------------------------
+// MPRIS2 bridge (org.mpris.MediaPlayer2.saildroid) for Sailfish Lockscreen,
+// Events View media controls, and Bluetooth AVRCP (mpris-proxy).
+// ---------------------------------------------------------------------------
+struct MprisState {
+  bool name_owned = false;
+  bool objects_registered = false;
+  std::string package;
+  std::string app_name;
+  std::string title;
+  std::string artist;
+  std::string album;
+  std::string status = "Stopped"; // "Playing" | "Paused" | "Stopped"
+  int64_t duration_us = 0;
+  int64_t position_us = 0;
+  int64_t actions_mask = 0;
+  uint64_t track_seq = 1;
+};
+static MprisState mpris_state;
+static constexpr const char *MPRIS_BUS = "org.mpris.MediaPlayer2.saildroid";
+static constexpr const char *MPRIS_OBJECT = "/org/mpris/MediaPlayer2";
+static const char mpris_xml[] = R"(<node>
+ <interface name='org.mpris.MediaPlayer2'>
+  <method name='Raise'/>
+  <method name='Quit'/>
+  <property name='CanQuit' type='b' access='read'/>
+  <property name='CanRaise' type='b' access='read'/>
+  <property name='HasTrackList' type='b' access='read'/>
+  <property name='Identity' type='s' access='read'/>
+  <property name='DesktopEntry' type='s' access='read'/>
+  <property name='SupportedUriSchemes' type='as' access='read'/>
+  <property name='SupportedMimeTypes' type='as' access='read'/>
+ </interface>
+ <interface name='org.mpris.MediaPlayer2.Player'>
+  <method name='Next'/>
+  <method name='Previous'/>
+  <method name='Pause'/>
+  <method name='PlayPause'/>
+  <method name='Stop'/>
+  <method name='Play'/>
+  <method name='Seek'><arg name='Offset' type='x' direction='in'/></method>
+  <method name='SetPosition'><arg name='TrackId' type='o' direction='in'/><arg name='Position' type='x' direction='in'/></method>
+  <method name='OpenUri'><arg name='Uri' type='s' direction='in'/></method>
+  <property name='PlaybackStatus' type='s' access='read'/>
+  <property name='LoopStatus' type='s' access='readwrite'/>
+  <property name='Rate' type='d' access='readwrite'/>
+  <property name='Shuffle' type='b' access='readwrite'/>
+  <property name='Metadata' type='a{sv}' access='read'/>
+  <property name='Volume' type='d' access='readwrite'/>
+  <property name='Position' type='x' access='read'/>
+  <property name='MinimumRate' type='d' access='read'/>
+  <property name='MaximumRate' type='d' access='read'/>
+  <property name='CanGoNext' type='b' access='read'/>
+  <property name='CanGoPrevious' type='b' access='read'/>
+  <property name='CanPlay' type='b' access='read'/>
+  <property name='CanPause' type='b' access='read'/>
+  <property name='CanSeek' type='b' access='read'/>
+  <property name='CanControl' type='b' access='read'/>
+ </interface>
+</node>)";
+
+static GVariant *build_mpris_metadata() {
+  GVariantBuilder b;
+  g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+  std::string track_id = "/org/saildroid/track/" + std::to_string(mpris_state.track_seq);
+  g_variant_builder_add(&b, "{sv}", "mpris:trackid", g_variant_new_object_path(track_id.c_str()));
+  if (mpris_state.duration_us > 0) {
+    g_variant_builder_add(&b, "{sv}", "mpris:length", g_variant_new_int64(mpris_state.duration_us));
+  }
+  if (!mpris_state.title.empty()) {
+    g_variant_builder_add(&b, "{sv}", "xesam:title", g_variant_new_string(mpris_state.title.c_str()));
+  } else if (!mpris_state.app_name.empty()) {
+    g_variant_builder_add(&b, "{sv}", "xesam:title", g_variant_new_string(mpris_state.app_name.c_str()));
+  }
+  if (!mpris_state.artist.empty()) {
+    GVariantBuilder artists;
+    g_variant_builder_init(&artists, G_VARIANT_TYPE("as"));
+    g_variant_builder_add(&artists, "s", mpris_state.artist.c_str());
+    g_variant_builder_add(&b, "{sv}", "xesam:artist", g_variant_builder_end(&artists));
+  }
+  if (!mpris_state.album.empty()) {
+    g_variant_builder_add(&b, "{sv}", "xesam:album", g_variant_new_string(mpris_state.album.c_str()));
+  }
+  return g_variant_builder_end(&b);
+}
+
+static bool mpris_has_action(int64_t bit) {
+  return mpris_state.actions_mask == 0 || (mpris_state.actions_mask & bit) != 0;
+}
+
+static void mpris_emit_properties_changed(bool include_root) {
+  if (!connection || !mpris_state.objects_registered)
+    return;
+  if (include_root) {
+    GVariantBuilder root_changed, root_invalid;
+    g_variant_builder_init(&root_changed, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_init(&root_invalid, G_VARIANT_TYPE("as"));
+    std::string ident = mpris_state.app_name.empty() ? "SailDroid" : mpris_state.app_name;
+    g_variant_builder_add(&root_changed, "{sv}", "Identity", g_variant_new_string(ident.c_str()));
+    g_dbus_connection_emit_signal(
+        connection, nullptr, MPRIS_OBJECT, "org.freedesktop.DBus.Properties",
+        "PropertiesChanged",
+        g_variant_new("(sa{sv}as)", "org.mpris.MediaPlayer2", &root_changed, &root_invalid),
+        nullptr);
+  }
+  GVariantBuilder changed, invalid;
+  g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_init(&invalid, G_VARIANT_TYPE("as"));
+  bool active = !mpris_state.package.empty() && mpris_state.status != "Stopped";
+  g_variant_builder_add(&changed, "{sv}", "PlaybackStatus",
+                        g_variant_new_string(mpris_state.status.c_str()));
+  g_variant_builder_add(&changed, "{sv}", "Metadata", build_mpris_metadata());
+  g_variant_builder_add(&changed, "{sv}", "CanPlay",
+                        g_variant_new_boolean(active && mpris_has_action(4 | 512) ? TRUE : FALSE));
+  g_variant_builder_add(&changed, "{sv}", "CanPause",
+                        g_variant_new_boolean(active && mpris_has_action(2 | 512) ? TRUE : FALSE));
+  g_variant_builder_add(&changed, "{sv}", "CanGoNext",
+                        g_variant_new_boolean(active && mpris_has_action(32) ? TRUE : FALSE));
+  g_variant_builder_add(&changed, "{sv}", "CanGoPrevious",
+                        g_variant_new_boolean(active && mpris_has_action(16) ? TRUE : FALSE));
+  g_variant_builder_add(&changed, "{sv}", "CanControl",
+                        g_variant_new_boolean(active ? TRUE : FALSE));
+  g_dbus_connection_emit_signal(
+      connection, nullptr, MPRIS_OBJECT, "org.freedesktop.DBus.Properties",
+      "PropertiesChanged",
+      g_variant_new("(sa{sv}as)", "org.mpris.MediaPlayer2.Player", &changed, &invalid),
+      nullptr);
+}
+
+static void mpris_set_bus_claimed(bool want) {
+  if (!connection || mpris_state.name_owned == want)
+    return;
+  GError *e = nullptr;
+  if (want) {
+    GVariant *res = g_dbus_connection_call_sync(
+        connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "RequestName",
+        g_variant_new("(su)", MPRIS_BUS, 4u), G_VARIANT_TYPE("(u)"),
+        G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &e);
+    if (res) {
+      unsigned r = 0;
+      g_variant_get(res, "(u)", &r);
+      g_variant_unref(res);
+      mpris_state.name_owned = (r == 1 || r == 4);
+    } else {
+      g_clear_error(&e);
+    }
+  } else {
+    GVariant *res = g_dbus_connection_call_sync(
+        connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "ReleaseName",
+        g_variant_new("(s)", MPRIS_BUS), G_VARIANT_TYPE("(u)"),
+        G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &e);
+    if (res) g_variant_unref(res);
+    else g_clear_error(&e);
+    mpris_state.name_owned = false;
+  }
+}
+
+static void clear_mpris_for_package(const std::string &pkg) {
+  if (mpris_state.package.empty() || mpris_state.package != pkg)
+    return;
+  mpris_state.package.clear();
+  mpris_state.app_name.clear();
+  mpris_state.title.clear();
+  mpris_state.artist.clear();
+  mpris_state.album.clear();
+  mpris_state.status = "Stopped";
+  mpris_state.duration_us = 0;
+  mpris_state.position_us = 0;
+  mpris_state.actions_mask = 0;
+  mpris_emit_properties_changed(true);
+  mpris_set_bus_claimed(false);
+  std::cerr << "SDMPRIS=cleared|package=" << pkg << '\n';
+}
+
+static void update_mpris_media_session(const std::string &pkg, const std::string &app_name,
+                                       const std::string &title, const std::string &artist,
+                                       const std::string &album, int32_t pb_state,
+                                       int64_t duration_us, int64_t position_us,
+                                       int64_t actions_mask) {
+  if (!valid_package(pkg))
+    return;
+  std::string next_status = "Stopped";
+  if (pb_state == 3 /* STATE_PLAYING */) next_status = "Playing";
+  else if (pb_state == 2 /* STATE_PAUSED */ || pb_state == 6 /* STATE_BUFFERING */) next_status = "Paused";
+
+  if (next_status == "Stopped") {
+    if (mpris_state.package == pkg)
+      clear_mpris_for_package(pkg);
+    return;
+  }
+  bool owner_changed = (mpris_state.package != pkg);
+  bool track_changed = owner_changed || mpris_state.title != title || mpris_state.artist != artist;
+  mpris_state.package = pkg;
+  mpris_state.app_name = sanitize_notif_text(app_name.empty() ? pkg : app_name, 96);
+  mpris_state.title = sanitize_notif_text(title, 192);
+  mpris_state.artist = sanitize_notif_text(artist, 192);
+  mpris_state.album = sanitize_notif_text(album, 192);
+  mpris_state.status = next_status;
+  mpris_state.duration_us = duration_us > 0 ? duration_us : 0;
+  mpris_state.position_us = position_us > 0 ? position_us : 0;
+  mpris_state.actions_mask = actions_mask;
+  if (track_changed)
+    mpris_state.track_seq++;
+  mpris_set_bus_claimed(true);
+  mpris_emit_properties_changed(owner_changed);
+  std::cerr << "SDMPRIS=updated|package=" << pkg << "|status=" << next_status
+            << "|owned=" << (mpris_state.name_owned ? "true" : "false") << '\n';
+}
+
+static void mpris_dispatch_command(const std::string &cmd) {
+  if (mpris_state.package.empty())
+    return;
+  std::string pkg = mpris_state.package;
+  thaw_family(pkg, "mpris-cmd", false);
+  gint64 now = g_get_monotonic_time();
+  for (auto &[k, entry] : entries) {
+    if (!entry.cleaned && entry.record.value("package", "") == pkg) {
+      entry.temp_thaw_until_us = std::max(entry.temp_thaw_until_us, now + 3000000);
+    }
+  }
+  queue_or_send_host_event(pkg, "media_cmd:" + cmd, false);
+  defer_evaluate_freeze(pkg);
+  std::cerr << "SDMPRIS=command|package=" << pkg << "|cmd=" << cmd << '\n';
+}
+
+static void mpris_method_call(GDBusConnection *, const gchar *, const gchar *,
+                              const gchar *interface_name, const gchar *method_name,
+                              GVariant *, GDBusMethodInvocation *invocation, gpointer) {
+  std::string iface = interface_name ? interface_name : "";
+  std::string method = method_name ? method_name : "";
+  if (iface == "org.mpris.MediaPlayer2") {
+    if (method == "Raise" && !mpris_state.package.empty()) {
+      std::string pkg = mpris_state.package;
+      thaw_family(pkg, "mpris-raise", true);
+      auto it = entries.find(pkg);
+      if (it != entries.end() && !it->second.cleaned && alive(it->second.record)) {
+        try { control(it->second.record, "activate"); } catch (...) {}
+      }
+    }
+    g_dbus_method_invocation_return_value(invocation, nullptr);
+    return;
+  }
+  if (iface == "org.mpris.MediaPlayer2.Player") {
+    if (method == "Play") mpris_dispatch_command("play");
+    else if (method == "Pause") mpris_dispatch_command("pause");
+    else if (method == "PlayPause") mpris_dispatch_command("play_pause");
+    else if (method == "Next") mpris_dispatch_command("next");
+    else if (method == "Previous") mpris_dispatch_command("previous");
+    else if (method == "Stop") mpris_dispatch_command("stop");
+    g_dbus_method_invocation_return_value(invocation, nullptr);
+    return;
+  }
+  g_dbus_method_invocation_return_value(invocation, nullptr);
+}
+
+static GVariant *mpris_get_property(GDBusConnection *, const gchar *, const gchar *,
+                                    const gchar *interface_name, const gchar *property_name,
+                                    GError **, gpointer) {
+  std::string iface = interface_name ? interface_name : "";
+  std::string prop = property_name ? property_name : "";
+  if (iface == "org.mpris.MediaPlayer2") {
+    if (prop == "CanQuit") return g_variant_new_boolean(FALSE);
+    if (prop == "CanRaise") return g_variant_new_boolean(!mpris_state.package.empty() ? TRUE : FALSE);
+    if (prop == "HasTrackList") return g_variant_new_boolean(FALSE);
+    if (prop == "Identity") {
+      std::string ident = mpris_state.app_name.empty() ? "SailDroid" : mpris_state.app_name;
+      return g_variant_new_string(ident.c_str());
+    }
+    if (prop == "DesktopEntry") return g_variant_new_string("saildroid");
+    if (prop == "SupportedUriSchemes" || prop == "SupportedMimeTypes") {
+      GVariantBuilder empty;
+      g_variant_builder_init(&empty, G_VARIANT_TYPE("as"));
+      return g_variant_builder_end(&empty);
+    }
+  } else if (iface == "org.mpris.MediaPlayer2.Player") {
+    bool active = !mpris_state.package.empty() && mpris_state.status != "Stopped";
+    if (prop == "PlaybackStatus") return g_variant_new_string(mpris_state.status.c_str());
+    if (prop == "LoopStatus") return g_variant_new_string("None");
+    if (prop == "Rate" || prop == "MinimumRate" || prop == "MaximumRate" || prop == "Volume")
+      return g_variant_new_double(1.0);
+    if (prop == "Shuffle" || prop == "CanSeek") return g_variant_new_boolean(FALSE);
+    if (prop == "Position") return g_variant_new_int64(mpris_state.position_us);
+    if (prop == "Metadata") return build_mpris_metadata();
+    if (prop == "CanPlay") return g_variant_new_boolean(active && mpris_has_action(4 | 512) ? TRUE : FALSE);
+    if (prop == "CanPause") return g_variant_new_boolean(active && mpris_has_action(2 | 512) ? TRUE : FALSE);
+    if (prop == "CanGoNext") return g_variant_new_boolean(active && mpris_has_action(32) ? TRUE : FALSE);
+    if (prop == "CanGoPrevious") return g_variant_new_boolean(active && mpris_has_action(16) ? TRUE : FALSE);
+    if (prop == "CanControl") return g_variant_new_boolean(active ? TRUE : FALSE);
+  }
+  return nullptr;
+}
+
+static void register_mpris_objects() {
+  if (!connection || mpris_state.objects_registered)
+    return;
+  GError *e = nullptr;
+  GDBusNodeInfo *mnode = g_dbus_node_info_new_for_xml(mpris_xml, &e);
+  if (!mnode) {
+    g_clear_error(&e);
+    return;
+  }
+  static const GDBusInterfaceVTable mpris_vtable = {
+      mpris_method_call, mpris_get_property, nullptr, {nullptr}};
+  bool ok1 = g_dbus_connection_register_object(
+                 connection, MPRIS_OBJECT, mnode->interfaces[0], &mpris_vtable,
+                 nullptr, nullptr, &e) != 0;
+  if (!ok1) g_clear_error(&e);
+  bool ok2 = g_dbus_connection_register_object(
+                 connection, MPRIS_OBJECT, mnode->interfaces[1], &mpris_vtable,
+                 nullptr, nullptr, &e) != 0;
+  if (!ok2) g_clear_error(&e);
+  g_dbus_node_info_unref(mnode);
+  mpris_state.objects_registered = (ok1 && ok2);
+}
+
+static int32_t force_stop_package_on_host(const std::string &pkg) {
+  if (!valid_package(pkg) || pkg.rfind("org.saildroid.", 0) == 0)
+    throw std::runtime_error("Cannot force-stop system or invalid package");
+  thaw_family(pkg, "force-stop", false);
+  std::vector<std::string> targets;
+  for (const auto &[k, e] : entries) {
+    if (!e.cleaned && e.record.value("package", "") == pkg) {
+      targets.push_back(k);
+    }
+  }
+  int32_t stopped = 0;
+  for (const auto &k : targets) {
+    auto it = entries.find(k);
+    if (it == entries.end() || it->second.cleaned)
+      continue;
+    if (alive(it->second.record)) {
+      signal_owned(it->second.record, SIGCONT);
+      signal_owned(it->second.record, SIGTERM);
+      stopped++;
+    }
+    retire_entry(k);
+  }
+  cancel_all_host_notifications(pkg);
+  clear_mpris_for_package(pkg);
+  pending_host_events.erase(pkg);
+  std::cerr << "SDHOST_MANAGER=force_stopped|package=" << pkg
+            << "|entries=" << targets.size() << "|signaled=" << stopped << '\n';
+  return static_cast<int32_t>(targets.size());
 }
 
 static std::string fetch_cross_app_payload(const std::string &token) {
@@ -2215,6 +2893,32 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
     } else if (m == "OpenHostSettings") {
       g_variant_get(params, "(&s)", &a);
       open_host_settings_page(a);
+    } else if (m == "OpenInstaller") {
+      g_variant_get(params, "(&s)", &a);
+      open_installer_on_host(a, caller_pkg, is_privileged_host_caller(caller_pkg));
+    } else if (m == "NotifyPackageChanged") {
+      gboolean replacing = FALSE;
+      g_variant_get(params, "(&s&sb)", &a, &b, &replacing);
+      if (!is_privileged_host_caller(caller_pkg))
+        throw std::runtime_error("Package change broadcast requires manager privilege");
+      notify_package_changed_on_host(a, b, replacing != FALSE);
+    } else if (m == "ForceStopPackage") {
+      g_variant_get(params, "(&s)", &a);
+      if (!is_privileged_host_caller(caller_pkg))
+        throw std::runtime_error("ForceStopPackage requires manager privilege");
+      gint32 count = force_stop_package_on_host(a);
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(i)", count));
+      return;
+    } else if (m == "UpdateMediaSession") {
+      const char *mpkg = "", *mapp = "", *mtitle = "", *martist = "", *malbum = "";
+      gint32 mstate = 0;
+      gint64 mdur = 0, mpos = 0, mact = 0;
+      g_variant_get(params, "(&s&s&s&s&sixxx)", &mpkg, &mapp, &mtitle, &martist,
+                    &malbum, &mstate, &mdur, &mpos, &mact);
+      if (!is_privileged_host_caller(caller_pkg) && caller_pkg != mpkg)
+        throw std::runtime_error("Media session package differs from caller");
+      update_mpris_media_session(mpkg, mapp, mtitle, martist, malbum, mstate,
+                                 mdur, mpos, mact);
     } else if (m == "KernelCaps") {
       std::string caps_json = sd_kernel_caps().to_json().dump();
       g_dbus_method_invocation_return_value(
@@ -2644,6 +3348,7 @@ int sd_manager_main(const fs::path &root) {
                                          info->interfaces[0], &vtable, nullptr,
                                          nullptr, &e))
     throw std::runtime_error("Manager registration failed");
+  register_mpris_objects();
   save_json(runtime_dir() / "host-manager.state",
             Json{{"pid", getpid()},
                  {"start_ticks", start_ticks(getpid())},

@@ -9,7 +9,7 @@ public final class SdAudio implements InvocationHandler {
     private final Binder binder=new Binder();
     private final IAudioService service;
     private static final SdAudio instance=new SdAudio();
-    private static JSONObject snapshot;private static boolean snapshotValid;private static long sampled;private static String lastSnapshotRaw;private static int lastLoggedVolume=-1;private static volatile int portGeneration=1;
+    private static JSONObject snapshot;private static boolean snapshotValid;private static long sampled;private static String lastSnapshotRaw;private static int lastLoggedVolume=-1;private static int lastLoggedBluetoothSco=-1;private static Boolean cachedBluetoothSco;private static volatile int portGeneration=1;
     private static native void nativeInstall(Class<?> channelOwner);
     private SdAudio(){service=(IAudioService)Proxy.newProxyInstance(IAudioService.class.getClassLoader(),new Class<?>[]{IAudioService.class},this);binder.attachInterface(service,"android.media.IAudioService");}
     public static IBinder binder(){return instance.binder;}
@@ -25,12 +25,15 @@ public final class SdAudio implements InvocationHandler {
         }catch(ClassNotFoundException failure){throw new IllegalStateException("Audio channel constant owner unavailable",failure);}
         coreInstalled=true;
     }
-    public static void install(){
+    private static volatile boolean fullInstalled;
+    public static synchronized void install(){
+        if(fullInstalled)return;
         installCore();
         SdCamera.install();
         SdAudioRecord.install();
         SdAudioTrack.install();
         SdRtp.install();
+        fullInstalled=true;
     }
     private static synchronized JSONObject snapshot()throws Exception{
         long now=System.nanoTime();
@@ -39,6 +42,7 @@ public final class SdAudio implements InvocationHandler {
             if(snapshot==null||!raw.equals(lastSnapshotRaw)){
                 snapshot=new JSONObject(raw);
                 lastSnapshotRaw=raw;
+                cachedBluetoothSco=null;
             }
             sampled=now;
             snapshotValid=true;
@@ -89,9 +93,21 @@ public final class SdAudio implements InvocationHandler {
                 ||profile.equals("hsp_hs")||profile.equals("hfp_hf")||profile.equals("hsp_ag")||profile.equals("hfp_ag");
         return bluetooth&&sco;
     }
-    public static boolean bluetoothScoOn()throws Exception{
-        JSONObject route=output();boolean on=bluetoothScoRoute(route);
-        System.err.println("SDAUDIO=bluetooth_sco|on="+on+"|source=pulseaudio-default-sink");
+    public static synchronized boolean bluetoothScoOn()throws Exception{
+        snapshot();
+        Boolean cached=cachedBluetoothSco;
+        boolean on;
+        if(cached!=null){
+            on=cached.booleanValue();
+        }else{
+            on=bluetoothScoRoute(output());
+            cachedBluetoothSco=Boolean.valueOf(on);
+        }
+        int state=on?1:0;
+        if(state!=lastLoggedBluetoothSco){
+            lastLoggedBluetoothSco=state;
+            System.err.println("SDAUDIO=bluetooth_sco|on="+on+"|source=pulseaudio-default-sink");
+        }
         return on;
     }
     public static boolean bluetoothA2dpRoute(JSONObject output)throws Exception{

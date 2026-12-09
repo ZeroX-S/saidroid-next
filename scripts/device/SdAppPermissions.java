@@ -80,10 +80,12 @@ public final class SdAppPermissions {
     }
 
     private static final class RecordIdentity {
+        final FileStamp stamp;
         final String signers;
         final String apkSha256;
 
-        RecordIdentity(String signers, String apkSha256) {
+        RecordIdentity(FileStamp stamp, String signers, String apkSha256) {
+            this.stamp = stamp;
             this.signers = signers;
             this.apkSha256 = apkSha256;
         }
@@ -308,16 +310,27 @@ public final class SdAppPermissions {
     }
 
     private boolean runtimeGranted(String permission) {
+        Properties state = decisions();
+        String decision = state.getProperty(permission);
+        // Explicit revocation in authoritative store must immediately override
+        // any earlier session-only grant.
+        if ("denied".equals(decision)) {
+            SESSION_GRANTS.remove(owner + "|" + permission);
+            return false;
+        }
+        if ("granted".equals(decision)) return true;
         if (SdApkPackage.NAME.equals(owner) && SESSION_GRANTS.contains(owner + "|" + permission)) {
             return true;
         }
-        Properties state = decisions();
-        String decision = state.getProperty(permission);
-        if ("granted".equals(decision)) return true;
         // An explicit READ denial remains authoritative for existing records.
+        String writeDecision = state.getProperty(WRITE_STORAGE);
+        if ("denied".equals(writeDecision)) {
+            SESSION_GRANTS.remove(owner + "|" + WRITE_STORAGE);
+        }
         return decision == null && android.os.Build.VERSION.SDK_INT == 28
-                && READ_STORAGE.equals(permission) && (SESSION_GRANTS.contains(owner + "|" + WRITE_STORAGE)
-                || (canRequest(WRITE_STORAGE) && "granted".equals(state.getProperty(WRITE_STORAGE))
+                && READ_STORAGE.equals(permission)
+                && ((!"denied".equals(writeDecision) && SESSION_GRANTS.contains(owner + "|" + WRITE_STORAGE))
+                || (canRequest(WRITE_STORAGE) && "granted".equals(writeDecision)
                 && supported(WRITE_STORAGE)));
     }
 
@@ -353,20 +366,22 @@ public final class SdAppPermissions {
     }
 
     private static RecordIdentity loadRecordIdentity(String expectedOwner) {
+        File dataDir = new File(SdApkPackage.DATA);
+        File candidate = dataDir.getParentFile() != null
+                ? new File(dataDir.getParentFile(), "record.json") : null;
+        if (candidate == null || !candidate.isFile()) {
+            candidate = new File("/home/art/apps/" + expectedOwner, "record.json");
+        }
+        FileStamp stamp = statFile(candidate.toPath(), false);
         synchronized (RECORD_IDENTITY_CACHE) {
-            if (RECORD_IDENTITY_CACHE.containsKey(expectedOwner)) {
-                return RECORD_IDENTITY_CACHE.get(expectedOwner);
+            RecordIdentity cached = RECORD_IDENTITY_CACHE.get(expectedOwner);
+            if (cached != null && cached.stamp != null && cached.stamp.matches(stamp)) {
+                return cached;
             }
         }
         RecordIdentity resolved = null;
         try {
-            File dataDir = new File(SdApkPackage.DATA);
-            File candidate = dataDir.getParentFile() != null
-                    ? new File(dataDir.getParentFile(), "record.json") : null;
-            if (candidate == null || !candidate.isFile()) {
-                candidate = new File("/home/art/apps/" + expectedOwner, "record.json");
-            }
-            if (candidate.isFile() && !Files.isSymbolicLink(candidate.toPath())) {
+            if (stamp.exists) {
                 byte[] raw = Files.readAllBytes(candidate.toPath());
                 JSONObject json = new JSONObject(new String(raw, "UTF-8"));
                 if (expectedOwner.equals(json.optString("package", ""))) {
@@ -387,14 +402,18 @@ public final class SdAppPermissions {
                         }
                         signers = sb.toString();
                     }
-                    resolved = new RecordIdentity(signers, sha);
+                    resolved = new RecordIdentity(stamp, signers, sha);
                 }
             }
         } catch (Throwable ignored) {
             resolved = null;
         }
         synchronized (RECORD_IDENTITY_CACHE) {
-            RECORD_IDENTITY_CACHE.put(expectedOwner, resolved);
+            if (resolved != null) {
+                RECORD_IDENTITY_CACHE.put(expectedOwner, resolved);
+            } else {
+                RECORD_IDENTITY_CACHE.remove(expectedOwner);
+            }
         }
         return resolved;
     }

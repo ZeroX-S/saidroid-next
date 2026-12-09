@@ -87,6 +87,57 @@ NO_CONTEXT_RETURN = {
 }
 
 
+# Rotation-FBO redirection hooks for default framebuffer (0) in landscape mode.
+PRE_CALL_HOOKS = {
+    "glBindFramebuffer": (
+        "    if (__builtin_expect(a1 == 0 && g_sd_rot_fbo != 0, 0)) {\n"
+        "        a1 = g_sd_rot_fbo;\n"
+        "    }\n"
+    ),
+    "glDrawBuffers": (
+        "    GLenum sd_rot_bufs[8];\n"
+        "    if (__builtin_expect(g_sd_rot_fbo != 0 && a0 > 0 && a1 != NULL && sd_rot_fbo_is_bound(0x8CA9), 0)) {\n"
+        "        a1 = sd_rot_translate_draw_buffers(a0, a1, sd_rot_bufs, 8);\n"
+        "    }\n"
+    ),
+    "glReadBuffer": (
+        "    if (__builtin_expect(g_sd_rot_fbo != 0 && a0 == 0x0405 && sd_rot_fbo_is_bound(0x8CA8), 0)) {\n"
+        "        a0 = 0x8CE0;\n"
+        "    }\n"
+    ),
+    "glGetFramebufferAttachmentParameteriv": (
+        "    if (__builtin_expect(g_sd_rot_fbo != 0 && sd_rot_fbo_is_bound(a0), 0)) {\n"
+        "        a1 = sd_rot_translate_attachment(a1);\n"
+        "    }\n"
+    ),
+    "glInvalidateFramebuffer": (
+        "    GLenum sd_rot_att[8];\n"
+        "    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 > 0 && a2 != NULL && sd_rot_fbo_is_bound(a0), 0)) {\n"
+        "        a2 = sd_rot_translate_attachments(a1, a2, sd_rot_att, 8);\n"
+        "    }\n"
+    ),
+    "glInvalidateSubFramebuffer": (
+        "    GLenum sd_rot_att[8];\n"
+        "    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 > 0 && a2 != NULL && sd_rot_fbo_is_bound(a0), 0)) {\n"
+        "        a2 = sd_rot_translate_attachments(a1, a2, sd_rot_att, 8);\n"
+        "    }\n"
+    ),
+    "glDiscardFramebufferEXT": (
+        "    GLenum sd_rot_att[8];\n"
+        "    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 > 0 && a2 != NULL && sd_rot_fbo_is_bound(a0), 0)) {\n"
+        "        a2 = sd_rot_translate_attachments(a1, a2, sd_rot_att, 8);\n"
+        "    }\n"
+    ),
+}
+POST_CALL_HOOKS = {
+    "glGetIntegerv": (
+        "    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 != NULL && (a0 == 0x8CA6 || a0 == 0x8CAA) && (GLuint)*a1 == g_sd_rot_fbo, 0)) {\n"
+        "        *a1 = 0;\n"
+        "    }\n"
+    ),
+}
+
+
 def parse_headers(headers: list[Path]) -> dict[str, tuple[str, str]]:
     protos: dict[str, tuple[str, str]] = {}
     pat = re.compile(
@@ -169,6 +220,8 @@ def main() -> None:
             type_params = "void"
             call_args = ""
         dret = default_return(name, ret)
+        pre = PRE_CALL_HOOKS.get(name, "")
+        post = POST_CALL_HOOKS.get(name, "")
         if ret == "void":
             lines.append(
                 f"void bionic_{name}({decl_params}) {{\n"
@@ -176,6 +229,7 @@ def main() -> None:
                 f"        gl_log_no_context(\"{name}\");\n"
                 f"        return;\n"
                 f"    }}\n"
+                f"{pre}"
                 f"    typedef void (*fn_t)({type_params});\n"
                 f"    static fn_t cached;\n"
                 f"    fn_t fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);\n"
@@ -185,6 +239,7 @@ def main() -> None:
                 f"        __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);\n"
                 f"    }}\n"
                 f"    fn({call_args});\n"
+                f"{post}"
                 f"}}"
             )
         else:
@@ -194,6 +249,7 @@ def main() -> None:
                 f"        gl_log_no_context(\"{name}\");\n"
                 f"        return {dret};\n"
                 f"    }}\n"
+                f"{pre}"
                 f"    typedef {ret} (*fn_t)({type_params});\n"
                 f"    static fn_t cached;\n"
                 f"    fn_t fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);\n"

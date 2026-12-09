@@ -223,17 +223,37 @@ public class NotificationDeliveryProbe {
         SdNotificationPolicy.cancelForegroundServiceNotification("DownloadSvc", 7);
         require(service.getActiveNotifications("com.example.im").length == 0, "Foreground cancel should clear active");
 
-        // 10. Per-app policy toggle disables delivery & persists.
+        // 10. Per-app policy toggle disables delivery & persists, while host backend stays available
+        // so foreground services do not crash when notifications are muted.
         SdNotificationPolicy.setPolicyEnabled(false);
         require(!manager.areNotificationsEnabled(), "Disabling policy must disable notifications");
+        require(!SdNotificationPolicy.isHostAvailable(), "Disabling policy must report host unavailable for delivery");
+        require(SdNotificationPolicy.isHostBackendAvailable(), "Host backend must remain available when muted");
         require(fake.cancelAllCount == 1, "Disabling policy must cancelAll on host");
         service.enqueueNotificationWithTag("com.example.im", "com.example.im", "chat", 43, chatNotif, 1);
         require(fake.posted.size() == 4, "Disabled policy must block new notifications");
         SdNotificationPolicy.setPolicyEnabled(true);
         require(manager.areNotificationsEnabled(), "Re-enabling policy must restore delivery");
 
+        // 11. Indeterminate progress maps to progressMax=100 (so host suppresses banner popup)
+        // and rapid minor progress ticks are throttled while 100% completion delivers immediately.
+        Notification indet = makeNotification("Installing", "Working...", null, "dl",
+                Notification.FLAG_ONGOING_EVENT, 0, 0, null);
+        indet.extras.putBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, true);
+        service.enqueueNotificationWithTag("com.example.im", "com.example.im", "dl", 77, indet, 1);
+        require(fake.posted.size() == 5, "Indeterminate progress notification should post");
+        require(fake.posted.get(4).progressMax == 100, "Indeterminate progress must map to progressMax=100");
+        Notification p1 = makeNotification("DL", "50%", null, "dl", Notification.FLAG_ONGOING_EVENT, 50, 100, null);
+        service.enqueueNotificationWithTag("com.example.im", "com.example.im", "dl", 78, p1, 1);
+        Notification p2 = makeNotification("DL", "51%", null, "dl", Notification.FLAG_ONGOING_EVENT, 51, 100, null);
+        service.enqueueNotificationWithTag("com.example.im", "com.example.im", "dl", 78, p2, 1);
+        require(fake.posted.size() == 6, "Minor <5% rapid progress tick should be throttled");
+        Notification pDone = makeNotification("DL", "100%", null, "dl", Notification.FLAG_ONGOING_EVENT, 100, 100, null);
+        service.enqueueNotificationWithTag("com.example.im", "com.example.im", "dl", 78, pDone, 1);
+        require(fake.posted.size() == 7, "100% progress completion must deliver immediately");
+
         SdNotificationPolicy.resetForTesting();
-        System.out.println("NOTIFICATION_DELIVERY=PASS|posted=4|clicks=2|policy_toggle=ok");
+        System.out.println("NOTIFICATION_DELIVERY=PASS|posted=7|clicks=2|policy_toggle=ok|throttle=ok");
     }
 }
 '''

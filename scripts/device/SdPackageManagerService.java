@@ -87,6 +87,15 @@ public final class SdPackageManagerService implements InvocationHandler {
     private static final java.util.concurrent.ConcurrentHashMap<String, CrossAppEntry> crossCache =
             new java.util.concurrent.ConcurrentHashMap<String, CrossAppEntry>();
 
+    public static void invalidateCrossAppCache(String packageName) {
+        if (packageName == null || packageName.isEmpty()) {
+            crossCache.clear();
+        } else {
+            crossCache.remove(packageName);
+        }
+        SdIntentRegistry.invalidateCache();
+    }
+
     private static Signature[] decodeCertificates(org.json.JSONArray arr) {
         if (arr == null || arr.length() == 0) return null;
         ArrayList<Signature> list = new ArrayList<Signature>(arr.length());
@@ -575,8 +584,18 @@ public final class SdPackageManagerService implements InvocationHandler {
         if(n.equals("canRequestPackageInstalls")){
             if((Integer)a[1]!=Process.myUid()/100000)throw new SecurityException("Cross-user install policy query unavailable");
             if(app((String)a[0])==null)throw new IllegalArgumentException("Unknown package: "+a[0]);
-            return "org.saildroid.manager".equals(a[0]);
+            if("org.saildroid.manager".equals(a[0]))return true;
+            if(SdApkPackage.NAME.equals(a[0])){
+                PackageInfo self=info(SdApkPackage.NAME,PackageManager.GET_PERMISSIONS);
+                if(self!=null&&self.requestedPermissions!=null){
+                    for(String perm:self.requestedPermissions){
+                        if(android.Manifest.permission.REQUEST_INSTALL_PACKAGES.equals(perm))return true;
+                    }
+                }
+            }
+            return false;
         }
+        if(n.equals("getPackageInstaller"))return SdPackageInstaller.service();
         if(n.equals("hasSystemFeature")){
             String feature=(String)a[0];
             int reqVersion=(Integer)a[1];

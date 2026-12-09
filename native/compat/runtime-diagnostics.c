@@ -10,9 +10,11 @@
 #include <sys/uio.h>
 #include <fcntl.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 
 /* Opt-in failure evidence only. No allocation, unwinder, or signal suppression:
  * preserve the allocator's first failure even when ART's crash printer cannot
@@ -73,8 +75,103 @@ static void termination(int signal){
     literal("SDNATIVE_TERMINATION=signal|");number((uintptr_t)signal);literal("\n");
     frames("termination-call",(uintptr_t)__builtin_return_address(0),fp,fp);
 }
-int bionic_kill(pid_t pid,int signal){termination(signal);return (int)syscall(SYS_kill,pid,signal);}
-int bionic_tgkill(pid_t pid,pid_t tid,int signal){termination(signal);return (int)syscall(SYS_tgkill,pid,tid,signal);}
+#include <stdarg.h>
+static int remap_bionic_signal(int signal){
+    /* glibc reserves signal 33 for SIGSETXID and crashes dereferencing NULL
+     * __xidcmd if an Android library (e.g. libbacktrace / ByteDance profiler)
+     * sends signal 33 directly. Match bionic_sigaction/bionic_pthread_kill by
+     * remapping 33 -> SIGRTMIN. */
+    return signal==33?SIGRTMIN:signal;
+}
+static int sd_is_protected_host_runtime_addr(const void *addr, const char **out_name){
+    /* Host runtime and system libraries (glibc, ART, GStreamer, PulseAudio, Mesa,
+     * Wayland, SailDroid host libs) live in the host glibc ELF namespace. Guest
+     * Android PLT/GOT hookers (e.g. xhook/shadowhook/GPM/CrashSight/anti-cheat)
+     * scan /proc/self/maps and call mprotect(RW) -> patch -> mprotect(RO) on
+     * every mapped .so. Allowing guest mprotect on host DSOs either corrupts
+     * host C++ ABI symbols or strips PROT_WRITE from a host DSO mid-dlopen()
+     * (causing SIGSEGV SEGV_ACCERR in ld-linux-aarch64.so.1 _dl_relocate_object).
+     * Refuse all guest mprotect calls on host glibc DSOs cleanly with EACCES. */
+    if(!addr)return 0;
+    Dl_info info;
+    if(!dladdr(addr,&info)||!info.dli_fname)return 0;
+    const char *fname=info.dli_fname;
+    if(strstr(fname,"/android-libs/"))return 0;
+    if(out_name)*out_name=fname;
+    if(!strncmp(fname,"/lib/",5)||
+       !strncmp(fname,"/lib64/",7)||
+       !strncmp(fname,"/usr/lib/",9)||
+       !strncmp(fname,"/usr/lib64/",11)){
+        return 1;
+    }
+    if(strstr(fname,"/saildroid/releases/")&&strstr(fname,"/lib/")){
+        return 1;
+    }
+    const char *base=strrchr(fname,'/');
+    base=base?base+1:fname;
+    return !strcmp(base,"libart.so")||
+           !strcmp(base,"libart-compiler.so")||
+           !strcmp(base,"libbase.so")||
+           !strcmp(base,"libsdcompat.so")||
+           !strcmp(base,"libstdc++.so.6")||
+           !strcmp(base,"libc.so.6")||
+           !strcmp(base,"ld-linux-aarch64.so.1");
+}
+static int sd_check_host_mprotect_block(const void *addr,size_t len,int prot){
+    const char *fname=NULL;
+    if(sd_is_protected_host_runtime_addr(addr,&fname)||
+       (len>1&&sd_is_protected_host_runtime_addr((const char*)addr+len-1,&fname))){
+        static atomic_int logged=0;
+        int n=atomic_fetch_add_explicit(&logged,1,memory_order_relaxed);
+        if(n<8){
+            fprintf(stderr,"SDCOMPAT=mprotect_blocked|lib=%s|prot=0x%x|len=%zu\n",
+                    fname?fname:"(host)",prot,len);
+        }
+        return 1;
+    }
+    return 0;
+}
+int bionic_mprotect(void *addr,size_t len,int prot){
+    if(sd_check_host_mprotect_block(addr,len,prot)){
+        errno=EACCES;
+        return -1;
+    }
+    return mprotect(addr,len,prot);
+}
+int bionic_kill(pid_t pid,int signal){signal=remap_bionic_signal(signal);termination(signal);return (int)syscall(SYS_kill,pid,signal);}
+int bionic_tgkill(pid_t pid,pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal);return (int)syscall(SYS_tgkill,pid,tid,signal);}
+int bionic_tkill(pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal);return (int)syscall(SYS_tkill,tid,signal);}
+extern int sd_maybe_filter_proc_maps_openat(int dirfd, const char *path, int flags, int orig_fd) __attribute__((weak));
+
+long bionic_syscall(long number,...){
+    va_list ap;
+    va_start(ap,number);
+    long a1=va_arg(ap,long);
+    long a2=va_arg(ap,long);
+    long a3=va_arg(ap,long);
+    long a4=va_arg(ap,long);
+    long a5=va_arg(ap,long);
+    long a6=va_arg(ap,long);
+    va_end(ap);
+    if(number==SYS_tgkill||number==SYS_rt_tgsigqueueinfo){a3=remap_bionic_signal((int)a3);}
+    else if(number==SYS_tkill||number==SYS_kill){a2=remap_bionic_signal((int)a2);}
+    else if(number==SYS_rt_sigaction){a1=remap_bionic_signal((int)a1);}
+    else if(number==SYS_mprotect&&
+            sd_check_host_mprotect_block((const void*)(uintptr_t)a1,(size_t)a2,(int)a3)){
+        errno=EACCES;
+        return -1;
+    }
+#ifdef SYS_openat
+    else if(number==SYS_openat&&sd_maybe_filter_proc_maps_openat){
+        long fd=syscall(number,a1,a2,a3,a4,a5,a6);
+        if(fd>=0){
+            fd=(long)sd_maybe_filter_proc_maps_openat((int)a1,(const char*)(uintptr_t)a2,(int)a3,(int)fd);
+        }
+        return fd;
+    }
+#endif
+    return syscall(number,a1,a2,a3,a4,a5,a6);
+}
 
 static int native_log_stderr_enabled(void){
     static atomic_int cached=-1;

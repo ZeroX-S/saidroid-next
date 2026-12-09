@@ -92,5 +92,11 @@ extern "C" JNIEXPORT void JNICALL Java_SdSurfaceViews_nativeRetire(JNIEnv*e,jcla
  auto retire=library?(void(*)(int))dlsym(library,"sd_window_gpu_retire"):nullptr;
  if(!retire){if(library)dlclose(library);fail(e,"java/lang/IllegalStateException","Owned Wayland layer retirement is unavailable");return;}
  retire(id);dlclose(library);
+}
 
+extern "C" JNIEXPORT void JNICALL Java_SdSurfaceViews_nativeOpaque(JNIEnv*,jclass,jint id,jboolean opaque){
+ void*library=dlopen("libsdwindow.so",RTLD_NOW|RTLD_LOCAL);
+ auto set_opaque=library?(void(*)(int,int))dlsym(library,"sd_window_gpu_set_opaque"):nullptr;
+ if(set_opaque)set_opaque(id,opaque?1:0);
+ if(library)dlclose(library);
 }

@@ -529,6 +529,87 @@ static int read_hardware_device(char device[92]) {
     return valid && device[0];
 }
 
+#if !SD_HAS_EXPLICIT_PROPERTY_LIBRARY
+static int read_hardware_release_fallback(char values[5][92]) {
+    struct stat info;
+    if (stat(SD_HOST_HARDWARE_FILE, &info) || !S_ISREG(info.st_mode) ||
+        info.st_uid != 0 || (info.st_mode & 022) || info.st_size > 16384)
+        return 0;
+    FILE *file = fopen(SD_HOST_HARDWARE_FILE, "r");
+    if (!file)
+        return 0;
+    char line[512];
+    char id_val[92] = {0}, ha_val[92] = {0}, hw_name[92] = {0}, pretty[92] = {0};
+    int valid = 1;
+    while (fgets(line, sizeof(line), file)) {
+        if (!strchr(line, '\n') && !feof(file)) { valid = 0; break; }
+        char *separator = strchr(line, '=');
+        if (!separator) continue;
+        *separator = '\0';
+        char *value = separator + 1;
+        value[strcspn(value, "\r\n")] = '\0';
+        size_t length = strlen(value);
+        if (length >= 2 && ((value[0] == '"' && value[length - 1] == '"') ||
+                            (value[0] == '\'' && value[length - 1] == '\''))) {
+            value[length - 1] = '\0';
+            ++value;
+        }
+        if (!strcmp(line, "MER_HA_DEVICE")) {
+            if (!valid_product_value(value, 1)) { valid = 0; break; }
+            strcpy(ha_val, value);
+        } else if (!strcmp(line, "ID")) {
+            if (!valid_product_value(value, 1)) { valid = 0; break; }
+            strcpy(id_val, value);
+        } else if (!strcmp(line, "NAME")) {
+            if (valid_product_value(value, 0)) strcpy(hw_name, value);
+        } else if (!strcmp(line, "PRETTY_NAME")) {
+            if (valid_product_value(value, 0)) strcpy(pretty, value);
+        }
+    }
+    valid = valid && !ferror(file);
+    fclose(file);
+    const char *dev = ha_val[0] ? ha_val : id_val;
+    if (!valid || !dev[0] || !hw_name[0])
+        return 0;
+
+    char mfg[92] = {0}, mdl[92] = {0};
+    size_t name_len = strlen(hw_name);
+    size_t pretty_len = strlen(pretty);
+    if (pretty_len > 0 && name_len > pretty_len + 1 &&
+        hw_name[name_len - pretty_len - 1] == ' ' &&
+        !strcmp(hw_name + name_len - pretty_len, pretty)) {
+        size_t prefix_len = name_len - pretty_len - 1;
+        if (prefix_len < sizeof(mfg)) {
+            memcpy(mfg, hw_name, prefix_len);
+            mfg[prefix_len] = '\0';
+            strcpy(mdl, pretty);
+        }
+    }
+    if (!mfg[0]) {
+        const char *space = strchr(hw_name, ' ');
+        if (space && space > hw_name) {
+            size_t prefix_len = (size_t)(space - hw_name);
+            if (prefix_len < sizeof(mfg)) {
+                memcpy(mfg, hw_name, prefix_len);
+                mfg[prefix_len] = '\0';
+            }
+            strcpy(mdl, pretty[0] ? pretty : hw_name);
+        } else {
+            strcpy(mfg, hw_name);
+            strcpy(mdl, pretty[0] ? pretty : hw_name);
+        }
+    }
+    if (!valid_product_value(mfg, 0) || !valid_product_value(mdl, 0))
+        return 0;
+    strcpy(values[0], mfg);
+    strcpy(values[1], mfg);
+    strcpy(values[2], mdl);
+    strcpy(values[3], dev);
+    strcpy(values[4], dev);
+    return 1;
+}
+#endif
+
 /* Read one complete, adaptation-confirmed group before modifying the private
  * table. The application's Build and native SystemProperties then share the
  * current device's public identity, including sibling-image adaptations. */
@@ -586,6 +667,25 @@ int sd_import_host_product_properties(void *private_libc) {
     int trusted_reader_found = 0;
     void *library = open_host_property_library(&get_host, &trusted_reader_found);
     if (!library || !get_host) {
+#if !SD_HAS_EXPLICIT_PROPERTY_LIBRARY
+        const char *fields[] = {"manufacturer", "brand", "model", "name", "device"};
+        char fallback_values[5][92] = {{0}};
+        if (read_hardware_release_fallback(fallback_values)) {
+            for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
+                char key[64];
+                snprintf(key, sizeof(key), "ro.product.%s", fields[field]);
+                if (set_private(key, fallback_values[field])) {
+                    fprintf(stderr, "SDPRODUCT_PROPERTIES=error|property=%s\n", key);
+                    if (library) dlclose(library);
+                    return -1;
+                }
+            }
+            fprintf(stderr, "SDPRODUCT_PROPERTIES=imported|source=hw-release|manufacturer=%s|model=%s|device=%s\n",
+                    fallback_values[0], fallback_values[2], fallback_values[4]);
+            if (library) dlclose(library);
+            return 1;
+        }
+#endif
         fprintf(stderr, "SDPRODUCT_PROPERTIES=unavailable|reason=%s\n",
                 trusted_reader_found ? "host-reader-missing" : "trusted-host-input-missing");
         if (library) dlclose(library);
@@ -631,5 +731,79 @@ int sd_import_host_product_properties(void *private_libc) {
     fprintf(stderr, "SDPRODUCT_PROPERTIES=imported|source=%s|manufacturer=%s|model=%s|device=%s\n",
             selected, values[0], values[2], values[4]);
     dlclose(library);
+    return 1;
+}
+
+static long sd_read_meminfo_mb_field(const char *wanted) {
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (!fp) return -1;
+    char line[256];
+    long result = -1;
+    size_t wlen = strlen(wanted);
+    while (fgets(line, sizeof(line), fp)) {
+        if (!strncmp(line, wanted, wlen)) {
+            char *p = line + wlen;
+            while (*p == ' ' || *p == '\t') p++;
+            long kb = strtol(p, NULL, 10);
+            if (kb >= 0) result = kb / 1024;
+            break;
+        }
+    }
+    fclose(fp);
+    return result;
+}
+
+/* Populate dalvik.vm.heap* and ro.config.low_ram dynamically from the host's
+ * RAM + swap policy (propagated via SAILDROID_EFFECTIVE_HEAP_* or computed
+ * directly from /proc/meminfo) so ActivityManager.getMemoryClass(),
+ * getLargeMemoryClass(), and isLowRamDevice() reflect real device capacity. */
+int sd_import_host_memory_properties(void *private_libc) {
+    int (*set_private)(const char *, const char *) =
+        private_libc ? dlsym(private_libc, "bionic___system_property_set") : NULL;
+    if (!set_private) return 0;
+
+    long max_mb = 0, growth_mb = 0, start_mb = 0;
+    int low_ram = 0;
+    const char *env_max = getenv("SAILDROID_EFFECTIVE_HEAP_MAX_MB");
+    const char *env_growth = getenv("SAILDROID_EFFECTIVE_HEAP_GROWTH_MB");
+    const char *env_start = getenv("SAILDROID_EFFECTIVE_HEAP_START_MB");
+    const char *env_low = getenv("SAILDROID_EFFECTIVE_LOW_RAM");
+    if (env_max && *env_max) max_mb = strtol(env_max, NULL, 10);
+    if (env_growth && *env_growth) growth_mb = strtol(env_growth, NULL, 10);
+    if (env_start && *env_start) start_mb = strtol(env_start, NULL, 10);
+    if (env_low && !strcmp(env_low, "true")) low_ram = 1;
+
+    if (max_mb < 128 || max_mb > 2048) {
+        long ram_mb = sd_read_meminfo_mb_field("MemTotal:");
+        long swap_mb = sd_read_meminfo_mb_field("SwapTotal:");
+        if (ram_mb < 0) ram_mb = 4096;
+        if (swap_mb < 0) swap_mb = 0;
+        long credit = (swap_mb / 2 < ram_mb / 2) ? (swap_mb / 2) : (ram_mb / 2);
+        long eff = ram_mb + credit;
+        if (eff < 2500) { max_mb = 256; start_mb = 32; }
+        else if (eff < 3600) { max_mb = 384; start_mb = 48; }
+        else if (eff < 5200) { max_mb = 512; start_mb = 64; }
+        else if (eff < 7200) { max_mb = 640; start_mb = 96; }
+        else if (eff < 9600) { max_mb = 768; start_mb = 96; }
+        else if (eff < 14000) { max_mb = 1024; start_mb = 128; }
+        else { max_mb = 1536; start_mb = 128; }
+        low_ram = (eff <= 2200) ? 1 : 0;
+    }
+    if (growth_mb < 128 || growth_mb > max_mb) {
+        growth_mb = (max_mb <= 512) ? max_mb : ((max_mb * 3) / 4);
+        if (growth_mb < 512 && max_mb > 512) growth_mb = 512;
+    }
+    if (start_mb < 8 || start_mb > 256) start_mb = 64;
+
+    char val[32];
+    snprintf(val, sizeof(val), "%ldm", max_mb);
+    set_private("dalvik.vm.heapsize", val);
+    snprintf(val, sizeof(val), "%ldm", growth_mb);
+    set_private("dalvik.vm.heapgrowthlimit", val);
+    snprintf(val, sizeof(val), "%ldm", start_mb);
+    set_private("dalvik.vm.heapstartsize", val);
+    set_private("ro.config.low_ram", low_ram ? "true" : "false");
+    fprintf(stderr, "SDMEMORY_PROPERTIES=imported|heapsize=%ldm|growth=%ldm|start=%ldm|low_ram=%s\n",
+            max_mb, growth_mb, start_mb, low_ram ? "true" : "false");
     return 1;
 }

@@ -223,6 +223,30 @@ int main() {
                                             online_later, explicit_topology),
                 {0, 1, 2}, "foreground-honors-explicit-affinity");
 
+    // Hotplug skip-affinity guard: preserve kernel 0-7 mask on 6+2 devices when
+    // offline cores exist, while still applying affinity on 4+4 or shrunk tasks.
+    auto topo62 = sd_sched_cluster_topology(
+        {{0, 500}, {1, 500}, {2, 500}, {3, 500}, {4, 500}, {5, 500},
+         {6, 1000}, {7, 1000}}, "cpu_capacity");
+    topo62.hotplug_allowed = mask_of({0, 1, 2, 3, 4, 5, 6, 7});
+    cpu_set_t full8 = mask_of({0, 1, 2, 3, 4, 5, 6, 7});
+    cpu_set_t online02 = mask_of({0, 2});
+    cpu_set_t shrunk05 = mask_of({0, 1, 2, 3, 4, 5});
+    assert(sd_sched_should_skip_affinity(TIER_FOREGROUND_UI, topo62.fg_mask,
+                                         online02, full8, topo62));
+    assert(!sd_sched_should_skip_affinity(TIER_FOREGROUND_UI, topo62.fg_mask,
+                                          full8, shrunk05, topo62));
+    assert(sd_sched_should_skip_affinity(TIER_BACKGROUND, topo62.bg_mask,
+                                         online02, full8, topo62));
+    assert(!sd_sched_should_skip_affinity(TIER_BACKGROUND, topo62.bg_mask,
+                                          full8, full8, topo62));
+    auto topo44 = sd_sched_cluster_topology(
+        {{0, 400}, {1, 400}, {2, 400}, {3, 400},
+         {4, 1024}, {5, 1024}, {6, 1024}, {7, 1024}}, "cpu_capacity");
+    topo44.hotplug_allowed = full8;
+    assert(!sd_sched_should_skip_affinity(TIER_FOREGROUND_UI, topo44.fg_mask,
+                                          full8, full8, topo44));
+
     fs::remove_all(root);
   }
 
@@ -272,6 +296,38 @@ int main() {
         "77 (videorender_vid) R 1 2 3 4 5 6 7 8 9 10 30 40 0 0 0 0 0 0 456", true));
     assert(!sd_decode_thread_sample(77, "77 (videodec_video_) R", true));
   }
-  std::cout << "SCHED_POLICY=PASS|cases=1core,4smp,near-smp,4+4,6+2,4+3+1,cpuset-clamp,freq-fallback,cache-0600,hotplug-fallback,live-tiers,decoder-affinity\n";
+
+  // 9. Per-task foreground nice classification: promote UI/render, keep SW video
+  // decoders below UI, preserve urgent audio (-8/-16), and avoid blasting nice -4
+  // onto already-running background workers.
+  {
+    int nice_out = 99;
+    assert(sd_sched_classify_task_comm("main", true) == SD_TASK_ROLE_UI_RENDER);
+    assert(sd_sched_classify_task_comm("UnityMain", false) == SD_TASK_ROLE_UI_RENDER);
+    assert(sd_sched_classify_task_comm("UnityGfxDeviceW", false) == SD_TASK_ROLE_UI_RENDER);
+    assert(sd_sched_classify_task_comm("RenderThread", false) == SD_TASK_ROLE_UI_RENDER);
+    assert(sd_sched_classify_task_comm("av:h264:df0", false) == SD_TASK_ROLE_SW_DECODER);
+    assert(sd_sched_classify_task_comm("src:src", false) == SD_TASK_ROLE_SW_DECODER);
+    assert(sd_sched_classify_task_comm("CRC_Worker_0", false) == SD_TASK_ROLE_BG_WORKER);
+    assert(sd_sched_classify_task_comm("HeapTaskDaemon", false) == SD_TASK_ROLE_BG_WORKER);
+
+    // UI/render promoted to -4
+    assert(sd_sched_foreground_task_nice(SD_TASK_ROLE_UI_RENDER, SCHED_OTHER, 0, &nice_out));
+    assert(nice_out == -4);
+    // Audio RT (-8 / -16) never demoted
+    assert(!sd_sched_foreground_task_nice(SD_TASK_ROLE_DEFAULT, SCHED_OTHER, -8, &nice_out));
+    assert(!sd_sched_foreground_task_nice(SD_TASK_ROLE_UI_RENDER, SCHED_OTHER, -16, &nice_out));
+    // SW H.264 decoder forced to +2 even if it inherited -4
+    assert(sd_sched_foreground_task_nice(SD_TASK_ROLE_SW_DECODER, SCHED_OTHER, -4, &nice_out));
+    assert(nice_out == 2);
+    // Regular/BG workers untouched when already SCHED_OTHER, restored to 0 from SCHED_BATCH
+    assert(!sd_sched_foreground_task_nice(SD_TASK_ROLE_BG_WORKER, SCHED_OTHER, 10, &nice_out));
+    assert(!sd_sched_foreground_task_nice(SD_TASK_ROLE_DEFAULT, SCHED_OTHER, 0, &nice_out));
+    assert(sd_sched_foreground_task_nice(SD_TASK_ROLE_BG_WORKER, SCHED_BATCH, 10, &nice_out));
+    assert(nice_out == 0);
+    assert(sd_sched_foreground_task_nice(SD_TASK_ROLE_DEFAULT, SCHED_BATCH, 10, &nice_out));
+    assert(nice_out == 0);
+  }
+  std::cout << "SCHED_POLICY=PASS|cases=1core,4smp,near-smp,4+4,6+2,4+3+1,cpuset-clamp,freq-fallback,cache-0600,hotplug-fallback,live-tiers,decoder-affinity,fg-task-nice\n";
   return 0;
 }

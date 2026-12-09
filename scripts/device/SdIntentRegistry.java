@@ -43,6 +43,13 @@ public final class SdIntentRegistry {
         }
     }
 
+    public static void invalidateCache() {
+        synchronized (LOCK) {
+            cachedMtime = -1L;
+            cachedStatNs = 0L;
+        }
+    }
+
     private static JSONObject readFileUnlocked(File file) {
         if (!file.isFile()) return null;
         try (FileInputStream in = new FileInputStream(file);

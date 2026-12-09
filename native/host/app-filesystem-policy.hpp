@@ -206,6 +206,8 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
       "/usr",        "/lib",        "/lib64",    "/bin",
       "/sbin",       "/etc",        "/system",   "/vendor",
       "/odm",        "/apex",       "/proc",     "/sys",
+      "/system_ext", "/product",    "/marble-gpu", "/marble-direct-qt",
+      "/mnt/marble-hal",
       "/opt/saildroid", "/home/art/current", "/home/art/lib",
       "/home/art/framework",
       "/var/lib/saildroid-app-permissions",
@@ -237,6 +239,7 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
       "/run/display",
       "/run/dbus",
       "/var/run/dbus",
+      "/run/marble-droidmedia",
   };
   for (const char *p : rw_paths)
     add_path_rule(ruleset_fd, p, rw_dir, rw_file, handled_fs);
@@ -252,6 +255,8 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
     // org.saildroid.manager session files (P0-1).
     std::string sessions_dir = std::string(xdg) + "/saildroid/sessions";
     add_path_rule(ruleset_fd, sessions_dir.c_str(), ro_dir, ro_file, handled_fs);
+    std::string host_props_file = std::string(xdg) + "/saildroid/host-props.bin";
+    add_path_rule(ruleset_fd, host_props_file.c_str(), ro_dir, ro_file, handled_fs);
 
     if (cfg.package_name && cfg.package_name[0] != '\0') {
       std::string app_rt_dir = std::string(xdg) + "/saildroid/apps/" + cfg.package_name;

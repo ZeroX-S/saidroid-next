@@ -118,6 +118,15 @@ public class TrackBJavaProbe {
         Files.move(replacement, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         require(!disabled.enabled(ownClass, true), "An inode replacement changed an in-flight query");
         require(new SdComponentState.Snapshot().enabled(ownClass, false), "Next query ignored a replaced state file");
+        // AOSP parity: get() returns COMPONENT_ENABLED_STATE_DEFAULT for undeclared/foreign
+        // components (e.g. CoolApk probing removed DownloadService), while set() still rejects
+        // foreign packages (and undeclared components when an APK manifest is bound).
+        ComponentName undeclared = new ComponentName(SdApkPackage.NAME, SdApkPackage.NAME + ".UndeclaredLegacyService");
+        require(SdComponentState.get(undeclared, 0) == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                "Undeclared component get() must return DEFAULT");
+        require(SdComponentState.get(new ComponentName("other.foreign.pkg", "X"), 0)
+                == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT,
+                "Foreign package get() must return DEFAULT");
         try {
             SdComponentState.set(new ComponentName("other.foreign.pkg", "X"),
                     PackageManager.COMPONENT_ENABLED_STATE_ENABLED, 0, 0);

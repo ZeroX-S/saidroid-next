@@ -76,8 +76,19 @@ public final class SdBattery implements InvocationHandler {
                 else others.add(path);
             }
         }
-        if (batteries.size() != 1) throw new IOException("A unique host battery is unavailable");
-        Path resolved = batteries.get(0);
+        if (batteries.isEmpty()) throw new IOException("A unique host battery is unavailable");
+        Path resolved = null;
+        if (batteries.size() == 1) {
+            resolved = batteries.get(0);
+        } else {
+            for (Path candidate : batteries) {
+                if ("battery".equals(candidate.getFileName().toString())) {
+                    resolved = candidate;
+                    break;
+                }
+            }
+            if (resolved == null) throw new IOException("A unique host battery is unavailable");
+        }
         if (root == DEFAULT_POWER_SUPPLY_ROOT) {
             cachedOtherSupplies = others.toArray(new Path[others.size()]);
             cachedBatteryDir = resolved;

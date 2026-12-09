@@ -81,9 +81,9 @@ static void probe_vulkan_host(void) {
     const char *candidates[4];
     int n = 0;
     if (override && *override) candidates[n++] = override;
+    candidates[n++] = "libvulkan.so.1";
     candidates[n++] = "/usr/lib64/libvulkan.so.1";
     candidates[n++] = "/usr/lib/aarch64-linux-gnu/libvulkan.so.1";
-    candidates[n++] = "libvulkan.so.1";
 
     for (int i = 0; i < n && !g_vk_lib; ++i) {
         g_vk_lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);

@@ -57,11 +57,25 @@ public final class SdDisplayFrames {
     }
     public static synchronized void dispose(long id) { receivers.remove(id); }
     public static synchronized void schedule(long id) {
-        Receiver receiver=receivers.get(id);
+        final Receiver receiver=receivers.get(id);
         if(receiver==null)throw new IllegalStateException("Display receiver was disposed");
         receiver.pending=true;
         schedules++;
-        SdWindowHost.requestFrame();
+        if(SdWindowHost.isStarted()){
+            SdWindowHost.requestFrame();
+        }else{
+            receiver.handler.postDelayed(new Runnable(){
+                @Override public void run(){
+                    synchronized(SdDisplayFrames.class){
+                        if(receivers.get(receiver.id)!=receiver||!receiver.pending)return;
+                        receiver.pending=false;
+                        callbacks++;
+                    }
+                    receiver.timestamp=System.nanoTime();
+                    receiver.run();
+                }
+            },16L);
+        }
     }
     public static void onFrame(final long timestamp) {
         Receiver[] batch = null;

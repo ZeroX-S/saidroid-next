@@ -158,6 +158,9 @@ void bionic_glBindFramebuffer(GLenum a0, GLuint a1) {
         gl_log_no_context("glBindFramebuffer");
         return;
     }
+    if (__builtin_expect(a1 == 0 && g_sd_rot_fbo != 0, 0)) {
+        a1 = g_sd_rot_fbo;
+    }
     typedef void (*fn_t)(GLenum, GLuint);
     static fn_t cached;
     fn_t fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -1388,6 +1391,10 @@ void bionic_glDiscardFramebufferEXT(GLenum a0, GLsizei a1, const GLenum * a2) {
         gl_log_no_context("glDiscardFramebufferEXT");
         return;
     }
+    GLenum sd_rot_att[8];
+    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 > 0 && a2 != NULL && sd_rot_fbo_is_bound(a0), 0)) {
+        a2 = sd_rot_translate_attachments(a1, a2, sd_rot_att, 8);
+    }
     typedef void (*fn_t)(GLenum, GLsizei, const GLenum *);
     static fn_t cached;
     fn_t fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -1477,6 +1484,10 @@ void bionic_glDrawBuffers(GLsizei a0, const GLenum * a1) {
     if (__builtin_expect(!gl_has_current_context(), 0)) {
         gl_log_no_context("glDrawBuffers");
         return;
+    }
+    GLenum sd_rot_bufs[8];
+    if (__builtin_expect(g_sd_rot_fbo != 0 && a0 > 0 && a1 != NULL && sd_rot_fbo_is_bound(0x8CA9), 0)) {
+        a1 = sd_rot_translate_draw_buffers(a0, a1, sd_rot_bufs, 8);
     }
     typedef void (*fn_t)(GLsizei, const GLenum *);
     static fn_t cached;
@@ -2318,6 +2329,9 @@ void bionic_glGetFramebufferAttachmentParameteriv(GLenum a0, GLenum a1, GLenum a
         gl_log_no_context("glGetFramebufferAttachmentParameteriv");
         return;
     }
+    if (__builtin_expect(g_sd_rot_fbo != 0 && sd_rot_fbo_is_bound(a0), 0)) {
+        a1 = sd_rot_translate_attachment(a1);
+    }
     typedef void (*fn_t)(GLenum, GLenum, GLenum, GLint *);
     static fn_t cached;
     fn_t fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -2417,6 +2431,9 @@ void bionic_glGetIntegerv(GLenum a0, GLint * a1) {
         __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
     }
     fn(a0, a1);
+    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 != NULL && (a0 == 0x8CA6 || a0 == 0x8CAA) && (GLuint)*a1 == g_sd_rot_fbo, 0)) {
+        *a1 = 0;
+    }
 }
 void bionic_glGetInternalformativ(GLenum a0, GLenum a1, GLenum a2, GLsizei a3, GLint * a4) {
     if (__builtin_expect(!gl_has_current_context(), 0)) {
@@ -3293,6 +3310,10 @@ void bionic_glInvalidateFramebuffer(GLenum a0, GLsizei a1, const GLenum * a2) {
         gl_log_no_context("glInvalidateFramebuffer");
         return;
     }
+    GLenum sd_rot_att[8];
+    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 > 0 && a2 != NULL && sd_rot_fbo_is_bound(a0), 0)) {
+        a2 = sd_rot_translate_attachments(a1, a2, sd_rot_att, 8);
+    }
     typedef void (*fn_t)(GLenum, GLsizei, const GLenum *);
     static fn_t cached;
     fn_t fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -3307,6 +3328,10 @@ void bionic_glInvalidateSubFramebuffer(GLenum a0, GLsizei a1, const GLenum * a2,
     if (__builtin_expect(!gl_has_current_context(), 0)) {
         gl_log_no_context("glInvalidateSubFramebuffer");
         return;
+    }
+    GLenum sd_rot_att[8];
+    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 > 0 && a2 != NULL && sd_rot_fbo_is_bound(a0), 0)) {
+        a2 = sd_rot_translate_attachments(a1, a2, sd_rot_att, 8);
     }
     typedef void (*fn_t)(GLenum, GLsizei, const GLenum *, GLint, GLint, GLsizei, GLsizei);
     static fn_t cached;
@@ -4447,6 +4472,9 @@ void bionic_glReadBuffer(GLenum a0) {
     if (__builtin_expect(!gl_has_current_context(), 0)) {
         gl_log_no_context("glReadBuffer");
         return;
+    }
+    if (__builtin_expect(g_sd_rot_fbo != 0 && a0 == 0x0405 && sd_rot_fbo_is_bound(0x8CA8), 0)) {
+        a0 = 0x8CE0;
     }
     typedef void (*fn_t)(GLenum);
     static fn_t cached;

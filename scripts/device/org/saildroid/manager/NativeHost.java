@@ -18,6 +18,7 @@ final class NativeHost {
     private static volatile Method mSensorsAvailable;
     private static volatile Method mBluetoothSnapshot;
     private static volatile Method mNgfAvailable;
+    private static volatile Method mForceStopPackage;
 
     private NativeHost() {}
 
@@ -163,6 +164,20 @@ final class NativeHost {
             return Boolean.TRUE.equals(m.invoke(null));
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    static int forceStopPackageSafe(String packageName) {
+        try {
+            Method m = mForceStopPackage;
+            if (m == null) {
+                m = hostApiClass().getMethod("forceStopPackage", String.class);
+                mForceStopPackage = m;
+            }
+            Object res = m.invoke(null, packageName);
+            return res instanceof Integer ? (Integer) res : 0;
+        } catch (Throwable ignored) {
+            return -1;
         }
     }
 }

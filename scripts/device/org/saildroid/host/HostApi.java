@@ -19,6 +19,12 @@ public final class HostApi {
     public static native void openApplication(String packageName);
     public static native void openExternalUrl(String url);
     public static native void openHostSettings(String page);
+    public static native void openInstaller(String apkPath);
+    public static native void notifyPackageChanged(String packageName, String action, boolean replacing);
+    public static native int forceStopPackage(String packageName);
+    public static native void updateMediaSession(String packageName, String appName,
+            String title, String artist, String album, int playbackState,
+            long durationUs, long positionUs, long actionsMask);
     public static native void startService(String packageName,String service,String process);
     public static native void startActivityProcess(String packageName,String activity,String process);
     public static native void startProviderProcess(String packageName,String provider,String process);

@@ -241,7 +241,8 @@ public final class AppPermissionManager {
     }
 
     private static ManifestPerms loadManifestCached(String apkPath, String expectedPkg) throws Exception {
-        String key = expectedPkg + "|" + apkPath;
+        File apkFile = new File(apkPath);
+        String key = expectedPkg + "|" + apkPath + "|" + apkFile.length() + "|" + apkFile.lastModified();
         ManifestPerms cached = cachedManifestPerms.get(key);
         if (cached != null) return cached;
         Map<String, Integer> appDecls = new HashMap<String, Integer>();
@@ -447,14 +448,25 @@ public final class AppPermissionManager {
                 vals[idx] = ("granted".equals(v) || "denied".equals(v)) ? v : "default";
                 idx++;
             }
-            try {
-                brokerSynced = nativeSetPermissions(pkg, keys, vals);
-            } catch (Throwable ignored) {
-                brokerSynced = false;
+            for (int attempt = 0; attempt < 2 && !brokerSynced; attempt++) {
+                try {
+                    brokerSynced = nativeSetPermissions(pkg, keys, vals);
+                } catch (Throwable ignored) {
+                    brokerSynced = false;
+                }
+                if (!brokerSynced && attempt == 0) {
+                    try { Thread.sleep(150L); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                }
             }
         }
         System.err.println("INSTALLER=permissions_saved|package=" + pkg
                 + "|count=" + updates.size() + "|sfos_broker=" + brokerSynced);
         return brokerSynced;
+    }
+
+    public static boolean updateSinglePermission(JSONObject appRecord, String permission, String state) throws Exception {
+        Map<String, String> single = new LinkedHashMap<String, String>(2);
+        single.put(permission, state);
+        return updatePermissions(appRecord, single);
     }
 }

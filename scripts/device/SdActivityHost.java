@@ -121,7 +121,16 @@ public final class SdActivityHost {
     public static void dumpState(){
         for(Entry e:stack){
             if(e.activity==null){System.err.println("SDDIAGNOSTICS=activity_pending|class="+e.info.name);continue;}
-            System.err.println("SDDIAGNOSTICS=activity|class="+e.info.name+"|resumed="+e.resumed+"|stopped="+e.stopped+"|window_focus="+e.activity.hasWindowFocus()+"|finishing="+e.activity.isFinishing());
+            String winDiag="";
+            try{
+                Field fAdded=Activity.class.getDeclaredField("mWindowAdded");fAdded.setAccessible(true);
+                Field fVisC=Activity.class.getDeclaredField("mVisibleFromClient");fVisC.setAccessible(true);
+                Field fVisS=Activity.class.getDeclaredField("mVisibleFromServer");fVisS.setAccessible(true);
+                Field fStarted=Activity.class.getDeclaredField("mStartedActivity");fStarted.setAccessible(true);
+                Field fDecor=Activity.class.getDeclaredField("mDecor");fDecor.setAccessible(true);
+                winDiag="|winAdded="+fAdded.getBoolean(e.activity)+"|visClient="+fVisC.getBoolean(e.activity)+"|visServer="+fVisS.getBoolean(e.activity)+"|startedAct="+fStarted.getBoolean(e.activity)+"|decor="+(fDecor.get(e.activity)!=null);
+            }catch(Throwable ignored){}
+            System.err.println("SDDIAGNOSTICS=activity|class="+e.info.name+"|resumed="+e.resumed+"|stopped="+e.stopped+"|window_focus="+e.activity.hasWindowFocus()+"|finishing="+e.activity.isFinishing()+winDiag);
             for(Class<?> type=e.activity.getClass();type!=null&&type!=Activity.class;type=type.getSuperclass())for(Field field:type.getDeclaredFields())if(field.getType()==boolean.class&&!Modifier.isStatic(field.getModifiers()))try{field.setAccessible(true);System.err.println("SDDIAGNOSTICS=activity_flag|class="+type.getName()+"|field="+field.getName()+"|value="+field.getBoolean(e.activity));}catch(Exception unavailable){}
         }
     }
@@ -154,6 +163,23 @@ public final class SdActivityHost {
         throw new IllegalArgumentException("Unknown Activity token");
     }
     public static void requireActivity(IBinder token){find(token);}
+    public static boolean hasActivity(IBinder token){return findOrNull(token)!=null;}
+    public static boolean willActivityBeVisible(IBinder token){
+        if(token==null||!hostVisible)return false;
+        Entry target=findOrNull(token);
+        if(target==null||(target.activity!=null&&target.activity.isFinishing()))return false;
+        if(isTop(token))return true;
+        int idx=stack.indexOf(target);
+        if(idx<0)return false;
+        for(int i=idx+1;i<stack.size();i++){
+            Entry above=stack.get(i);
+            if(above.activity!=null&&!above.activity.isFinishing()
+                    &&SdWindowSession.isOpaqueFullscreenWindow(above.token)){
+                return false;
+            }
+        }
+        return true;
+    }
     public static boolean isTop(IBinder token){return !stack.isEmpty()&&stack.get(stack.size()-1).token==token;}
     public static IBinder topDrawnOrActiveToken(){
         synchronized(stack){
@@ -184,32 +210,92 @@ public final class SdActivityHost {
         return fallbackOrderedTokens!=null&&!fallbackOrderedTokens.isEmpty()
                 &&fallbackOrderedTokens.iterator().next()==token;
     }
-    public static ComponentName component(IBinder token){Entry e=find(token);return new ComponentName(e.info.packageName,e.info.name);}
+    public static ComponentName component(IBinder token){Entry e=findOrNull(token);return e==null?null:new ComponentName(e.info.packageName,e.info.name);}
     public static String packageNameForToken(IBinder token){Entry e=findOrNull(token);return e==null?null:e.info.packageName;}
     public static ComponentName callingActivity(IBinder token){
-        Entry e=find(token);
+        Entry e=findOrNull(token);
+        if(e==null)return null;
         if(e.remoteForResult&&e.remoteCaller!=null)return e.remoteCaller;
         if(e.requestCode<0||e.resultTo==null)return null;
         for(Entry caller:stack)if(caller.token==e.resultTo)return new ComponentName(caller.info.packageName,caller.info.name);
         return null;
     }
     public static String callingPackage(IBinder token){
-        Entry e=find(token);
+        Entry e=findOrNull(token);
+        if(e==null)return null;
         if(e.remoteForResult)return e.remoteCaller!=null?e.remoteCaller.getPackageName():SdApkPackage.NAME;
         ComponentName caller=callingActivity(token);
         return caller==null?null:caller.getPackageName();
     }
-    public static int requestedOrientation(IBinder token){return find(token).info.screenOrientation;}
+    public static int requestedOrientation(IBinder token){
+        Entry e=findOrNull(token);
+        return e==null?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:e.info.screenOrientation;
+    }
+    static int targetRotationForOrientation(int requested){
+        switch(requested){
+            case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
+                return android.view.Surface.ROTATION_90;
+            case ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:
+            case ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE:
+                return SdDisplayShim.ROTATION==android.view.Surface.ROTATION_270
+                        ?android.view.Surface.ROTATION_270
+                        :android.view.Surface.ROTATION_90;
+            case ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+                return android.view.Surface.ROTATION_270;
+            case ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:
+            case ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT:
+            case ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT:
+            case ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT:
+                return android.view.Surface.ROTATION_0;
+            case ActivityInfo.SCREEN_ORIENTATION_BEHIND:
+            case ActivityInfo.SCREEN_ORIENTATION_LOCKED:
+                return -1;
+            default:
+                return android.view.Surface.ROTATION_0;
+        }
+    }
+    private static void applyDisplayOrientation(int targetRotation){
+        if(targetRotation<0)return;
+        if(!SdDisplayShim.setRotation(targetRotation))return;
+        ActivityThread thread=ActivityThread.currentActivityThread();
+        if(thread!=null){
+            try{
+                applyDisplayConfiguration(thread);
+            }catch(Exception failure){
+                System.err.println("SDACTIVITY=orientation_config_failed|error="+failure.getClass().getSimpleName());
+            }
+        }
+        SdWindowSession.onDisplayRotationChanged();
+        refreshTask();
+    }
+    private static void applyOrientationForEntry(Entry e){
+        if(e==null||e.info==null)return;
+        int rot=targetRotationForOrientation(e.info.screenOrientation);
+        if(rot>=0)applyDisplayOrientation(rot);
+    }
     public static void requestOrientation(IBinder token,int requested){
-        Entry e=find(token);
         if(requested<ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED||requested>ActivityInfo.SCREEN_ORIENTATION_LOCKED)throw new IllegalArgumentException("Unknown orientation request");
+        Entry e=findOrNull(token);
+        if(e==null)return;
         e.info.screenOrientation=requested;
-        System.err.println("SDACTIVITY=orientation_requested|value="+requested+"|configuration=portrait|activity="+e.info.name);
+        final int targetRot=targetRotationForOrientation(requested);
+        if(isTop(token)&&targetRot>=0&&targetRot!=SdDisplayShim.ROTATION){
+            if(Looper.myLooper()==Looper.getMainLooper()){
+                applyDisplayOrientation(targetRot);
+            }else{
+                post(new Runnable(){public void run(){
+                    if(!stack.isEmpty()&&stack.get(stack.size()-1)==e)applyDisplayOrientation(targetRot);
+                }});
+            }
+        }
+        String cfg=SdDisplayShim.isLandscape()?"landscape":"portrait";
+        System.err.println("SDACTIVITY=orientation_requested|value="+requested+"|configuration="+cfg+"|rotation="+SdDisplayShim.ROTATION+"|activity="+e.info.name);
     }
     public static synchronized Configuration displayConfiguration(){
         Configuration c=new Configuration();c.setToDefaults();c.setLocale(Locale.getDefault());c.densityDpi=SdDisplayShim.DENSITY;
         float density=SdDisplayShim.DENSITY/160f;c.screenWidthDp=(int)(SdDisplayShim.WIDTH/density);c.screenHeightDp=(int)(SdDisplayShim.HEIGHT/density);c.smallestScreenWidthDp=Math.min(c.screenWidthDp,c.screenHeightDp);
-        c.orientation=Configuration.ORIENTATION_PORTRAIT;c.screenLayout=Configuration.reduceScreenLayout(Configuration.resetScreenLayout(0),Math.max(c.screenWidthDp,c.screenHeightDp),c.smallestScreenWidthDp);
+        c.orientation=SdDisplayShim.WIDTH>SdDisplayShim.HEIGHT?Configuration.ORIENTATION_LANDSCAPE:Configuration.ORIENTATION_PORTRAIT;
+        c.screenLayout=Configuration.reduceScreenLayout(Configuration.resetScreenLayout(0),Math.max(c.screenWidthDp,c.screenHeightDp),c.smallestScreenWidthDp);
         c.windowConfiguration.setBounds(new android.graphics.Rect(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT));
         c.windowConfiguration.setAppBounds(0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT);
         c.windowConfiguration.setWindowingMode(android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN);
@@ -320,6 +406,7 @@ public final class SdActivityHost {
         pendingStops.remove(e);
         cancelTransitionTimeoutIfIdle();
         if(e.resumed)return;
+        applyOrientationForEntry(e);
         e.idle=false;
         e.savedState=null;
         tracePhase("resume_begin",e.info.name);
@@ -368,15 +455,20 @@ public final class SdActivityHost {
     static void flushPendingTransitions(String reason,boolean allowDestroyWhenUndrawn){
         if(transitionHandler!=null)transitionHandler.removeCallbacks(transitionTimeoutRunnable);
         if(pendingStops.isEmpty()&&pendingDestroys.isEmpty())return;
+        Entry top=stack.isEmpty()?null:stack.get(stack.size()-1);
+        boolean topOccludes=!hostVisible||(top!=null&&SdWindowSession.isOpaqueFullscreenWindow(top.token));
         ArrayList<Entry> stops=new ArrayList<Entry>(pendingStops);
         pendingStops.clear();
+        int stoppedCount=0;
         for(Entry s:stops){
             if(!stack.contains(s))continue;
             if(hostVisible&&isTop(s.token))continue;
             pause(s);
-            stop(s);
+            if(topOccludes){
+                stop(s);
+                stoppedCount++;
+            }
         }
-        Entry top=stack.isEmpty()?null:stack.get(stack.size()-1);
         boolean topDrawn=top!=null&&!awaitingClearTopFinish(top)&&SdWindowSession.hasDrawnWindow(top.token);
         boolean canDestroy=allowDestroyWhenUndrawn||topDrawn||!SdWindowSession.hasAnyDrawnWindow();
         int destroyedCount=0;
@@ -393,7 +485,7 @@ public final class SdActivityHost {
                 destroyedCount++;
             }
         }
-        System.err.println("SDACTIVITY=transitions_flushed|reason="+reason+"|stopped="+stops.size()+"|destroyed="+destroyedCount+"|retained_destroys="+pendingDestroys.size());
+        System.err.println("SDACTIVITY=transitions_flushed|reason="+reason+"|stopped="+stoppedCount+"|destroyed="+destroyedCount+"|retained_destroys="+pendingDestroys.size());
         if(stack.isEmpty()&&lastFinished!=null)checkEmptyStackExit(lastFinished);
     }
     private static void maybeFlushForTop(IBinder activityToken){
@@ -421,6 +513,23 @@ public final class SdActivityHost {
         else post(action);
     }
     public static boolean isHostVisible(){return hostVisible;}
+    public static void dispatchTrimMemory(int level){
+        ArrayList<Activity> targets=new ArrayList<Activity>();
+        synchronized(stack){
+            for(Entry e:stack){
+                if(e.activity!=null&&!e.activity.isFinishing()){
+                    targets.add(e.activity);
+                }
+            }
+        }
+        for(Activity a:targets){
+            try{a.onTrimMemory(level);}catch(Throwable ignored){}
+            if(level==ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                    ||level>=ComponentCallbacks2.TRIM_MEMORY_COMPLETE){
+                try{a.onLowMemory();}catch(Throwable ignored){}
+            }
+        }
+    }
     public static void hostVisibility(boolean active){
         SdRuntimeDiagnostics.captureUncaught();
         if(hostVisible==active)return;hostVisible=active;
@@ -513,7 +622,9 @@ public final class SdActivityHost {
         // successor. Stop remains deferred until the new Activity draws Frame #1.
         // Reversing this order exposes two resumed Activities or a blank interval.
         if(previous!=null&&previous.activity!=null)pause(previous);
-        SdServices.registerActivity(e.token,info,e.intent,SdDisplayShim.DISPLAY_ID);stack.add(e);refreshTask();
+        SdServices.registerActivity(e.token,info,e.intent,SdDisplayShim.DISPLAY_ID);stack.add(e);
+        applyOrientationForEntry(e);
+        refreshTask();
         if(previous!=null&&previous.activity!=null)deferStop(previous);
         else if(!pendingStops.isEmpty()||!pendingDestroys.isEmpty())scheduleTransitionTimeout();
         IApplicationThread applicationThread=thread.getApplicationThread();
@@ -844,7 +955,8 @@ public final class SdActivityHost {
         System.err.println("SDACTIVITY=new_intent|class="+e.info.name);
     }
     public static void requestFinishSubActivities(final IBinder token,final String who,final int requestCode){
-        final Entry caller=find(token);
+        final Entry caller=findOrNull(token);
+        if(caller==null)return;
         for(Remote remote:new ArrayList<Remote>(remoteActivities)){
             if(remote.caller==caller&&remote.requestCode==requestCode&&Objects.equals(remote.who,who)){
                 SdRemoteActivities.requestFinish(remote.info,remote.callbackToken);
@@ -890,7 +1002,8 @@ public final class SdActivityHost {
         return true;
     }
     public static boolean requestNavigateUp(IBinder token,Intent destination,final int resultCode,Intent result){
-        final Entry source=find(token);
+        final Entry source=findOrNull(token);
+        if(source==null)return false;
         final Intent intent=new Intent(Objects.requireNonNull(destination));
         List<ResolveInfo> candidates=SdApkPackage.resolveActivities(intent,intent.getType(),0);
         if(candidates.isEmpty())return false;
@@ -931,7 +1044,8 @@ public final class SdActivityHost {
         return requestFinish(token,resultCode,result,true);
     }
     private static boolean requestFinish(final IBinder token,final int resultCode,final Intent result,final boolean revealPrevious){
-        final Entry e=find(token);
+        final Entry e=findOrNull(token);
+        if(e==null)return false;
         tracePhase("finish_request",e.info.name);
         if(System.getenv("SAILDROID_ANDROID_LOG_STDERR")!=null)new Throwable("SDACTIVITY=finish_requested|class="+e.info.name).printStackTrace();
         post(new Runnable(){public void run(){
@@ -1000,7 +1114,8 @@ public final class SdActivityHost {
         System.exit(0);
     }
     public static boolean requestMoveTaskToBack(IBinder token,boolean nonRoot){
-        Entry caller=find(token);
+        Entry caller=findOrNull(token);
+        if(caller==null||stack.isEmpty())return false;
         if(!nonRoot&&caller!=stack.get(0))return false;
         final Entry root=stack.get(0);
         final boolean foreground=hostVisible;

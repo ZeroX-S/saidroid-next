@@ -213,15 +213,27 @@ add_library(sdcompat SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-shared-dex.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-vulkan-host.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-sandbox-path.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-opensles-host.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-mediandk-host.c"
 )
 set_target_properties(sdcompat PROPERTIES OUTPUT_NAME "sdcompat")
 target_include_directories(sdcompat PRIVATE ${SD_JNI_INCLUDE_DIRS})
 target_compile_options(sdcompat PRIVATE -O2 -ftree-vectorize -Wall)
-target_link_options(sdcompat PRIVATE -Wl,-z,defs)
+target_link_options(sdcompat PRIVATE -Wl,-z,defs -Wl,--hash-style=both)
 target_link_libraries(sdcompat PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
 add_library(sdmediaresources SHARED "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-media-resources.c")
 target_link_options(sdmediaresources PRIVATE -Wl,-z,defs)
+
+add_library(sdtexture-host SHARED
+  "${CMAKE_CURRENT_SOURCE_DIR}/graphics/surface-texture-owned-release/gralloc-host.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/graphics/surface-texture-owned-release/bootstrap-host.c"
+)
+set_target_properties(sdtexture-host PROPERTIES OUTPUT_NAME "sdtexture-host")
+target_include_directories(sdtexture-host PRIVATE ${SD_JNI_INCLUDE_DIRS})
+target_compile_options(sdtexture-host PRIVATE -O2 -Wall)
+target_link_options(sdtexture-host PRIVATE -Wl,-z,defs -Wl,--hash-style=both)
+target_link_libraries(sdtexture-host PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 
 # ---------------------------------------------------------------------------
 # 4. sdmaliit (libsdmaliit.so)
@@ -293,6 +305,7 @@ add_library(sdhostapi SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-audio.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-audio-record.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-audio-track.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/host/host-opensles.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-hardware-bridges.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/host/host-network.cpp"
 )
@@ -440,6 +453,7 @@ target_link_libraries(sdcamera-host PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 add_library(sdmediaplayer-host SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/media/gstreamer-player/player-host.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/codec-host.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/ndk-extractor.cpp"
 )
 set_target_properties(sdmediaplayer-host PROPERTIES
   CXX_STANDARD 17
@@ -465,6 +479,7 @@ set_target_properties(sdwebview-host PROPERTIES
   CXX_EXTENSIONS OFF
 )
 target_compile_options(sdwebview-host PRIVATE -O2 -Wall -Wextra)
+target_link_libraries(sdwebview-host PRIVATE ${CMAKE_DL_LIBS})
 
 add_library(sdwebview-bundle-preload SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/webview/qt-helper/webview-bundle-preload.c"

@@ -16,7 +16,7 @@ public final class SdActivityTaskManager implements InvocationHandler {
         "getActivityClassForToken", "getPackageForToken", "getCallingActivity", "getCallingPackage",
         "convertFromTranslucent", "convertToTranslucent", "getAppTasks", "getRecentTasks",
         "getLockTaskModeState", "isInLockTaskMode", "setTurnScreenOn", "setShowWhenLocked",
-        "releaseSomeActivities"));
+        "releaseSomeActivities", "willActivityBeVisible"));
     static boolean handles(String name) { return operations.contains(name); }
     static Object dispatch(Object proxy, Method method, Object[] args) throws Throwable {
         return instance.invoke(proxy, method, args);
@@ -53,13 +53,14 @@ public final class SdActivityTaskManager implements InvocationHandler {
         if(n.equals("setRequestedOrientation")){SdActivityHost.requestOrientation((IBinder)args[0],(Integer)args[1]);return null;}
         if(n.equals("getRequestedOrientation"))return SdActivityHost.requestedOrientation((IBinder)args[0]);
         if(n.equals("overridePendingTransition")){
-            SdActivityHost.requireActivity((IBinder)args[0]);if(!SdApkPackage.NAME.equals(args[1]))throw new SecurityException("Transition owner differs");
+            if(!SdActivityHost.hasActivity((IBinder)args[0]))return null;
+            if(!SdApkPackage.NAME.equals(args[1]))throw new SecurityException("Transition owner differs");
             // Animation is a window presentation preference, not permission to
             // start the next Activity. The native host owns its transition;
             // Android resource animations are therefore disabled for this host.
             System.err.println("SDACTIVITY=transition_requested|enter="+args[2]+"|exit="+args[3]+"|animation=disabled-by-host-policy");return null;
         }
-        if(n.equals("isInMultiWindowMode")||n.equals("isInPictureInPictureMode")){SdActivityHost.requireActivity((IBinder)args[0]);return false;}
+        if(n.equals("isInMultiWindowMode")||n.equals("isInPictureInPictureMode"))return false;
         if(n.equals("isActivityStartAllowedOnDisplay"))return (Integer)args[0]==SdDisplayShim.DISPLAY_ID;
         if(n.equals("getLaunchedFromUid")){SdActivityHost.requireActivity((IBinder)args[0]);return android.os.Process.myUid();}
         if(n.equals("getLaunchedFromPackage")){SdActivityHost.requireActivity((IBinder)args[0]);return SdApkPackage.NAME;}
@@ -67,7 +68,7 @@ public final class SdActivityTaskManager implements InvocationHandler {
         if(n.equals("getPackageForToken"))return SdActivityHost.packageNameForToken((IBinder)args[0]);
         if(n.equals("getCallingActivity"))return SdActivityHost.callingActivity((IBinder)args[0]);
         if(n.equals("getCallingPackage"))return SdActivityHost.callingPackage((IBinder)args[0]);
-        if(n.equals("convertFromTranslucent")||n.equals("convertToTranslucent")){SdActivityHost.requireActivity((IBinder)args[0]);return false;}
+        if(n.equals("convertFromTranslucent")||n.equals("convertToTranslucent"))return false;
         if(n.equals("getAppTasks")){
             if(!SdApkPackage.NAME.equals(args[0]))throw new SecurityException("AppTasks package differs: "+args[0]);
             return java.util.Collections.<IBinder>singletonList(SdActivityHost.appTaskBinder());
@@ -78,8 +79,9 @@ public final class SdActivityTaskManager implements InvocationHandler {
         }
         if(n.equals("getLockTaskModeState"))return android.app.ActivityManager.LOCK_TASK_MODE_NONE;
         if(n.equals("isInLockTaskMode"))return false;
-        if(n.equals("setTurnScreenOn")||n.equals("setShowWhenLocked")){SdActivityHost.requireActivity((IBinder)args[0]);return null;}
+        if(n.equals("setTurnScreenOn")||n.equals("setShowWhenLocked"))return null;
         if(n.equals("releaseSomeActivities"))return null;
+        if(n.equals("willActivityBeVisible"))return SdActivityHost.willActivityBeVisible((IBinder)args[0]);
         throw SdRuntimeDiagnostics.unsupported("Activity tasks", method);
     }
 }

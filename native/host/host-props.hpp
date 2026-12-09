@@ -181,6 +181,92 @@ inline void *open_hybris_reader(int (**get_host_out)(const char *, char *,
   return nullptr;
 }
 
+inline bool read_hardware_release_identity(char manufacturer[92], char brand[92],
+                                           char model[92], char name[92],
+                                           char device[92]) {
+  manufacturer[0] = brand[0] = model[0] = name[0] = device[0] = '\0';
+  struct stat info {};
+  if (stat(SD_HOST_HARDWARE_FILE, &info) || !S_ISREG(info.st_mode) ||
+      info.st_uid != 0 || (info.st_mode & 022) || info.st_size > 16384)
+    return false;
+  FILE *file = fopen(SD_HOST_HARDWARE_FILE, "r");
+  if (!file)
+    return false;
+  char line[512];
+  char id_val[92] = {0}, ha_val[92] = {0}, hw_name[92] = {0}, pretty[92] = {0};
+  bool valid = true;
+  while (fgets(line, sizeof(line), file)) {
+    if (!strchr(line, '\n') && !feof(file)) {
+      valid = false;
+      break;
+    }
+    char *separator = strchr(line, '=');
+    if (!separator)
+      continue;
+    *separator = '\0';
+    char *value = separator + 1;
+    value[strcspn(value, "\r\n")] = '\0';
+    size_t length = strlen(value);
+    if (length >= 2 && ((value[0] == '"' && value[length - 1] == '"') ||
+                        (value[0] == '\'' && value[length - 1] == '\''))) {
+      value[length - 1] = '\0';
+      ++value;
+    }
+    if (!strcmp(line, "MER_HA_DEVICE")) {
+      if (!valid_product_value(value, true)) { valid = false; break; }
+      strcpy(ha_val, value);
+    } else if (!strcmp(line, "ID")) {
+      if (!valid_product_value(value, true)) { valid = false; break; }
+      strcpy(id_val, value);
+    } else if (!strcmp(line, "NAME")) {
+      if (valid_product_value(value, false)) strcpy(hw_name, value);
+    } else if (!strcmp(line, "PRETTY_NAME")) {
+      if (valid_product_value(value, false)) strcpy(pretty, value);
+    }
+  }
+  valid = valid && !ferror(file);
+  fclose(file);
+  const char *dev = ha_val[0] ? ha_val : id_val;
+  if (!valid || !dev[0] || !hw_name[0])
+    return false;
+
+  char mfg[92] = {0}, mdl[92] = {0};
+  size_t name_len = strlen(hw_name);
+  size_t pretty_len = strlen(pretty);
+  if (pretty_len > 0 && name_len > pretty_len + 1 &&
+      hw_name[name_len - pretty_len - 1] == ' ' &&
+      !strcmp(hw_name + name_len - pretty_len, pretty)) {
+    size_t prefix_len = name_len - pretty_len - 1;
+    if (prefix_len < sizeof(mfg)) {
+      memcpy(mfg, hw_name, prefix_len);
+      mfg[prefix_len] = '\0';
+      strcpy(mdl, pretty);
+    }
+  }
+  if (!mfg[0]) {
+    const char *space = strchr(hw_name, ' ');
+    if (space && space > hw_name) {
+      size_t prefix_len = static_cast<size_t>(space - hw_name);
+      if (prefix_len < sizeof(mfg)) {
+        memcpy(mfg, hw_name, prefix_len);
+        mfg[prefix_len] = '\0';
+      }
+      strcpy(mdl, pretty[0] ? pretty : hw_name);
+    } else {
+      strcpy(mfg, hw_name);
+      strcpy(mdl, pretty[0] ? pretty : hw_name);
+    }
+  }
+  if (!valid_product_value(mfg, false) || !valid_product_value(mdl, false))
+    return false;
+  strcpy(manufacturer, mfg);
+  strcpy(brand, mfg);
+  strcpy(model, mdl);
+  strcpy(name, dev);
+  strcpy(device, dev);
+  return true;
+}
+
 inline void probe_initial_snapshot(sd_shared_props_v1 &snap) {
   memset(&snap, 0, sizeof(snap));
   snap.magic = SD_SHARED_PROPS_MAGIC;
@@ -241,6 +327,17 @@ inline void probe_initial_snapshot(sd_shared_props_v1 &snap) {
       }
     }
     dlclose(lib);
+  } else {
+    char mfg[92] = {0}, brd[92] = {0}, mdl[92] = {0}, nm[92] = {0}, dev[92] = {0};
+    if (read_hardware_release_identity(mfg, brd, mdl, nm, dev)) {
+      snprintf(snap.product_source, sizeof(snap.product_source), "%s", "hw-release");
+      memcpy(snap.manufacturer, mfg, sizeof(snap.manufacturer));
+      memcpy(snap.brand, brd, sizeof(snap.brand));
+      memcpy(snap.model, mdl, sizeof(snap.model));
+      memcpy(snap.name, nm, sizeof(snap.name));
+      memcpy(snap.device, dev, sizeof(snap.device));
+      snap.flags |= SD_SHARED_PROPS_FLAG_PRODUCT;
+    }
   }
 
   std::string tz;

@@ -191,18 +191,50 @@ static bool ensure_gstreamer(JNIEnv*e){
    gst_plugin_feature_set_rank(feature,rank);
    gst_object_unref(feature);
   };
-  // SailDroid runs without Sailfish's Droid codec service in the ART process.
-  // Its decoder can accept the stream caps and then fail during negotiation.
-  rank_decoder("droidvdec",GST_RANK_NONE);
-  const char *decoders[]={"avdec_h264","avdec_hevc","avdec_mpeg4","avdec_aac",
+  // Promote droidvdec when hardware video decode is available:
+  // 1) Pure-Mesa Marble hosts with isolated codec broker + kernel VIDC (/dev/video32)
+  // 2) Libhybris Sailfish OS hosts with minimediaservice + kernel VIDC (/dev/video32)
+  //    (playbin appsink requests plain CPU video/x-raw RGBA, never DroidMediaQueueBuffer/EGL).
+  const char *force_sw = getenv("SAILDROID_CODEC_FORCE_SOFTWARE");
+  const char *enable_droid = getenv("SAILDROID_CODEC_ENABLE_DROID");
+  bool allow_hw = !(force_sw && !strcmp(force_sw, "1")) &&
+                  !(enable_droid && !strcmp(enable_droid, "0"));
+  auto detect_hybris_host = []() -> bool {
+    if (dlsym(RTLD_DEFAULT, "hybris_egl_interface") != nullptr) return true;
+    void *egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (egl) {
+      bool found = dlsym(egl, "hybris_egl_interface") != nullptr;
+      dlclose(egl);
+      if (found) return true;
+    }
+    bool is_marble_mesa = access("/marble-gpu/lib/libEGL.so.1", F_OK) == 0 ||
+                          access("/run/marble-droidmedia/codec", F_OK) == 0;
+    return !is_marble_mesa &&
+           (access("/usr/lib64/libhybris-eglplatformcommon.so.1", F_OK) == 0 ||
+            access("/usr/lib/libhybris-eglplatformcommon.so.1", F_OK) == 0 ||
+            access("/usr/lib64/libhybris-common.so.1", F_OK) == 0 ||
+            access("/usr/lib/libhybris-common.so.1", F_OK) == 0);
+  };
+  bool has_hybris = detect_hybris_host();
+  bool marble_hw_vidc = allow_hw && !has_hybris &&
+                        access("/run/marble-droidmedia/codec", F_OK) == 0 &&
+                        access("/dev/video32", R_OK | W_OK) == 0;
+  bool hybris_hw_vdec = allow_hw && has_hybris &&
+                        access("/dev/video32", F_OK) == 0 &&
+                        (access("/system/bin/minimediaservice", F_OK) == 0 ||
+                         access("/usr/libexec/droid-hybris/system/bin/minimediaservice", F_OK) == 0);
+  bool hw_droid_vdec = marble_hw_vidc || hybris_hw_vdec ||
+                       (allow_hw && enable_droid && !strcmp(enable_droid, "1"));
+  rank_decoder("droidvdec", hw_droid_vdec ? (GST_RANK_PRIMARY + 200) : GST_RANK_NONE);
+  const char *decoders[]={"avdec_h264","avdec_h265","de265dec","avdec_mpeg4","avdec_aac",
                           "avdec_vp8","avdec_vp9","vp8dec","vp9dec"};
   for(const auto *name:decoders)rank_decoder(name,GST_RANK_PRIMARY+100);
-  gstreamer_ready=true;fprintf(stderr,"SDMEDIA=gstreamer_ready|initialization=first-use\n");
+  gstreamer_ready=true;fprintf(stderr,"SDMEDIA=gstreamer_ready|initialization=first-use|marble_hw_vidc=%d|hybris_hw_vdec=%d\n",marble_hw_vidc?1:0,hybris_hw_vdec?1:0);
  });
  if(!gstreamer_ready)fail(e,"java/io/IOException","GStreamer media backend is unavailable");
  return gstreamer_ready;
 }
-static void element_setup(GstElement*,GstElement*elem,gpointer){
+static void configure_pipeline_element(GstElement*elem){
  if(!elem)return;
  GObjectClass*klass=G_OBJECT_GET_CLASS(elem);
  if(!klass)return;
@@ -210,9 +242,12 @@ static void element_setup(GstElement*,GstElement*elem,gpointer){
  if(type_name&&!strncmp(type_name,"GstAvDec",8)&&g_object_class_find_property(klass,"max-threads")){
   g_object_set(elem,"max-threads",4,nullptr);
  }else if(type_name&&!strcmp(type_name,"GstVideoConvert")&&g_object_class_find_property(klass,"n-threads")){
-  g_object_set(elem,"n-threads",2,nullptr);
+  unsigned hc=std::thread::hardware_concurrency();
+  g_object_set(elem,"n-threads",(int)(hc>=6?4:2),nullptr);
  }
 }
+static void element_setup(GstElement*,GstElement*elem,gpointer){configure_pipeline_element(elem);}
+static void deep_element_added(GstBin*,GstBin*,GstElement*elem,gpointer){configure_pipeline_element(elem);}
 static bool configure(JNIEnv*e,std::shared_ptr<Player>p,const char*uri,bool retrieve=false){
  if(p->configured){fail(e,"java/lang/IllegalStateException","Data source already set");return false;}
  if(!ensure_gstreamer(e))return false;
@@ -224,6 +259,7 @@ static bool configure(JNIEnv*e,std::shared_ptr<Player>p,const char*uri,bool retr
  // omit soft-colorbalance and deinterlace elements so video frames avoid redundant CPU passes.
  g_object_set(p->pipe,"flags",0x23,"video-sink",p->sink,"audio-sink",audio,"uri",uri,"volume",(double)((p->left+p->right)/2),nullptr);
  g_signal_connect(p->pipe,"element-setup",G_CALLBACK(element_setup),nullptr);
+ g_signal_connect(p->pipe,"deep-element-added",G_CALLBACK(deep_element_added),nullptr);
  g_signal_connect(p->pipe,"source-setup",G_CALLBACK(source_setup),p.get());p->bus=gst_element_get_bus(p->pipe);p->configured=true;p->worker=std::thread([raw=p.get()]{raw->bus_loop();});
  fprintf(stderr,"SDMEDIA=data_source|id=%ld|kind=%s|length=%lld|backend=gstreamer|purpose=%s\n",p->id,p->fd>=0?"bounded-fd":p->java_source?"android-media-data-source":"uri",(long long)p->length,retrieve?"metadata":"playback");return true;
 }
@@ -276,6 +312,7 @@ static void aux_level(JNIEnv*e,jobject,jfloat level){if(level!=0)unsupported(e,"
 #include "registration.inc"
 #include "retriever-host.inc"
 #include "../codec-host/codec-backend.h"
+extern "C" void sd_codec_set_window_acquire(void (*)(void *));
 extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jclass){
  e->GetJavaVM(&vm);jclass local=e->FindClass("android/media/MediaPlayer");if(!local)return;mp_class=(jclass)e->NewGlobalRef(local);context_field=e->GetFieldID(mp_class,"mNativeContext","J");post_event=e->GetStaticMethodID(mp_class,"postEventFromNative","(Ljava/lang/Object;IIILjava/lang/Object;)V");
  // Installation runs in the runtime JAR's loader. Later MediaPlayer and
@@ -290,6 +327,8 @@ extern "C" JNIEXPORT void JNICALL Java_SdMediaPlayer_nativeInstall(JNIEnv*e,jcla
  const char*root=getenv("ANDROID_ROOT");char path[1024];if(!open||!symbol||!root)goto failed;
  snprintf(path,sizeof(path),"%s/android-libs/libandroid.so",root);
  {void*lib=open(path,RTLD_NOW);if(!lib)goto failed;
+ auto window_acquire=(void(*)(void*))symbol(lib,"ANativeWindow_acquire");
+ if(window_acquire)sd_codec_set_window_acquire(window_acquire);
  from_surface=(decltype(from_surface))symbol(lib,"ANativeWindow_fromSurface");window_release=(decltype(window_release))symbol(lib,"ANativeWindow_release");window_geometry=(decltype(window_geometry))symbol(lib,"ANativeWindow_setBuffersGeometry");window_lock=(decltype(window_lock))symbol(lib,"ANativeWindow_lock");window_post=(decltype(window_post))symbol(lib,"ANativeWindow_unlockAndPost");}
  if(!from_surface||!window_release||!window_geometry||!window_lock||!window_post||!context_field||!post_event)goto failed;
  if(e->RegisterNatives(mp_class,methods,sizeof(methods)/sizeof(methods[0]))<0)return;

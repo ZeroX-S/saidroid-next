@@ -159,7 +159,7 @@ index c46c010..8c80697 100644
 +
 +/* 无前缀的 __system_property_* 也在 libc/props.c 里，与 bionic_ 前缀版共用同一份实现。 */
 diff --git a/libc/libc-musl.c b/libc/libc-musl.c
-index dea8f14..70d434b 100644
+index dea8f14..82bdc7b 100644
 --- a/libc/libc-musl.c
 +++ b/libc/libc-musl.c
 @@ -86,27 +86,6 @@ int bionic_ftruncate(int fd, off32_t length)
@@ -307,7 +307,32 @@ index dea8f14..70d434b 100644
  
  ssize_t bionic_getline(char **lineptr, size_t *n, FILE *stream)
  {
-@@ -684,6 +688,36 @@ int bionic_fsetpos(FILE *stream, const fpos_t *position)
+@@ -334,6 +338,24 @@ char * bionic_fgets(char *s, int count, FILE *stream)
+ 	return fgets(s, count, bionic_file_to_glibc_file(stream));
+ }
+ 
++char * bionic_fgetln(FILE *stream, size_t *len)
++{
++	static _Thread_local char *tls_line = NULL;
++	static _Thread_local size_t tls_cap = 0;
++	FILE *fp = bionic_file_to_glibc_file(stream);
++	if (!fp) {
++		if (len) *len = 0;
++		return NULL;
++	}
++	ssize_t n = getline(&tls_line, &tls_cap, fp);
++	if (n < 0) {
++		if (len) *len = 0;
++		return NULL;
++	}
++	if (len) *len = (size_t)n;
++	return tls_line;
++}
++
+ wchar_t * bionic_fgetws(wchar_t *ws, int count, FILE *stream)
+ {
+ 	return fgetws(ws, count, bionic_file_to_glibc_file(stream));
+@@ -684,6 +706,36 @@ int bionic_fsetpos(FILE *stream, const fpos_t *position)
  	return fsetpos(bionic_file_to_glibc_file(stream), position);
  }
  
@@ -344,7 +369,7 @@ index dea8f14..70d434b 100644
  int bionic_vfscanf(FILE *stream, const char *template, va_list ap)
  {
  	return vfscanf(bionic_file_to_glibc_file(stream), template, ap);
-@@ -698,5 +732,3 @@ int bionic_fwide(FILE *stream, int mode)
+@@ -698,5 +750,3 @@ int bionic_fwide(FILE *stream, int mode)
  {
  	return fwide(bionic_file_to_glibc_file(stream), mode);
  }
@@ -393,10 +418,22 @@ index e7cccdf..7547b42 100644
  		va_list arg;
  		va_start(arg, oflag);
 diff --git a/libc/libc-stdio.c b/libc/libc-stdio.c
-index 6ec7242..437e2e6 100644
+index 6ec7242..e3b5d19 100644
 --- a/libc/libc-stdio.c
 +++ b/libc/libc-stdio.c
-@@ -16,11 +16,21 @@ int __srget(FILE *fp)
+@@ -1,4 +1,11 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include <errno.h>
++#include <limits.h>
++#include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "libc-stdio.h"
+ 
+@@ -16,11 +23,21 @@ int __srget(FILE *fp)
  	return fgetc(bionic_file_to_glibc_file(fp));
  }
  
@@ -418,8 +455,138 @@ index 6ec7242..437e2e6 100644
  // libstdc++ uses these directly for standard streams, thus we need to wrap em
  // and IO_file wraps aren't enough.
  
+@@ -55,4 +72,129 @@ size_t __wrap_IO_file_xsputn(FILE *f, const void *buf, size_t n)
+ 	return __real_IO_file_xsputn(bionic_file_to_glibc_file(f), buf, n);
+ }
+ 
++typedef int (*bionic_funopen_read_fn)(void *, char *, int);
++typedef int (*bionic_funopen_write_fn)(void *, const char *, int);
++typedef int64_t (*bionic_funopen_seek_fn)(void *, int64_t, int);
++typedef int (*bionic_funopen_close_fn)(void *);
++
++struct bionic_funopen_ctx {
++	void *cookie;
++	bionic_funopen_read_fn read_fn;
++	bionic_funopen_write_fn write_fn;
++	bionic_funopen_seek_fn seek_fn;
++	bionic_funopen_close_fn close_fn;
++};
++
++static ssize_t bionic_funopen_cookie_read(void *raw, char *buf, size_t size)
++{
++	struct bionic_funopen_ctx *ctx = (struct bionic_funopen_ctx *)raw;
++	if (!ctx || !ctx->read_fn) {
++		errno = EINVAL;
++		return -1;
++	}
++	int req = size > (size_t)INT_MAX ? INT_MAX : (int)size;
++	return (ssize_t)ctx->read_fn(ctx->cookie, buf, req);
++}
++
++static ssize_t bionic_funopen_cookie_write(void *raw, const char *buf, size_t size)
++{
++	struct bionic_funopen_ctx *ctx = (struct bionic_funopen_ctx *)raw;
++	if (!ctx || !ctx->write_fn) {
++		errno = EINVAL;
++		return 0;
++	}
++	int req = size > (size_t)INT_MAX ? INT_MAX : (int)size;
++	int r = ctx->write_fn(ctx->cookie, buf, req);
++	return r < 0 ? 0 : (ssize_t)r;
++}
++
++static int bionic_funopen_cookie_seek(void *raw, off64_t *offset, int whence)
++{
++	struct bionic_funopen_ctx *ctx = (struct bionic_funopen_ctx *)raw;
++	if (!ctx || !ctx->seek_fn || !offset) {
++		errno = ESPIPE;
++		return -1;
++	}
++	int64_t pos = ctx->seek_fn(ctx->cookie, (int64_t)*offset, whence);
++	if (pos < 0)
++		return -1;
++	*offset = (off64_t)pos;
++	return 0;
++}
++
++static int bionic_funopen_cookie_close(void *raw)
++{
++	struct bionic_funopen_ctx *ctx = (struct bionic_funopen_ctx *)raw;
++	int r = 0;
++	if (ctx) {
++		if (ctx->close_fn)
++			r = ctx->close_fn(ctx->cookie);
++		free(ctx);
++	}
++	return r;
++}
++
++FILE *bionic_funopen(const void *cookie,
++                     bionic_funopen_read_fn read_fn,
++                     bionic_funopen_write_fn write_fn,
++                     bionic_funopen_seek_fn seek_fn,
++                     bionic_funopen_close_fn close_fn)
++{
++	if (!read_fn && !write_fn) {
++		errno = EINVAL;
++		return NULL;
++	}
++	struct bionic_funopen_ctx *ctx = (struct bionic_funopen_ctx *)malloc(sizeof(*ctx));
++	if (!ctx) {
++		errno = ENOMEM;
++		return NULL;
++	}
++	ctx->cookie = (void *)cookie;
++	ctx->read_fn = read_fn;
++	ctx->write_fn = write_fn;
++	ctx->seek_fn = seek_fn;
++	ctx->close_fn = close_fn;
++
++	cookie_io_functions_t funcs = {
++		.read = read_fn ? bionic_funopen_cookie_read : NULL,
++		.write = write_fn ? bionic_funopen_cookie_write : NULL,
++		.seek = seek_fn ? bionic_funopen_cookie_seek : NULL,
++		.close = bionic_funopen_cookie_close,
++	};
++	const char *mode = (read_fn && write_fn) ? "r+" : (read_fn ? "r" : "w");
++	FILE *fp = fopencookie(ctx, mode, funcs);
++	if (!fp) {
++		free(ctx);
++		return NULL;
++	}
++	return fp;
++}
++
++FILE *bionic_funopen64(const void *cookie,
++                       bionic_funopen_read_fn read_fn,
++                       bionic_funopen_write_fn write_fn,
++                       bionic_funopen_seek_fn seek_fn,
++                       bionic_funopen_close_fn close_fn)
++{
++	return bionic_funopen(cookie, read_fn, write_fn, seek_fn, close_fn);
++}
++
++FILE *funopen(const void *cookie,
++              bionic_funopen_read_fn read_fn,
++              bionic_funopen_write_fn write_fn,
++              bionic_funopen_seek_fn seek_fn,
++              bionic_funopen_close_fn close_fn)
++{
++	return bionic_funopen(cookie, read_fn, write_fn, seek_fn, close_fn);
++}
++
++FILE *funopen64(const void *cookie,
++                bionic_funopen_read_fn read_fn,
++                bionic_funopen_write_fn write_fn,
++                bionic_funopen_seek_fn seek_fn,
++                bionic_funopen_close_fn close_fn)
++{
++	return bionic_funopen(cookie, read_fn, write_fn, seek_fn, close_fn);
++}
++
+ #endif
 diff --git a/libc/libc.c b/libc/libc.c
-index 0f57724..6d2f19a 100644
+index 0f57724..e4648da 100644
 --- a/libc/libc.c
 +++ b/libc/libc.c
 @@ -1,4 +1,10 @@
@@ -452,7 +619,22 @@ index 0f57724..6d2f19a 100644
  
  pid_t gettid(void)
  {
-@@ -101,6 +99,7 @@ int tkill(int tid, int sig)
+@@ -80,12 +78,14 @@ pid_t gettid(void)
+ int tgkill(int tgid, int tid, int sig)
+ {
+ 	verbose("%d, %d, %d", tgid, tid, sig);
++	if (sig == 33) sig = SIGRTMIN;
+ 	return syscall(SYS_tgkill, tgid, tid, sig);
+ }
+ 
+ int tkill(int tid, int sig)
+ {
+ 	verbose("%d, %d", tid, sig);
++	if (sig == 33) sig = SIGRTMIN;
+ 	return syscall(SYS_tkill, tid, sig);
+ }
+ 
+@@ -101,6 +101,7 @@ int tkill(int tid, int sig)
  size_t __real_IO_file_xsputn(FILE *f, const void *buf, size_t n) { return 0; }
  
  #include "libc-ctype.h"
@@ -460,7 +642,7 @@ index 0f57724..6d2f19a 100644
  
  #ifndef __attribute_const__
  #define __attribute_const__ __attribute__((const))
-@@ -108,7 +107,171 @@ size_t __real_IO_file_xsputn(FILE *f, const void *buf, size_t n) { return 0; }
+@@ -108,7 +109,171 @@ size_t __real_IO_file_xsputn(FILE *f, const void *buf, size_t n) { return 0; }
  
  const unsigned int bionic___page_size = PAGE_SIZE;
  
@@ -633,7 +815,7 @@ index 0f57724..6d2f19a 100644
  bionic___errno(void)
  {
  	return __errno_location();
-@@ -468,3 +631,265 @@ void bionic_freeaddrinfo(struct bionic_addrinfo *ai)
+@@ -468,3 +633,293 @@ void bionic_freeaddrinfo(struct bionic_addrinfo *ai)
  #ifdef VERBOSE_FUNCTIONS
  #include "libc-verbose.h"
  #endif
@@ -899,8 +1081,36 @@ index 0f57724..6d2f19a 100644
 +	if (!real_fn) real_fn = (fn_t)dlsym(RTLD_NEXT, "malloc_usable_size");
 +	return real_fn ? real_fn(ptr) : 0;
 +}
++
++/*
++ * AOSP API 28 libandroid_runtime.so (AssetManager::VerifySystemIdmaps) and some
++ * third-party NDK libraries call fork() followed by exit() (instead of _exit())
++ * on error before exec(). In a multithreaded host process using Mesa Gallium,
++ * calling glibc exit() in a forked child runs parent atexit/destructor handlers
++ * (e.g. util_queue_destroy -> pthread_join on nonexistent threads) and crashes
++ * with SIGSEGV. Track processes created via bionic_fork() and divert their
++ * bionic_exit() to _exit().
++ */
++static volatile pid_t sd_bionic_fork_child_pid = 0;
++
++pid_t bionic_fork(void)
++{
++	pid_t pid = fork();
++	if (pid == 0) {
++		sd_bionic_fork_child_pid = getpid();
++	}
++	return pid;
++}
++
++__attribute__((noreturn)) void bionic_exit(int status)
++{
++	if (sd_bionic_fork_child_pid != 0 && sd_bionic_fork_child_pid == getpid()) {
++		_exit(status);
++	}
++	exit(status);
++}
 diff --git a/linker/dlfcn.c b/linker/dlfcn.c
-index bdbdef0..335f316 100644
+index bdbdef0..085fe45 100644
 --- a/linker/dlfcn.c
 +++ b/linker/dlfcn.c
 @@ -15,12 +15,16 @@
@@ -953,7 +1163,7 @@ index bdbdef0..335f316 100644
  
  static void set_dlerror(int err)
  {
-@@ -66,6 +76,110 @@ static void set_dlerror(int err)
+@@ -66,8 +76,115 @@ static void set_dlerror(int err)
  	dl_err_str = (const char *)&dl_err_buf[0];
  }
  
@@ -1061,10 +1271,15 @@ index bdbdef0..335f316 100644
 +	return 0;
 +}
 +
++static void sd_repair_droid_hybris_libdl_got(void);
++
  void *bionic_dlopen(const char *filename, int flag)
  {
++	sd_repair_droid_hybris_libdl_got();
  //	verbose("%s (%d)", filename, flag);
-@@ -75,6 +189,9 @@ void *bionic_dlopen(const char *filename, int flag)
+ 	soinfo *ret;
+ 	pthread_mutex_lock(&apkenv_dl_lock);
+@@ -75,6 +192,9 @@ void *bionic_dlopen(const char *filename, int flag)
  	ret = apkenv_find_library(filename, true, flag, &glibc_handle); // flag only used for glibc dlopen
  
  	if (ret) {
@@ -1074,7 +1289,7 @@ index bdbdef0..335f316 100644
  		apkenv_call_constructors_recursive(ret);
  		ret->refcount++;
  	} else if (glibc_handle) {
-@@ -86,6 +203,15 @@ void *bionic_dlopen(const char *filename, int flag)
+@@ -86,6 +206,15 @@ void *bionic_dlopen(const char *filename, int flag)
  	return ret;
  }
  
@@ -1090,7 +1305,54 @@ index bdbdef0..335f316 100644
  struct android_dlextinfo {
  	uint64_t flags;
  	void*   reserved_addr;
-@@ -111,6 +237,16 @@ const char *bionic_dlerror(void)
+@@ -104,6 +233,46 @@ void *bionic_android_dlopen_ext(const char *filename, int flags, const struct an
+ 	return bionic_dlopen(filename, flags);
+ }
+ 
++void *bionic_android_get_exported_namespace(const char *name)
++{
++	(void)name;
++	return NULL;
++}
++
++void *bionic_android_create_namespace(const char *name, const char *ld_library_path,
++                                      const char *default_library_path, uint64_t type,
++                                      const char *permitted_when_isolated_path, void *parent)
++{
++	(void)name; (void)ld_library_path; (void)default_library_path;
++	(void)type; (void)permitted_when_isolated_path; (void)parent;
++	return NULL;
++}
++
++int bionic_android_init_anonymous_namespace(const char *shared_libs_sonames,
++                                            const char *library_search_path)
++{
++	(void)shared_libs_sonames; (void)library_search_path;
++	return 0;
++}
++
++int bionic_android_link_namespaces(void *from, void *to, const char *shared_libs_sonames)
++{
++	(void)from; (void)to; (void)shared_libs_sonames;
++	return 0;
++}
++
++int bionic_android_link_namespaces_all_libs(void *from, void *to)
++{
++	(void)from; (void)to;
++	return 0;
++}
++
++int bionic_android_update_LD_LIBRARY_PATH(const char *ld_library_path)
++{
++	(void)ld_library_path;
++	return 0;
++}
++
+ const char *bionic_dlerror(void)
+ {
+ 	const char *tmp = dl_err_str;
+@@ -111,6 +280,16 @@ const char *bionic_dlerror(void)
  	return (const char *)tmp;
  }
  
@@ -1107,7 +1369,7 @@ index bdbdef0..335f316 100644
  enum {
  	WRAPPER_DYNHOOK,
  };
-@@ -119,6 +255,10 @@ enum {
+@@ -119,6 +298,10 @@ enum {
  
  void *bionic_dlsym(void *handle, const char *symbol)
  {
@@ -1118,7 +1380,7 @@ index bdbdef0..335f316 100644
  	verbose("bionic_dlsym(%p, %s) called\n", handle, symbol);
  
  	soinfo *found;
-@@ -134,6 +274,9 @@ void *bionic_dlsym(void *handle, const char *symbol)
+@@ -134,6 +317,9 @@ void *bionic_dlsym(void *handle, const char *symbol)
  
  	char wrap_sym_name[1024] = {'b', 'i', 'o', 'n', 'i', 'c', '_'};
  	memcpy(wrap_sym_name + 7, symbol, MIN(sizeof(wrap_sym_name) - 7, strlen(symbol)));
@@ -1128,7 +1390,20 @@ index bdbdef0..335f316 100644
  
  	/* technically for RTLD_NEXT / RTLD_DEFAULT we don't know, but it will be dealt with later */
  	bool is_this_our_handle = (handle == RTLD_NEXT || handle == RTLD_DEFAULT);
-@@ -166,6 +309,18 @@ void *bionic_dlsym(void *handle, const char *symbol)
+@@ -149,6 +335,12 @@ void *bionic_dlsym(void *handle, const char *symbol)
+ 			pthread_mutex_unlock(&apkenv_dl_lock);
+ 			verbose("system dlopen handle: found system version");
+ 			return wrapper_create(symbol, sym);
++#ifdef __GLIBC__
++		} else if (!strcmp(symbol, "sigsetjmp") && dlsym(handle, "__sigsetjmp")) {
++			pthread_mutex_unlock(&apkenv_dl_lock);
++			verbose("system dlopen handle: mapped sigsetjmp to __sigsetjmp");
++			return wrapper_create(symbol, (void *)(uintptr_t)&__sigsetjmp);
++#endif
+ 		}
+ 
+ 		/* it's not our handle, so unless it's a special value might as well bail now */
+@@ -166,6 +358,18 @@ void *bionic_dlsym(void *handle, const char *symbol)
  
  	if (handle == RTLD_DEFAULT) {
  		sym = apkenv_lookup(symbol, &found, NULL);
@@ -1147,7 +1422,7 @@ index bdbdef0..335f316 100644
  	} else if (handle == RTLD_NEXT) {
  		void *ret_addr = __builtin_return_address(0);
  		soinfo *si = apkenv_find_containing_library(ret_addr);
-@@ -177,6 +332,41 @@ void *bionic_dlsym(void *handle, const char *symbol)
+@@ -177,6 +381,41 @@ void *bionic_dlsym(void *handle, const char *symbol)
  	} else if (is_this_our_handle) {
  		found = (soinfo *)handle;
  		sym = apkenv_lookup_in_library(&found, symbol);
@@ -1189,7 +1464,7 @@ index bdbdef0..335f316 100644
  	} else {
  		sym = 0;
  	}
-@@ -186,6 +376,15 @@ void *bionic_dlsym(void *handle, const char *symbol)
+@@ -186,6 +425,15 @@ void *bionic_dlsym(void *handle, const char *symbol)
  
  		if (likely((bind == STB_GLOBAL) && (sym->st_shndx != 0))) {
  			intptr_t ret = sym->st_value + found->base;
@@ -1205,7 +1480,7 @@ index bdbdef0..335f316 100644
  			pthread_mutex_unlock(&apkenv_dl_lock);
  			return wrapper_create((char *)symbol, (void *)ret);
  		}
-@@ -212,7 +411,16 @@ int bionic_dladdr(const void *addr, Dl_info *info)
+@@ -212,7 +460,16 @@ int bionic_dladdr(const void *addr, Dl_info *info)
  	if (si) {
  		memset(info, 0, sizeof(*info));
  
@@ -1223,7 +1498,7 @@ index bdbdef0..335f316 100644
  		info->dli_fbase = (void *)(uintptr_t)si->base;
  
  		/* Determine if any symbol in the library contains the specified address */
-@@ -229,23 +437,37 @@ int bionic_dladdr(const void *addr, Dl_info *info)
+@@ -229,23 +486,41 @@ int bionic_dladdr(const void *addr, Dl_info *info)
  	pthread_mutex_unlock(&apkenv_dl_lock);
  
  	/* don't use else because this shouldn't be inside the critical zone */
@@ -1258,6 +1533,10 @@ index bdbdef0..335f316 100644
 -	if (is_builtin_lib_handle(handle))
 -		return 0;
 -#endif
++    if (!handle) {
++        set_dlerror(DL_ERR_INVALID_LIBRARY_HANDLE);
++        return -1;
++    }
 +    int (*hardware_close)(void *,int *)=dlsym(RTLD_DEFAULT,"sd_hardware_close");
 +    int hardware_result;
 +    if(hardware_close&&hardware_close(handle,&hardware_result))return hardware_result;
@@ -1270,7 +1549,383 @@ index bdbdef0..335f316 100644
  	(void)apkenv_unload_library((soinfo *)handle);
  	pthread_mutex_unlock(&apkenv_dl_lock);
  	return 0;
-@@ -363,6 +585,10 @@ __attribute__((constructor)) void construct(void)
+@@ -309,6 +584,375 @@ soinfo apkenv_libdl_info = {
+ 
+ struct override_map lib_override_map;
+ 
++#if defined(__aarch64__)
++static void *sd_hybris_loader_dlopen(const char *filename, int flag, const void *caller_addr)
++{
++	(void)caller_addr;
++	return bionic_dlopen(filename, flag);
++}
++
++static void *sd_hybris_loader_dlsym(void *handle, const char *symbol, const void *caller_addr)
++{
++	(void)caller_addr;
++	return bionic_dlsym(handle, symbol);
++}
++
++static void *sd_hybris_loader_dlvsym(void *handle, const char *symbol, const char *version, const void *caller_addr)
++{
++	(void)version;
++	(void)caller_addr;
++	return bionic_dlsym(handle, symbol);
++}
++
++static void *sd_hybris_loader_android_dlopen_ext(const char *filename, int flag,
++                                                 const struct android_dlextinfo *info,
++                                                 const void *caller_addr)
++{
++	(void)caller_addr;
++	return bionic_android_dlopen_ext(filename, flag, info);
++}
++
++static void sd_hybris_loader_get_ld_library_path(char *buffer, size_t buffer_size)
++{
++	if (buffer && buffer_size > 0) {
++		buffer[0] = '\0';
++	}
++}
++
++static void sd_hybris_loader_set_target_sdk(uint32_t target)
++{
++	(void)target;
++}
++
++static uint32_t sd_hybris_loader_get_target_sdk(void)
++{
++	return 28;
++}
++
++static void *sd_hybris_loader_create_namespace(const char *name, const char *ld_library_path,
++                                               const char *default_library_path, uint64_t type,
++                                               const char *permitted_when_isolated_path, void *parent,
++                                               const void *caller_addr)
++{
++	(void)caller_addr;
++	return bionic_android_create_namespace(name, ld_library_path, default_library_path,
++	                                       type, permitted_when_isolated_path, parent);
++}
++
++static void sd_hybris_loader_dlwarning(void *obj, void (*f)(void *, const char *))
++{
++	if (f) {
++		f(obj, NULL);
++	}
++}
++
++static inline uintptr_t sd_hybris_dyn_ptr(uintptr_t base, Elf64_Addr val, uintptr_t max_end)
++{
++	if ((uintptr_t)val >= base && (uintptr_t)val < max_end) {
++		return (uintptr_t)val;
++	}
++	return base + (uintptr_t)val;
++}
++
++static int sd_hybris_path_ends_with(const char *path, const char *suffix)
++{
++	size_t plen = strlen(path);
++	size_t slen = strlen(suffix);
++	return plen >= slen && memcmp(path + plen - slen, suffix, slen) == 0;
++}
++
++/* On libhybris Sailfish OS hosts (e.g. Pixel 3a XL), libhybris/linker/o.so maps
++ * /usr/libexec/droid-hybris/system/lib64/libdl.so and resolves all 17 of its
++ * __loader_* PLTGOT entries to ld-android.so's `brk #0x1` stub (SIGTRAP).
++ * Native anti-cheat libraries (e.g. libtersafe.so in com.tencent.jkchess) that
++ * locate libdl.so in /proc/self/maps (including via raw inline svc #0) and
++ * invoke dl_iterate_phdr@@LIBC directly therefore trap immediately.
++ *
++ * Dynamically parse droid-hybris libdl.so's PT_DYNAMIC/DT_JMPREL and repair
++ * ONLY PLTGOT slots currently pointing to ld-android.so's `brk #0x1` / `brk #0x0`
++ * instruction, redirecting them to SailDroid's bionic_translation functions
++ * while leaving libdl.so's .text untouched and restoring RELRO permissions. */
++static void sd_repair_droid_hybris_libdl_got(void)
++{
++	static int state = 0; /* 0 = pending, 1 = repaired, -1 = non-hybris */
++	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++	int cur_state = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
++	if (cur_state != 0) {
++		return;
++	}
++	if (access("/usr/libexec/droid-hybris", F_OK) != 0) {
++		__atomic_store_n(&state, -1, __ATOMIC_RELEASE);
++		return;
++	}
++
++	pthread_mutex_lock(&lock);
++	if (__atomic_load_n(&state, __ATOMIC_RELAXED) != 0) {
++		pthread_mutex_unlock(&lock);
++		return;
++	}
++
++	FILE *fp = fopen("/proc/self/maps", "r");
++	if (!fp) {
++		pthread_mutex_unlock(&lock);
++		return;
++	}
++
++	struct seg_range {
++		uintptr_t start;
++		uintptr_t end;
++		int writable;
++		int executable;
++	};
++	struct seg_range dl_segs[16];
++	size_t dl_seg_count = 0;
++	uintptr_t dl_base = 0;
++	uintptr_t dl_rx_end = 0;
++	uintptr_t ld_rx_start = 0;
++	uintptr_t ld_rx_end = 0;
++
++	char line[1024];
++	while (fgets(line, sizeof(line), fp)) {
++		unsigned long long s = 0, e = 0, off = 0;
++		char perms[8] = {0};
++		int path_idx = 0;
++		if (sscanf(line, "%llx-%llx %7s %llx %*s %*s %n", &s, &e, perms, &off, &path_idx) < 4) {
++			continue;
++		}
++		if (path_idx <= 0 || line[path_idx] == '\0' || line[path_idx] == '\n') {
++			continue;
++		}
++		char *path = line + path_idx;
++		size_t plen = strlen(path);
++		while (plen > 0 && (path[plen - 1] == '\n' || path[plen - 1] == '\r')) {
++			path[--plen] = '\0';
++		}
++		if (!strstr(path, "/droid-hybris/")) {
++			continue;
++		}
++		if (sd_hybris_path_ends_with(path, "/libdl.so")) {
++			if (perms[0] == 'r' && perms[2] == 'x' && off == 0 && dl_base == 0) {
++				dl_base = (uintptr_t)s;
++				dl_rx_end = (uintptr_t)e;
++			}
++			if (dl_seg_count < 16) {
++				dl_segs[dl_seg_count].start = (uintptr_t)s;
++				dl_segs[dl_seg_count].end = (uintptr_t)e;
++				dl_segs[dl_seg_count].writable = (perms[1] == 'w');
++				dl_segs[dl_seg_count].executable = (perms[2] == 'x');
++				dl_seg_count++;
++			}
++		} else if (sd_hybris_path_ends_with(path, "/ld-android.so")) {
++			if (perms[0] == 'r' && perms[2] == 'x' && ld_rx_start == 0) {
++				ld_rx_start = (uintptr_t)s;
++				ld_rx_end = (uintptr_t)e;
++			}
++		}
++	}
++	fclose(fp);
++
++	if (dl_base == 0 || ld_rx_start == 0) {
++		pthread_mutex_unlock(&lock);
++		return;
++	}
++
++	/* Keep only segments belonging to the loaded libdl.so image (within 1 MiB of dl_base). */
++	uintptr_t dl_max_end = dl_rx_end;
++	for (size_t i = 0; i < dl_seg_count; ++i) {
++		if (dl_segs[i].start >= dl_base && dl_segs[i].end <= dl_base + 0x100000U) {
++			if (dl_segs[i].end > dl_max_end) {
++				dl_max_end = dl_segs[i].end;
++			}
++		}
++	}
++
++	const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)dl_base;
++	if (dl_rx_end - dl_base < sizeof(Elf64_Ehdr) ||
++	    memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
++	    ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
++	    ehdr->e_machine != EM_AARCH64) {
++		pthread_mutex_unlock(&lock);
++		return;
++	}
++
++	if (ehdr->e_phoff == 0 || ehdr->e_phnum == 0 ||
++	    ehdr->e_phoff + (size_t)ehdr->e_phnum * sizeof(Elf64_Phdr) > dl_rx_end - dl_base) {
++		pthread_mutex_unlock(&lock);
++		return;
++	}
++
++	const Elf64_Phdr *phdrs = (const Elf64_Phdr *)(dl_base + ehdr->e_phoff);
++	uintptr_t dyn_addr = 0;
++	size_t dyn_size = 0;
++	for (Elf64_Half i = 0; i < ehdr->e_phnum; ++i) {
++		if (phdrs[i].p_type == PT_DYNAMIC) {
++			dyn_addr = dl_base + phdrs[i].p_vaddr;
++			dyn_size = phdrs[i].p_memsz;
++			break;
++		}
++	}
++	if (dyn_addr == 0 || dyn_size < sizeof(Elf64_Dyn)) {
++		pthread_mutex_unlock(&lock);
++		return;
++	}
++
++	int dyn_mapped = 0;
++	for (size_t i = 0; i < dl_seg_count; ++i) {
++		if (dyn_addr >= dl_segs[i].start && dyn_addr + dyn_size <= dl_segs[i].end) {
++			dyn_mapped = 1;
++			break;
++		}
++	}
++	if (!dyn_mapped) {
++		pthread_mutex_unlock(&lock);
++		return;
++	}
++
++	const Elf64_Sym *symtab = NULL;
++	const char *strtab = NULL;
++	const Elf64_Rela *jmprel = NULL;
++	size_t pltrelsz = 0;
++	const Elf64_Dyn *dyn = (const Elf64_Dyn *)dyn_addr;
++	size_t dyn_count = dyn_size / sizeof(Elf64_Dyn);
++	for (size_t i = 0; i < dyn_count && dyn[i].d_tag != DT_NULL; ++i) {
++		switch (dyn[i].d_tag) {
++		case DT_SYMTAB:
++			symtab = (const Elf64_Sym *)sd_hybris_dyn_ptr(dl_base, dyn[i].d_un.d_ptr, dl_max_end);
++			break;
++		case DT_STRTAB:
++			strtab = (const char *)sd_hybris_dyn_ptr(dl_base, dyn[i].d_un.d_ptr, dl_max_end);
++			break;
++		case DT_JMPREL:
++			jmprel = (const Elf64_Rela *)sd_hybris_dyn_ptr(dl_base, dyn[i].d_un.d_ptr, dl_max_end);
++			break;
++		case DT_PLTRELSZ:
++			pltrelsz = (size_t)dyn[i].d_un.d_val;
++			break;
++		default:
++			break;
++		}
++	}
++
++	if (!symtab || !strtab || !jmprel || pltrelsz < sizeof(Elf64_Rela)) {
++		pthread_mutex_unlock(&lock);
++		return;
++	}
++
++	long page_sz = sysconf(_SC_PAGESIZE);
++	if (page_sz <= 0) page_sz = 4096;
++	uintptr_t page_mask = ~((uintptr_t)page_sz - 1U);
++
++	uintptr_t ro_pages[8];
++	size_t ro_page_count = 0;
++	size_t repaired = 0;
++	size_t rela_count = pltrelsz / sizeof(Elf64_Rela);
++
++	for (size_t i = 0; i < rela_count; ++i) {
++		if (ELF64_R_TYPE(jmprel[i].r_info) != R_AARCH64_JUMP_SLOT) {
++			continue;
++		}
++		uintptr_t slot_addr = dl_base + jmprel[i].r_offset;
++		int seg_idx = -1;
++		for (size_t j = 0; j < dl_seg_count; ++j) {
++			if (dl_segs[j].start >= dl_base && dl_segs[j].end <= dl_max_end &&
++			    !dl_segs[j].executable &&
++			    slot_addr >= dl_segs[j].start &&
++			    slot_addr + sizeof(void *) <= dl_segs[j].end) {
++				seg_idx = (int)j;
++				break;
++			}
++		}
++		if (seg_idx < 0) {
++			continue;
++		}
++
++		void **slot = (void **)slot_addr;
++		uintptr_t cur = (uintptr_t)(*slot);
++		if (cur < ld_rx_start || cur + 4 > ld_rx_end) {
++			continue;
++		}
++		uint32_t insn = *(const uint32_t *)cur;
++		if (insn != 0xd4200020U && insn != 0xd4200000U) {
++			continue;
++		}
++
++		const char *sym_name = strtab + symtab[ELF64_R_SYM(jmprel[i].r_info)].st_name;
++		void *repl = NULL;
++		if (strcmp(sym_name, "__loader_dlopen") == 0) {
++			repl = (void *)sd_hybris_loader_dlopen;
++		} else if (strcmp(sym_name, "__loader_dlerror") == 0) {
++			repl = (void *)bionic_dlerror;
++		} else if (strcmp(sym_name, "__loader_dlsym") == 0) {
++			repl = (void *)sd_hybris_loader_dlsym;
++		} else if (strcmp(sym_name, "__loader_dlvsym") == 0) {
++			repl = (void *)sd_hybris_loader_dlvsym;
++		} else if (strcmp(sym_name, "__loader_dladdr") == 0) {
++			repl = (void *)bionic_dladdr;
++		} else if (strcmp(sym_name, "__loader_dlclose") == 0) {
++			repl = (void *)bionic_dlclose;
++		} else if (strcmp(sym_name, "__loader_dl_iterate_phdr") == 0) {
++			repl = (void *)bionic_dl_iterate_phdr;
++		} else if (strcmp(sym_name, "__loader_android_dlopen_ext") == 0) {
++			repl = (void *)sd_hybris_loader_android_dlopen_ext;
++		} else if (strcmp(sym_name, "__loader_android_get_LD_LIBRARY_PATH") == 0) {
++			repl = (void *)sd_hybris_loader_get_ld_library_path;
++		} else if (strcmp(sym_name, "__loader_android_update_LD_LIBRARY_PATH") == 0) {
++			repl = (void *)bionic_android_update_LD_LIBRARY_PATH;
++		} else if (strcmp(sym_name, "__loader_android_set_application_target_sdk_version") == 0) {
++			repl = (void *)sd_hybris_loader_set_target_sdk;
++		} else if (strcmp(sym_name, "__loader_android_get_application_target_sdk_version") == 0) {
++			repl = (void *)sd_hybris_loader_get_target_sdk;
++		} else if (strcmp(sym_name, "__loader_android_init_anonymous_namespace") == 0) {
++			repl = (void *)bionic_android_init_anonymous_namespace;
++		} else if (strcmp(sym_name, "__loader_android_create_namespace") == 0) {
++			repl = (void *)sd_hybris_loader_create_namespace;
++		} else if (strcmp(sym_name, "__loader_android_link_namespaces") == 0) {
++			repl = (void *)bionic_android_link_namespaces;
++		} else if (strcmp(sym_name, "__loader_android_dlwarning") == 0) {
++			repl = (void *)sd_hybris_loader_dlwarning;
++		} else if (strcmp(sym_name, "__loader_android_get_exported_namespace") == 0) {
++			repl = (void *)bionic_android_get_exported_namespace;
++		}
++		if (!repl) {
++			continue;
++		}
++
++		uintptr_t page = slot_addr & page_mask;
++		if (!dl_segs[seg_idx].writable) {
++			int seen = 0;
++			for (size_t p = 0; p < ro_page_count; ++p) {
++				if (ro_pages[p] == page) {
++					seen = 1;
++					break;
++				}
++			}
++			if (!seen) {
++				if (mprotect((void *)page, (size_t)page_sz, PROT_READ | PROT_WRITE) != 0) {
++					continue;
++				}
++				if (ro_page_count < 8) {
++					ro_pages[ro_page_count++] = page;
++				}
++			}
++		}
++		*slot = repl;
++		repaired++;
++	}
++
++	for (size_t p = 0; p < ro_page_count; ++p) {
++		(void)mprotect((void *)ro_pages[p], (size_t)page_sz, PROT_READ);
++	}
++
++	if (repaired > 0) {
++		fprintf(stderr, "SDBRIDGE=hybris_libdl_repaired|repaired=%zu|base=0x%lx\n",
++		        repaired, (unsigned long)dl_base);
++	}
++	__atomic_store_n(&state, 1, __ATOMIC_RELEASE);
++	pthread_mutex_unlock(&lock);
++}
++#else
++static void sd_repair_droid_hybris_libdl_got(void) {}
++#endif
++
+ __attribute__((constructor)) void construct(void)
+ {
+ 	const ElfW(Sym) symtab[sizeof(apkenv_libdl_symtab) / sizeof(apkenv_libdl_symtab[0])] = {
+@@ -363,6 +1007,10 @@ __attribute__((constructor)) void construct(void)
  	memcpy(apkenv_libdl_symtab, symtab, sizeof(symtab));
  
  	// the config files contain overrides like libc.so -> libc_bio.so.0
@@ -1281,7 +1936,7 @@ index bdbdef0..335f316 100644
  	const char *xdg_data_dirs = getenv("XDG_DATA_DIRS") ?: "/usr/local/share:/usr/share";
  	char *cfg_path = malloc(strlen(xdg_data_dirs) + sizeof("/bionic_translation/cfg.d"));
  	while (*xdg_data_dirs) {
-@@ -375,6 +601,7 @@ __attribute__((constructor)) void construct(void)
+@@ -375,6 +1023,7 @@ __attribute__((constructor)) void construct(void)
  	}
  	free(cfg_path);
  	read_cfg_dir(&lib_override_map, "/etc/bionic_translation/cfg.d");
@@ -1289,8 +1944,14 @@ index bdbdef0..335f316 100644
  
  
  	// since it seems to not be particularly trivial to figure out which
+@@ -391,4 +1040,5 @@ __attribute__((constructor)) void construct(void)
+ 	if (bionic_ld_library_path) {
+ 		dl_parse_library_path(bionic_ld_library_path, ":");
+ 	} // it might make sense to not specify the env, for example translation layer code calls dl_parse_library_path directly with the app's lib dir
++	sd_repair_droid_hybris_libdl_got();
+ }
 diff --git a/linker/linker.c b/linker/linker.c
-index 7824cc1..962e3de 100644
+index 7824cc1..da2d400 100644
 --- a/linker/linker.c
 +++ b/linker/linker.c
 @@ -39,6 +39,7 @@
@@ -1732,15 +2393,14 @@ index 7824cc1..962e3de 100644
 +{
 +	if (length < sizeof(headers->file)) {
 +		DL_ERR("Truncated ELF header in %s", name);
- 		return -1;
--	if (hdr->e_ident[EI_MAG1] != ELFMAG1)
++		return -1;
 +	}
 +	unsigned char initial[ELF_HEADER_READ_BYTES];
 +	size_t initial_length = length < sizeof(initial) ? length : sizeof(initial);
 +	if (apkenv_pread_exact(fd, initial, initial_length, 0) < 0) {
 +		DL_ERR("Incomplete ELF header read for %s", name);
  		return -1;
--	if (hdr->e_ident[EI_MAG2] != ELFMAG2)
+-	if (hdr->e_ident[EI_MAG1] != ELFMAG1)
 +	}
 +	memcpy(&headers->file, initial, sizeof(headers->file));
 +	const ElfW(Ehdr) *hdr = &headers->file;
@@ -1768,7 +2428,7 @@ index 7824cc1..962e3de 100644
 +	    hdr->e_type != ET_DYN || hdr->e_ehsize != sizeof(*hdr)) {
 +		DL_ERR("Incompatible ELF architecture or header in %s", name);
  		return -1;
--	if (hdr->e_ident[EI_MAG3] != ELFMAG3)
+-	if (hdr->e_ident[EI_MAG2] != ELFMAG2)
 +	}
 +	/* Validate the count and file offset before reading the program table. */
 +	if (!hdr->e_phnum || hdr->e_phnum > ELF_MAX_PROGRAM_HEADERS ||
@@ -1777,6 +2437,14 @@ index 7824cc1..962e3de 100644
 +	    hdr->e_phnum > (length - hdr->e_phoff) / sizeof(ElfW(Phdr))) {
 +		DL_ERR("Invalid ELF program-header bounds in %s", name);
  		return -1;
+-	if (hdr->e_ident[EI_MAG3] != ELFMAG3)
++	}
++	size_t program_bytes = (size_t)hdr->e_phnum * sizeof(ElfW(Phdr));
++	if (hdr->e_phoff <= initial_length && program_bytes <= initial_length - hdr->e_phoff) {
++		memcpy(headers->programs, initial + hdr->e_phoff, program_bytes);
++	} else if (apkenv_pread_exact(fd, headers->programs, program_bytes, (off_t)hdr->e_phoff) < 0) {
++		DL_ERR("Incomplete ELF program-header read for %s", name);
+ 		return -1;
 -
 -	/* TODO: make this proper for aarch64 / x86_64 */
 -	/*#ifdef ANDROID_ARM_LINKER
@@ -1784,13 +2452,6 @@ index 7824cc1..962e3de 100644
 -	#elif defined(ANDROID_X86_LINKER)
 -	    if (hdr->e_machine != EM_386) return -1;
 -	#endif*/
-+	}
-+	size_t program_bytes = (size_t)hdr->e_phnum * sizeof(ElfW(Phdr));
-+	if (hdr->e_phoff <= initial_length && program_bytes <= initial_length - hdr->e_phoff) {
-+		memcpy(headers->programs, initial + hdr->e_phoff, program_bytes);
-+	} else if (apkenv_pread_exact(fd, headers->programs, program_bytes, (off_t)hdr->e_phoff) < 0) {
-+		DL_ERR("Incomplete ELF program-header read for %s", name);
-+		return -1;
 +	}
 +	const ElfW(Phdr) *phdr = headers->programs;
 +	for (unsigned i = 0; i < hdr->e_phnum; i++) {
@@ -2043,7 +2704,7 @@ index 7824cc1..962e3de 100644
  	for(int i = 0; i < lib_override_map.len; i++) {
  		if(!strcmp(lib_override_map.overrides[i].from, name)) {
  			name = lib_override_map.overrides[i].to;
-@@ -1548,22 +1731,58 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+@@ -1548,23 +1731,59 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  	bname = strrchr(name, '/');
  	bname = bname ? bname + 1 : name;
  
@@ -2088,8 +2749,8 @@ index 7824cc1..962e3de 100644
  	TRACE("[ %5d '%s' has not been loaded yet.  Locating...]\n", apkenv_pid, name);
 -	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)) || !(si = apkenv_init_library(si)))
 +	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)))
-+		return NULL;
-+
+ 		return NULL;
+ 
 +	bool pushed_root = false;
 +	if (is_load_root && apkenv_load_root_count < SO_MAX) {
 +		apkenv_load_roots[apkenv_load_root_count++] = si;
@@ -2099,11 +2760,12 @@ index 7824cc1..962e3de 100644
 +	if (pushed_root)
 +		--apkenv_load_root_count;
 +	if (!linked)
- 		return NULL;
++		return NULL;
 +	si = linked;
- 
++
  	if (!strcmp(bname, "libstdc++.so")) {
  		soinfo *found = si;
+ 		ElfW(Sym) *sym = apkenv_lookup_in_library(&found, "__cxa_demangle");
 @@ -1575,6 +1794,14 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
  	return si;
  }
@@ -2190,7 +2852,7 @@ index 7824cc1..962e3de 100644
  
  	do {
  		unw_word_t offset, pc;
-@@ -1792,12 +2012,469 @@ static inline ElfW(Addr) get_addend(REL_TYPE *rel) {
+@@ -1792,12 +2012,474 @@ static inline ElfW(Addr) get_addend(REL_TYPE *rel) {
  #endif
  }
  
@@ -2634,6 +3296,11 @@ index 7824cc1..962e3de 100644
 +	return (uintptr_t)dlsym(RTLD_DEFAULT, sym_name);
 +}
 +
++static uintptr_t sd_gl_unimplemented_stub(void)
++{
++	return 0;
++}
++
 +static inline bool sd_may_wrap_symbol(const char *sym_name)
 +{
 +	return unlikely((sym_name[0] == 'A' && !strncmp(sym_name, "AMediaCodec_", 12)) ||
@@ -2661,7 +3328,7 @@ index 7824cc1..962e3de 100644
  
  	for (size_t idx = 0; idx < count; ++idx, ++rel) {
  
-@@ -1807,7 +2484,6 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1807,7 +2489,6 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  		ElfW(Addr) reloc = (ElfW(Addr))(rel->r_offset + si->base);
  		ElfW(Addr) sym_addr = 0;
  		const char *sym_name = NULL;
@@ -2669,7 +3336,7 @@ index 7824cc1..962e3de 100644
  
  		DEBUG("Processing '%s' relocation at index %zd", si->name, idx);
  
-@@ -1816,20 +2492,41 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1816,24 +2497,56 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  		}
  
  		if (sym != 0) {
@@ -2714,11 +3381,28 @@ index 7824cc1..962e3de 100644
  					fprintf(stderr, "symbol may need to be wrapped: %s\n", sym_name);
  				LINKER_DEBUG_PRINTF("%s hooked symbol %s to %p\n", si->name, sym_name, (void *)sym_addr);
 -			} else if (!sym_addr && !strncmp(sym_name, "gl", 2)) {
-+			} else if (!sym_addr && sym_name[0] == 'g' && sym_name[1] == 'l') {
++			} else if (!sym_addr &&
++			           ((sym_name[0] == 'g' && sym_name[1] == 'l' && sym_name[2] >= 'A' && sym_name[2] <= 'Z') ||
++			            (sym_name[0] == 'e' && sym_name[1] == 'g' && sym_name[2] == 'l' && sym_name[3] >= 'A' && sym_name[3] <= 'Z'))) {
  				LINKER_DEBUG_PRINTF("=======================================\n");
- 				LINKER_DEBUG_PRINTF("%s symbol %s is an OpenGL extension?\n", si->name, sym_name);
- 				if ((sym_addr = (uintptr_t)eglGetProcAddress(sym_name)))
-@@ -1863,15 +2560,18 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+-				LINKER_DEBUG_PRINTF("%s symbol %s is an OpenGL extension?\n", si->name, sym_name);
+-				if ((sym_addr = (uintptr_t)eglGetProcAddress(sym_name)))
++				LINKER_DEBUG_PRINTF("%s symbol %s is an OpenGL/EGL extension?\n", si->name, sym_name);
++				if ((sym_addr = (uintptr_t)eglGetProcAddress(sym_name))) {
+ 					LINKER_DEBUG_PRINTF("%s hooked symbol %s to %016lx\n", si->name, sym_name, sym_addr);
++				} else {
++					unsigned st_type = ELF_ST_TYPE(si->symtab[sym].st_info);
++					if (st_type == STT_FUNC || st_type == STT_NOTYPE) {
++						/* Pure Mesa EGL 1.5 returns NULL for unsupported optional
++						 * extensions and legacy GLES 1.1 / Android *Bounds symbols
++						 * statically referenced by libhwui / libandroid_runtime. */
++						sym_addr = (uintptr_t)&sd_gl_unimplemented_stub;
++					}
++				}
+ 			} else if (!strcmp(sym_name, "sigsetjmp")) {
+ 				// we can't wrap this, so we need to substitute it for the correct function here
+ 				// __sigsetjmp is the glibc version, but the musl version is just sigsetjmp so it should be resolved properly by dslsym
+@@ -1863,15 +2576,18 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  
  			if (sym_addr != 0) {
  #ifdef __GLIBC__
@@ -2741,7 +3425,7 @@ index 7824cc1..962e3de 100644
  					DL_ERR("cannot locate symbol \"%s\" referenced by \"%s\"...", sym_name, si->name);
  					if(getenv("LINKER_PRINT_MISSING_SYMBOLS_AND_DIE")) {
  						die_because_of_missing_symbols = true;
-@@ -1879,6 +2579,13 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1879,6 +2595,13 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  					}
  					return -1;
  				}
@@ -2755,7 +3439,7 @@ index 7824cc1..962e3de 100644
  				/* IHI0044C AAELF 4.5.1.1:
  					 Libraries are not searched to resolve weak references.
  					 It is not an error for a weak reference to remain unsatisfied.
-@@ -1932,14 +2639,24 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -1932,14 +2655,24 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  				/* We got a definition.  */
  				sym_addr = (ElfW(Addr))(s->st_value + base);
  				LINKER_DEBUG_PRINTF("%s symbol (from %s) %s to %p\n", si->name, apkenv_last_library_used, sym_name, (void *)sym_addr);
@@ -2781,7 +3465,7 @@ index 7824cc1..962e3de 100644
  		switch (type) {
  		case R_GENERIC_JUMP_SLOT:
  			COUNT_RELOC(RELOC_ABSOLUTE);
-@@ -2072,10 +2789,20 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+@@ -2072,10 +2805,20 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
  			TRACE_TYPE(RELO, "RELO TLSDESC *** %p <- %p - %p\n",
  				   (void *)reloc, (void *)(get_addend(rel)), (void *)rel->r_offset);
  
@@ -2804,7 +3488,7 @@ index 7824cc1..962e3de 100644
  			si->tls_index_list = new;
  
  			struct aarch64_tls_descriptor *tlsdesc = (void *)reloc;
-@@ -2209,7 +2936,7 @@ static bool apkenv_relocate_relr(soinfo *si) {
+@@ -2209,7 +2952,7 @@ static bool apkenv_relocate_relr(soinfo *si) {
  	typedef ElfW(Rel) rel_t;
  #endif
  
@@ -2813,7 +3497,7 @@ index 7824cc1..962e3de 100644
  	const uint8_t *current = packed_relocs;
  	const uint8_t *end = packed_relocs + packed_relocs_size;
  	const size_t num_relocs = sleb128_decoder_pop_front(&current, end);
-@@ -2250,32 +2977,57 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
+@@ -2250,32 +2993,57 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
  		}
  #endif
  
@@ -2891,7 +3575,7 @@ index 7824cc1..962e3de 100644
  		}
  
  		idx += group_size;
-@@ -2284,7 +3036,7 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
+@@ -2284,7 +3052,7 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
  	return true;
  }
  
@@ -2900,7 +3584,7 @@ index 7824cc1..962e3de 100644
  	// check signature
  	if (si->android_relocs_size_ > 3 &&
  	    si->android_relocs_[0] == 'A' &&
-@@ -2294,7 +3046,7 @@ static bool apkenv_relocate_android_relocs(soinfo *si) {
+@@ -2294,7 +3062,7 @@ static bool apkenv_relocate_android_relocs(soinfo *si) {
  		const uint8_t* packed_relocs = si->android_relocs_ + 4;
  		const size_t packed_relocs_size = si->android_relocs_size_ - 4;
  
@@ -2909,7 +3593,7 @@ index 7824cc1..962e3de 100644
  	} else {
  		DL_ERR("bad android relocation header.");
  		return false;
-@@ -2364,17 +3116,13 @@ void apkenv_call_constructors_recursive(soinfo *si)
+@@ -2364,17 +3132,13 @@ void apkenv_call_constructors_recursive(soinfo *si)
  	apkenv_call_array(si->preinit_array, si->preinit_array_count, 0);
  	TRACE("[ %5d Done calling preinit_array for '%s' ]\n", apkenv_pid, si->name);
  
@@ -2934,7 +3618,7 @@ index 7824cc1..962e3de 100644
  		}
  	}
  
-@@ -2395,6 +3143,9 @@ void apkenv_call_constructors_recursive(soinfo *si)
+@@ -2395,6 +3159,9 @@ void apkenv_call_constructors_recursive(soinfo *si)
  
  static void apkenv_call_destructors(soinfo *si)
  {
@@ -2944,7 +3628,7 @@ index 7824cc1..962e3de 100644
  	if (si->fini_array) {
  		TRACE("[ %5d Calling fini_array @ 0x%016lx [%lu] for '%s' ]\n", apkenv_pid,
  		      (intptr_t)si->fini_array, si->fini_array_count, si->name);
-@@ -2480,9 +3231,9 @@ static int apkenv_nullify_closed_stdio(void)
+@@ -2480,9 +3247,9 @@ static int apkenv_nullify_closed_stdio(void)
  	return return_value;
  }
  
@@ -2955,7 +3639,7 @@ index 7824cc1..962e3de 100644
  	void *hook = NULL;
  	if ((hook = apkenv_get_hooked_symbol(sym_name, 0)) != NULL) {
  		// if we have a hook redirect the call to that by overwriting
-@@ -2515,7 +3266,6 @@ static void apkenv_wrap_function(void *sym_addr, char *sym_name, int is_thumb, s
+@@ -2515,7 +3282,6 @@ static void apkenv_wrap_function(void *sym_addr, char *sym_name, int is_thumb, s
  			__clear_cache((int16_t *)sym_addr, (int16_t *)sym_addr + 8);
  		}
  	} else
@@ -2963,7 +3647,7 @@ index 7824cc1..962e3de 100644
  		// TODO: this will fail if the first 2 instructions do something pc related
  		// (this DOES NOT happen very often)
  		if (sym_addr && !is_thumb) {
-@@ -2558,11 +3308,13 @@ static void apkenv_create_latehook_wrappers(soinfo *si)
+@@ -2558,11 +3324,13 @@ static void apkenv_create_latehook_wrappers(soinfo *si)
  		}
  	}
  }
@@ -2977,7 +3661,7 @@ index 7824cc1..962e3de 100644
  
  	void *tls_init = NULL;
  	size_t tls_init_size = 0;
-@@ -2777,6 +3529,8 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2777,6 +3545,8 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  		goto fail;
  	}
  
@@ -2986,7 +3670,7 @@ index 7824cc1..962e3de 100644
  	/* if this is the main executable, then load all of the apkenv_preloads now */
  	if (si->flags & FLAG_EXE) {
  		int i;
-@@ -2798,66 +3552,101 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2798,66 +3568,101 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  		}
  	}
  
@@ -3115,7 +3799,7 @@ index 7824cc1..962e3de 100644
  			goto fail;
  	}
  #endif
-@@ -2868,36 +3657,31 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2868,36 +3673,31 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  			goto fail;
  	}
  
@@ -3173,7 +3857,7 @@ index 7824cc1..962e3de 100644
  
  	if (si->gnu_relro_start != 0 && si->gnu_relro_len != 0) {
  		ElfW(Addr) start = (si->gnu_relro_start & ~PAGE_MASK);
-@@ -2914,6 +3698,9 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2914,6 +3714,9 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  		goto fail;
  	}
  
@@ -3183,7 +3867,7 @@ index 7824cc1..962e3de 100644
  	/* If this is a SET?ID program, dup /dev/null to opened stdin,
  	   stdout and stderr to close a security hole described in:
  
-@@ -2927,16 +3714,37 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+@@ -2927,16 +3730,37 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
  
  fail:
  	ERROR("failed to link %s\n", si->name);
@@ -3223,7 +3907,7 @@ index 7824cc1..962e3de 100644
  	len = apkenv_strlcpy(apkenv_ldpaths_buf, path, sizeof(apkenv_ldpaths_buf));
  
  	while (i < LDPATH_MAX && (apkenv_ldpaths[i] = strsep(&apkenv_ldpaths_bufp, delim))) {
-@@ -2952,4 +3760,69 @@ void dl_parse_library_path(const char *path, char *delim)
+@@ -2952,4 +3776,69 @@ void dl_parse_library_path(const char *path, char *delim)
  	} else {
  		apkenv_ldpaths[i] = NULL;
  	}
@@ -3499,7 +4183,7 @@ index d741726..ed52357 100644
  		libm_dep, # TODO: have separate libm_bio? (note: on musl this is a noop)
  	],
 diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
-index 3247a79..239c714 100644
+index 3247a79..dc775c6 100644
 --- a/pthread_wrapper/libpthread.c
 +++ b/pthread_wrapper/libpthread.c
 @@ -1,3 +1,4 @@
@@ -3787,9 +4471,7 @@ index 3247a79..239c714 100644
 +	pthread_mutex_unlock(&g_attr_lock);
 +	return &slot->u;
 +}
- 
--// For handling static initialization.
--#define INIT_IF_NOT_MAPPED(x, init) do { if (!IS_MAPPED(x)) init(x); } while(0)
++
 +bool sd_is_valid_attr_ptr(const void *p)
 +{
 +	if (!p || ((uintptr_t)p & (__alignof__(struct sd_attr_slot) - 1u)) != 0u)
@@ -3809,14 +4491,9 @@ index 3247a79..239c714 100644
 +	}
 +	return false;
 +}
- 
--static bool is_mapped(void *mem, const size_t sz)
++
 +static void sd_attr_free(void *p)
- {
--	const size_t ps = sysconf(_SC_PAGESIZE);
--	assert(ps > 0);
--	unsigned char vec[(sz + ps - 1) / ps];
--	return !mincore(mem, sz, vec);
++{
 +	if (!sd_is_valid_attr_ptr(p))
 +		return;
 +	struct sd_attr_slot *slot = (struct sd_attr_slot *)p;
@@ -3827,12 +4504,19 @@ index 3247a79..239c714 100644
 +		g_attr_free_head = slot;
 +	}
 +	pthread_mutex_unlock(&g_attr_lock);
- }
++}
  
+-// For handling static initialization.
+-#define INIT_IF_NOT_MAPPED(x, init) do { if (!IS_MAPPED(x)) init(x); } while(0)
 +#define IS_VALID_ATTR(x) sd_is_valid_attr_ptr(load_unaligned_ptr(&(x)->glibc))
-+
+ 
+-static bool is_mapped(void *mem, const size_t sz)
 +static void static_init_fork_prepare(void)
-+{
+ {
+-	const size_t ps = sysconf(_SC_PAGESIZE);
+-	assert(ps > 0);
+-	unsigned char vec[(sz + ps - 1) / ps];
+-	return !mincore(mem, sz, vec);
 +	pthread_mutex_lock(&static_init_guard);
 +	pthread_mutex_lock(&g_slab_lock);
 +	pthread_mutex_lock(&g_attr_lock);
@@ -3852,8 +4536,8 @@ index 3247a79..239c714 100644
 +__attribute__((constructor)) static void register_static_init_atfork(void)
 +{
 +	pthread_atfork(static_init_fork_prepare, static_init_fork_parent, static_init_fork_child);
-+}
-+
+ }
+ 
 +#define GET_OR_INIT_PRIMITIVE(out_var, x, kind, init) do { \
 +    void *_sd_ptr = load_primitive_ptr_kind((x), (kind)); \
 +    if (__builtin_expect(_sd_ptr == NULL, 0)) { \
@@ -4201,7 +4885,7 @@ index 3247a79..239c714 100644
  	}
  	return ret;
  }
-@@ -323,31 +753,46 @@ int bionic_pthread_attr_destroy(bionic_attr_t *attr)
+@@ -323,31 +753,74 @@ int bionic_pthread_attr_destroy(bionic_attr_t *attr)
  int bionic_pthread_attr_init(bionic_attr_t *attr)
  {
  	assert(attr);
@@ -4234,39 +4918,68 @@ index 3247a79..239c714 100644
  }
  
 -int bionic_pthread_attr_settstack(bionic_attr_t *attr, void *stackaddr, size_t stacksize)
-+int bionic_pthread_attr_getstack(const bionic_attr_t *attr, void *stackaddr, size_t *stacksize)
++static pthread_attr_t *sd_attr_ensure(bionic_attr_t *attr)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_setstack(attr->glibc, stackaddr, stacksize);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_attr_getstack(load_unaligned_ptr(&attr->glibc), stackaddr, stacksize);
++	if (!attr)
++		return NULL;
++	pthread_attr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (sd_is_valid_attr_ptr(p))
++		return p;
++	if (bionic_pthread_attr_init(attr) != 0)
++		return NULL;
++	return load_unaligned_ptr(&attr->glibc);
  }
  
--int bionic_pthread_attr_getstack(const bionic_attr_t *attr, void *stackaddr, size_t *stacksize)
-+int bionic_pthread_attr_setinheritsched(bionic_attr_t *attr, int inheritsched)
+ int bionic_pthread_attr_getstack(const bionic_attr_t *attr, void *stackaddr, size_t *stacksize)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_getstack(attr->glibc, stackaddr, stacksize);
-+	if (!attr || !IS_VALID_ATTR(attr))
++	if (!attr)
 +		return EINVAL;
-+	return pthread_attr_setinheritsched(load_unaligned_ptr(&attr->glibc), inheritsched);
++	pthread_attr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (sd_is_valid_attr_ptr(p))
++		return pthread_attr_getstack(p, stackaddr, stacksize);
++	pthread_attr_t tmp;
++	pthread_attr_init(&tmp);
++	int rc = pthread_attr_getstack(&tmp, stackaddr, stacksize);
++	pthread_attr_destroy(&tmp);
++	return rc;
++}
++
++int bionic_pthread_attr_setinheritsched(bionic_attr_t *attr, int inheritsched)
++{
++	pthread_attr_t *p = sd_attr_ensure(attr);
++	if (!p)
++		return EINVAL;
++	return pthread_attr_setinheritsched(p, inheritsched);
 +}
 +
 +int bionic_pthread_attr_getinheritsched(const bionic_attr_t *attr, int *inheritsched)
 +{
-+	if (!attr || !inheritsched || !IS_VALID_ATTR(attr))
++	if (!attr || !inheritsched)
 +		return EINVAL;
-+	return pthread_attr_getinheritsched(load_unaligned_ptr(&attr->glibc), inheritsched);
++	pthread_attr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (sd_is_valid_attr_ptr(p))
++		return pthread_attr_getinheritsched(p, inheritsched);
++	pthread_attr_t tmp;
++	pthread_attr_init(&tmp);
++	int rc = pthread_attr_getinheritsched(&tmp, inheritsched);
++	pthread_attr_destroy(&tmp);
++	return rc;
  }
  
  #if defined(__LP64__)
-@@ -358,84 +803,116 @@ int bionic_pthread_attr_getstack(const bionic_attr_t *attr, void *stackaddr, siz
+@@ -358,104 +831,286 @@ int bionic_pthread_attr_getstack(const bionic_attr_t *attr, void *stackaddr, siz
  
  int bionic_pthread_attr_setstacksize(bionic_attr_t *attr, size_t stacksize)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	
-+	assert(attr && IS_VALID_ATTR(attr));
++	pthread_attr_t *p = sd_attr_ensure(attr);
++	if (!p)
++		return EINVAL;
  	if (stacksize < BIONIC_PTHREAD_STACK_MIN)
  		return EINVAL;
 -
@@ -4274,77 +4987,123 @@ index 3247a79..239c714 100644
  		stacksize = PTHREAD_STACK_MIN;
 -
 -	return pthread_attr_setstacksize(attr->glibc, stacksize);
-+	return pthread_attr_setstacksize(load_unaligned_ptr(&attr->glibc), stacksize);
++	return pthread_attr_setstacksize(p, stacksize);
  }
  
  int bionic_pthread_attr_getstacksize(const bionic_attr_t *attr, size_t *stacksize)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_getstacksize(attr->glibc, stacksize);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_attr_getstacksize(load_unaligned_ptr(&attr->glibc), stacksize);
++	if (!attr || !stacksize)
++		return EINVAL;
++	pthread_attr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (sd_is_valid_attr_ptr(p))
++		return pthread_attr_getstacksize(p, stacksize);
++	pthread_attr_t tmp;
++	pthread_attr_init(&tmp);
++	int rc = pthread_attr_getstacksize(&tmp, stacksize);
++	pthread_attr_destroy(&tmp);
++	return rc;
 +}
 +
 +int bionic_pthread_attr_setguardsize(bionic_attr_t *attr, size_t guardsize)
 +{
-+	if (!attr || !IS_VALID_ATTR(attr))
++	pthread_attr_t *p = sd_attr_ensure(attr);
++	if (!p)
 +		return EINVAL;
-+	return pthread_attr_setguardsize(load_unaligned_ptr(&attr->glibc), guardsize);
++	return pthread_attr_setguardsize(p, guardsize);
 +}
 +
 +int bionic_pthread_attr_getguardsize(const bionic_attr_t *attr, size_t *guardsize)
 +{
-+	if (!attr || !guardsize || !IS_VALID_ATTR(attr))
++	if (!attr || !guardsize)
 +		return EINVAL;
-+	return pthread_attr_getguardsize(load_unaligned_ptr(&attr->glibc), guardsize);
++	pthread_attr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (sd_is_valid_attr_ptr(p))
++		return pthread_attr_getguardsize(p, guardsize);
++	pthread_attr_t tmp;
++	pthread_attr_init(&tmp);
++	int rc = pthread_attr_getguardsize(&tmp, guardsize);
++	pthread_attr_destroy(&tmp);
++	return rc;
  }
  
  int bionic_pthread_attr_setschedpolicy(bionic_attr_t *attr, int policy)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_setschedpolicy(attr->glibc, policy);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_attr_setschedpolicy(load_unaligned_ptr(&attr->glibc), policy);
++	pthread_attr_t *p = sd_attr_ensure(attr);
++	if (!p)
++		return EINVAL;
++	return pthread_attr_setschedpolicy(p, policy);
  }
  
  int bionic_pthread_attr_getschedpolicy(bionic_attr_t *attr, int *policy)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_getschedpolicy(attr->glibc, policy);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_attr_getschedpolicy(load_unaligned_ptr(&attr->glibc), policy);
++	if (!attr || !policy)
++		return EINVAL;
++	pthread_attr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (sd_is_valid_attr_ptr(p))
++		return pthread_attr_getschedpolicy(p, policy);
++	pthread_attr_t tmp;
++	pthread_attr_init(&tmp);
++	int rc = pthread_attr_getschedpolicy(&tmp, policy);
++	pthread_attr_destroy(&tmp);
++	return rc;
  }
  
  int bionic_pthread_attr_setschedparam(bionic_attr_t *attr, const struct sched_param *param)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_setschedparam(attr->glibc, param);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_attr_setschedparam(load_unaligned_ptr(&attr->glibc), param);
++	pthread_attr_t *p = sd_attr_ensure(attr);
++	if (!p || !param)
++		return EINVAL;
++	return pthread_attr_setschedparam(p, param);
  }
  
  int bionic_pthread_attr_getschedparam(bionic_attr_t *attr, struct sched_param *param)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_getschedparam(attr->glibc, param);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_attr_getschedparam(load_unaligned_ptr(&attr->glibc), param);
++	if (!attr || !param)
++		return EINVAL;
++	pthread_attr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (sd_is_valid_attr_ptr(p))
++		return pthread_attr_getschedparam(p, param);
++	pthread_attr_t tmp;
++	pthread_attr_init(&tmp);
++	int rc = pthread_attr_getschedparam(&tmp, param);
++	pthread_attr_destroy(&tmp);
++	return rc;
  }
  
  int bionic_pthread_attr_setdetachstate(bionic_attr_t *attr, int detachstate)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_setdetachstate(attr->glibc, detachstate);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_attr_setdetachstate(load_unaligned_ptr(&attr->glibc), detachstate);
++	pthread_attr_t *p = sd_attr_ensure(attr);
++	if (!p)
++		return EINVAL;
++	return pthread_attr_setdetachstate(p, detachstate);
  }
  
  int bionic_pthread_attr_getdetachstate(bionic_attr_t *attr, int *detachstate)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_attr_getdetachstate(attr->glibc, detachstate);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_attr_getdetachstate(load_unaligned_ptr(&attr->glibc), detachstate);
++	if (!attr || !detachstate)
++		return EINVAL;
++	pthread_attr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (sd_is_valid_attr_ptr(p))
++		return pthread_attr_getdetachstate(p, detachstate);
++	pthread_attr_t tmp;
++	pthread_attr_init(&tmp);
++	int rc = pthread_attr_getdetachstate(&tmp, detachstate);
++	pthread_attr_destroy(&tmp);
++	return rc;
  }
  
 -int bionic_pthread_create(bionic_pthread_t *thread, const bionic_attr_t *attr, void* (*start)(void*), void *arg)
@@ -4352,8 +5111,12 @@ index 3247a79..239c714 100644
  {
 -	assert(thread && (!attr || IS_MAPPED(attr)));
 -	return pthread_create((pthread_t*)thread, (attr ? attr->glibc : NULL), start, arg);
-+	assert(thread && (!attr || IS_VALID_ATTR(attr)));
-+	return pthread_create((pthread_t*)thread, (attr ? load_unaligned_ptr(&attr->glibc) : NULL), start, arg);
++	if (!thread || !start)
++		return EINVAL;
++	pthread_attr_t *p = attr ? load_unaligned_ptr(&attr->glibc) : NULL;
++	if (p && !sd_is_valid_attr_ptr(p))
++		p = NULL;
++	return pthread_create((pthread_t*)thread, p, start, arg);
  }
  
  /* ---------------------------------------------------------------------------------------------- *
@@ -4362,39 +5125,138 @@ index 3247a79..239c714 100644
   * ---------------------------------------------------------------------------------------------- */
  
 -/* mutexattr */
--
++int bionic_pthread_mutexattr_init(bionic_mutexattr_t *attr);
++
++static pthread_mutexattr_t *sd_mutexattr_ensure(bionic_mutexattr_t *attr)
++{
++	if (!attr)
++		return NULL;
++	pthread_mutexattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		if (bionic_pthread_mutexattr_init(attr) != 0)
++			return NULL;
++		p = load_unaligned_ptr(&attr->glibc);
++	}
++	return p;
++}
+ 
  int bionic_pthread_mutexattr_settype(bionic_mutexattr_t *attr, int type)
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_mutexattr_settype(attr->glibc, type);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_mutexattr_settype(load_unaligned_ptr(&attr->glibc), type);
++	pthread_mutexattr_t *p = sd_mutexattr_ensure(attr);
++	if (!p)
++		return attr ? ENOMEM : EINVAL;
++	return pthread_mutexattr_settype(p, type);
 +}
 +
 +int bionic_pthread_mutexattr_gettype(const bionic_mutexattr_t *attr, int *type)
 +{
-+	if (!attr || !type || !IS_VALID_ATTR(attr))
++	if (!attr || !type)
 +		return EINVAL;
-+	return pthread_mutexattr_gettype(load_unaligned_ptr(&attr->glibc), type);
++	pthread_mutexattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		*type = PTHREAD_MUTEX_DEFAULT;
++		return 0;
++	}
++	return pthread_mutexattr_gettype(p, type);
 +}
 +
 +int bionic_pthread_mutexattr_setpshared(bionic_mutexattr_t *attr, int pshared)
 +{
-+	if (!attr || !IS_VALID_ATTR(attr))
-+		return EINVAL;
-+	return pthread_mutexattr_setpshared(load_unaligned_ptr(&attr->glibc), pshared);
++	pthread_mutexattr_t *p = sd_mutexattr_ensure(attr);
++	if (!p)
++		return attr ? ENOMEM : EINVAL;
++	return pthread_mutexattr_setpshared(p, pshared);
 +}
 +
 +int bionic_pthread_mutexattr_getpshared(const bionic_mutexattr_t *attr, int *pshared)
 +{
-+	if (!attr || !pshared || !IS_VALID_ATTR(attr))
++	if (!attr || !pshared)
 +		return EINVAL;
-+	return pthread_mutexattr_getpshared(load_unaligned_ptr(&attr->glibc), pshared);
++	pthread_mutexattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		*pshared = PTHREAD_PROCESS_PRIVATE;
++		return 0;
++	}
++	return pthread_mutexattr_getpshared(p, pshared);
++}
++
++int bionic_pthread_mutexattr_setprotocol(bionic_mutexattr_t *attr, int protocol)
++{
++	pthread_mutexattr_t *p = sd_mutexattr_ensure(attr);
++	if (!p)
++		return attr ? ENOMEM : EINVAL;
++	return pthread_mutexattr_setprotocol(p, protocol);
++}
++
++int bionic_pthread_mutexattr_getprotocol(const bionic_mutexattr_t *attr, int *protocol)
++{
++	if (!attr || !protocol)
++		return EINVAL;
++	pthread_mutexattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		*protocol = PTHREAD_PRIO_NONE;
++		return 0;
++	}
++	return pthread_mutexattr_getprotocol(p, protocol);
++}
++
++int bionic_pthread_mutexattr_setrobust(bionic_mutexattr_t *attr, int robustness)
++{
++	pthread_mutexattr_t *p = sd_mutexattr_ensure(attr);
++	if (!p)
++		return attr ? ENOMEM : EINVAL;
++	return pthread_mutexattr_setrobust(p, robustness);
++}
++
++int bionic_pthread_mutexattr_setrobust_np(bionic_mutexattr_t *attr, int robustness)
++{
++	return bionic_pthread_mutexattr_setrobust(attr, robustness);
++}
++
++int bionic_pthread_mutexattr_getrobust(const bionic_mutexattr_t *attr, int *robustness)
++{
++	if (!attr || !robustness)
++		return EINVAL;
++	pthread_mutexattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		*robustness = PTHREAD_MUTEX_STALLED;
++		return 0;
++	}
++	return pthread_mutexattr_getrobust(p, robustness);
++}
++
++int bionic_pthread_mutexattr_getrobust_np(const bionic_mutexattr_t *attr, int *robustness)
++{
++	return bionic_pthread_mutexattr_getrobust(attr, robustness);
++}
++
++int bionic_pthread_mutexattr_setprioceiling(bionic_mutexattr_t *attr, int prioceiling)
++{
++	pthread_mutexattr_t *p = sd_mutexattr_ensure(attr);
++	if (!p)
++		return attr ? ENOMEM : EINVAL;
++	return pthread_mutexattr_setprioceiling(p, prioceiling);
++}
++
++int bionic_pthread_mutexattr_getprioceiling(const bionic_mutexattr_t *attr, int *prioceiling)
++{
++	if (!attr || !prioceiling)
++		return EINVAL;
++	pthread_mutexattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		*prioceiling = 0;
++		return 0;
++	}
++	return pthread_mutexattr_getprioceiling(p, prioceiling);
  }
  
  int bionic_pthread_mutexattr_destroy(bionic_mutexattr_t *attr)
  {
- 	assert(attr);
+-	assert(attr);
++	if (!attr)
++		return EINVAL;
  	int ret = 0;
 -	if (IS_MAPPED(attr)) {
 -		ret = pthread_mutexattr_destroy(attr->glibc);
@@ -4407,12 +5269,14 @@ index 3247a79..239c714 100644
  	}
  	return ret;
  }
-@@ -443,19 +920,17 @@ int bionic_pthread_mutexattr_destroy(bionic_mutexattr_t *attr)
+ 
  int bionic_pthread_mutexattr_init(bionic_mutexattr_t *attr)
  {
- 	assert(attr);
+-	assert(attr);
 -	// From PTHREAD_MUTEXATTR_INIT(3)
 -	// The results of initializing an already initialized mutex attributes object are undefined.
++	if (!attr)
++		return EINVAL;
  	*attr = (bionic_mutexattr_t){0};
 -	attr->glibc = mmap(NULL, sizeof(*attr->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 +	attr->glibc = sd_attr_alloc();
@@ -4431,7 +5295,7 @@ index 3247a79..239c714 100644
  static void default_pthread_mutex_init(bionic_mutex_t *mutex)
  {
  	assert(mutex);
-@@ -464,71 +939,106 @@ static void default_pthread_mutex_init(bionic_mutex_t *mutex)
+@@ -464,160 +1119,301 @@ static void default_pthread_mutex_init(bionic_mutex_t *mutex)
  		if (memcmp(&bionic_mutex_init_map[i].bionic, mutex, sizeof(*mutex)))
  			continue;
  
@@ -4489,12 +5353,39 @@ index 3247a79..239c714 100644
 -	*mutex = (bionic_mutex_t){0};
 -	mutex->glibc = mmap(NULL, sizeof(*mutex->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 -	return pthread_mutex_init(mutex->glibc, (attr ? attr->glibc : NULL));
-+	assert(mutex && (!attr || IS_VALID_ATTR(attr)));
++	if (!mutex)
++		return EINVAL;
 +	uint32_t meta = 0;
 +	struct sd_prim_slot *slot = sd_slab_alloc_slot(SD_PRIM_MUTEX, &meta);
 +	if (!slot)
 +		return ENOMEM;
-+	int ret = pthread_mutex_init(&slot->u.mtx, (attr ? (const pthread_mutexattr_t *)load_unaligned_ptr(&attr->glibc) : NULL));
++	const pthread_mutexattr_t *glibc_attr = NULL;
++	pthread_mutexattr_t fallback_attr;
++	int has_fallback = 0;
++	if (attr) {
++		pthread_mutexattr_t *p = load_unaligned_ptr(&attr->glibc);
++		if (sd_is_valid_attr_ptr(p)) {
++			glibc_attr = p;
++		} else {
++			/* Fallback for raw/zero-initialized Bionic pthread_mutexattr_t bitfields
++			 * (type in bits [1:0]: 1=RECURSIVE, 2=ERRORCHECK) instead of aborting. */
++			uintptr_t raw = (uintptr_t)p;
++			if (raw != 0 && raw < 0x1000u) {
++				int type = (int)(raw & 3u);
++				if (type == 1 || type == 2) {
++					pthread_mutexattr_init(&fallback_attr);
++					pthread_mutexattr_settype(&fallback_attr,
++					                          type == 1 ? PTHREAD_MUTEX_RECURSIVE
++					                                    : PTHREAD_MUTEX_ERRORCHECK);
++					glibc_attr = &fallback_attr;
++					has_fallback = 1;
++				}
++			}
++		}
++	}
++	int ret = pthread_mutex_init(&slot->u.mtx, glibc_attr);
++	if (has_fallback)
++		pthread_mutexattr_destroy(&fallback_attr);
 +	if (ret != 0) {
 +		sd_slab_free_slot(slot, meta);
 +		return ret;
@@ -4502,6 +5393,20 @@ index 3247a79..239c714 100644
 +	memset(mutex, 0, sizeof(*mutex));
 +	publish_primitive_slot(mutex, slot, meta);
 +	return 0;
++}
++
++int bionic_pthread_mutex_consistent(bionic_mutex_t *mutex)
++{
++	if (!mutex)
++		return EINVAL;
++	pthread_mutex_t *p;
++	GET_OR_INIT_PRIMITIVE(p, mutex, SD_PRIM_MUTEX, default_pthread_mutex_init);
++	return pthread_mutex_consistent(p);
++}
++
++int bionic_pthread_mutex_consistent_np(bionic_mutex_t *mutex)
++{
++	return bionic_pthread_mutex_consistent(mutex);
  }
  
 -int
@@ -4551,10 +5456,26 @@ index 3247a79..239c714 100644
   * ---------------------------------------------------------------------------------------------- */
  
 -/* condattr */
--
++int bionic_pthread_condattr_init(bionic_condattr_t *attr);
++
++static pthread_condattr_t *sd_condattr_ensure(bionic_condattr_t *attr)
++{
++	if (!attr)
++		return NULL;
++	pthread_condattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		if (bionic_pthread_condattr_init(attr) != 0)
++			return NULL;
++		p = load_unaligned_ptr(&attr->glibc);
++	}
++	return p;
++}
+ 
  int bionic_pthread_condattr_destroy(bionic_condattr_t *attr)
  {
- 	assert(attr);
+-	assert(attr);
++	if (!attr)
++		return EINVAL;
  	int ret = 0;
 -	if (IS_MAPPED(attr)) {
 -		ret = pthread_condattr_destroy(attr->glibc);
@@ -4567,9 +5488,11 @@ index 3247a79..239c714 100644
  	}
  	return ret;
  }
-@@ -536,88 +1046,122 @@ int bionic_pthread_condattr_destroy(bionic_condattr_t *attr)
+ 
  int bionic_pthread_condattr_init(bionic_condattr_t *attr)
  {
++	if (!attr)
++		return EINVAL;
  	*attr = (bionic_condattr_t){0};
 -	attr->glibc = mmap(NULL, sizeof(*attr->glibc), PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
 +	attr->glibc = sd_attr_alloc();
@@ -4582,29 +5505,42 @@ index 3247a79..239c714 100644
  {
 -	assert(attr && IS_MAPPED(attr));
 -	return pthread_condattr_setclock(attr->glibc, clock_id);
-+	assert(attr && IS_VALID_ATTR(attr));
-+	return pthread_condattr_setclock(load_unaligned_ptr(&attr->glibc), clock_id);
++	pthread_condattr_t *p = sd_condattr_ensure(attr);
++	if (!p)
++		return attr ? ENOMEM : EINVAL;
++	return pthread_condattr_setclock(p, clock_id);
 +}
 +
 +int bionic_pthread_condattr_getclock(const bionic_condattr_t *attr, clockid_t *clock_id)
 +{
-+	if (!attr || !clock_id || !IS_VALID_ATTR(attr))
++	if (!attr || !clock_id)
 +		return EINVAL;
-+	return pthread_condattr_getclock(load_unaligned_ptr(&attr->glibc), clock_id);
++	pthread_condattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		*clock_id = CLOCK_REALTIME;
++		return 0;
++	}
++	return pthread_condattr_getclock(p, clock_id);
 +}
 +
 +int bionic_pthread_condattr_setpshared(bionic_condattr_t *attr, int pshared)
 +{
-+	if (!attr || !IS_VALID_ATTR(attr))
-+		return EINVAL;
-+	return pthread_condattr_setpshared(load_unaligned_ptr(&attr->glibc), pshared);
++	pthread_condattr_t *p = sd_condattr_ensure(attr);
++	if (!p)
++		return attr ? ENOMEM : EINVAL;
++	return pthread_condattr_setpshared(p, pshared);
 +}
 +
 +int bionic_pthread_condattr_getpshared(const bionic_condattr_t *attr, int *pshared)
 +{
-+	if (!attr || !pshared || !IS_VALID_ATTR(attr))
++	if (!attr || !pshared)
 +		return EINVAL;
-+	return pthread_condattr_getpshared(load_unaligned_ptr(&attr->glibc), pshared);
++	pthread_condattr_t *p = load_unaligned_ptr(&attr->glibc);
++	if (!sd_is_valid_attr_ptr(p)) {
++		*pshared = PTHREAD_PROCESS_PRIVATE;
++		return 0;
++	}
++	return pthread_condattr_getpshared(p, pshared);
  }
  
  /* ---------------------------------------------------------------------------------------------- *
@@ -4731,7 +5667,7 @@ index 3247a79..239c714 100644
  	return ret;
  #endif
  }
-@@ -625,9 +1169,11 @@ int bionic_pthread_cond_clockwait(bionic_cond_t *cond, bionic_mutex_t *mutex, cl
+@@ -625,9 +1421,11 @@ int bionic_pthread_cond_clockwait(bionic_cond_t *cond, bionic_mutex_t *mutex, cl
  int bionic_pthread_cond_timedwait(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abs_timeout)
  {
  	assert(cond && mutex);
@@ -4746,7 +5682,7 @@ index 3247a79..239c714 100644
  }
  
  int bionic_pthread_cond_timedwait_relative_np(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *reltime)
-@@ -646,16 +1192,9 @@ int bionic_pthread_cond_timedwait_relative_np(bionic_cond_t *cond, bionic_mutex_
+@@ -646,16 +1444,9 @@ int bionic_pthread_cond_timedwait_relative_np(bionic_cond_t *cond, bionic_mutex_
  
  int bionic_pthread_cond_timedwait_monotonic_np(bionic_cond_t *cond, bionic_mutex_t *mutex, const struct timespec *abstime)
  {

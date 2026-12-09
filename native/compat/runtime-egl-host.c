@@ -7,6 +7,10 @@
 #include <string.h>
 #include <limits.h>
 #include <stdio.h>
+#include <errno.h>
+#include <poll.h>
+#include <time.h>
+#include <unistd.h>
 
 typedef void *EGLDisplay;typedef void *EGLConfig;typedef void *EGLContext;typedef void *EGLSurface;typedef void *EGLSync;typedef void *EGLImage;typedef void *EGLClientBuffer;
 typedef unsigned EGLBoolean;typedef unsigned EGLenum;typedef int EGLint;typedef intptr_t EGLAttrib;typedef uint64_t EGLTime;
@@ -21,7 +25,19 @@ static unsigned gl_no_context_logs;
 static _Thread_local EGLint egl_error;
 static _Thread_local GLenum gl_error;
 static _Thread_local EGLContext g_sd_bound_ctx;
+static _Thread_local EGLSurface g_sd_bound_draw;
 static _Thread_local int g_sd_ctx_tracked;
+static _Thread_local GLuint g_sd_rot_fbo;
+static void *sdwindow_symbol(const char *sym);
+static int sd_rot_fbo_is_bound(GLenum target);
+static GLenum sd_rot_translate_attachment(GLenum att);
+static const GLenum *sd_rot_translate_attachments(GLsizei n, const GLenum *in, GLenum *scratch, GLsizei cap);
+static const GLenum *sd_rot_translate_draw_buffers(GLsizei n, const GLenum *in, GLenum *scratch, GLsizei cap);
+static void rot_sync_current_surface(EGLSurface surface, EGLContext ctx);
+static int rot_blit_before_swap(EGLDisplay d, EGLSurface surface);
+static void opaque_alpha_fix_before_swap(EGLDisplay d, EGLSurface surface);
+static void egl_capture_cover_if_needed(EGLDisplay d, EGLSurface surface, int require_swapped);
+static int g_cover_req_active;
 /* libhybris helper.cpp keeps an unsynchronized process-wide std::map of
  * EGLSurface -> native window. Android's RenderThread, GLThread and local
  * color producers can create/destroy queues concurrently. Writers must exclude
@@ -112,6 +128,418 @@ static void initialize(void){
     }
 }
 static void *entry(const char *name){pthread_once(&once,initialize);void *result=egl_library?dlsym(egl_library,name):NULL;if(!result&&gles_library)result=dlsym(gles_library,name);return result?result:get_proc?get_proc(name):NULL;}
+static void *vendor_egl_entry(const char *name){
+    pthread_once(&once,initialize);
+    struct { void *(*symbol)(const char *); } *iface =
+        egl_library ? dlsym(egl_library, "hybris_egl_interface") : NULL;
+    return (iface && iface->symbol) ? iface->symbol(name) : NULL;
+}
+static int has_hybris_egl(void){
+    static int cached = -1;
+    int val = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(val < 0, 0)) {
+        pthread_once(&once, initialize);
+        val = (egl_library && dlsym(egl_library, "hybris_egl_interface") != NULL) ? 1 : 0;
+        __atomic_store_n(&cached, val, __ATOMIC_RELEASE);
+    }
+    return val;
+}
+/* ------------------------------------------------------------------------
+ * Mesa Pbuffer -> DMA-BUF EGLSurface bridge for Android BufferQueue
+ * (SurfaceTexture / TextureView) producers when host EGL is Mesa rather
+ * than libhybris.
+ * --------------------------------------------------------------------- */
+struct sd_anw_base {
+    int magic;
+    int version;
+    void *reserved[4];
+    void (*incRef)(struct sd_anw_base *base);
+    void (*decRef)(struct sd_anw_base *base);
+};
+struct sd_anw {
+    struct sd_anw_base common;
+    uint32_t flags;
+    int minSwapInterval;
+    int maxSwapInterval;
+    float xdpi;
+    float ydpi;
+    intptr_t oem[4];
+    int (*setSwapInterval)(struct sd_anw *win, int interval);
+    int (*dequeueBuffer_DEPRECATED)(struct sd_anw *win, void **buf);
+    int (*lockBuffer_DEPRECATED)(struct sd_anw *win, void *buf);
+    int (*queueBuffer_DEPRECATED)(struct sd_anw *win, void *buf);
+    int (*query)(const struct sd_anw *win, int what, int *value);
+    int (*perform)(struct sd_anw *win, int op, ...);
+    int (*cancelBuffer_DEPRECATED)(struct sd_anw *win, void *buf);
+    int (*dequeueBuffer)(struct sd_anw *win, void **buf, int *fenceFd);
+    int (*queueBuffer)(struct sd_anw *win, void *buf, int fenceFd);
+    int (*cancelBuffer)(struct sd_anw *win, void *buf, int fenceFd);
+};
+_Static_assert(offsetof(struct sd_anw, query) == 144, "API 28 ARM64 ANativeWindow::query offset");
+_Static_assert(offsetof(struct sd_anw, perform) == 152, "API 28 ARM64 ANativeWindow::perform offset");
+_Static_assert(offsetof(struct sd_anw, dequeueBuffer) == 168, "API 28 ARM64 ANativeWindow::dequeueBuffer offset");
+_Static_assert(offsetof(struct sd_anw, queueBuffer) == 176, "API 28 ARM64 ANativeWindow::queueBuffer offset");
+
+enum { SD_MESA_TEX_IMG_SLOTS = 8 };
+struct mesa_tex_img_slot {
+    void *buf;
+    int fd;
+    unsigned w, h, stride, fourcc;
+    EGLImage image;
+};
+struct mesa_tex_surface {
+    EGLDisplay dpy;
+    EGLConfig cfg;
+    EGLSurface pbuf;
+    struct sd_anw *win;
+    int pbuf_w, pbuf_h;
+    int api_connected;
+    EGLContext blit_ctx;
+    GLuint blit_fbo;
+    GLuint blit_tex;
+    unsigned img_cursor;
+    struct mesa_tex_img_slot imgs[SD_MESA_TEX_IMG_SLOTS];
+    pthread_mutex_t lock;
+    struct mesa_tex_surface *next;
+};
+static struct mesa_tex_surface *mesa_tex_surfaces;
+static pthread_mutex_t mesa_tex_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct mesa_tex_surface *find_mesa_tex(EGLSurface surf) {
+    if (!surf) return NULL;
+    pthread_mutex_lock(&mesa_tex_lock);
+    struct mesa_tex_surface *m = mesa_tex_surfaces;
+    while (m && (EGLSurface)m != surf) m = m->next;
+    pthread_mutex_unlock(&mesa_tex_lock);
+    return m;
+}
+static EGLSurface find_mesa_tex_by_pbuf(EGLSurface pbuf) {
+    if (!pbuf) return NULL;
+    EGLSurface found = NULL;
+    pthread_mutex_lock(&mesa_tex_lock);
+    for (struct mesa_tex_surface *m = mesa_tex_surfaces; m; m = m->next) {
+        if (m->pbuf == pbuf) { found = (EGLSurface)m; break; }
+    }
+    pthread_mutex_unlock(&mesa_tex_lock);
+    return found;
+}
+static void mesa_tex_query_win_size(struct sd_anw *win, int *w_out, int *h_out) {
+    int w = 0, h = 0;
+    if (win && win->query) {
+        if (win->query(win, 0 /* NATIVE_WINDOW_WIDTH */, &w) != 0 || w <= 0)
+            (void)win->query(win, 6 /* DEFAULT_WIDTH */, &w);
+        if (win->query(win, 1 /* NATIVE_WINDOW_HEIGHT */, &h) != 0 || h <= 0)
+            (void)win->query(win, 7 /* DEFAULT_HEIGHT */, &h);
+    }
+    if (w < 1 || w > 16384) w = 1;
+    if (h < 1 || h > 16384) h = 1;
+    *w_out = w;
+    *h_out = h;
+}
+static void mesa_tex_resize_pbuf_locked(struct mesa_tex_surface *m, int want_w, int want_h, EGLContext rebind_ctx) {
+    if (want_w < 1 || want_h < 1 || (want_w == m->pbuf_w && want_h == m->pbuf_h)) return;
+    EGLSurface (*create_pb)(EGLDisplay, EGLConfig, const EGLint *) = entry("eglCreatePbufferSurface");
+    EGLBoolean (*destroy_s)(EGLDisplay, EGLSurface) = entry("eglDestroySurface");
+    EGLBoolean (*make_cur)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = entry("eglMakeCurrent");
+    if (!create_pb || !destroy_s) return;
+    EGLint pb_attrs[] = { 0x3057, want_w, 0x3056, want_h, 0x3038 };
+    EGLSurface new_pb = create_pb(m->dpy, m->cfg, pb_attrs);
+    if (!new_pb) return;
+    EGLSurface old_pb = m->pbuf;
+    if (rebind_ctx && make_cur) {
+        (void)make_cur(m->dpy, new_pb, new_pb, rebind_ctx);
+    }
+    m->pbuf = new_pb;
+    m->pbuf_w = want_w;
+    m->pbuf_h = want_h;
+    if (old_pb) destroy_s(m->dpy, old_pb);
+}
+static EGLImage mesa_create_dmabuf_image(EGLDisplay d, void *buffer) {
+    int (*get_dmabuf)(void *, int *, unsigned *, unsigned *, unsigned *, unsigned *) =
+        dlsym(RTLD_DEFAULT, "sd_texture_buffer_dmabuf");
+    EGLImage (*create_khr)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const EGLint *) =
+        entry("eglCreateImageKHR");
+    int fd = -1;
+    unsigned w = 0, h = 0, stride = 0, fourcc = 0;
+    if (!get_dmabuf || !create_khr || !get_dmabuf(buffer, &fd, &w, &h, &stride, &fourcc) ||
+        fd < 0 || !w || !h || !stride || !fourcc) {
+        return NULL;
+    }
+    EGLint attrs[] = {
+        0x3057 /* EGL_WIDTH */, (EGLint)w,
+        0x3056 /* EGL_HEIGHT */, (EGLint)h,
+        0x3271 /* EGL_LINUX_DRM_FOURCC_EXT */, (EGLint)fourcc,
+        0x3272 /* EGL_DMA_BUF_PLANE0_FD_EXT */, fd,
+        0x3273 /* EGL_DMA_BUF_PLANE0_OFFSET_EXT */, 0,
+        0x3274 /* EGL_DMA_BUF_PLANE0_PITCH_EXT */, (EGLint)stride,
+        0x3038 /* EGL_NONE */
+    };
+    return create_khr(d, NULL, 0x3270 /* EGL_LINUX_DMA_BUF_EXT */, NULL, attrs);
+}
+static EGLSurface mesa_tex_create(EGLDisplay dpy, EGLConfig cfg, void *window) {
+    struct sd_anw *win = (struct sd_anw *)window;
+    if (!win || win->common.magic != 0x5f776e64 /* '_wnd' */) return NULL;
+    EGLBoolean (*get_attr)(EGLDisplay, EGLConfig, EGLint, EGLint *) = entry("eglGetConfigAttrib");
+    EGLBoolean (*choose_cfg)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *) = entry("eglChooseConfig");
+    EGLSurface (*create_pb)(EGLDisplay, EGLConfig, const EGLint *) = entry("eglCreatePbufferSurface");
+    if (!create_pb) return NULL;
+
+    EGLConfig pb_cfg = cfg;
+    EGLint stype = 0;
+    if (get_attr && (!get_attr(dpy, cfg, 0x3033 /* EGL_SURFACE_TYPE */, &stype) || !(stype & 1))) {
+        if (choose_cfg) {
+            const EGLint fb_attrs[] = {
+                0x3033, 1 /* EGL_PBUFFER_BIT */,
+                0x3040, 4 /* EGL_OPENGL_ES2_BIT */,
+                0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8,
+                0x3038
+            };
+            EGLint ncfg = 0;
+            EGLConfig alt = NULL;
+            if (choose_cfg(dpy, fb_attrs, &alt, 1, &ncfg) && ncfg >= 1 && alt) {
+                pb_cfg = alt;
+            }
+        }
+    }
+
+    int w = 1, h = 1;
+    mesa_tex_query_win_size(win, &w, &h);
+    EGLint pb_attrs[] = { 0x3057, w, 0x3056, h, 0x3038 };
+    EGLSurface pb = create_pb(dpy, pb_cfg, pb_attrs);
+    if (!pb) return NULL;
+
+    struct mesa_tex_surface *m = calloc(1, sizeof(*m));
+    if (!m) {
+        EGLBoolean (*destroy_s)(EGLDisplay, EGLSurface) = entry("eglDestroySurface");
+        if (destroy_s) destroy_s(dpy, pb);
+        return NULL;
+    }
+    if (win->common.incRef) win->common.incRef(&win->common);
+    int connected = 0;
+    if (win->perform) {
+        connected = (win->perform(win, 13 /* NATIVE_WINDOW_API_CONNECT */, 1 /* NATIVE_WINDOW_API_EGL */) == 0);
+    }
+    m->dpy = dpy;
+    m->cfg = pb_cfg;
+    m->pbuf = pb;
+    m->win = win;
+    m->pbuf_w = w;
+    m->pbuf_h = h;
+    m->api_connected = connected;
+    pthread_mutex_init(&m->lock, NULL);
+
+    pthread_mutex_lock(&mesa_tex_lock);
+    m->next = mesa_tex_surfaces;
+    mesa_tex_surfaces = m;
+    pthread_mutex_unlock(&mesa_tex_lock);
+
+    fprintf(stderr, "SDTEXTURE=producer_egl_surface|result=%p|window=%p|size=%dx%d|queue=mesa-dmabuf-pbuffer|connected=%d\n",
+            (void *)m, window, w, h, connected);
+    return (EGLSurface)m;
+}
+static EGLBoolean mesa_tex_swap(EGLDisplay d, struct mesa_tex_surface *m) {
+    if (!m || !m->win || !m->win->dequeueBuffer || !m->win->queueBuffer) return 0;
+    pthread_mutex_lock(&m->lock);
+
+    void *buf = NULL;
+    int fence = -1;
+    int rc = m->win->dequeueBuffer(m->win, &buf, &fence);
+    if (fence >= 0) {
+        struct pollfd p = { .fd = fence, .events = POLLIN };
+        int pr;
+        do { pr = poll(&p, 1, 3000); } while (pr < 0 && errno == EINTR);
+        close(fence);
+    }
+    if (rc != 0 || !buf) {
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+
+    int (*get_dmabuf)(void *, int *, unsigned *, unsigned *, unsigned *, unsigned *) =
+        dlsym(RTLD_DEFAULT, "sd_texture_buffer_dmabuf");
+    int fd = -1;
+    unsigned bw = 0, bh = 0, bstride = 0, bfourcc = 0;
+    if (!get_dmabuf || !get_dmabuf(buf, &fd, &bw, &bh, &bstride, &bfourcc) ||
+        fd < 0 || !bw || !bh || !bstride || !bfourcc) {
+        if (m->win->cancelBuffer) m->win->cancelBuffer(m->win, buf, -1);
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+
+    EGLImage img = NULL;
+    for (int i = 0; i < SD_MESA_TEX_IMG_SLOTS; ++i) {
+        if (m->imgs[i].image && m->imgs[i].buf == buf && m->imgs[i].fd == fd &&
+            m->imgs[i].w == bw && m->imgs[i].h == bh &&
+            m->imgs[i].stride == bstride && m->imgs[i].fourcc == bfourcc) {
+            img = m->imgs[i].image;
+            break;
+        }
+    }
+    if (!img) {
+        img = mesa_create_dmabuf_image(d, buf);
+        if (!img) {
+            if (m->win->cancelBuffer) m->win->cancelBuffer(m->win, buf, -1);
+            pthread_mutex_unlock(&m->lock);
+            return 0;
+        }
+        unsigned slot = m->img_cursor++ % SD_MESA_TEX_IMG_SLOTS;
+        if (m->imgs[slot].image) {
+            EGLBoolean (*destroy_img)(EGLDisplay, EGLImage) = entry("eglDestroyImageKHR");
+            if (destroy_img) destroy_img(m->dpy, m->imgs[slot].image);
+        }
+        m->imgs[slot].buf = buf;
+        m->imgs[slot].fd = fd;
+        m->imgs[slot].w = bw;
+        m->imgs[slot].h = bh;
+        m->imgs[slot].stride = bstride;
+        m->imgs[slot].fourcc = bfourcc;
+        m->imgs[slot].image = img;
+    }
+
+    void (*p_glGetIntegerv)(GLenum, GLint *) = entry("glGetIntegerv");
+    GLboolean (*p_glIsEnabled)(GLenum) = entry("glIsEnabled");
+    void (*p_glEnable)(GLenum) = entry("glEnable");
+    void (*p_glDisable)(GLenum) = entry("glDisable");
+    void (*p_glGenFramebuffers)(GLsizei, GLuint *) = entry("glGenFramebuffers");
+    void (*p_glGenTextures)(GLsizei, GLuint *) = entry("glGenTextures");
+    void (*p_glBindTexture)(GLenum, GLuint) = entry("glBindTexture");
+    void (*p_glBindFramebuffer)(GLenum, GLuint) = entry("glBindFramebuffer");
+    void (*p_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = entry("glFramebufferTexture2D");
+    void (*p_glEGLImageTargetTexture2DOES)(GLenum, GLeglImageOES) = entry("glEGLImageTargetTexture2DOES");
+    void (*p_glBlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) =
+        entry("glBlitFramebuffer");
+    void (*p_glFinish)(void) = entry("glFinish");
+    EGLContext (*p_get_ctx)(void) = entry("eglGetCurrentContext");
+    EGLContext cur_ctx = p_get_ctx ? p_get_ctx() : NULL;
+
+    if (!cur_ctx || !p_glGetIntegerv || !p_glGenFramebuffers || !p_glGenTextures ||
+        !p_glBindTexture || !p_glBindFramebuffer || !p_glFramebufferTexture2D ||
+        !p_glEGLImageTargetTexture2DOES || !p_glBlitFramebuffer || !p_glFinish) {
+        if (m->win->cancelBuffer) m->win->cancelBuffer(m->win, buf, -1);
+        pthread_mutex_unlock(&m->lock);
+        return 0;
+    }
+
+    GLint prev_read_fbo = 0, prev_draw_fbo = 0, prev_tex = 0;
+    GLboolean prev_scissor = p_glIsEnabled ? p_glIsEnabled(0x0C11) : 0;
+    p_glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &prev_read_fbo);
+    p_glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &prev_draw_fbo);
+    p_glGetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &prev_tex);
+
+    if (m->blit_ctx != cur_ctx || !m->blit_fbo || !m->blit_tex) {
+        m->blit_fbo = 0;
+        m->blit_tex = 0;
+        p_glGenFramebuffers(1, &m->blit_fbo);
+        p_glGenTextures(1, &m->blit_tex);
+        m->blit_ctx = cur_ctx;
+    }
+
+    if (prev_scissor && p_glDisable) p_glDisable(0x0C11);
+    p_glBindTexture(0x0DE1 /* GL_TEXTURE_2D */, m->blit_tex);
+    p_glEGLImageTargetTexture2DOES(0x0DE1, img);
+    p_glBindFramebuffer(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, m->blit_fbo);
+    p_glFramebufferTexture2D(0x8CA9, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, 0x0DE1, m->blit_tex, 0);
+    p_glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, 0);
+
+    GLenum filter = (m->pbuf_w == (int)bw && m->pbuf_h == (int)bh) ? 0x2600 /* GL_NEAREST */ : 0x2601 /* GL_LINEAR */;
+    /* Flip Y so OpenGL bottom-left framebuffer maps to Android top-left GraphicBuffer memory. */
+    p_glBlitFramebuffer(0, 0, m->pbuf_w, m->pbuf_h, 0, (GLint)bh, (GLint)bw, 0, 0x4000 /* GL_COLOR_BUFFER_BIT */, filter);
+
+    p_glFramebufferTexture2D(0x8CA9, 0x8CE0, 0x0DE1, 0, 0);
+    p_glBindFramebuffer(0x8CA8, (GLuint)prev_read_fbo);
+    p_glBindFramebuffer(0x8CA9, (GLuint)prev_draw_fbo);
+    p_glBindTexture(0x0DE1, (GLuint)prev_tex);
+    if (prev_scissor && p_glEnable) p_glEnable(0x0C11);
+    p_glFinish();
+
+    int qrc = m->win->queueBuffer(m->win, buf, -1);
+    if ((int)bw != m->pbuf_w || (int)bh != m->pbuf_h) {
+        mesa_tex_resize_pbuf_locked(m, (int)bw, (int)bh, cur_ctx);
+    }
+    pthread_mutex_unlock(&m->lock);
+    return qrc == 0 ? 1 : 0;
+}
+static void mesa_drain_before_surface_change(void);
+static EGLBoolean mesa_tex_destroy(EGLDisplay d, EGLSurface surf) {
+    struct mesa_tex_surface *m = NULL;
+    pthread_mutex_lock(&mesa_tex_lock);
+    struct mesa_tex_surface **at = &mesa_tex_surfaces;
+    while (*at) {
+        if ((EGLSurface)(*at) == surf) {
+            m = *at;
+            *at = m->next;
+            break;
+        }
+        at = &(*at)->next;
+    }
+    pthread_mutex_unlock(&mesa_tex_lock);
+    if (!m) return 0;
+
+    pthread_mutex_lock(&m->lock);
+    mesa_drain_before_surface_change();
+    EGLBoolean (*destroy_img)(EGLDisplay, EGLImage) = entry("eglDestroyImageKHR");
+    for (int i = 0; i < SD_MESA_TEX_IMG_SLOTS; ++i) {
+        if (m->imgs[i].image && destroy_img) {
+            destroy_img(d ? d : m->dpy, m->imgs[i].image);
+            m->imgs[i].image = NULL;
+        }
+    }
+    EGLBoolean (*destroy_s)(EGLDisplay, EGLSurface) = entry("eglDestroySurface");
+    if (m->pbuf && destroy_s) destroy_s(d ? d : m->dpy, m->pbuf);
+    m->pbuf = NULL;
+    if (m->win) {
+        if (m->api_connected && m->win->perform) {
+            (void)m->win->perform(m->win, 14 /* NATIVE_WINDOW_API_DISCONNECT */, 1 /* NATIVE_WINDOW_API_EGL */);
+        }
+        if (m->win->common.decRef) m->win->common.decRef(&m->win->common);
+        m->win = NULL;
+    }
+    pthread_mutex_unlock(&m->lock);
+    pthread_mutex_destroy(&m->lock);
+    free(m);
+    return 1;
+}
+struct texture_surface_node { EGLSurface surface; struct texture_surface_node *next; };
+static struct texture_surface_node *texture_surfaces;
+static pthread_mutex_t texture_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
+static void remember_texture_surface(EGLSurface surface) {
+    if (!surface) return;
+    pthread_mutex_lock(&texture_surfaces_lock);
+    for (struct texture_surface_node *n = texture_surfaces; n; n = n->next) {
+        if (n->surface == surface) { pthread_mutex_unlock(&texture_surfaces_lock); return; }
+    }
+    struct texture_surface_node *n = malloc(sizeof(*n));
+    if (n) { n->surface = surface; n->next = texture_surfaces; texture_surfaces = n; }
+    pthread_mutex_unlock(&texture_surfaces_lock);
+}
+static int is_texture_surface(EGLSurface surface) {
+    if (!surface) return 0;
+    int found = 0;
+    pthread_mutex_lock(&texture_surfaces_lock);
+    for (struct texture_surface_node *n = texture_surfaces; n; n = n->next) {
+        if (n->surface == surface) { found = 1; break; }
+    }
+    pthread_mutex_unlock(&texture_surfaces_lock);
+    return found;
+}
+static int take_texture_surface(EGLSurface surface) {
+    if (!surface) return 0;
+    int found = 0;
+    pthread_mutex_lock(&texture_surfaces_lock);
+    struct texture_surface_node **at = &texture_surfaces;
+    while (*at) {
+        if ((*at)->surface == surface) {
+            struct texture_surface_node *old = *at;
+            *at = old->next;
+            free(old);
+            found = 1;
+            break;
+        }
+        at = &(*at)->next;
+    }
+    pthread_mutex_unlock(&texture_surfaces_lock);
+    return found;
+}
 /* AOSP libGLESv2 routes GLES calls made without a current EGL context to
  * gHooksNoContext stubs. Under libhybris, libGLESv2.so.2 forwards directly to
  * vendor drivers (e.g. Adreno libGLESv2_adreno.so) whose TLS dispatch table is
@@ -208,13 +636,23 @@ static struct extension_string *strings;
 const char *bionic_eglQueryString(EGLDisplay display,EGLint name){
     CACHED_ENTRY(const char *(*)(EGLDisplay,EGLint),fn,"eglQueryString");if(!fn){unsupported(0x3001);return NULL;}
     const char *original=fn(display,name);if(!original||name!=0x3055)return original;
-    char *filtered=malloc(strlen(original)+1);if(!filtered){unsupported(0x3003);return NULL;}
+    CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");
+    int has_native_buf = 0, has_client_buf = 0;
+    size_t extra = (!has_hybris_egl() && native_image) ? 96 : 0;
+    char *filtered=malloc(strlen(original)+extra+1);if(!filtered){unsupported(0x3003);return NULL;}
     size_t used=0;const char *at=original;
     while(*at){while(*at==' ')at++;const char *end=strchr(at,' ');size_t size=end?(size_t)(end-at):strlen(at);
-        int hidden=(size==strlen("EGL_ANDROID_image_native_buffer")&&!memcmp(at,"EGL_ANDROID_image_native_buffer",size))||(size==strlen("EGL_ANDROID_get_native_client_buffer")&&!memcmp(at,"EGL_ANDROID_get_native_client_buffer",size));
-        if(hidden){CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");if(native_image)hidden=0;}
-        if(size&&!hidden){if(used)filtered[used++]=' ';memcpy(filtered+used,at,size);used+=size;}at+=size;
-    }filtered[used]=0;
+        int is_nb=(size==strlen("EGL_ANDROID_image_native_buffer")&&!memcmp(at,"EGL_ANDROID_image_native_buffer",size));
+        int is_cb=(size==strlen("EGL_ANDROID_get_native_client_buffer")&&!memcmp(at,"EGL_ANDROID_get_native_client_buffer",size));
+        int hidden=is_nb||is_cb;
+        if(hidden&&native_image)hidden=0;
+        if(size&&!hidden){if(is_nb)has_native_buf=1;if(is_cb)has_client_buf=1;if(used)filtered[used++]=' ';memcpy(filtered+used,at,size);used+=size;}at+=size;
+    }
+    if(!has_hybris_egl()&&native_image){
+        if(!has_native_buf){if(used)filtered[used++]=' ';memcpy(filtered+used,"EGL_ANDROID_image_native_buffer",31);used+=31;}
+        if(!has_client_buf){if(used)filtered[used++]=' ';memcpy(filtered+used,"EGL_ANDROID_get_native_client_buffer",36);used+=36;}
+    }
+    filtered[used]=0;
     if(!strcmp(filtered,original)){free(filtered);return original;}
     pthread_mutex_lock(&strings_lock);for(struct extension_string *s=strings;s;s=s->next)if(!strcmp(s->text,filtered)){free(filtered);pthread_mutex_unlock(&strings_lock);return s->text;}
     struct extension_string *saved=malloc(sizeof(*saved));if(!saved){free(filtered);pthread_mutex_unlock(&strings_lock);unsupported(0x3003);return NULL;}
@@ -224,24 +662,174 @@ const char *bionic_eglQueryStringImplementationANDROID(EGLDisplay display,EGLint
 EGLBoolean bionic_eglGetConfigAttrib(EGLDisplay d,EGLConfig c,EGLint attr,EGLint *value){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLConfig,EGLint,EGLint*),fn,"eglGetConfigAttrib");return fn?fn(d,c,attr,value):unsupported(0x3001);}
 EGLBoolean bionic_eglGetConfigs(EGLDisplay d,EGLConfig *configs,EGLint size,EGLint *count){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLConfig*,EGLint,EGLint*),fn,"eglGetConfigs");return fn?fn(d,configs,size,count):unsupported(0x3001);}
 EGLBoolean bionic_eglChooseConfig(EGLDisplay d,const EGLint *attrs,EGLConfig *configs,EGLint size,EGLint *count){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,const EGLint*,EGLConfig*,EGLint,EGLint*),fn,"eglChooseConfig");return fn?fn(d,attrs,configs,size,count):unsupported(0x3001);}
-struct display_state {EGLDisplay display;int initialized;struct display_state *next;};
+struct display_state {EGLDisplay display;int refs;EGLint major;EGLint minor;struct display_state *next;};
 static pthread_mutex_t displays_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct display_state *displays;
-static void initialized(EGLDisplay display,int state){pthread_mutex_lock(&displays_lock);struct display_state *found=displays;while(found&&found->display!=display)found=found->next;if(!found){found=calloc(1,sizeof(*found));if(found){found->display=display;found->next=displays;displays=found;}}if(found)found->initialized=state;pthread_mutex_unlock(&displays_lock);}
-EGLBoolean bionic_eglInitialize(EGLDisplay d,EGLint *major,EGLint *minor){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLint*,EGLint*),fn,"eglInitialize");if(!fn)return unsupported(0x3001);wm_wrlock();EGLBoolean result=fn(d,major,minor);wm_wrunlock();if(result)initialized(d,1);return result;}
-EGLBoolean bionic_eglTerminate(EGLDisplay d){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay),fn,"eglTerminate");if(!fn)return unsupported(0x3001);wm_wrlock();EGLBoolean result=fn(d);wm_wrunlock();if(result){initialized(d,0);g_sd_bound_ctx=NULL;g_sd_ctx_tracked=0;}return result;}
+static EGLDisplay hwui_egl_display;
+static int has_active_hwui_surfaces(void);
+/* Android's libEGL reference-counts eglInitialize/eglTerminate per display so
+ * an SDK/player probing EGL_DEFAULT_DISPLAY and calling eglTerminate() never
+ * tears down HWUI RenderThread's live EGLDisplay (which Mesa's un-refcounted
+ * eglTerminate() otherwise destroys, causing RenderThread EGL_NOT_INITIALIZED
+ * SIGABRT on the next frame). */
+EGLBoolean bionic_eglInitialize(EGLDisplay d,EGLint *major,EGLint *minor){
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLint*,EGLint*),fn,"eglInitialize");
+    if(!fn)return unsupported(0x3001);
+    pthread_mutex_lock(&displays_lock);
+    for(struct display_state *s=displays;s;s=s->next){
+        if(s->display==d&&s->refs>0){
+            s->refs++;
+            EGLint maj=s->major,min=s->minor;
+            pthread_mutex_unlock(&displays_lock);
+            if(major)*major=maj;
+            if(minor)*minor=min;
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&displays_lock);
+    EGLint maj=0,min=0;
+    wm_wrlock();
+    EGLBoolean result=fn(d,&maj,&min);
+    wm_wrunlock();
+    if(result){
+        pthread_mutex_lock(&displays_lock);
+        struct display_state *found=displays;
+        while(found&&found->display!=d)found=found->next;
+        if(!found){
+            found=calloc(1,sizeof(*found));
+            if(found){found->display=d;found->next=displays;displays=found;}
+        }
+        if(found){
+            found->refs++;
+            found->major=maj;
+            found->minor=min;
+        }
+        pthread_mutex_unlock(&displays_lock);
+        if(major)*major=maj;
+        if(minor)*minor=min;
+    }
+    return result;
+}
+EGLBoolean bionic_eglTerminate(EGLDisplay d){
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay),fn,"eglTerminate");
+    if(!fn)return unsupported(0x3001);
+    pthread_mutex_lock(&displays_lock);
+    struct display_state *found=displays;
+    while(found&&found->display!=d)found=found->next;
+    if(found&&found->refs>1){
+        found->refs--;
+        pthread_mutex_unlock(&displays_lock);
+        return 1;
+    }
+    pthread_mutex_unlock(&displays_lock);
+    EGLDisplay shared_hwui=__atomic_load_n(&hwui_egl_display,__ATOMIC_ACQUIRE);
+    if(has_active_hwui_surfaces()||(shared_hwui&&d==shared_hwui)){
+        static int guarded_logged=0;
+        if(__atomic_exchange_n(&guarded_logged,1,__ATOMIC_ACQ_REL)==0){
+            fprintf(stderr,"SDEGL=terminate_guarded|reason=hwui_display|dpy=%p\n",d);
+        }
+        return 1;
+    }
+    wm_wrlock();
+    EGLBoolean result=fn(d);
+    wm_wrunlock();
+    if(result){
+        pthread_mutex_lock(&displays_lock);
+        for(struct display_state *s=displays;s;s=s->next){
+            if(s->display==d){s->refs=0;break;}
+        }
+        pthread_mutex_unlock(&displays_lock);
+        g_sd_bound_ctx=NULL;
+        g_sd_bound_draw=NULL;
+        g_sd_ctx_tracked=0;
+        g_sd_rot_fbo=0;
+    }
+    return result;
+}
+/* Mesa Zink submits Wayland presents asynchronously on its zfq0 flush queue.
+ * Draining GL before unbinding/destroying a Wayland EGLSurface ensures zfq0
+ * never races against wl_surface/wl_egl_window teardown in the graveyard. */
+static inline void mesa_drain_before_surface_change(void){
+    if(has_hybris_egl()||!gl_has_current_context())return;
+    CACHED_ENTRY(void(*)(void),p_glFinish,"glFinish");
+    if(p_glFinish)p_glFinish();
+}
 EGLBoolean bionic_eglMakeCurrent(EGLDisplay d,EGLSurface draw,EGLSurface read,EGLContext ctx){
+    if(__builtin_expect(__atomic_load_n(&g_cover_req_active,__ATOMIC_RELAXED)!=0,0)&&
+       g_sd_bound_ctx!=NULL&&g_sd_bound_draw!=NULL&&(g_sd_bound_draw!=draw||g_sd_bound_ctx!=ctx)){
+        egl_capture_cover_if_needed(d,g_sd_bound_draw,1);
+    }
+    if(!has_hybris_egl()&&g_sd_bound_ctx!=NULL&&g_sd_bound_draw!=NULL&&g_sd_bound_draw!=draw){
+        mesa_drain_before_surface_change();
+    }
+    struct mesa_tex_surface *md = find_mesa_tex(draw);
+    struct mesa_tex_surface *mr = (read == draw) ? md : find_mesa_tex(read);
+    if (md || mr) {
+        EGLSurface real_draw = draw, real_read = read;
+        if (md) {
+            pthread_mutex_lock(&md->lock);
+            if (ctx) {
+                int w = 0, h = 0;
+                mesa_tex_query_win_size(md->win, &w, &h);
+                mesa_tex_resize_pbuf_locked(md, w, h, NULL);
+            }
+            real_draw = md->pbuf;
+            pthread_mutex_unlock(&md->lock);
+        }
+        if (mr == md && md) {
+            real_read = real_draw;
+        } else if (mr) {
+            pthread_mutex_lock(&mr->lock);
+            if (ctx) {
+                int w = 0, h = 0;
+                mesa_tex_query_win_size(mr->win, &w, &h);
+                mesa_tex_resize_pbuf_locked(mr, w, h, NULL);
+            }
+            real_read = mr->pbuf;
+            pthread_mutex_unlock(&mr->lock);
+        }
+        CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface,EGLSurface,EGLContext),fn,"eglMakeCurrent");
+        if(!fn)return unsupported(0x3001);
+        EGLBoolean result=fn(d,real_draw,real_read,ctx);
+        if(result){g_sd_bound_ctx=ctx;g_sd_bound_draw=ctx?draw:NULL;g_sd_ctx_tracked=1;g_sd_rot_fbo=0;}
+        return result;
+    }
+    if(is_texture_surface(draw)||is_texture_surface(read)){
+        EGLBoolean(*vfn)(EGLDisplay,EGLSurface,EGLSurface,EGLContext)=vendor_egl_entry("eglMakeCurrent");
+        if(vfn){
+            EGLBoolean result=vfn(d,draw,read,ctx);
+            if(result){g_sd_bound_ctx=ctx;g_sd_bound_draw=ctx?draw:NULL;g_sd_ctx_tracked=1;g_sd_rot_fbo=0;}
+            return result;
+        }
+    }
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface,EGLSurface,EGLContext),fn,"eglMakeCurrent");
     if(!fn)return unsupported(0x3001);
     wm_rdlock();
     EGLBoolean result=fn(d,draw,read,ctx);
     wm_rdunlock();
-    if(result){g_sd_bound_ctx=ctx;g_sd_ctx_tracked=1;}
+    if(result){
+        g_sd_bound_ctx=ctx;
+        g_sd_bound_draw=ctx?draw:NULL;
+        g_sd_ctx_tracked=1;
+        if(ctx&&draw)rot_sync_current_surface(draw,ctx);
+        else g_sd_rot_fbo=0;
+    }
     return result;
+}
+EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw){
+    CACHED_ENTRY(EGLSurface(*)(EGLint),fn,"eglGetCurrentSurface");
+    if(!fn){unsupported(0x3001);return NULL;}
+    EGLSurface cur=fn(readdraw);
+    if(!cur||has_hybris_egl())return cur;
+    EGLSurface wrapped=find_mesa_tex_by_pbuf(cur);
+    return wrapped?wrapped:cur;
 }
 EGLBoolean bionic_eglDestroyContext(EGLDisplay d,EGLContext ctx){
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLContext),fn,"eglDestroyContext");
     if(!fn)return unsupported(0x3001);
+    if(!has_hybris_egl()&&g_sd_bound_ctx==ctx){
+        mesa_drain_before_surface_change();
+    }
     wm_wrlock();
     EGLBoolean result=fn(d,ctx);
     wm_wrunlock();
@@ -253,21 +841,25 @@ EGLBoolean bionic_eglDestroyContext(EGLDisplay d,EGLContext ctx){
 EGLBoolean bionic_eglReleaseThread(void){
     CACHED_ENTRY(EGLBoolean(*)(void),fn,"eglReleaseThread");
     if(!fn)return unsupported(0x3001);
+    if(!has_hybris_egl()&&g_sd_bound_ctx!=NULL){
+        mesa_drain_before_surface_change();
+    }
     EGLBoolean result=fn();
-    if(result){g_sd_bound_ctx=NULL;g_sd_ctx_tracked=1;}
+    if(result){g_sd_bound_ctx=NULL;g_sd_bound_draw=NULL;g_sd_ctx_tracked=1;g_sd_rot_fbo=0;}
     return result;
 }
-/* Android's EGLImpl asks for display initialization references. The host API
- * initializes a display idempotently; expose its actual initialized state. */
-int bionic__ZN7android18egl_get_init_countEPv(void *d){int result=0;pthread_mutex_lock(&displays_lock);for(struct display_state *s=displays;s;s=s->next)if(s->display==d){result=s->initialized;break;}pthread_mutex_unlock(&displays_lock);return result;}
+/* Android's EGLImpl asks for display initialization references. Expose the
+ * actual per-display reference count maintained by bionic_eglInitialize/Terminate. */
+int bionic__ZN7android18egl_get_init_countEPv(void *d){int result=0;pthread_mutex_lock(&displays_lock);for(struct display_state *s=displays;s;s=s->next)if(s->display==d){result=s->refs;break;}pthread_mutex_unlock(&displays_lock);return result;}
 /* This Android-only hint selects Android's disk shader cache. Host drivers
  * manage their own caches; never pass Android cache files into libhybris. */
 void bionic__ZN7android22egl_set_cache_filenameEPKc(const char *filename){(void)filename;fprintf(stderr,"SAILDROID_EGL_CACHE=host-managed|android-cache-file=unused\n");}
 EGLDisplay bionic_eglGetDisplay(void *native) {
     CACHED_ENTRY(EGLDisplay(*)(void*),fn,"eglGetDisplay");
     if(!fn){unsupported(0x3001);return NULL;}
+    int is_hwui_default=0;
     if(!native){
-        if(hwui_display)native=hwui_display();
+        if(hwui_display){native=hwui_display();if(native)is_hwui_default=1;}
         /* Service processes may use offscreen EGL before their first Activity
          * installs the HWUI callbacks. libhybris maps the vendor's one EGL
          * display on its FIRST call, so reserve our Wayland connection here. */
@@ -277,30 +869,62 @@ EGLDisplay bionic_eglGetDisplay(void *native) {
             void *library=dlopen(path,RTLD_NOW|RTLD_LOCAL);
             void *(*reserve)(void)=library?dlsym(library,"sd_window_gpu_display"):NULL;
             if(!reserve||!(native=reserve())){unsupported(0x3001);return NULL;}
+            is_hwui_default=1;
             fprintf(stderr,"SDHWUI=early_egl_display|native=%p|toplevel=false\n",native);
         }
     }
-    wm_wrlock();EGLDisplay result=fn(native);wm_wrunlock();return result;
+    wm_wrlock();EGLDisplay result=fn(native);wm_wrunlock();
+    if(result&&is_hwui_default){
+        __atomic_store_n(&hwui_egl_display,result,__ATOMIC_RELEASE);
+    }
+    return result;
 }
 /* Successful submissions to each actual HWUI/Wayland queue. These are
  * submission counters, not display presentation timestamps. */
 struct queue_frames {int id;uint64_t frames;struct queue_frames *next;};
-struct surface_queue {EGLSurface surface;void *native_window;int id;uint64_t gen;uint64_t swaps_since_reset;int interval_zeroed;struct surface_queue *next;};
+struct surface_queue {
+    EGLSurface surface;
+    void *native_window;
+    int id;
+    uint64_t gen;
+    uint64_t swaps_since_reset;
+    int interval_zeroed;
+    int egl_alpha_size;
+    int force_opaque;
+    int rot_mode;
+    int rot_lw, rot_lh;
+    EGLContext rot_ctx;
+    GLuint rot_fbo;
+    GLuint rot_tex;
+    GLuint rot_rbo;
+    GLuint rot_prog;
+    GLuint rot_vbo;
+    GLuint rot_vao;
+    GLint rot_tex_loc;
+    GLint rot_force_alpha_loc;
+    int rot_blit_logged;
+    struct surface_queue *next;
+};
 static pthread_mutex_t frames_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct queue_frames *queue_frames;
 static struct surface_queue *surface_queues;
 static int unzeroed_surface_count;
+static int has_active_hwui_surfaces(void){pthread_mutex_lock(&frames_lock);int active=(surface_queues!=NULL);pthread_mutex_unlock(&frames_lock);return active;}
 static struct queue_frames *queue_frame(int id){for(struct queue_frames *q=queue_frames;q;q=q->next)if(q->id==id)return q;struct queue_frames *q=calloc(1,sizeof(*q));if(q){q->id=id;q->next=queue_frames;queue_frames=q;}return q;}
-static int remember_queue(EGLSurface surface, void *native_window, int id, uint64_t gen) {
+static int rot_query_opaque(int id);
+static int remember_queue(EGLSurface surface, void *native_window, int id, uint64_t gen, int alpha_size) {
+    int opaque = (alpha_size == 0) || rot_query_opaque(id);
     pthread_mutex_lock(&frames_lock);
-    struct surface_queue *queue = malloc(sizeof(*queue));
+    struct surface_queue *queue = calloc(1, sizeof(*queue));
     if (queue) {
         queue->surface = surface;
         queue->native_window = native_window;
         queue->id = id;
         queue->gen = gen;
-        queue->swaps_since_reset = 0;
-        queue->interval_zeroed = 0;
+        queue->egl_alpha_size = alpha_size;
+        queue->force_opaque = opaque;
+        queue->rot_tex_loc = -1;
+        queue->rot_force_alpha_loc = -1;
         queue->next = surface_queues;
         surface_queues = queue;
         __atomic_fetch_add(&unzeroed_surface_count, 1, __ATOMIC_RELEASE);
@@ -308,6 +932,1116 @@ static int remember_queue(EGLSurface surface, void *native_window, int id, uint6
     }
     pthread_mutex_unlock(&frames_lock);
     return queue != NULL;
+}
+/* ------------------------------------------------------------------------
+ * Zero-CPU-copy GPU FBO rotation for landscape Android windows on portrait
+ * Wayland panels (Sailfish OS Lipstick Qt 5.6.3 does not rotate GL textures
+ * via wl_surface_set_buffer_transform). Zero overhead in portrait (rot==0).
+ * --------------------------------------------------------------------- */
+static int rot_query_geometry(int id, int *lw, int *lh, int *pw, int *ph, int *rot) {
+    static int (*qfn_cached)(int, int *, int *, int *, int *, int *);
+    int (*qfn)(int, int *, int *, int *, int *, int *) = __atomic_load_n(&qfn_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!qfn, 0)) {
+        qfn = sdwindow_symbol("sd_window_gpu_logical_geometry");
+        if (qfn) __atomic_store_n(&qfn_cached, qfn, __ATOMIC_RELEASE);
+    }
+    return qfn ? qfn(id, lw, lh, pw, ph, rot) : -1;
+}
+static int rot_query_opaque(int id) {
+    static int (*ofn_cached)(int);
+    int (*ofn)(int) = __atomic_load_n(&ofn_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!ofn, 0)) {
+        ofn = sdwindow_symbol("sd_window_gpu_is_opaque");
+        if (ofn) __atomic_store_n(&ofn_cached, ofn, __ATOMIC_RELEASE);
+    }
+    return ofn ? ofn(id) : 0;
+}
+static int sd_rot_fbo_is_bound(GLenum target) {
+    if (!g_sd_rot_fbo) return 0;
+    CACHED_ENTRY(void (*)(GLenum, GLint *), p_glGetIntegerv, "glGetIntegerv");
+    if (!p_glGetIntegerv) return 0;
+    GLint cur = 0;
+    GLenum pname = (target == 0x8CA8 /* GL_READ_FRAMEBUFFER */) ? 0x8CAA : 0x8CA6;
+    p_glGetIntegerv(pname, &cur);
+    return (GLuint)cur == g_sd_rot_fbo;
+}
+static GLenum sd_rot_translate_attachment(GLenum a) {
+    if (a == 0x0405 /* GL_BACK */ || a == 0x1800 /* GL_COLOR */) return 0x8CE0 /* GL_COLOR_ATTACHMENT0 */;
+    if (a == 0x1801 /* GL_DEPTH */) return 0x8D00 /* GL_DEPTH_ATTACHMENT */;
+    if (a == 0x1802 /* GL_STENCIL */) return 0x8D20 /* GL_STENCIL_ATTACHMENT */;
+    return a;
+}
+static const GLenum *sd_rot_translate_attachments(GLsizei n, const GLenum *in, GLenum *scratch, GLsizei cap) {
+    if (n <= 0 || !in || n > cap) return in;
+    int changed = 0;
+    for (GLsizei i = 0; i < n; i++) {
+        GLenum a = in[i];
+        GLenum t = sd_rot_translate_attachment(a);
+        scratch[i] = t;
+        if (t != a) changed = 1;
+    }
+    return changed ? scratch : in;
+}
+static const GLenum *sd_rot_translate_draw_buffers(GLsizei n, const GLenum *in, GLenum *scratch, GLsizei cap) {
+    if (n <= 0 || !in || n > cap) return in;
+    int changed = 0;
+    for (GLsizei i = 0; i < n; i++) {
+        if (in[i] == 0x0405 /* GL_BACK */) {
+            scratch[i] = 0x8CE0 /* GL_COLOR_ATTACHMENT0 */;
+            changed = 1;
+        } else {
+            scratch[i] = in[i];
+        }
+    }
+    return changed ? scratch : in;
+}
+static void rot_delete_gl_resources(GLuint fbo, GLuint tex, GLuint rbo, GLuint prog, GLuint vbo, GLuint vao) {
+    if (fbo) { CACHED_ENTRY(void (*)(GLsizei, const GLuint *), fn, "glDeleteFramebuffers"); if (fn) fn(1, &fbo); }
+    if (tex) { CACHED_ENTRY(void (*)(GLsizei, const GLuint *), fn, "glDeleteTextures"); if (fn) fn(1, &tex); }
+    if (rbo) { CACHED_ENTRY(void (*)(GLsizei, const GLuint *), fn, "glDeleteRenderbuffers"); if (fn) fn(1, &rbo); }
+    if (prog) { CACHED_ENTRY(void (*)(GLuint), fn, "glDeleteProgram"); if (fn) fn(prog); }
+    if (vbo) { CACHED_ENTRY(void (*)(GLsizei, const GLuint *), fn, "glDeleteBuffers"); if (fn) fn(1, &vbo); }
+    if (vao) { CACHED_ENTRY_OPT(void (*)(GLsizei, const GLuint *), fn, "glDeleteVertexArrays"); if (fn) fn(1, &vao); }
+}
+static GLuint rot_compile_program(GLint *tex_loc_out, GLint *force_alpha_loc_out) {
+    CACHED_ENTRY(GLuint (*)(GLenum), p_create_sh, "glCreateShader");
+    CACHED_ENTRY(void (*)(GLuint, GLsizei, const GLchar *const*, const GLint *), p_sh_src, "glShaderSource");
+    CACHED_ENTRY(void (*)(GLuint), p_compile, "glCompileShader");
+    CACHED_ENTRY(void (*)(GLuint, GLenum, GLint *), p_sh_iv, "glGetShaderiv");
+    CACHED_ENTRY(void (*)(GLuint), p_del_sh, "glDeleteShader");
+    CACHED_ENTRY(GLuint (*)(void), p_create_prog, "glCreateProgram");
+    CACHED_ENTRY(void (*)(GLuint, GLuint), p_attach, "glAttachShader");
+    CACHED_ENTRY(void (*)(GLuint, GLuint, const GLchar *), p_bind_attr, "glBindAttribLocation");
+    CACHED_ENTRY(void (*)(GLuint), p_link, "glLinkProgram");
+    CACHED_ENTRY(void (*)(GLuint, GLenum, GLint *), p_prog_iv, "glGetProgramiv");
+    CACHED_ENTRY(void (*)(GLuint), p_del_prog, "glDeleteProgram");
+    CACHED_ENTRY(GLint (*)(GLuint, const GLchar *), p_uni_loc, "glGetUniformLocation");
+    if (!p_create_sh || !p_sh_src || !p_compile || !p_sh_iv || !p_del_sh ||
+        !p_create_prog || !p_attach || !p_bind_attr || !p_link || !p_prog_iv || !p_del_prog || !p_uni_loc) {
+        return 0;
+    }
+    static const char *vs_src =
+        "attribute vec2 aPos;\n"
+        "attribute vec2 aUv;\n"
+        "varying vec2 vUv;\n"
+        "void main(){ vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+    static const char *fs_src =
+        "precision mediump float;\n"
+        "varying vec2 vUv;\n"
+        "uniform sampler2D uTex;\n"
+        "uniform float uForceAlpha;\n"
+        "void main(){ vec4 c = texture2D(uTex, vUv); gl_FragColor = vec4(c.rgb, max(c.a, uForceAlpha)); }\n";
+    GLuint vs = p_create_sh(0x8B31 /* GL_VERTEX_SHADER */);
+    GLuint fs = p_create_sh(0x8B30 /* GL_FRAGMENT_SHADER */);
+    if (!vs || !fs) { if (vs) p_del_sh(vs); if (fs) p_del_sh(fs); return 0; }
+    p_sh_src(vs, 1, &vs_src, NULL);
+    p_compile(vs);
+    p_sh_src(fs, 1, &fs_src, NULL);
+    p_compile(fs);
+    GLint ok_v = 0, ok_f = 0;
+    p_sh_iv(vs, 0x8B81 /* GL_COMPILE_STATUS */, &ok_v);
+    p_sh_iv(fs, 0x8B81 /* GL_COMPILE_STATUS */, &ok_f);
+    if (!ok_v || !ok_f) { p_del_sh(vs); p_del_sh(fs); return 0; }
+    GLuint prog = p_create_prog();
+    if (!prog) { p_del_sh(vs); p_del_sh(fs); return 0; }
+    p_attach(prog, vs);
+    p_attach(prog, fs);
+    p_bind_attr(prog, 0, "aPos");
+    p_bind_attr(prog, 1, "aUv");
+    p_link(prog);
+    p_del_sh(vs);
+    p_del_sh(fs);
+    GLint ok_p = 0;
+    p_prog_iv(prog, 0x8B82 /* GL_LINK_STATUS */, &ok_p);
+    if (!ok_p) { p_del_prog(prog); return 0; }
+    *tex_loc_out = p_uni_loc(prog, "uTex");
+    *force_alpha_loc_out = p_uni_loc(prog, "uForceAlpha");
+    return prog;
+}
+static void rot_unbind_stale_on_non_window(void) {
+    GLuint old_rot = g_sd_rot_fbo;
+    g_sd_rot_fbo = 0;
+    if (!old_rot) return;
+    CACHED_ENTRY(void (*)(GLenum, GLint *), p_get_iv, "glGetIntegerv");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_fbo, "glBindFramebuffer");
+    CACHED_ENTRY_OPT(void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum), p_blit, "glBlitFramebuffer");
+    if (!p_get_iv || !p_bind_fbo) return;
+    GLint cur_draw = 0, cur_read = 0;
+    p_get_iv(0x8CA6, &cur_draw);
+    if (p_blit) p_get_iv(0x8CAA, &cur_read); else cur_read = cur_draw;
+    if ((GLuint)cur_draw == old_rot && (GLuint)cur_read == old_rot) {
+        p_bind_fbo(0x8D40, 0);
+    } else {
+        if ((GLuint)cur_draw == old_rot) p_bind_fbo(p_blit ? 0x8CA9 : 0x8D40, 0);
+        if (p_blit && (GLuint)cur_read == old_rot) p_bind_fbo(0x8CA8, 0);
+    }
+}
+static void rot_sync_current_surface(EGLSurface surface, EGLContext ctx) {
+    if (!surface || !ctx) { g_sd_rot_fbo = 0; return; }
+    int id = 0, old_mode = 0, old_lw = 0, old_lh = 0;
+    EGLContext old_ctx = NULL;
+    GLuint fbo = 0, tex = 0, rbo = 0, prog = 0, vbo = 0, vao = 0;
+    GLint tex_loc = -1, force_alpha_loc = -1;
+    int found = 0;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *s = surface_queues; s; s = s->next) {
+        if (s->surface == surface) {
+            id = s->id;
+            old_mode = s->rot_mode;
+            old_lw = s->rot_lw;
+            old_lh = s->rot_lh;
+            old_ctx = s->rot_ctx;
+            fbo = s->rot_fbo;
+            tex = s->rot_tex;
+            rbo = s->rot_rbo;
+            prog = s->rot_prog;
+            vbo = s->rot_vbo;
+            vao = s->rot_vao;
+            tex_loc = s->rot_tex_loc;
+            force_alpha_loc = s->rot_force_alpha_loc;
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    if (!found) { rot_unbind_stale_on_non_window(); return; }
+
+    int lw = 0, lh = 0, pw = 0, ph = 0, rot = 0;
+    if (rot_query_geometry(id, &lw, &lh, &pw, &ph, &rot) != 0) rot = 0;
+
+    if (rot != 1 && rot != 3) {
+        g_sd_rot_fbo = 0;
+        if (old_mode == 0 && fbo == 0) return;
+        CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_fbo, "glBindFramebuffer");
+        CACHED_ENTRY(void (*)(GLint, GLint, GLsizei, GLsizei), p_vp, "glViewport");
+        if (p_bind_fbo) p_bind_fbo(0x8D40 /* GL_FRAMEBUFFER */, 0);
+        if (old_ctx == ctx) rot_delete_gl_resources(fbo, tex, rbo, prog, vbo, vao);
+        if (p_vp && pw > 0 && ph > 0) p_vp(0, 0, pw, ph);
+        pthread_mutex_lock(&frames_lock);
+        for (struct surface_queue *s = surface_queues; s; s = s->next) {
+            if (s->surface == surface) {
+                s->rot_mode = 0; s->rot_lw = 0; s->rot_lh = 0; s->rot_ctx = NULL;
+                s->rot_fbo = 0; s->rot_tex = 0; s->rot_rbo = 0; s->rot_prog = 0; s->rot_vbo = 0; s->rot_vao = 0;
+                s->rot_tex_loc = -1; s->rot_force_alpha_loc = -1; s->rot_blit_logged = 0;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&frames_lock);
+        return;
+    }
+
+    if (lw < 1) lw = 1;
+    if (lh < 1) lh = 1;
+    CACHED_ENTRY(void (*)(GLenum, GLint *), p_get_iv, "glGetIntegerv");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_fbo, "glBindFramebuffer");
+    CACHED_ENTRY_OPT(void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum), p_blit, "glBlitFramebuffer");
+    if (!p_get_iv || !p_bind_fbo) { g_sd_rot_fbo = 0; return; }
+    int has_es3_fbo = (p_blit != NULL);
+
+    if (old_ctx == ctx && fbo != 0 && old_lw == lw && old_lh == lh) {
+        g_sd_rot_fbo = fbo;
+        if (old_mode != rot) {
+            pthread_mutex_lock(&frames_lock);
+            for (struct surface_queue *s = surface_queues; s; s = s->next) {
+                if (s->surface == surface) { s->rot_mode = rot; break; }
+            }
+            pthread_mutex_unlock(&frames_lock);
+        }
+        GLint cur_draw = 0, cur_read = 0;
+        p_get_iv(0x8CA6, &cur_draw);
+        if (has_es3_fbo) p_get_iv(0x8CAA, &cur_read); else cur_read = cur_draw;
+        if (cur_draw == 0 && cur_read == 0) {
+            p_bind_fbo(0x8D40, fbo);
+        } else {
+            if (cur_draw == 0) p_bind_fbo(has_es3_fbo ? 0x8CA9 : 0x8D40, fbo);
+            if (has_es3_fbo && cur_read == 0) p_bind_fbo(0x8CA8, fbo);
+        }
+        return;
+    }
+
+    CACHED_ENTRY(void (*)(GLsizei, GLuint *), p_gen_fbo, "glGenFramebuffers");
+    CACHED_ENTRY(void (*)(GLsizei, GLuint *), p_gen_tex, "glGenTextures");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_tex, "glBindTexture");
+    CACHED_ENTRY(void (*)(GLenum, GLenum, GLint), p_tex_pi, "glTexParameteri");
+    CACHED_ENTRY(void (*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *), p_tex_img, "glTexImage2D");
+    CACHED_ENTRY(void (*)(GLsizei, GLuint *), p_gen_rbo, "glGenRenderbuffers");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_rbo, "glBindRenderbuffer");
+    CACHED_ENTRY(void (*)(GLenum, GLenum, GLsizei, GLsizei), p_rbo_store, "glRenderbufferStorage");
+    CACHED_ENTRY(void (*)(GLenum, GLenum, GLenum, GLuint, GLint), p_fbo_tex, "glFramebufferTexture2D");
+    CACHED_ENTRY(void (*)(GLenum, GLenum, GLenum, GLuint), p_fbo_rbo, "glFramebufferRenderbuffer");
+    CACHED_ENTRY(GLenum (*)(GLenum), p_chk_fbo, "glCheckFramebufferStatus");
+    CACHED_ENTRY(void (*)(GLsizei, GLuint *), p_gen_buf, "glGenBuffers");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_buf, "glBindBuffer");
+    CACHED_ENTRY(void (*)(GLenum, GLsizeiptr, const void *, GLenum), p_buf_data, "glBufferData");
+    CACHED_ENTRY(void (*)(GLuint), p_en_attr, "glEnableVertexAttribArray");
+    CACHED_ENTRY(void (*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *), p_attr_ptr, "glVertexAttribPointer");
+    CACHED_ENTRY(void (*)(GLint, GLint, GLsizei, GLsizei), p_vp, "glViewport");
+    CACHED_ENTRY(void (*)(GLint, GLint, GLsizei, GLsizei), p_sc, "glScissor");
+    CACHED_ENTRY_OPT(void (*)(GLsizei, GLuint *), p_gen_vao, "glGenVertexArrays");
+    CACHED_ENTRY_OPT(void (*)(GLuint), p_bind_vao, "glBindVertexArray");
+    if (!p_gen_fbo || !p_gen_tex || !p_bind_tex || !p_tex_pi || !p_tex_img ||
+        !p_gen_rbo || !p_bind_rbo || !p_rbo_store || !p_fbo_tex || !p_fbo_rbo ||
+        !p_chk_fbo || !p_gen_buf || !p_bind_buf || !p_buf_data || !p_en_attr || !p_attr_ptr) {
+        g_sd_rot_fbo = 0;
+        return;
+    }
+
+    GLint prev_draw = 0, prev_read = 0, prev_tex = 0, prev_rbo = 0, prev_vbo = 0, prev_vao = 0, prev_pbo = 0;
+    p_get_iv(0x8CA6, &prev_draw);
+    if (has_es3_fbo) p_get_iv(0x8CAA, &prev_read); else prev_read = prev_draw;
+    p_get_iv(0x8069 /* GL_TEXTURE_BINDING_2D */, &prev_tex);
+    p_get_iv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &prev_rbo);
+    p_get_iv(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &prev_vbo);
+    if (has_es3_fbo) {
+        p_get_iv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &prev_pbo);
+        if (prev_pbo) p_bind_buf(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, 0);
+    }
+    if (p_bind_vao) p_get_iv(0x85B5 /* GL_VERTEX_ARRAY_BINDING */, &prev_vao);
+
+    GLuint old_fbo_for_restore = (old_ctx == ctx) ? fbo : 0;
+    if (old_ctx != ctx) {
+        fbo = tex = rbo = prog = vbo = vao = 0;
+        tex_loc = -1;
+        force_alpha_loc = -1;
+    }
+    if (!tex) p_gen_tex(1, &tex);
+    p_bind_tex(0x0DE1 /* GL_TEXTURE_2D */, tex);
+    p_tex_pi(0x0DE1, 0x2801 /* MIN_FILTER */, 0x2600 /* GL_NEAREST */);
+    p_tex_pi(0x0DE1, 0x2800 /* MAG_FILTER */, 0x2600 /* GL_NEAREST */);
+    p_tex_pi(0x0DE1, 0x2802 /* WRAP_S */, 0x812F /* CLAMP_TO_EDGE */);
+    p_tex_pi(0x0DE1, 0x2803 /* WRAP_T */, 0x812F /* CLAMP_TO_EDGE */);
+    p_tex_img(0x0DE1, 0, 0x1908 /* GL_RGBA */, lw, lh, 0, 0x1908, 0x1401 /* GL_UNSIGNED_BYTE */, NULL);
+    if (has_es3_fbo && prev_pbo) p_bind_buf(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, (GLuint)prev_pbo);
+
+    if (!rbo) p_gen_rbo(1, &rbo);
+    p_bind_rbo(0x8D41 /* GL_RENDERBUFFER */, rbo);
+    p_rbo_store(0x8D41, 0x88F0 /* GL_DEPTH24_STENCIL8 */, lw, lh);
+
+    if (!fbo) p_gen_fbo(1, &fbo);
+    p_bind_fbo(0x8D40 /* GL_FRAMEBUFFER */, fbo);
+    p_fbo_tex(0x8D40, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, 0x0DE1, tex, 0);
+    p_fbo_rbo(0x8D40, 0x8D00 /* GL_DEPTH_ATTACHMENT */, 0x8D41, rbo);
+    p_fbo_rbo(0x8D40, 0x8D20 /* GL_STENCIL_ATTACHMENT */, 0x8D41, rbo);
+    if (p_chk_fbo(0x8D40) != 0x8CD5 /* GL_FRAMEBUFFER_COMPLETE */) {
+        p_fbo_rbo(0x8D40, 0x8D20, 0x8D41, 0);
+        p_rbo_store(0x8D41, 0x81A5 /* GL_DEPTH_COMPONENT16 */, lw, lh);
+        p_fbo_rbo(0x8D40, 0x8D00, 0x8D41, rbo);
+        if (p_chk_fbo(0x8D40) != 0x8CD5) {
+            p_fbo_rbo(0x8D40, 0x8D00, 0x8D41, 0);
+        }
+    }
+    GLenum status = p_chk_fbo(0x8D40);
+    if (status == 0x8CD5 && !prog) {
+        prog = rot_compile_program(&tex_loc, &force_alpha_loc);
+    }
+    if (status == 0x8CD5 && prog && !vbo) {
+        /* Vertices 0..3: ROTATION_90 (earpiece LEFT); vertices 4..7: ROTATION_270 (earpiece RIGHT). */
+        static const GLfloat quad_verts[32] = {
+            -1.0f, -1.0f,  1.0f, 0.0f,
+             1.0f, -1.0f,  1.0f, 1.0f,
+            -1.0f,  1.0f,  0.0f, 0.0f,
+             1.0f,  1.0f,  0.0f, 1.0f,
+            -1.0f, -1.0f,  0.0f, 1.0f,
+             1.0f, -1.0f,  0.0f, 0.0f,
+            -1.0f,  1.0f,  1.0f, 1.0f,
+             1.0f,  1.0f,  1.0f, 0.0f,
+        };
+        p_gen_buf(1, &vbo);
+        if (p_gen_vao && p_bind_vao) {
+            p_gen_vao(1, &vao);
+            p_bind_vao(vao);
+        }
+        p_bind_buf(0x8892 /* GL_ARRAY_BUFFER */, vbo);
+        p_buf_data(0x8892, sizeof(quad_verts), quad_verts, 0x88E4 /* GL_STATIC_DRAW */);
+        if (vao) {
+            p_en_attr(0);
+            p_attr_ptr(0, 2, 0x1406 /* GL_FLOAT */, 0, 16, (const void *)0);
+            p_en_attr(1);
+            p_attr_ptr(1, 2, 0x1406 /* GL_FLOAT */, 0, 16, (const void *)8);
+        }
+    }
+
+    p_bind_tex(0x0DE1, (GLuint)prev_tex);
+    p_bind_rbo(0x8D41, (GLuint)prev_rbo);
+    p_bind_buf(0x8892, (GLuint)prev_vbo);
+    if (p_bind_vao) p_bind_vao((GLuint)prev_vao);
+
+    if (status != 0x8CD5 || !prog || !vbo) {
+        p_bind_fbo(0x8D40, (GLuint)prev_draw);
+        rot_delete_gl_resources(fbo, tex, rbo, prog, vbo, vao);
+        g_sd_rot_fbo = 0;
+        fprintf(stderr, "SDHWUI=rot_fbo_failed|id=%d|status=0x%x|prog=%u\n", id, status, prog);
+        return;
+    }
+
+    GLuint next_draw = (prev_draw == 0 || (GLuint)prev_draw == old_fbo_for_restore) ? fbo : (GLuint)prev_draw;
+    GLuint next_read = (prev_read == 0 || (GLuint)prev_read == old_fbo_for_restore) ? fbo : (GLuint)prev_read;
+    if (next_draw == next_read || !has_es3_fbo) {
+        p_bind_fbo(0x8D40, next_draw);
+    } else {
+        p_bind_fbo(0x8CA9, next_draw);
+        p_bind_fbo(0x8CA8, next_read);
+    }
+    if (prev_draw == 0 || (GLuint)prev_draw == old_fbo_for_restore) {
+        if (p_vp) p_vp(0, 0, lw, lh);
+        if (p_sc) p_sc(0, 0, lw, lh);
+    }
+
+    g_sd_rot_fbo = fbo;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *s = surface_queues; s; s = s->next) {
+        if (s->surface == surface) {
+            s->rot_mode = rot;
+            s->rot_lw = lw;
+            s->rot_lh = lh;
+            s->rot_ctx = ctx;
+            s->rot_fbo = fbo;
+            s->rot_tex = tex;
+            s->rot_rbo = rbo;
+            s->rot_prog = prog;
+            s->rot_vbo = vbo;
+            s->rot_vao = vao;
+            s->rot_tex_loc = tex_loc;
+            s->rot_force_alpha_loc = force_alpha_loc;
+            s->rot_blit_logged = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    fprintf(stderr, "SDHWUI=rot_fbo_ready|id=%d|rot=%d|logical=%dx%d|physical=%dx%d|fbo=%u\n",
+            id, rot, lw, lh, pw, ph, fbo);
+}
+static void opaque_alpha_fix_before_swap(EGLDisplay d, EGLSurface surface) {
+    (void)d;
+    if (has_hybris_egl() || !g_sd_bound_ctx || surface != g_sd_bound_draw) return;
+    int id = 0, alpha_bits = 0, force_opaque = 0;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *s = surface_queues; s; s = s->next) {
+        if (s->surface == surface) {
+            id = s->id;
+            alpha_bits = s->egl_alpha_size;
+            force_opaque = s->force_opaque;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    if (!id || alpha_bits <= 0) return;
+    if (!force_opaque) {
+        force_opaque = rot_query_opaque(id);
+        if (!force_opaque) return;
+        pthread_mutex_lock(&frames_lock);
+        for (struct surface_queue *s = surface_queues; s; s = s->next) {
+            if (s->surface == surface) { s->force_opaque = 1; break; }
+        }
+        pthread_mutex_unlock(&frames_lock);
+    }
+    CACHED_ENTRY(void (*)(GLenum, GLint *), p_get_iv, "glGetIntegerv");
+    CACHED_ENTRY(void (*)(GLenum, GLboolean *), p_get_bv, "glGetBooleanv");
+    CACHED_ENTRY(void (*)(GLenum, GLfloat *), p_get_fv, "glGetFloatv");
+    CACHED_ENTRY(GLboolean (*)(GLenum), p_is_en, "glIsEnabled");
+    CACHED_ENTRY(void (*)(GLenum), p_en, "glEnable");
+    CACHED_ENTRY(void (*)(GLenum), p_dis, "glDisable");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_fbo, "glBindFramebuffer");
+    CACHED_ENTRY(void (*)(GLboolean, GLboolean, GLboolean, GLboolean), p_cmask, "glColorMask");
+    CACHED_ENTRY(void (*)(GLfloat, GLfloat, GLfloat, GLfloat), p_ccolor, "glClearColor");
+    CACHED_ENTRY(void (*)(GLbitfield), p_clear, "glClear");
+    CACHED_ENTRY_OPT(void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum), p_blit, "glBlitFramebuffer");
+    if (!p_get_iv || !p_get_bv || !p_get_fv || !p_is_en || !p_en || !p_dis ||
+        !p_bind_fbo || !p_cmask || !p_ccolor || !p_clear) return;
+    int has_es3 = (p_blit != NULL);
+    GLint prev_draw = 0;
+    GLboolean prev_cmask[4] = {1, 1, 1, 1};
+    GLfloat prev_ccolor[4] = {0.f, 0.f, 0.f, 0.f};
+    p_get_iv(0x8CA6, &prev_draw);
+    p_get_bv(0x0C23, prev_cmask);
+    p_get_fv(0x0C22 /* GL_COLOR_CLEAR_VALUE */, prev_ccolor);
+    GLboolean prev_scissor = p_is_en(0x0C11);
+    GLboolean prev_discard = has_es3 ? p_is_en(0x8C89) : 0;
+    if (prev_draw != 0) p_bind_fbo(has_es3 ? 0x8CA9 : 0x8D40, 0);
+    if (prev_scissor) p_dis(0x0C11);
+    if (prev_discard) p_dis(0x8C89);
+    p_cmask(0, 0, 0, 1);
+    p_ccolor(0.f, 0.f, 0.f, 1.f);
+    p_clear(0x4000 /* GL_COLOR_BUFFER_BIT */);
+    p_ccolor(prev_ccolor[0], prev_ccolor[1], prev_ccolor[2], prev_ccolor[3]);
+    p_cmask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
+    if (prev_scissor) p_en(0x0C11);
+    if (prev_discard) p_en(0x8C89);
+    if (prev_draw != 0) p_bind_fbo(has_es3 ? 0x8CA9 : 0x8D40, (GLuint)prev_draw);
+}
+static int rot_blit_before_swap(EGLDisplay d, EGLSurface surface) {
+    int rot_mode = 0, id = 0, lw_saved = 0, lh_saved = 0, force_opaque = 0, alpha_bits = 0, blit_logged = 0;
+    EGLContext rot_ctx = NULL;
+    GLuint fbo = 0, tex = 0, prog = 0, vbo = 0, vao = 0;
+    GLint tex_loc = -1, force_alpha_loc = -1;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *s = surface_queues; s; s = s->next) {
+        if (s->surface == surface) {
+            id = s->id;
+            rot_mode = s->rot_mode;
+            lw_saved = s->rot_lw;
+            lh_saved = s->rot_lh;
+            force_opaque = s->force_opaque;
+            alpha_bits = s->egl_alpha_size;
+            blit_logged = s->rot_blit_logged;
+            rot_ctx = s->rot_ctx;
+            fbo = s->rot_fbo;
+            tex = s->rot_tex;
+            prog = s->rot_prog;
+            vbo = s->rot_vbo;
+            vao = s->rot_vao;
+            tex_loc = s->rot_tex_loc;
+            force_alpha_loc = s->rot_force_alpha_loc;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    if ((rot_mode != 1 && rot_mode != 3) || !fbo || !tex || !prog || !vbo ||
+        rot_ctx == NULL || rot_ctx != g_sd_bound_ctx) {
+        return 0;
+    }
+    if (!force_opaque && rot_query_opaque(id)) {
+        force_opaque = 1;
+        pthread_mutex_lock(&frames_lock);
+        for (struct surface_queue *s = surface_queues; s; s = s->next) {
+            if (s->surface == surface) { s->force_opaque = 1; break; }
+        }
+        pthread_mutex_unlock(&frames_lock);
+    }
+
+    int real_w = 0, real_h = 0;
+    CACHED_ENTRY(EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint *), p_qsurf, "eglQuerySurface");
+    if (p_qsurf) {
+        wm_rdlock();
+        (void)p_qsurf(d, surface, 0x3057, &real_w);
+        (void)p_qsurf(d, surface, 0x3056, &real_h);
+        wm_rdunlock();
+    }
+    if (real_w < 1 || real_h < 1) {
+        int lw = 0, lh = 0, rot = 0;
+        (void)rot_query_geometry(id, &lw, &lh, &real_w, &real_h, &rot);
+    }
+    if (real_w < 1 || real_h < 1) return 0;
+
+    CACHED_ENTRY(void (*)(GLenum, GLint *), p_get_iv, "glGetIntegerv");
+    CACHED_ENTRY(void (*)(GLenum, GLboolean *), p_get_bv, "glGetBooleanv");
+    CACHED_ENTRY(GLboolean (*)(GLenum), p_is_en, "glIsEnabled");
+    CACHED_ENTRY(void (*)(GLenum), p_en, "glEnable");
+    CACHED_ENTRY(void (*)(GLenum), p_dis, "glDisable");
+    CACHED_ENTRY(void (*)(GLboolean, GLboolean, GLboolean, GLboolean), p_cmask, "glColorMask");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_fbo, "glBindFramebuffer");
+    CACHED_ENTRY(void (*)(GLint, GLint, GLsizei, GLsizei), p_vp, "glViewport");
+    CACHED_ENTRY(void (*)(GLuint), p_use_prog, "glUseProgram");
+    CACHED_ENTRY(void (*)(GLenum), p_act_tex, "glActiveTexture");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_tex, "glBindTexture");
+    CACHED_ENTRY(void (*)(GLint, GLint), p_uni1i, "glUniform1i");
+    CACHED_ENTRY(void (*)(GLint, GLfloat), p_uni1f, "glUniform1f");
+    CACHED_ENTRY(void (*)(GLenum, GLint, GLsizei), p_draw, "glDrawArrays");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_buf, "glBindBuffer");
+    CACHED_ENTRY(void (*)(GLuint), p_en_attr, "glEnableVertexAttribArray");
+    CACHED_ENTRY(void (*)(GLuint), p_dis_attr, "glDisableVertexAttribArray");
+    CACHED_ENTRY(void (*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *), p_attr_ptr, "glVertexAttribPointer");
+    CACHED_ENTRY(void (*)(GLuint, GLenum, GLint *), p_get_attr_iv, "glGetVertexAttribiv");
+    CACHED_ENTRY_OPT(void (*)(GLuint, GLuint), p_bind_sampler, "glBindSampler");
+    CACHED_ENTRY_OPT(void (*)(GLuint), p_bind_vao, "glBindVertexArray");
+    CACHED_ENTRY_OPT(void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum), p_blit, "glBlitFramebuffer");
+    CACHED_ENTRY_OPT(void (*)(GLuint, GLbitfield), p_sample_maski, "glSampleMaski");
+    CACHED_ENTRY_OPT(void (*)(GLenum, GLsizei, const GLenum *), p_invalidate_fbo, "glInvalidateFramebuffer");
+    if (!p_get_iv || !p_get_bv || !p_is_en || !p_en || !p_dis || !p_cmask ||
+        !p_bind_fbo || !p_vp || !p_use_prog || !p_act_tex || !p_bind_tex || !p_uni1i || !p_draw) {
+        return 0;
+    }
+    int has_es3 = (p_blit != NULL);
+    int has_es31 = (p_sample_maski != NULL);
+
+    GLint prev_draw = 0, prev_read = 0, prev_prog = 0, prev_act = 0x84C0;
+    GLint prev_tex0 = 0, prev_sampler0 = 0, prev_vbo = 0, prev_vao = 0;
+    GLint prev_vp[4] = {0, 0, 0, 0};
+    GLboolean prev_cmask[4] = {1, 1, 1, 1};
+    p_get_iv(0x8CA6, &prev_draw);
+    if (has_es3) p_get_iv(0x8CAA, &prev_read); else prev_read = prev_draw;
+    p_get_iv(0x8B8D /* GL_CURRENT_PROGRAM */, &prev_prog);
+    p_get_iv(0x84E0 /* GL_ACTIVE_TEXTURE */, &prev_act);
+    p_get_iv(0x0BA2 /* GL_VIEWPORT */, prev_vp);
+    p_get_bv(0x0C23 /* GL_COLOR_WRITEMASK */, prev_cmask);
+    GLboolean prev_scissor = p_is_en(0x0C11);
+    GLboolean prev_blend = p_is_en(0x0BE2);
+    GLboolean prev_depth = p_is_en(0x0B71);
+    GLboolean prev_stencil = p_is_en(0x0B90);
+    GLboolean prev_cull = p_is_en(0x0B44);
+    GLboolean prev_a2c = p_is_en(0x809E /* GL_SAMPLE_ALPHA_TO_COVERAGE */);
+    GLboolean prev_scov = p_is_en(0x80A0 /* GL_SAMPLE_COVERAGE */);
+    GLboolean prev_smask = has_es31 ? p_is_en(0x8E51 /* GL_SAMPLE_MASK */) : 0;
+    GLboolean prev_discard = has_es3 ? p_is_en(0x8C89 /* GL_RASTERIZER_DISCARD */) : 0;
+
+    p_act_tex(0x84C0 /* GL_TEXTURE0 */);
+    p_get_iv(0x8069 /* GL_TEXTURE_BINDING_2D */, &prev_tex0);
+    if (has_es3 && p_bind_sampler) p_get_iv(0x8919 /* GL_SAMPLER_BINDING */, &prev_sampler0);
+    if (vao && p_bind_vao) {
+        p_get_iv(0x85B5 /* GL_VERTEX_ARRAY_BINDING */, &prev_vao);
+    } else {
+        p_get_iv(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &prev_vbo);
+    }
+    GLint prev_a0 = 0, prev_a1 = 0;
+    if ((!vao || !p_bind_vao) && p_get_attr_iv) {
+        p_get_attr_iv(0, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */, &prev_a0);
+        p_get_attr_iv(1, 0x8622, &prev_a1);
+    }
+
+    /* Discard scratch depth/stencil on the offscreen rotation FBO before
+     * leaving it, and discard the default framebuffer before the opaque
+     * fullscreen rotated quad, eliminating ~18.6 MB/frame of wasted GMEM tile
+     * resolve/unresolve bandwidth on Adreno/Mali tiled GPUs. */
+    if (has_es3 && p_invalidate_fbo && prev_draw == (GLint)fbo) {
+        static const GLenum rot_ds_atts[2] = {0x8D00 /* GL_DEPTH_ATTACHMENT */, 0x8D20 /* GL_STENCIL_ATTACHMENT */};
+        p_invalidate_fbo(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, 2, rot_ds_atts);
+    }
+    p_bind_fbo(0x8D40 /* GL_FRAMEBUFFER */, 0);
+    if (has_es3 && p_invalidate_fbo) {
+        static const GLenum def_atts[3] = {0x1800 /* GL_COLOR */, 0x1801 /* GL_DEPTH */, 0x1802 /* GL_STENCIL */};
+        p_invalidate_fbo(0x8D40 /* GL_FRAMEBUFFER */, 3, def_atts);
+    }
+    p_vp(0, 0, real_w, real_h);
+    if (prev_scissor) p_dis(0x0C11);
+    if (prev_blend) p_dis(0x0BE2);
+    if (prev_depth) p_dis(0x0B71);
+    if (prev_stencil) p_dis(0x0B90);
+    if (prev_cull) p_dis(0x0B44);
+    if (prev_a2c) p_dis(0x809E);
+    if (prev_scov) p_dis(0x80A0);
+    if (prev_smask) p_dis(0x8E51);
+    if (prev_discard) p_dis(0x8C89);
+    p_cmask(1, 1, 1, 1);
+
+    p_use_prog(prog);
+    p_bind_tex(0x0DE1, tex);
+    if (has_es3 && p_bind_sampler && prev_sampler0) p_bind_sampler(0, 0);
+    if (tex_loc >= 0) p_uni1i(tex_loc, 0);
+    if (force_alpha_loc >= 0 && p_uni1f) p_uni1f(force_alpha_loc, force_opaque ? 1.0f : 0.0f);
+    if (vao && p_bind_vao) {
+        p_bind_vao(vao);
+    } else if (p_bind_buf && p_en_attr && p_attr_ptr) {
+        p_bind_buf(0x8892, vbo);
+        p_en_attr(0);
+        p_attr_ptr(0, 2, 0x1406, 0, 16, (const void *)0);
+        p_en_attr(1);
+        p_attr_ptr(1, 2, 0x1406, 0, 16, (const void *)8);
+    }
+    p_draw(0x0005 /* GL_TRIANGLE_STRIP */, (rot_mode == 1) ? 0 : 4, 4);
+
+    if (vao && p_bind_vao) {
+        p_bind_vao((GLuint)prev_vao);
+    } else {
+        if (!prev_a0 && p_dis_attr) p_dis_attr(0);
+        if (!prev_a1 && p_dis_attr) p_dis_attr(1);
+        if (p_bind_buf) p_bind_buf(0x8892, (GLuint)prev_vbo);
+    }
+    if (has_es3 && p_bind_sampler && prev_sampler0) p_bind_sampler(0, (GLuint)prev_sampler0);
+    p_bind_tex(0x0DE1, (GLuint)prev_tex0);
+    if (prev_act != 0x84C0) p_act_tex((GLenum)prev_act);
+    p_use_prog((GLuint)prev_prog);
+    p_cmask(prev_cmask[0], prev_cmask[1], prev_cmask[2], prev_cmask[3]);
+    if (prev_scissor) p_en(0x0C11);
+    if (prev_blend) p_en(0x0BE2);
+    if (prev_depth) p_en(0x0B71);
+    if (prev_stencil) p_en(0x0B90);
+    if (prev_cull) p_en(0x0B44);
+    if (prev_a2c) p_en(0x809E);
+    if (prev_scov) p_en(0x80A0);
+    if (prev_smask) p_en(0x8E51);
+    if (prev_discard) p_en(0x8C89);
+    p_vp(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    if (prev_draw == prev_read || !has_es3) {
+        p_bind_fbo(0x8D40, (GLuint)prev_draw);
+    } else {
+        p_bind_fbo(0x8CA9, (GLuint)prev_draw);
+        p_bind_fbo(0x8CA8, (GLuint)prev_read);
+    }
+    if (!blit_logged) {
+        pthread_mutex_lock(&frames_lock);
+        for (struct surface_queue *s = surface_queues; s; s = s->next) {
+            if (s->surface == surface) { s->rot_blit_logged = 1; break; }
+        }
+        pthread_mutex_unlock(&frames_lock);
+        fprintf(stderr, "SDHWUI=rot_blit|id=%d|rot=%d|logical=%dx%d|physical=%dx%d|opaque=%d|alpha_bits=%d\n",
+                id, rot_mode, lw_saved, lh_saved, real_w, real_h, force_opaque, alpha_bits);
+    }
+    return 1;
+}
+/* ------------------------------------------------------------------------
+ * On-demand single-frame Cover capture for EGL SurfaceViews (games & GL
+ * video players). Zero overhead in foreground (one predicted-not-taken
+ * atomic check on swap); captures a downscaled ARGB_8888 thumbnail once on
+ * background transition and frees the buffer upon returning to foreground.
+ * --------------------------------------------------------------------- */
+enum { SD_COVER_MAX_LAYERS = 16, SD_COVER_MAX_DIM = 540 };
+struct egl_cover_snap {
+    int id;
+    int width, height;
+    uint32_t *pixels;
+    uint64_t gen;
+    uint64_t swaps_at_capture;
+    int valid;
+};
+static pthread_mutex_t cover_snap_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cover_snap_cond;
+static pthread_once_t cover_snap_once = PTHREAD_ONCE_INIT;
+static uint64_t g_cover_gen = 0;
+static int g_cover_target_ids[SD_COVER_MAX_LAYERS];
+static int g_cover_target_done[SD_COVER_MAX_LAYERS];
+static int g_cover_target_count;
+static struct egl_cover_snap g_cover_snaps[SD_COVER_MAX_LAYERS];
+
+static void cover_snap_init_cond(void) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&cover_snap_cond, &attr);
+    pthread_condattr_destroy(&attr);
+}
+static int cover_has_live_queue(int id, uint64_t *swaps_out) {
+    int found = 0;
+    uint64_t swaps = 0;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *s = surface_queues; s; s = s->next) {
+        if (s->id == id) {
+            found = 1;
+            swaps = s->swaps_since_reset;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    if (swaps_out) *swaps_out = swaps;
+    return found;
+}
+static struct egl_cover_snap *cover_find_or_alloc_snap_locked(int id) {
+    struct egl_cover_snap *empty = NULL;
+    struct egl_cover_snap *oldest = NULL;
+    for (int i = 0; i < SD_COVER_MAX_LAYERS; i++) {
+        if (g_cover_snaps[i].id == id) return &g_cover_snaps[i];
+        if (!empty && g_cover_snaps[i].id == 0) empty = &g_cover_snaps[i];
+        if (!oldest || g_cover_snaps[i].gen < oldest->gen) oldest = &g_cover_snaps[i];
+    }
+    struct egl_cover_snap *slot = empty ? empty : oldest;
+    free(slot->pixels);
+    memset(slot, 0, sizeof(*slot));
+    slot->id = id;
+    return slot;
+}
+static void cover_recompute_active_locked(void) {
+    int pending = 0;
+    for (int i = 0; i < g_cover_target_count; i++) {
+        if (!g_cover_target_done[i]) { pending = 1; break; }
+    }
+    __atomic_store_n(&g_cover_req_active, pending, __ATOMIC_RELEASE);
+}
+void sd_egl_arm_cover_capture(uint64_t gen, const int *ids, int count) {
+    pthread_once(&cover_snap_once, cover_snap_init_cond);
+    if (!ids || count <= 0) return;
+    pthread_mutex_lock(&cover_snap_lock);
+    if (gen < g_cover_gen) {
+        pthread_mutex_unlock(&cover_snap_lock);
+        return;
+    }
+    if (gen > g_cover_gen) {
+        g_cover_gen = gen;
+        g_cover_target_count = 0;
+    }
+    for (int i = 0; i < count && g_cover_target_count < SD_COVER_MAX_LAYERS; i++) {
+        int id = ids[i];
+        if (id <= 0) continue;
+        int exists = 0;
+        for (int j = 0; j < g_cover_target_count; j++) {
+            if (g_cover_target_ids[j] == id) { exists = 1; break; }
+        }
+        if (exists) continue;
+        int already_done = 0;
+        for (int j = 0; j < SD_COVER_MAX_LAYERS; j++) {
+            if (g_cover_snaps[j].id == id && g_cover_snaps[j].valid && g_cover_snaps[j].gen == g_cover_gen) {
+                already_done = 1;
+                break;
+            }
+        }
+        g_cover_target_ids[g_cover_target_count] = id;
+        g_cover_target_done[g_cover_target_count] = already_done;
+        g_cover_target_count++;
+    }
+    cover_recompute_active_locked();
+    pthread_mutex_unlock(&cover_snap_lock);
+}
+void sd_egl_cancel_cover_capture(uint64_t new_gen) {
+    pthread_once(&cover_snap_once, cover_snap_init_cond);
+    pthread_mutex_lock(&cover_snap_lock);
+    if (new_gen > g_cover_gen) g_cover_gen = new_gen;
+    g_cover_target_count = 0;
+    __atomic_store_n(&g_cover_req_active, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < SD_COVER_MAX_LAYERS; i++) {
+        free(g_cover_snaps[i].pixels);
+        memset(&g_cover_snaps[i], 0, sizeof(g_cover_snaps[i]));
+    }
+    pthread_cond_broadcast(&cover_snap_cond);
+    pthread_mutex_unlock(&cover_snap_lock);
+}
+void sd_egl_finish_cover_capture(uint64_t gen) {
+    pthread_once(&cover_snap_once, cover_snap_init_cond);
+    pthread_mutex_lock(&cover_snap_lock);
+    if (g_cover_gen == gen) {
+        g_cover_target_count = 0;
+        __atomic_store_n(&g_cover_req_active, 0, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&cover_snap_cond);
+    }
+    pthread_mutex_unlock(&cover_snap_lock);
+}
+int sd_egl_wait_cover_capture(uint64_t gen, int id, int timeout_ms,
+                              int *out_w, int *out_h, uint32_t **out_pixels) {
+    pthread_once(&cover_snap_once, cover_snap_init_cond);
+    if (id <= 0 || !out_w || !out_h || !out_pixels) return -1;
+    *out_w = 0; *out_h = 0; *out_pixels = NULL;
+    uint64_t live_swaps = 0;
+    int live = cover_has_live_queue(id, &live_swaps);
+
+    pthread_mutex_lock(&cover_snap_lock);
+    if (gen < g_cover_gen) {
+        pthread_mutex_unlock(&cover_snap_lock);
+        return -1;
+    }
+    if (gen > g_cover_gen) {
+        g_cover_gen = gen;
+        g_cover_target_count = 0;
+    }
+    int already = 0;
+    for (int i = 0; i < SD_COVER_MAX_LAYERS; i++) {
+        if (g_cover_snaps[i].id == id && g_cover_snaps[i].valid && g_cover_snaps[i].gen == gen) {
+            already = 1;
+            break;
+        }
+    }
+    if (!already && live) {
+        int in_list = 0;
+        for (int i = 0; i < g_cover_target_count; i++) {
+            if (g_cover_target_ids[i] == id) { in_list = 1; break; }
+        }
+        if (!in_list && g_cover_target_count < SD_COVER_MAX_LAYERS) {
+            g_cover_target_ids[g_cover_target_count] = id;
+            g_cover_target_done[g_cover_target_count] = 0;
+            g_cover_target_count++;
+        }
+        cover_recompute_active_locked();
+        if (timeout_ms > 0) {
+            struct timespec deadline;
+            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            deadline.tv_sec += timeout_ms / 1000;
+            deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+            if (deadline.tv_nsec >= 1000000000L) {
+                deadline.tv_sec++;
+                deadline.tv_nsec -= 1000000000L;
+            }
+            while (g_cover_gen == gen) {
+                int done = 0;
+                for (int i = 0; i < SD_COVER_MAX_LAYERS; i++) {
+                    if (g_cover_snaps[i].id == id && g_cover_snaps[i].valid && g_cover_snaps[i].gen == gen) {
+                        done = 1;
+                        break;
+                    }
+                }
+                if (done) break;
+                int rc = pthread_cond_timedwait(&cover_snap_cond, &cover_snap_lock, &deadline);
+                if (rc == ETIMEDOUT) break;
+            }
+        }
+    }
+
+    int result = -1;
+    struct egl_cover_snap *match = NULL;
+    for (int i = 0; i < SD_COVER_MAX_LAYERS; i++) {
+        if (g_cover_snaps[i].id == id && g_cover_snaps[i].valid && g_cover_snaps[i].pixels) {
+            if (g_cover_snaps[i].gen == gen) {
+                match = &g_cover_snaps[i];
+                break;
+            }
+            if (live && g_cover_snaps[i].swaps_at_capture == live_swaps) {
+                match = &g_cover_snaps[i];
+            }
+        }
+    }
+    if (match && match->width > 0 && match->height > 0) {
+        size_t bytes = (size_t)match->width * (size_t)match->height * 4u;
+        uint32_t *copy = malloc(bytes);
+        if (copy) {
+            memcpy(copy, match->pixels, bytes);
+            *out_w = match->width;
+            *out_h = match->height;
+            *out_pixels = copy;
+            result = 0;
+        }
+    }
+    pthread_mutex_unlock(&cover_snap_lock);
+    return result;
+}
+static void cover_rgba_to_argb_flip(uint32_t *dst, int dw, int dh,
+                                    const uint8_t *src, int sw, int sh,
+                                    int force_opaque) {
+    int non_zero_rgb = 0, any_alpha = 0;
+    if (sw == dw && sh == dh) {
+        for (int dy = 0; dy < dh; dy++) {
+            const uint8_t *srow = src + (size_t)(sh - 1 - dy) * (size_t)sw * 4u;
+            uint32_t *drow = dst + (size_t)dy * (size_t)dw;
+            for (int dx = 0; dx < dw; dx++) {
+                uint32_t r = srow[dx * 4 + 0];
+                uint32_t g = srow[dx * 4 + 1];
+                uint32_t b = srow[dx * 4 + 2];
+                uint32_t a = force_opaque ? 0xffu : (uint32_t)srow[dx * 4 + 3];
+                if (a) any_alpha = 1;
+                if (r | g | b) non_zero_rgb = 1;
+                drow[dx] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    } else {
+        for (int dy = 0; dy < dh; dy++) {
+            int sy_top = (int)((int64_t)dy * sh / dh);
+            int sy = sh - 1 - sy_top;
+            if (sy < 0) sy = 0;
+            if (sy >= sh) sy = sh - 1;
+            const uint8_t *srow = src + (size_t)sy * (size_t)sw * 4u;
+            uint32_t *drow = dst + (size_t)dy * (size_t)dw;
+            for (int dx = 0; dx < dw; dx++) {
+                int sx = (int)((int64_t)dx * sw / dw);
+                if (sx < 0) sx = 0;
+                if (sx >= sw) sx = sw - 1;
+                uint32_t r = srow[sx * 4 + 0];
+                uint32_t g = srow[sx * 4 + 1];
+                uint32_t b = srow[sx * 4 + 2];
+                uint32_t a = force_opaque ? 0xffu : (uint32_t)srow[sx * 4 + 3];
+                if (a) any_alpha = 1;
+                if (r | g | b) non_zero_rgb = 1;
+                drow[dx] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    if (!force_opaque && non_zero_rgb && !any_alpha) {
+        size_t total = (size_t)dw * (size_t)dh;
+        for (size_t i = 0; i < total; i++) dst[i] |= 0xff000000u;
+    }
+}
+static void egl_capture_cover_if_needed(EGLDisplay d, EGLSurface surface, int require_swapped) {
+    if (!surface || !g_sd_bound_ctx || surface != g_sd_bound_draw) return;
+    int id = 0, force_opaque = 0, rot_lw = 0, rot_lh = 0;
+    uint64_t swaps = 0;
+    EGLContext rot_ctx = NULL;
+    GLuint rot_fbo = 0;
+    pthread_mutex_lock(&frames_lock);
+    for (struct surface_queue *s = surface_queues; s; s = s->next) {
+        if (s->surface == surface) {
+            id = s->id;
+            force_opaque = s->force_opaque;
+            rot_ctx = s->rot_ctx;
+            rot_fbo = s->rot_fbo;
+            rot_lw = s->rot_lw;
+            rot_lh = s->rot_lh;
+            swaps = s->swaps_since_reset;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&frames_lock);
+    if (id <= 0 || (require_swapped && swaps == 0)) return;
+
+    pthread_once(&cover_snap_once, cover_snap_init_cond);
+    uint64_t want_gen = 0;
+    int needed = 0;
+    pthread_mutex_lock(&cover_snap_lock);
+    for (int i = 0; i < g_cover_target_count; i++) {
+        if (g_cover_target_ids[i] == id && !g_cover_target_done[i]) {
+            needed = 1;
+            want_gen = g_cover_gen;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cover_snap_lock);
+    if (!needed) return;
+
+    if (!force_opaque && rot_query_opaque(id)) force_opaque = 1;
+
+    int use_rot = (rot_fbo != 0 && rot_ctx == g_sd_bound_ctx && rot_lw > 0 && rot_lh > 0);
+    int src_w = use_rot ? rot_lw : 0;
+    int src_h = use_rot ? rot_lh : 0;
+    if (!use_rot) {
+        CACHED_ENTRY(EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint, EGLint *), p_qsurf, "eglQuerySurface");
+        if (p_qsurf) {
+            wm_rdlock();
+            (void)p_qsurf(d, surface, 0x3057 /* EGL_WIDTH */, &src_w);
+            (void)p_qsurf(d, surface, 0x3056 /* EGL_HEIGHT */, &src_h);
+            wm_rdunlock();
+        }
+        if (src_w < 1 || src_h < 1) {
+            int lw = 0, lh = 0, pw = 0, ph = 0, rot = 0;
+            if (rot_query_geometry(id, &lw, &lh, &pw, &ph, &rot) == 0) {
+                src_w = pw; src_h = ph;
+            }
+        }
+    }
+    if (src_w < 1 || src_h < 1 || src_w > 8192 || src_h > 8192) return;
+
+    int dst_w = src_w, dst_h = src_h;
+    if (src_w >= src_h && src_w > SD_COVER_MAX_DIM) {
+        dst_w = SD_COVER_MAX_DIM;
+        dst_h = (int)(((int64_t)src_h * dst_w + src_w / 2) / src_w);
+    } else if (src_h > src_w && src_h > SD_COVER_MAX_DIM) {
+        dst_h = SD_COVER_MAX_DIM;
+        dst_w = (int)(((int64_t)src_w * dst_h + src_h / 2) / src_h);
+    }
+    if (dst_w < 1) dst_w = 1;
+    if (dst_h < 1) dst_h = 1;
+
+    CACHED_ENTRY(void (*)(GLenum, GLint *), p_get_iv, "glGetIntegerv");
+    CACHED_ENTRY(GLboolean (*)(GLenum), p_is_en, "glIsEnabled");
+    CACHED_ENTRY(void (*)(GLenum), p_en, "glEnable");
+    CACHED_ENTRY(void (*)(GLenum), p_dis, "glDisable");
+    CACHED_ENTRY(void (*)(GLenum, GLuint), p_bind_fbo, "glBindFramebuffer");
+    CACHED_ENTRY(void (*)(GLenum, GLint), p_pixel_store, "glPixelStorei");
+    CACHED_ENTRY(void (*)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *), p_read_px, "glReadPixels");
+    CACHED_ENTRY(EGLBoolean (*)(EGLDisplay, EGLContext, EGLint, EGLint *), p_qctx, "eglQueryContext");
+    CACHED_ENTRY_OPT(void (*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum), p_blit, "glBlitFramebuffer");
+    CACHED_ENTRY_OPT(void (*)(GLenum, GLuint), p_bind_buf, "glBindBuffer");
+    CACHED_ENTRY_OPT(void (*)(GLenum), p_read_buf, "glReadBuffer");
+    CACHED_ENTRY_OPT(void (*)(GLsizei, GLuint *), p_gen_fbo, "glGenFramebuffers");
+    CACHED_ENTRY_OPT(void (*)(GLsizei, const GLuint *), p_del_fbo, "glDeleteFramebuffers");
+    CACHED_ENTRY_OPT(void (*)(GLsizei, GLuint *), p_gen_rbo, "glGenRenderbuffers");
+    CACHED_ENTRY_OPT(void (*)(GLsizei, const GLuint *), p_del_rbo, "glDeleteRenderbuffers");
+    CACHED_ENTRY_OPT(void (*)(GLenum, GLuint), p_bind_rbo, "glBindRenderbuffer");
+    CACHED_ENTRY_OPT(void (*)(GLenum, GLenum, GLsizei, GLsizei), p_rbo_store, "glRenderbufferStorage");
+    CACHED_ENTRY_OPT(void (*)(GLenum, GLenum, GLenum, GLuint), p_fbo_rbo, "glFramebufferRenderbuffer");
+    CACHED_ENTRY_OPT(GLenum (*)(GLenum), p_chk_fbo, "glCheckFramebufferStatus");
+    if (!p_get_iv || !p_bind_fbo || !p_pixel_store || !p_read_px) return;
+
+    EGLint ctx_ver = 2;
+    if (p_qctx) (void)p_qctx(d, g_sd_bound_ctx, 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */, &ctx_ver);
+    int has_es3 = (ctx_ver >= 3 && p_blit != NULL);
+
+    GLint prev_draw = 0, prev_read = 0, prev_pack_align = 4;
+    GLint prev_pbo = 0, prev_row_len = 0, prev_skip_rows = 0, prev_skip_px = 0;
+    GLint prev_read_buf = 0, prev_rbo = 0;
+    GLboolean prev_scissor = p_is_en ? p_is_en(0x0C11) : 0;
+
+    p_get_iv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &prev_draw);
+    if (has_es3) p_get_iv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &prev_read);
+    else prev_read = prev_draw;
+    p_get_iv(0x0D05 /* GL_PACK_ALIGNMENT */, &prev_pack_align);
+    if (has_es3) {
+        p_get_iv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING */, &prev_pbo);
+        p_get_iv(0x0D02 /* GL_PACK_ROW_LENGTH */, &prev_row_len);
+        p_get_iv(0x0D03 /* GL_PACK_SKIP_ROWS */, &prev_skip_rows);
+        p_get_iv(0x0D04 /* GL_PACK_SKIP_PIXELS */, &prev_skip_px);
+    }
+
+    GLuint src_fbo = use_rot ? rot_fbo : 0u;
+    if (has_es3) p_bind_fbo(0x8CA8 /* GL_READ_FRAMEBUFFER */, src_fbo);
+    else p_bind_fbo(0x8D40 /* GL_FRAMEBUFFER */, src_fbo);
+
+    if (has_es3 && p_read_buf) {
+        p_get_iv(0x0C02 /* GL_READ_BUFFER */, &prev_read_buf);
+        GLenum want_rb = src_fbo ? 0x8CE0 /* GL_COLOR_ATTACHMENT0 */ : 0x0405 /* GL_BACK */;
+        if ((GLenum)prev_read_buf != want_rb) p_read_buf(want_rb);
+    }
+
+    GLint samples = 0;
+    if (!use_rot) p_get_iv(0x80A9 /* GL_SAMPLES */, &samples);
+
+    int used_blit = 0;
+    int read_w = src_w, read_h = src_h;
+    uint8_t *raw = NULL;
+    GLuint cap_fbo = 0, cap_rbo = 0;
+
+    if (has_es3 && samples <= 1 && (src_w > dst_w || src_h > dst_h) &&
+        p_gen_fbo && p_del_fbo && p_gen_rbo && p_del_rbo && p_bind_rbo &&
+        p_rbo_store && p_fbo_rbo && p_chk_fbo) {
+        p_get_iv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &prev_rbo);
+        p_gen_rbo(1, &cap_rbo);
+        p_bind_rbo(0x8D41 /* GL_RENDERBUFFER */, cap_rbo);
+        p_rbo_store(0x8D41, 0x8058 /* GL_RGBA8 */, dst_w, dst_h);
+        p_gen_fbo(1, &cap_fbo);
+        p_bind_fbo(0x8CA9 /* GL_DRAW_FRAMEBUFFER */, cap_fbo);
+        p_fbo_rbo(0x8CA9, 0x8CE0 /* GL_COLOR_ATTACHMENT0 */, 0x8D41, cap_rbo);
+        if (p_chk_fbo(0x8CA9) == 0x8CD5 /* GL_FRAMEBUFFER_COMPLETE */) {
+            if (prev_scissor && p_dis) p_dis(0x0C11);
+            p_blit(0, 0, src_w, src_h, 0, 0, dst_w, dst_h, 0x4000 /* GL_COLOR_BUFFER_BIT */, 0x2601 /* GL_LINEAR */);
+            if (prev_scissor && p_en) p_en(0x0C11);
+            p_bind_fbo(0x8CA8 /* GL_READ_FRAMEBUFFER */, cap_fbo);
+            if (p_read_buf) p_read_buf(0x8CE0);
+            read_w = dst_w;
+            read_h = dst_h;
+            used_blit = 1;
+        }
+        p_bind_rbo(0x8D41, (GLuint)prev_rbo);
+    }
+
+    raw = malloc((size_t)read_w * (size_t)read_h * 4u);
+    uint32_t *argb = raw ? malloc((size_t)dst_w * (size_t)dst_h * 4u) : NULL;
+    if (raw && argb) {
+        if (prev_pack_align != 4) p_pixel_store(0x0D05, 4);
+        if (has_es3) {
+            if (prev_pbo && p_bind_buf) p_bind_buf(0x88EB /* GL_PIXEL_PACK_BUFFER */, 0);
+            if (prev_row_len) p_pixel_store(0x0D02, 0);
+            if (prev_skip_rows) p_pixel_store(0x0D03, 0);
+            if (prev_skip_px) p_pixel_store(0x0D04, 0);
+        }
+        p_read_px(0, 0, read_w, read_h, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, raw);
+        if (has_es3) {
+            if (prev_skip_px) p_pixel_store(0x0D04, prev_skip_px);
+            if (prev_skip_rows) p_pixel_store(0x0D03, prev_skip_rows);
+            if (prev_row_len) p_pixel_store(0x0D02, prev_row_len);
+            if (prev_pbo && p_bind_buf) p_bind_buf(0x88EB, (GLuint)prev_pbo);
+        }
+        if (prev_pack_align != 4) p_pixel_store(0x0D05, prev_pack_align);
+    }
+
+    if (has_es3 && p_read_buf && !used_blit && prev_read_buf != 0) {
+        GLenum want_rb = src_fbo ? 0x8CE0 : 0x0405;
+        if ((GLenum)prev_read_buf != want_rb) p_read_buf((GLenum)prev_read_buf);
+    }
+    if (has_es3 && p_read_buf && used_blit && prev_read_buf != 0) {
+        p_bind_fbo(0x8CA8, src_fbo);
+        GLenum want_rb = src_fbo ? 0x8CE0 : 0x0405;
+        if ((GLenum)prev_read_buf != want_rb) p_read_buf((GLenum)prev_read_buf);
+    }
+    if (prev_draw == prev_read || !has_es3) {
+        p_bind_fbo(0x8D40, (GLuint)prev_draw);
+    } else {
+        p_bind_fbo(0x8CA9, (GLuint)prev_draw);
+        p_bind_fbo(0x8CA8, (GLuint)prev_read);
+    }
+    if (cap_fbo && p_del_fbo) p_del_fbo(1, &cap_fbo);
+    if (cap_rbo && p_del_rbo) p_del_rbo(1, &cap_rbo);
+
+    if (!raw || !argb) {
+        free(raw);
+        free(argb);
+        return;
+    }
+
+    cover_rgba_to_argb_flip(argb, dst_w, dst_h, raw, read_w, read_h, force_opaque);
+    free(raw);
+
+    pthread_mutex_lock(&cover_snap_lock);
+    if (g_cover_gen == want_gen) {
+        struct egl_cover_snap *slot = cover_find_or_alloc_snap_locked(id);
+        free(slot->pixels);
+        slot->pixels = argb;
+        slot->width = dst_w;
+        slot->height = dst_h;
+        slot->gen = want_gen;
+        slot->swaps_at_capture = swaps;
+        slot->valid = 1;
+        argb = NULL;
+        for (int i = 0; i < g_cover_target_count; i++) {
+            if (g_cover_target_ids[i] == id) g_cover_target_done[i] = 1;
+        }
+        cover_recompute_active_locked();
+        pthread_cond_broadcast(&cover_snap_cond);
+    }
+    pthread_mutex_unlock(&cover_snap_lock);
+    free(argb);
+    fprintf(stderr, "SDCOVER=egl_surfaceview|id=%d|src=%dx%d|dst=%dx%d|rot_fbo=%d|blit=%d|opaque=%d\n",
+            id, src_w, src_h, dst_w, dst_h, use_rot, used_blit, force_opaque);
 }
 void sd_egl_notify_resize(void *native_window) {
     if (!native_window) return;
@@ -366,12 +2100,65 @@ static int submitted(EGLSurface surface,int *id_out,uint64_t *gen_out){
     return found;
 }
 EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value) {
+    struct mesa_tex_surface *m = find_mesa_tex(surface);
+    if (m) {
+        if (!value) return unsupported(0x300c);
+        if (attribute == 0x3057 /* EGL_WIDTH */ || attribute == 0x3056 /* EGL_HEIGHT */) {
+            int w = 0, h = 0;
+            mesa_tex_query_win_size(m->win, &w, &h);
+            *value = (attribute == 0x3057) ? w : h;
+            return 1;
+        }
+        if (attribute == EGL_BUFFER_AGE_EXT) {
+            *value = 0;
+            return 1;
+        }
+        CACHED_ENTRY(EGLBoolean(*)(EGLDisplay, EGLSurface, EGLint, EGLint *), query_pb, "eglQuerySurface");
+        return query_pb ? query_pb(display, m->pbuf, attribute, value) : unsupported(0x3001);
+    }
+    if (is_texture_surface(surface)) {
+        EGLBoolean(*vfn)(EGLDisplay, EGLSurface, EGLint, EGLint *) = vendor_egl_entry("eglQuerySurface");
+        if (vfn) return vfn(display, surface, attribute, value);
+    }
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay, EGLSurface, EGLint, EGLint *), query, "eglQuerySurface");
     if (!query) return unsupported(0x3001);
+    int qid = 0, q_rot_mode = 0, q_rot_lw = 0, q_rot_lh = 0;
+    if (attribute == 0x3057 || attribute == 0x3056 || attribute == EGL_BUFFER_AGE_EXT) {
+        pthread_mutex_lock(&frames_lock);
+        for (struct surface_queue *queue = surface_queues; queue; queue = queue->next) {
+            if (queue->surface == surface) {
+                qid = queue->id;
+                q_rot_mode = queue->rot_mode;
+                q_rot_lw = queue->rot_lw;
+                q_rot_lh = queue->rot_lh;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&frames_lock);
+    }
+    if (qid > 0 && value) {
+        int lw = 0, lh = 0, pw = 0, ph = 0, rot = 0;
+        if (rot_query_geometry(qid, &lw, &lh, &pw, &ph, &rot) == 0) {
+            int want_rot = (rot == 1 || rot == 3);
+            if (g_sd_bound_ctx != NULL && surface == g_sd_bound_draw) {
+                int need_sync = want_rot
+                    ? (g_sd_rot_fbo == 0 || q_rot_mode != rot || q_rot_lw != lw || q_rot_lh != lh)
+                    : (g_sd_rot_fbo != 0 || q_rot_mode != 0);
+                if (need_sync) {
+                    rot_sync_current_surface(surface, g_sd_bound_ctx);
+                }
+            }
+            if (want_rot) {
+                if (attribute == 0x3057) { *value = lw; return 1; }
+                if (attribute == 0x3056) { *value = lh; return 1; }
+                if (attribute == EGL_BUFFER_AGE_EXT) { *value = 0; return 1; }
+            }
+        }
+    }
     wm_rdlock();
     EGLBoolean result = query(display, surface, attribute, value);
     wm_rdunlock();
-    if (result && value && attribute == EGL_BUFFER_AGE_EXT) {
+    if (result && value && attribute == EGL_BUFFER_AGE_EXT && has_hybris_egl()) {
         /* libhybris WaylandNativeWindow rotates 3 buffers while upstream reports
          * a fixed age of 2. Report age 0 for the first 3 swaps after surface
          * creation or resize to populate all 3 rotating slots cleanly, then
@@ -394,6 +2181,28 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
     }
     return result;
 }
+EGLBoolean bionic_eglSurfaceAttrib(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint value) {
+    struct mesa_tex_surface *m = find_mesa_tex(surface);
+    if (m) {
+        if (attribute == 0x3093 /* EGL_SWAP_BEHAVIOR */) {
+            /* Pbuffer -> DMA-BUF blit always produces complete frames; HWUI's
+             * EGL_BUFFER_DESTROYED hint is inherently satisfied. */
+            return 1;
+        }
+        CACHED_ENTRY(EGLBoolean(*)(EGLDisplay, EGLSurface, EGLint, EGLint), fn_pb, "eglSurfaceAttrib");
+        return fn_pb ? fn_pb(display, m->pbuf, attribute, value) : unsupported(0x3001);
+    }
+    if (is_texture_surface(surface)) {
+        EGLBoolean(*vfn)(EGLDisplay, EGLSurface, EGLint, EGLint) = vendor_egl_entry("eglSurfaceAttrib");
+        if (vfn) return vfn(display, surface, attribute, value);
+    }
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay, EGLSurface, EGLint, EGLint), fn, "eglSurfaceAttrib");
+    if (!fn) return unsupported(0x3001);
+    wm_rdlock();
+    EGLBoolean result = fn(display, surface, attribute, value);
+    wm_rdunlock();
+    return result;
+}
 EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface){
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface),fn,"eglDestroySurface");
     if(!fn)return unsupported(0x3001);
@@ -403,8 +2212,24 @@ EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface){
     return result;
 }
 EGLBoolean bionic_eglDestroySurface(EGLDisplay display,EGLSurface surface){
+    if(find_mesa_tex(surface)){
+        return mesa_tex_destroy(display,surface);
+    }
+    if(take_texture_surface(surface)){
+        /* BufferQueue/SurfaceTexture EGLSurfaces bypass libhybris's Wayland
+         * surface map. Destroying them directly via vendor EGL without holding
+         * window_mappings prevents AB-BA deadlocks with BufferQueueCore::mMutex. */
+        EGLBoolean(*vfn)(EGLDisplay,EGLSurface)=vendor_egl_entry("eglDestroySurface");
+        if(vfn)return vfn(display,surface);
+    }
+    if(__builtin_expect(__atomic_load_n(&g_cover_req_active,__ATOMIC_RELAXED)!=0,0)&&
+       g_sd_bound_ctx!=NULL&&surface==g_sd_bound_draw){
+        egl_capture_cover_if_needed(display,surface,1);
+    }
     int found=0,id=0;
     uint64_t gen=0;
+    EGLContext rot_ctx=NULL;
+    GLuint rot_fbo=0,rot_tex=0,rot_rbo=0,rot_prog=0,rot_vbo=0,rot_vao=0;
     pthread_mutex_lock(&frames_lock);
     struct surface_queue **at=&surface_queues;
     while(*at){
@@ -414,6 +2239,13 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display,EGLSurface surface){
             if(!old->interval_zeroed)__atomic_fetch_sub(&unzeroed_surface_count,1,__ATOMIC_RELEASE);
             id=old->id;
             gen=old->gen;
+            rot_ctx=old->rot_ctx;
+            rot_fbo=old->rot_fbo;
+            rot_tex=old->rot_tex;
+            rot_rbo=old->rot_rbo;
+            rot_prog=old->rot_prog;
+            rot_vbo=old->rot_vbo;
+            rot_vao=old->rot_vao;
             found=1;
             free(old);
             break;
@@ -421,6 +2253,14 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display,EGLSurface surface){
         at=&(*at)->next;
     }
     pthread_mutex_unlock(&frames_lock);
+    if(rot_fbo&&g_sd_rot_fbo==rot_fbo)g_sd_rot_fbo=0;
+    if(rot_ctx&&rot_ctx==g_sd_bound_ctx){
+        rot_delete_gl_resources(rot_fbo,rot_tex,rot_rbo,rot_prog,rot_vbo,rot_vao);
+    }
+    if(!has_hybris_egl()){
+        mesa_drain_before_surface_change();
+        if(g_sd_bound_draw==surface)g_sd_bound_draw=NULL;
+    }
     if(found&&hwui_release){
         hwui_release(id,gen,display,surface,sd_egl_host_destroy_surface);
         return 1;
@@ -436,18 +2276,33 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay d,EGLConfig c,void *window,c
         else if(hwui_window)native=hwui_window(id);
     }
     if(!native){
+        if(!has_hybris_egl()){
+            EGLSurface ms = mesa_tex_create(d, c, window);
+            if(ms) return ms;
+            unsupported(0x300b); return NULL;
+        }
         CACHED_DLSYM(void*(*)(void*,void*,void*,const int*),texture_create,"sd_texture_egl_create_window");
-        if(texture_create)return texture_create(d,c,window,attrs);
+        if(texture_create){
+            EGLSurface ts=texture_create(d,c,window,attrs);
+            if(ts)remember_texture_surface(ts);
+            return ts;
+        }
         unsupported(0x300b);return NULL;
     }
+    EGLint alpha_size = 8;
+    CACHED_ENTRY(EGLBoolean (*)(EGLDisplay, EGLConfig, EGLint, EGLint *), get_cfg_attr, "eglGetConfigAttrib");
+    if (get_cfg_attr && c) {
+        EGLint queried = 0;
+        if (get_cfg_attr(d, c, 0x3021 /* EGL_ALPHA_SIZE */, &queried)) alpha_size = queried;
+    }
     EGLSurface result=sd_egl_host_create_window(d,c,native,attrs);
-    if (result && !remember_queue(result, native, id, gen)) {
+    if (result && !remember_queue(result, native, id, gen, alpha_size)) {
         sd_egl_host_destroy_surface(d, result);
         unsupported(0x3003);
         result = NULL;
     }
-    fprintf(stderr,"SDHWUI=egl_window_surface|id=%d|gen=%llu|result=%p|queue=libhybris|cpu_readback=0\n",
-            id,(unsigned long long)gen,result);
+    fprintf(stderr,"SDHWUI=egl_window_surface|id=%d|gen=%llu|result=%p|queue=%s|alpha_bits=%d|cpu_readback=0\n",
+            id,(unsigned long long)gen,result,has_hybris_egl()?"libhybris":"mesa-wayland",alpha_size);
     return result;
 }
 /* Raw native-window entry for the owned parent backdrop too. Keeping every
@@ -464,29 +2319,30 @@ EGLBoolean sd_egl_host_swap(EGLDisplay d,EGLSurface surface){
     wm_rdlock();EGLBoolean result=fn(d,surface);wm_rdunlock();return result;
 }
 EGLBoolean bionic_eglSwapInterval(EGLDisplay d,EGLint interval){
+    CACHED_ENTRY(EGLSurface(*)(EGLint), get_surface, "eglGetCurrentSurface");
+    EGLSurface current = get_surface ? get_surface(0x3059) : NULL; /* EGL_DRAW */
+    if(current && !has_hybris_egl() && find_mesa_tex_by_pbuf(current))return 1;
+    if(current && is_texture_surface(current)){
+        EGLBoolean(*vfn)(EGLDisplay,EGLint)=vendor_egl_entry("eglSwapInterval");
+        if(vfn)return vfn(d,interval);
+    }
     CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLint), fn, "eglSwapInterval");
     if(!fn)return unsupported(0x3001);
-    if(interval>0){
-        CACHED_ENTRY(EGLSurface(*)(EGLint), get_surface, "eglGetCurrentSurface");
-        if(get_surface){
-            EGLSurface current=get_surface(0x3059); /* EGL_DRAW */
-            if(current){
-                int tracked=0;
-                pthread_mutex_lock(&frames_lock);
-                for(struct surface_queue *s=surface_queues;s;s=s->next){
-                    if(s->surface==current){
-                        tracked=1;
-                        if(!s->interval_zeroed){
-                            s->interval_zeroed=1;
-                            __atomic_fetch_sub(&unzeroed_surface_count,1,__ATOMIC_RELEASE);
-                        }
-                        break;
-                    }
+    if(interval>0 && current){
+        int tracked=0;
+        pthread_mutex_lock(&frames_lock);
+        for(struct surface_queue *s=surface_queues;s;s=s->next){
+            if(s->surface==current){
+                tracked=1;
+                if(!s->interval_zeroed){
+                    s->interval_zeroed=1;
+                    __atomic_fetch_sub(&unzeroed_surface_count,1,__ATOMIC_RELEASE);
                 }
-                pthread_mutex_unlock(&frames_lock);
-                if(tracked)interval=0;
+                break;
             }
         }
+        pthread_mutex_unlock(&frames_lock);
+        if(tracked)interval=0;
     }
     wm_rdlock();EGLBoolean result=fn(d,interval);wm_rdunlock();return result;
 }
@@ -501,11 +2357,44 @@ EGL_FORWARD(EGLBoolean,eglWaitSyncKHR,(EGLDisplay d,EGLSync sync,EGLint flags),(
 EGL_FORWARD(EGLBoolean,eglDestroyImageKHR,(EGLDisplay d,EGLImage image),(d,image),0)
 EGL_FORWARD(EGLint,eglDupNativeFenceFDANDROID,(EGLDisplay d,EGLSync sync),(d,sync),-1)
 EGLBoolean bionic_eglSetDamageRegionKHR(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count){
+    if(find_mesa_tex(surface))return 1;
+    if(g_sd_rot_fbo!=0&&surface==g_sd_bound_draw)return 1;
+    if(is_texture_surface(surface)){
+        EGLBoolean(*vfn)(EGLDisplay,EGLSurface,const EGLint*,EGLint)=vendor_egl_entry("eglSetDamageRegionKHR");
+        if(vfn)return vfn(d,surface,rects,count);
+    }
+    int qid=0;
+    pthread_mutex_lock(&frames_lock);
+    for(struct surface_queue *q=surface_queues;q;q=q->next){
+        if(q->surface==surface){qid=q->id;break;}
+    }
+    pthread_mutex_unlock(&frames_lock);
+    if(qid>0){
+        int lw=0,lh=0,pw=0,ph=0,rot=0;
+        if(rot_query_geometry(qid,&lw,&lh,&pw,&ph,&rot)==0&&(rot==1||rot==3)){
+            if(g_sd_bound_ctx!=NULL&&surface==g_sd_bound_draw){
+                rot_sync_current_surface(surface,g_sd_bound_ctx);
+            }
+            return 1;
+        }
+    }
     CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSurface,const EGLint*,EGLint),fn,"eglSetDamageRegionKHR");
     if(!fn){unsupported(0x3009);return 0;}
     wm_rdlock();
     EGLBoolean result=fn(d,surface,rects,count);
     wm_rdunlock();
+    if(!result&&qid>0){
+        CACHED_ENTRY(EGLint(*)(void),get_err,"eglGetError");
+        EGLint err=get_err?get_err():0;
+        if(err==0x3002 /* EGL_BAD_ACCESS */){
+            static int bad_access_logs=0;
+            if(__atomic_fetch_add(&bad_access_logs,1,__ATOMIC_RELAXED)<8){
+                fprintf(stderr,"SDHWUI=damage_region_fallback|id=%d|err=EGL_BAD_ACCESS\n",qid);
+            }
+            return 1;
+        }
+        if(err)egl_error=err;
+    }
     return result;
 }
 static void trace_swap_begin(EGLSurface surface) {
@@ -541,10 +2430,43 @@ static EGLBoolean hwui_swapped(EGLSurface surface,EGLBoolean result) {
     return result;
 }
 EGLBoolean bionic_eglSwapBuffers(EGLDisplay d,EGLSurface surface) {
+    struct mesa_tex_surface *m = find_mesa_tex(surface);
+    if(m)return mesa_tex_swap(d,m);
+    if(is_texture_surface(surface)){
+        EGLBoolean(*vfn)(EGLDisplay,EGLSurface)=vendor_egl_entry("eglSwapBuffers");
+        if(vfn)return vfn(d,surface);
+    }
     trace_swap_begin(surface);
-    return hwui_swapped(surface,sd_egl_host_swap(d,surface));
+    if(__builtin_expect(__atomic_load_n(&g_cover_req_active,__ATOMIC_RELAXED)!=0,0)){
+        egl_capture_cover_if_needed(d,surface,0);
+    }
+    if (!rot_blit_before_swap(d,surface)) {
+        opaque_alpha_fix_before_swap(d,surface);
+    }
+    EGLBoolean res=hwui_swapped(surface,sd_egl_host_swap(d,surface));
+    if(res&&g_sd_bound_ctx&&surface==g_sd_bound_draw)rot_sync_current_surface(surface,g_sd_bound_ctx);
+    return res;
 }
 EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count) {
+    struct mesa_tex_surface *m = find_mesa_tex(surface);
+    if(m)return mesa_tex_swap(d,m);
+    if(is_texture_surface(surface)){
+        EGLBoolean(*vfn)(EGLDisplay,EGLSurface,const EGLint*,EGLint)=vendor_egl_entry("eglSwapBuffersWithDamageKHR");
+        if(vfn)return vfn(d,surface,rects,count);
+        EGLBoolean(*vs)(EGLDisplay,EGLSurface)=vendor_egl_entry("eglSwapBuffers");
+        if(vs)return vs(d,surface);
+    }
+    if(__builtin_expect(__atomic_load_n(&g_cover_req_active,__ATOMIC_RELAXED)!=0,0)){
+        egl_capture_cover_if_needed(d,surface,0);
+    }
+    int rotated=rot_blit_before_swap(d,surface);
+    if(rotated){
+        trace_swap_begin(surface);
+        EGLBoolean res=hwui_swapped(surface,sd_egl_host_swap(d,surface));
+        if(res&&g_sd_bound_ctx&&surface==g_sd_bound_draw)rot_sync_current_surface(surface,g_sd_bound_ctx);
+        return res;
+    }
+    opaque_alpha_fix_before_swap(d,surface);
     /* libhybris wraps EXT to run Wayland prepareSwap/finishSwap, but its KHR
      * lookup returns the vendor function. Calling that bypasses wl_surface
      * attach/commit and exhausts all three GPU buffers. Route the equivalent
@@ -554,10 +2476,17 @@ EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,co
     trace_swap_begin(surface);
     ensure_nonblocking_swap_interval(d,surface);
     wm_rdlock();EGLBoolean result=fn(d,surface,rects,count);wm_rdunlock();
-    return hwui_swapped(surface,result);
+    EGLBoolean res=hwui_swapped(surface,result);
+    if(res&&g_sd_bound_ctx&&surface==g_sd_bound_draw)rot_sync_current_surface(surface,g_sd_bound_ctx);
+    return res;
 }
 EGLBoolean bionic_eglSwapBuffersWithDamageEXT(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count){return bionic_eglSwapBuffersWithDamageKHR(d,surface,rects,count);}
 EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay d,EGLSurface surface,int64_t time){
+    if(find_mesa_tex(surface))return 1;
+    if(is_texture_surface(surface)){
+        EGLBoolean(*vfn)(EGLDisplay,EGLSurface,int64_t)=vendor_egl_entry("eglPresentationTimeANDROID");
+        if(vfn)return vfn(d,surface,time);
+    }
     CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSurface,int64_t),fn,"eglPresentationTimeANDROID");
     if(!fn){unsupported(0x3009);return 0;}
     wm_rdlock();
@@ -565,13 +2494,39 @@ EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay d,EGLSurface surface,int
     wm_rdunlock();
     return result;
 }
-EGLImage bionic_eglCreateImageKHR(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLint *attrs){if(target==0x3140){CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}}CACHED_ENTRY_OPT(EGLImage(*)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*),fn,"eglCreateImageKHR");if(!fn){unsupported(0x3009);return NULL;}return fn(d,context,target,buffer,attrs);}
+EGLImage bionic_eglCreateImageKHR(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLint *attrs){
+    if(target==0x3140){
+        CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");
+        if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}
+        if(!has_hybris_egl()){
+            EGLImage img = mesa_create_dmabuf_image(d, buffer);
+            if(!img)unsupported(0x300c);
+            return img;
+        }
+    }
+    CACHED_ENTRY_OPT(EGLImage(*)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLint*),fn,"eglCreateImageKHR");
+    if(!fn){unsupported(0x3009);return NULL;}
+    return fn(d,context,target,buffer,attrs);
+}
 static int narrow(const EGLAttrib *attrs,EGLint *out){if(!attrs){out[0]=0x3038;return 1;}for(size_t i=0;i<510;i+=2){if(attrs[i]==0x3038){out[i]=0x3038;return 1;}if(attrs[i]<INT_MIN||attrs[i]>INT_MAX||attrs[i+1]<INT_MIN||attrs[i+1]>INT_MAX){unsupported(0x3004);return 0;}out[i]=(EGLint)attrs[i];out[i+1]=(EGLint)attrs[i+1];}unsupported(0x3004);return 0;}
 EGLSync bionic_eglCreateSync(EGLDisplay d,EGLenum type,const EGLAttrib *attrs){CACHED_ENTRY_OPT(EGLSync(*)(EGLDisplay,EGLenum,const EGLAttrib*),fn,"eglCreateSync");if(fn)return fn(d,type,attrs);EGLint copy[512];return narrow(attrs,copy)?bionic_eglCreateSyncKHR(d,type,copy):NULL;}
 EGLBoolean bionic_eglDestroySync(EGLDisplay d,EGLSync sync){CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSync),fn,"eglDestroySync");return fn?fn(d,sync):bionic_eglDestroySyncKHR(d,sync);}
 EGLint bionic_eglClientWaitSync(EGLDisplay d,EGLSync sync,EGLint flags,EGLTime timeout){CACHED_ENTRY_OPT(EGLint(*)(EGLDisplay,EGLSync,EGLint,EGLTime),fn,"eglClientWaitSync");return fn?fn(d,sync,flags,timeout):bionic_eglClientWaitSyncKHR(d,sync,flags,timeout);}
 EGLBoolean bionic_eglWaitSync(EGLDisplay d,EGLSync sync,EGLint flags){CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSync,EGLint),fn,"eglWaitSync");return fn?fn(d,sync,flags):bionic_eglWaitSyncKHR(d,sync,flags);}
-EGLImage bionic_eglCreateImage(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLAttrib *attrs){if(target==0x3140){CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}}CACHED_ENTRY_OPT(EGLImage(*)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLAttrib*),fn,"eglCreateImage");if(fn)return fn(d,context,target,buffer,attrs);EGLint copy[512];return narrow(attrs,copy)?bionic_eglCreateImageKHR(d,context,target,buffer,copy):NULL;}
+EGLImage bionic_eglCreateImage(EGLDisplay d,EGLContext context,EGLenum target,EGLClientBuffer buffer,const EGLAttrib *attrs){
+    if(target==0x3140){
+        CACHED_DLSYM(int(*)(void*),native_image,"sd_texture_native_image");
+        if(!native_image||!native_image(buffer)){unsupported(0x300c);return NULL;}
+        if(!has_hybris_egl()){
+            EGLImage img = mesa_create_dmabuf_image(d, buffer);
+            if(!img)unsupported(0x300c);
+            return img;
+        }
+    }
+    CACHED_ENTRY_OPT(EGLImage(*)(EGLDisplay,EGLContext,EGLenum,EGLClientBuffer,const EGLAttrib*),fn,"eglCreateImage");
+    if(fn)return fn(d,context,target,buffer,attrs);
+    EGLint copy[512];return narrow(attrs,copy)?bionic_eglCreateImageKHR(d,context,target,buffer,copy):NULL;
+}
 EGLBoolean bionic_eglDestroyImage(EGLDisplay d,EGLImage image){CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLImage),fn,"eglDestroyImage");return fn?fn(d,image):bionic_eglDestroyImageKHR(d,image);}
 EGLBoolean bionic_eglGetSyncAttrib(EGLDisplay d,EGLSync sync,EGLint attr,EGLAttrib *value){CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSync,EGLint,EGLAttrib*),fn,"eglGetSyncAttrib");if(fn)return fn(d,sync,attr,value);CACHED_ENTRY_OPT(EGLBoolean(*)(EGLDisplay,EGLSync,EGLint,EGLint*),khr,"eglGetSyncAttribKHR");if(!khr)return unsupported(0x3009);EGLint small;EGLBoolean result=khr(d,sync,attr,&small);if(result&&value)*value=small;return result;}
 
@@ -597,6 +2552,7 @@ OVERRIDE(eglDestroySyncKHR)
 OVERRIDE(eglDupNativeFenceFDANDROID)
 OVERRIDE(eglGetConfigAttrib)
 OVERRIDE(eglGetConfigs)
+OVERRIDE(eglGetCurrentSurface)
 OVERRIDE(eglGetDisplay)
 OVERRIDE(eglGetError)
 OVERRIDE(eglGetNativeClientBufferANDROID)
@@ -609,6 +2565,7 @@ OVERRIDE(eglQueryStringImplementationANDROID)
 OVERRIDE(eglQuerySurface)
 OVERRIDE(eglReleaseThread)
 OVERRIDE(eglSetDamageRegionKHR)
+OVERRIDE(eglSurfaceAttrib)
 OVERRIDE(eglSwapBuffers)
 OVERRIDE(eglSwapInterval)
 OVERRIDE(eglSwapBuffersWithDamageKHR)
@@ -620,4 +2577,174 @@ OVERRIDE(eglWaitSyncKHR)
     void *gl_override=sd_lookup_gles_override(name);
     if(gl_override)return entry(name)?gl_override:NULL;
     return entry(name);
+}
+
+/* ------------------------------------------------------------------------
+ * ANativeWindow CPU rendering bridge for SurfaceView (HostProducer) windows.
+ *
+ * HostProducer backs SurfaceView with a Wayland subsurface owned by sdwindow.c.
+ * Its Android IGraphicBufferProducer only accepts NATIVE_WINDOW_API_EGL, so
+ * CPU video renderers (TTPlayer, AemonPlayer, MediaCodec, MediaPlayer) fail
+ * ANativeWindow_lock with INVALID_OPERATION. Intercept ANativeWindow_* for
+ * HostProducer windows (id > 0) and forward to sd_window_cpu_* double-buffered
+ * wl_shm subsurfaces, while forwarding real BufferQueue windows (id == 0)
+ * straight to their ANativeWindow vtable query/perform (offsets 144/152 on
+ * Android 9 ARM64).
+ * --------------------------------------------------------------------- */
+struct sd_anative_window_buffer {
+    int32_t width;
+    int32_t height;
+    int32_t stride;
+    int32_t format;
+    void *bits;
+    uint32_t reserved[6];
+};
+struct sd_arect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+typedef int (*sd_nw_query_fn)(const void *win, int what, int *value);
+typedef int (*sd_nw_perform_fn)(void *win, int op, ...);
+static inline sd_nw_query_fn sd_nw_query(const void *win) {
+    return *(const sd_nw_query_fn *)((const char *)win + 144);
+}
+static inline sd_nw_perform_fn sd_nw_perform(void *win) {
+    return *(const sd_nw_perform_fn *)((const char *)win + 152);
+}
+static void *sdwindow_symbol(const char *sym) {
+    void *fn = dlsym(RTLD_DEFAULT, sym);
+    if (fn) return fn;
+    static void *sdwin_lib;
+    void *lib = __atomic_load_n(&sdwin_lib, __ATOMIC_ACQUIRE);
+    if (!lib) {
+        const char *root = getenv("ANDROID_ROOT");
+        char path[PATH_MAX];
+        if (root && snprintf(path, sizeof(path), "%s/lib/libsdwindow.so", root) < (int)sizeof(path)) {
+            lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+            if (lib) __atomic_store_n(&sdwin_lib, lib, __ATOMIC_RELEASE);
+        }
+    }
+    return lib ? dlsym(lib, sym) : NULL;
+}
+#define SDWIN_SYM(type, var, name) \
+    static void *var##_cached; \
+    void *var##_raw = __atomic_load_n(&var##_cached, __ATOMIC_ACQUIRE); \
+    if (__builtin_expect(!var##_raw, 0)) { \
+        var##_raw = sdwindow_symbol(name); \
+        if (var##_raw) __atomic_store_n(&var##_cached, var##_raw, __ATOMIC_RELEASE); \
+    } \
+    __typeof__((type)0) var = (type)var##_raw
+
+int32_t bionic_ANativeWindow_getWidth(void *window) {
+    if (!window) return -22;
+    int id = sd_hwui_identify_window(window);
+    if (id > 0) {
+        SDWIN_SYM(int(*)(int, int*, int*, int*), qfn, "sd_window_cpu_query");
+        int w = 0;
+        if (qfn && qfn(id, &w, NULL, NULL) == 0 && w > 0) return w;
+    }
+    sd_nw_query_fn q = sd_nw_query(window);
+    int val = 0;
+    int rc = q ? q(window, 0 /* NATIVE_WINDOW_WIDTH */, &val) : -22;
+    return rc < 0 ? rc : val;
+}
+int32_t bionic_ANativeWindow_getHeight(void *window) {
+    if (!window) return -22;
+    int id = sd_hwui_identify_window(window);
+    if (id > 0) {
+        SDWIN_SYM(int(*)(int, int*, int*, int*), qfn, "sd_window_cpu_query");
+        int h = 0;
+        if (qfn && qfn(id, NULL, &h, NULL) == 0 && h > 0) return h;
+    }
+    sd_nw_query_fn q = sd_nw_query(window);
+    int val = 0;
+    int rc = q ? q(window, 1 /* NATIVE_WINDOW_HEIGHT */, &val) : -22;
+    return rc < 0 ? rc : val;
+}
+int32_t bionic_ANativeWindow_getFormat(void *window) {
+    if (!window) return -22;
+    int id = sd_hwui_identify_window(window);
+    if (id > 0) {
+        SDWIN_SYM(int(*)(int, int*, int*, int*), qfn, "sd_window_cpu_query");
+        int fmt = 0;
+        if (qfn && qfn(id, NULL, NULL, &fmt) == 0 && fmt > 0) return fmt;
+    }
+    sd_nw_query_fn q = sd_nw_query(window);
+    int val = 0;
+    int rc = q ? q(window, 2 /* NATIVE_WINDOW_FORMAT */, &val) : -22;
+    return rc < 0 ? rc : val;
+}
+int32_t bionic_ANativeWindow_setBuffersGeometry(void *window, int32_t width, int32_t height, int32_t format) {
+    if (!window) return -22;
+    int id = sd_hwui_identify_window(window);
+    if (id > 0) {
+        SDWIN_SYM(int(*)(int, int, int, int), gfn, "sd_window_cpu_geometry");
+        if (gfn) return gfn(id, width, height, format);
+    }
+    sd_nw_perform_fn p = sd_nw_perform(window);
+    if (!p) return -22;
+    int rc = p(window, 9 /* SET_BUFFERS_FORMAT */, format);
+    if (rc != 0) return rc;
+    rc = p(window, 15 /* SET_BUFFERS_USER_DIMENSIONS */, width, height);
+    if (rc != 0) return rc;
+    return p(window, 10 /* SET_SCALING_MODE */, (width != 0 && height != 0) ? 1 : 0);
+}
+int32_t bionic_ANativeWindow_setBuffersDimensions(void *window, int32_t width, int32_t height) {
+    if (!window) return -22;
+    int id = sd_hwui_identify_window(window);
+    if (id > 0) {
+        SDWIN_SYM(int(*)(int, int, int, int), gfn, "sd_window_cpu_geometry");
+        if (gfn) return gfn(id, width, height, 0);
+    }
+    sd_nw_perform_fn p = sd_nw_perform(window);
+    return p ? p(window, 8 /* SET_BUFFERS_DIMENSIONS */, width, height) : -22;
+}
+int32_t bionic_ANativeWindow_setBuffersFormat(void *window, int32_t format) {
+    if (!window) return -22;
+    int id = sd_hwui_identify_window(window);
+    if (id > 0) {
+        SDWIN_SYM(int(*)(int, int, int, int), gfn, "sd_window_cpu_geometry");
+        if (gfn) return gfn(id, 0, 0, format);
+    }
+    sd_nw_perform_fn p = sd_nw_perform(window);
+    return p ? p(window, 9 /* SET_BUFFERS_FORMAT */, format) : -22;
+}
+int32_t bionic_ANativeWindow_lock(void *window, struct sd_anative_window_buffer *outBuffer, struct sd_arect *inOutDirtyBounds) {
+    if (!window || !outBuffer) return -22;
+    int id = sd_hwui_identify_window(window);
+    if (id > 0) {
+        SDWIN_SYM(int(*)(int, int*, int*, int*, int*, void**), lfn, "sd_window_cpu_lock");
+        if (!lfn) return -38;
+        int w = 0, h = 0, stride = 0, fmt = 0;
+        void *bits = NULL;
+        int rc = lfn(id, &w, &h, &stride, &fmt, &bits);
+        if (rc != 0) return rc;
+        memset(outBuffer, 0, sizeof(*outBuffer));
+        outBuffer->width = w;
+        outBuffer->height = h;
+        outBuffer->stride = stride;
+        outBuffer->format = fmt;
+        outBuffer->bits = bits;
+        if (inOutDirtyBounds) {
+            inOutDirtyBounds->left = 0;
+            inOutDirtyBounds->top = 0;
+            inOutDirtyBounds->right = w;
+            inOutDirtyBounds->bottom = h;
+        }
+        return 0;
+    }
+    sd_nw_perform_fn p = sd_nw_perform(window);
+    return p ? p(window, 11 /* LOCK */, outBuffer, inOutDirtyBounds) : -22;
+}
+int32_t bionic_ANativeWindow_unlockAndPost(void *window) {
+    if (!window) return -22;
+    int id = sd_hwui_identify_window(window);
+    if (id > 0) {
+        SDWIN_SYM(int(*)(int), pfn, "sd_window_cpu_post");
+        return pfn ? pfn(id) : -38;
+    }
+    sd_nw_perform_fn p = sd_nw_perform(window);
+    return p ? p(window, 12 /* UNLOCK_AND_POST */) : -22;
 }

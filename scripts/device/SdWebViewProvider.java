@@ -386,7 +386,7 @@ public final class SdWebViewProvider {
                     } else if (kind.equals("load")) {
                         int status=event.optInt("status");
                         if (status == 0) { phase=PHASE_LOADING; if (client != null) client.onPageStarted(view,event.optString("url",url),null); }
-                        else if (status == 2 && phase != PHASE_ERROR_NO_RENDERER) { phase=PHASE_READY;progress=100; if (client != null) client.onPageFinished(view,event.optString("url",url));
+                        else if (status == 2 && phase != PHASE_ERROR_NO_RENDERER) { phase=PHASE_READY;progress=100; injectPageCompatShim(); if (client != null) client.onPageFinished(view,event.optString("url",url));
                             if (System.getenv("SAILDROID_WEBVIEW_DIAGNOSTICS")!=null) {
                                 view.postDelayed(new Runnable(){public void run(){try{command(new JSONObject().put("op","stats"));}catch(Exception ignored){}}},3000);
                                 view.postDelayed(new Runnable(){public void run(){try{command(new JSONObject().put("op","stats"));}catch(Exception ignored){}}},6000);
@@ -491,12 +491,30 @@ public final class SdWebViewProvider {
             scripts.clear();phase=PHASE_LOADING;failLoad(url,WebViewClient.ERROR_UNKNOWN,"SailDroid WebView engine failed: "+reason);
         }
         boolean command(JSONObject packet) { return engine != null && engine.send(packet); }
+        static String sanitizeUserAgent(String raw) {
+            if (raw == null || raw.isEmpty()) return DEFAULT_UA;
+            StringBuilder clean = new StringBuilder(raw.length());
+            boolean changed = false;
+            for (int i = 0; i < raw.length(); i++) {
+                char c = raw.charAt(i);
+                if (c >= 0x20 && c <= 0x7E) {
+                    clean.append(c);
+                } else if (c == '\t' || c == '\r' || c == '\n') {
+                    clean.append(' ');
+                    changed = true;
+                } else {
+                    changed = true;
+                }
+            }
+            String out = changed ? clean.toString().trim() : raw.trim();
+            return out.isEmpty() ? DEFAULT_UA : out;
+        }
         void configureEngine() throws Exception {
             command(new JSONObject().put("op","settings").put("javascript",settings.getJavaScriptEnabled()).put("deviceScale",view.getResources().getDisplayMetrics().density)
                 .put("javascriptWindows",settings.getJavaScriptCanOpenWindowsAutomatically())
                 .put("images",!settings.values.containsKey("images") || settings.getLoadsImagesAutomatically())
                 .put("storage",settings.getDomStorageEnabled())
-                .put("userAgent",settings.getUserAgentString() == null ? DEFAULT_UA : settings.getUserAgentString()));
+                .put("userAgent",sanitizeUserAgent(settings.getUserAgentString())));
             command(new JSONObject().put("op","interfaces").put("interfaces",interfaces.description()));
             command(cookies().snapshot());
         }
@@ -532,8 +550,180 @@ public final class SdWebViewProvider {
             catch(Exception failure){engineFailed("navigation reply failed");}
             log("navigation_decision|handled="+handled+"|gesture="+event.optBoolean("gesture")+"|new_window="+event.optBoolean("newWindow"));
         }
+        private static final String INTERNAL_FS_PREFIX = "__sd_internal_fs__:";
+        private static final String INTERNAL_FILE_PREFIX = "__sd_internal_file__:";
+        private static final String PAGE_SHIM_JS =
+                "(function(){if(window.__sdShimInstalled)return;window.__sdShimInstalled=true;"
+                + "function notifyFs(){try{var a=!!(document.fullscreenElement||document.webkitFullscreenElement);"
+                + "window.prompt('__sd_internal_fs__:'+(a?'1':'0'),'');}catch(e){}}"
+                + "document.addEventListener('fullscreenchange',notifyFs,true);"
+                + "document.addEventListener('webkitfullscreenchange',notifyFs,true);"
+                + "document.addEventListener('click',function(ev){try{"
+                + "var el=ev.target;if(el&&el.tagName==='INPUT'&&el.type==='file'&&!el.disabled){"
+                + "window.__sdLastFileInput=el;"
+                + "var r=window.prompt('__sd_internal_file__:'+JSON.stringify({accept:el.accept||'',multiple:!!el.multiple}),'');"
+                + "if(r==='handled'){ev.preventDefault();ev.stopPropagation();}"
+                + "}}catch(e){}},true);})();";
+        private boolean customFullscreenActive;
+        private View customFullscreenView;
+
+        void injectPageCompatShim() {
+            if (destroyed || engine == null || !settings.getJavaScriptEnabled()) return;
+            try {
+                command(new JSONObject().put("op", "eval").put("id", -1).put("script", PAGE_SHIM_JS));
+            } catch (Exception ignored) {
+            }
+        }
+
+        private void handleFullscreenBridge(boolean active) {
+            if (active == customFullscreenActive) return;
+            customFullscreenActive = active;
+            log("fullscreen|active=" + active);
+            if (chrome == null) return;
+            try {
+                if (active) {
+                    View placeholder = new View(view.getContext());
+                    customFullscreenView = placeholder;
+                    chrome.onShowCustomView(placeholder, new WebChromeClient.CustomViewCallback() {
+                        @Override public void onCustomViewHidden() {
+                            customFullscreenActive = false;
+                            customFullscreenView = null;
+                            try {
+                                command(new JSONObject().put("op", "eval").put("id", -1)
+                                        .put("script", "if(document.exitFullscreen)document.exitFullscreen();else if(document.webkitExitFullscreen)document.webkitExitFullscreen();"));
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    });
+                } else {
+                    customFullscreenView = null;
+                    chrome.onHideCustomView();
+                }
+            } catch (Throwable failure) {
+                log("fullscreen_callback_failed|type=" + failure.getClass().getSimpleName());
+            }
+        }
+
+        private boolean handleFileChooserBridge(String jsonMeta) {
+            if (chrome == null) return false;
+            String acceptRaw = "";
+            boolean multiple = false;
+            try {
+                JSONObject meta = new JSONObject(jsonMeta);
+                acceptRaw = meta.optString("accept", "");
+                multiple = meta.optBoolean("multiple", false);
+            } catch (Throwable ignored) {
+            }
+            final String[] acceptTypes = acceptRaw.isEmpty() ? new String[]{"*/*"} : acceptRaw.split(",");
+            final boolean allowMultiple = multiple;
+            final WebChromeClient.FileChooserParams params = new WebChromeClient.FileChooserParams() {
+                @Override public int getMode() {
+                    return allowMultiple ? MODE_OPEN_MULTIPLE : MODE_OPEN;
+                }
+                @Override public String[] getAcceptTypes() { return acceptTypes; }
+                @Override public boolean isCaptureEnabled() { return false; }
+                @Override public CharSequence getTitle() { return "选择文件"; }
+                @Override public String getFilenameHint() { return null; }
+                @Override public android.content.Intent createIntent() {
+                    android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_GET_CONTENT);
+                    i.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+                    i.setType(acceptTypes.length > 0 && !acceptTypes[0].trim().isEmpty()
+                            ? acceptTypes[0].trim() : "*/*");
+                    if (allowMultiple) i.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    return i;
+                }
+            };
+            ValueCallback<Uri[]> cb = new ValueCallback<Uri[]>() {
+                @Override public void onReceiveValue(final Uri[] uris) {
+                    if (destroyed || uris == null || uris.length == 0) return;
+                    Thread loader = new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                org.json.JSONArray arr = new org.json.JSONArray();
+                                android.content.ContentResolver cr = view.getContext().getContentResolver();
+                                for (Uri u : uris) {
+                                    if (u == null) continue;
+                                    String mime = null;
+                                    try { mime = cr.getType(u); } catch (Throwable ignored) {}
+                                    if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+                                    String fname = u.getLastPathSegment();
+                                    if (fname == null || fname.isEmpty()) fname = "upload.bin";
+                                    int slash = fname.lastIndexOf('/');
+                                    if (slash >= 0) fname = fname.substring(slash + 1);
+                                    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                                    try (java.io.InputStream in = cr.openInputStream(u)) {
+                                        if (in == null) continue;
+                                        byte[] buf = new byte[32768];
+                                        int n;
+                                        int total = 0;
+                                        while ((n = in.read(buf)) > 0) {
+                                            total += n;
+                                            if (total > 16 * 1024 * 1024) break;
+                                            baos.write(buf, 0, n);
+                                        }
+                                    }
+                                    String b64 = android.util.Base64.encodeToString(
+                                            baos.toByteArray(), android.util.Base64.NO_WRAP);
+                                    arr.put(new JSONObject().put("name", fname).put("type", mime).put("b64", b64));
+                                }
+                                if (arr.length() == 0) return;
+                                final String js = "(function(items){var el=window.__sdLastFileInput;if(!el)return;"
+                                        + "var dt=new DataTransfer();for(var i=0;i<items.length;i++){"
+                                        + "var bin=atob(items[i].b64),u8=new Uint8Array(bin.length);"
+                                        + "for(var j=0;j<bin.length;j++)u8[j]=bin.charCodeAt(j);"
+                                        + "dt.items.add(new File([u8],items[i].name,{type:items[i].type}));}"
+                                        + "el.files=dt.files;"
+                                        + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                                        + "el.dispatchEvent(new Event('change',{bubbles:true}));})("
+                                        + arr.toString() + ");";
+                                view.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (!destroyed) {
+                                            try {
+                                                command(new JSONObject().put("op", "eval").put("id", -1).put("script", js));
+                                                log("file_chooser_delivered|count=" + uris.length);
+                                            } catch (Exception ignored) {
+                                            }
+                                        }
+                                    }
+                                });
+                            } catch (Throwable failure) {
+                                log("file_chooser_load_failed|type=" + failure.getClass().getSimpleName());
+                            }
+                        }
+                    }, "SailDroid-webview-upload");
+                    loader.setDaemon(true);
+                    loader.start();
+                }
+            };
+            try {
+                boolean handled = chrome.onShowFileChooser(view, cb, params);
+                log("file_chooser|handled=" + handled + "|multiple=" + allowMultiple);
+                return handled;
+            } catch (Throwable failure) {
+                log("file_chooser_failed|type=" + failure.getClass().getSimpleName());
+                return false;
+            }
+        }
+
         void scriptDialog(final JSONObject event){
             final int id=event.optInt("id"),kind=event.optInt("kind");
+            if (kind == 2) {
+                String msg = event.optString("message", "");
+                if (msg.startsWith(INTERNAL_FS_PREFIX)) {
+                    boolean active = "1".equals(msg.substring(INTERNAL_FS_PREFIX.length()));
+                    try { command(new JSONObject().put("op", "js_dialog_reply").put("id", id).put("confirmed", true).put("text", "ok")); }
+                    catch (Exception ignored) {}
+                    handleFullscreenBridge(active);
+                    return;
+                }
+                if (msg.startsWith(INTERNAL_FILE_PREFIX)) {
+                    boolean handled = handleFileChooserBridge(msg.substring(INTERNAL_FILE_PREFIX.length()));
+                    try { command(new JSONObject().put("op", "js_dialog_reply").put("id", id).put("confirmed", true).put("text", handled ? "handled" : "")); }
+                    catch (Exception ignored) {}
+                    return;
+                }
+            }
             android.webkit.JsResult.ResultReceiver receiver=new android.webkit.JsResult.ResultReceiver(){public void onJsResultComplete(android.webkit.JsResult result){
                 try{JSONObject response=new JSONObject().put("op","js_dialog_reply").put("id",id).put("confirmed",result.getResult());if(result instanceof android.webkit.JsPromptResult)response.put("text",((android.webkit.JsPromptResult)result).getStringResult());command(response);}
                 catch(Exception ignored){}

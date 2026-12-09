@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.IdentityHashMap;
 
 public final class SdActivityManagerService implements InvocationHandler {
+    private static volatile SdActivityManagerService activeInstance;
     private final SdPendingIntents pendingIntents = new SdPendingIntents(this);
     private final Binder binder = new Binder();
     private final IActivityManager service;
@@ -114,6 +115,14 @@ public final class SdActivityManagerService implements InvocationHandler {
         if (apkPath == null) return false;
         if (permissions == null) permissions = new SdAppPermissions(apkPath, packageName);
         return permissions.holds(permission);
+    }
+
+    public synchronized boolean holdsOwnPermission(String permission) {
+        try {
+            return holdsPermission(permission);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public synchronized int checkLocalPermission(String permission, int callingPid, int callingUid)
@@ -226,6 +235,44 @@ public final class SdActivityManagerService implements InvocationHandler {
         }
     }
 
+    public static void onHostPackageChanged(String action, String pkg, boolean replacing) {
+        if (action == null || action.isEmpty() || pkg == null || pkg.isEmpty()) return;
+        SdPackageManagerService.invalidateCrossAppCache(pkg);
+        SdActivityManagerService current = activeInstance;
+        if (current == null) return;
+        try {
+            Intent intent = new Intent(action, android.net.Uri.parse("package:" + pkg));
+            intent.putExtra(Intent.EXTRA_UID, Process.myUid());
+            intent.putExtra(Intent.EXTRA_REPLACING, replacing);
+            int user = Process.myUid() / 100000;
+            current.deliverBroadcast(intent, null, android.app.Activity.RESULT_OK, null, null, null, user, false);
+            if (SdKernelServices.enabled()) {
+                SdRemoteServices.broadcast(intent, null, android.app.Activity.RESULT_OK, null, null, null, user);
+            }
+            int manifestTargets = 0;
+            try {
+                List<android.content.pm.ResolveInfo> matched = SdApkPackage.resolveReceivers(intent, null, 0);
+                if (matched != null) {
+                    for (android.content.pm.ResolveInfo ri : matched) {
+                        if (ri == null || ri.activityInfo == null) continue;
+                        Intent explicit = new Intent(intent);
+                        explicit.setComponent(new android.content.ComponentName(
+                                ri.activityInfo.packageName, ri.activityInfo.name));
+                        SdManifestReceivers.send(explicit, android.app.Activity.RESULT_OK, null, null, null, user);
+                        manifestTargets++;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            System.err.println("SDPACKAGE_BROADCAST=delivered|action=" + action
+                    + "|package=" + pkg + "|replacing=" + replacing
+                    + "|manifest_targets=" + manifestTargets);
+        } catch (Throwable failure) {
+            System.err.println("SDPACKAGE_BROADCAST=failed|action=" + action
+                    + "|package=" + pkg + "|error=" + failure.getClass().getSimpleName());
+        }
+    }
+
     private int broadcastIntent(Object[] args) throws Exception {
         Intent intent=(Intent)args[1];if(intent==null)throw new IllegalArgumentException("Intent is required");
         if(args[3]!=null||(Boolean)args[10]||(Boolean)args[11]||(Integer)args[8]!=-1||args[9]!=null)throw new UnsupportedOperationException("Ordered/sticky/app-op/options broadcasts unavailable");
@@ -266,6 +313,7 @@ public final class SdActivityManagerService implements InvocationHandler {
                 IActivityManager.class.getClassLoader(),
                 new Class<?>[]{IActivityManager.class}, this);
         binder.attachInterface(service, "android.app.IActivityManager");
+        activeInstance = this;
     }
 
     public IBinder asBinder() {
@@ -376,6 +424,8 @@ public final class SdActivityManagerService implements InvocationHandler {
     private static long cachedMemInfoAtNs;
     private static long cachedTotalMem;
     private static long cachedAvailMem;
+    private static long cachedSwapTotal;
+    private static long cachedSwapFree;
     private static long cachedMinFreeThreshold = -1L;
 
     private static void memoryInfo(ActivityManager.MemoryInfo target) throws java.io.IOException {
@@ -383,20 +433,27 @@ public final class SdActivityManagerService implements InvocationHandler {
         long now = System.nanoTime();
         long totalMem;
         long availMem;
-        long threshold;
+        long swapTotal;
+        long swapFree;
+        long minFreeBytes;
         synchronized (MEMINFO_LOCK) {
             if (cachedMinFreeThreshold < 0L) {
                 try (java.io.BufferedReader input = new java.io.BufferedReader(
                         new java.io.FileReader("/proc/sys/vm/min_free_kbytes"))) {
                     cachedMinFreeThreshold = Long.parseLong(input.readLine().trim()) * 1024L;
+                } catch (Throwable ignored) {
+                    cachedMinFreeThreshold = 64L * 1024L * 1024L;
                 }
             }
-            threshold = cachedMinFreeThreshold;
+            minFreeBytes = cachedMinFreeThreshold;
             if (cachedMemInfoAtNs != 0L && (now - cachedMemInfoAtNs) < 250_000_000L) {
                 totalMem = cachedTotalMem;
                 availMem = cachedAvailMem;
+                swapTotal = cachedSwapTotal;
+                swapFree = cachedSwapFree;
             } else {
                 long memTotal = -1L, memAvailable = -1L, memFree = -1L, buffers = -1L, cached = -1L;
+                long swTotal = 0L, swFree = 0L;
                 try (java.io.BufferedReader input = new java.io.BufferedReader(
                         new java.io.FileReader("/proc/meminfo"))) {
                     String line;
@@ -406,22 +463,38 @@ public final class SdActivityManagerService implements InvocationHandler {
                         else if (line.startsWith("MemFree:")) memFree = parseLeadingLong(line, 8);
                         else if (line.startsWith("Buffers:")) buffers = parseLeadingLong(line, 8);
                         else if (line.startsWith("Cached:")) cached = parseLeadingLong(line, 7);
-                        if (memTotal >= 0L && memAvailable >= 0L) break;
+                        else if (line.startsWith("SwapTotal:")) swTotal = Math.max(0L, parseLeadingLong(line, 10));
+                        else if (line.startsWith("SwapFree:")) swFree = Math.max(0L, parseLeadingLong(line, 9));
                     }
                 }
                 totalMem = Math.max(0L, memTotal) * 1024L;
                 availMem = (memAvailable >= 0L
                         ? memAvailable
                         : (Math.max(0L, memFree) + Math.max(0L, cached) + Math.max(0L, buffers))) * 1024L;
+                swapTotal = swTotal * 1024L;
+                swapFree = swFree * 1024L;
                 cachedTotalMem = totalMem;
                 cachedAvailMem = availMem;
+                cachedSwapTotal = swapTotal;
+                cachedSwapFree = swapFree;
                 cachedMemInfoAtNs = now;
             }
         }
+        // Dynamic low-memory threshold adapted to device RAM and swap cushion.
+        long baseThreshold = Math.max(128L * 1024L * 1024L,
+                Math.min(768L * 1024L * 1024L, totalMem / 16L));
+        if (swapTotal < 256L * 1024L * 1024L) {
+            baseThreshold = (baseThreshold * 115L) / 100L;
+        } else if (swapFree >= 512L * 1024L * 1024L) {
+            baseThreshold = (baseThreshold * 85L) / 100L;
+        }
+        long threshold = Math.max(minFreeBytes, baseThreshold);
+        long swapCredit = Math.min(swapFree / 2L, totalMem / 4L);
+        long effectiveAvail = availMem + swapCredit;
         target.totalMem = totalMem;
         target.availMem = availMem;
         target.threshold = threshold;
-        target.lowMemory = target.availMem <= target.threshold;
+        target.lowMemory = effectiveAvail <= threshold || availMem <= minFreeBytes;
         target.hiddenAppThreshold = target.secondaryServerThreshold = target.visibleAppThreshold = target.foregroundAppThreshold = target.threshold;
     }
 
@@ -465,7 +538,7 @@ public final class SdActivityManagerService implements InvocationHandler {
             int id=(Integer)args[2];
             android.app.Notification notification=(android.app.Notification)args[3];
             int flags=args.length>4&&args[4] instanceof Integer?(Integer)args[4]:0;
-            if(id!=0&&!SdNotificationPolicy.isHostAvailable())throw new UnsupportedOperationException("Foreground Service notifications are unavailable");
+            if(id!=0&&!SdNotificationPolicy.isHostBackendAvailable())throw new UnsupportedOperationException("Foreground Service notifications are unavailable");
             SdServiceHost.setForeground(component,token,id!=0,id,notification,flags);
             return null;
         }

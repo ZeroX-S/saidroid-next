@@ -13,7 +13,15 @@ public final class SdConnectivity implements InvocationHandler {
     private static final long POLL_MS = 1000;
     private static final int MAX_REGISTRATIONS = 100;
     private static final Object PUBLISH_LOCK = new Object();
+    private static final Object IPV6_PROBE_LOCK = new Object();
+    private static final long IPV6_OK_TTL_MS = 60_000L;
+    private static final long IPV6_FAIL_TTL_MS = 30_000L;
+    private static final int IPV6_PROBE_TIMEOUT_MS = 350;
     private static volatile int[] publishedIds = new int[0];
+    private static volatile long ipv6ProbeAtMs;
+    private static volatile int ipv6ProbeNetId = -1;
+    private static volatile int ipv6ProbeState; // 0 = unknown, 1 = reachable, -1 = unreachable
+    private static volatile Field cachedAiFamilyField;
     private static boolean resolverInstalled;
     private final Binder binder = new Binder();
     private final IConnectivityManager service;
@@ -120,6 +128,7 @@ public final class SdConnectivity implements InvocationHandler {
         synchronized (PUBLISH_LOCK) {
             if (Arrays.equals(publishedIds, next)) return;
             publishedIds = next;
+            ipv6ProbeState = 0;
             try {
                 Class<?> bridge = Class.forName("SdBridge");
                 bridge.getMethod("publishNetworkIds", int[].class).invoke(null, (Object) next.clone());
@@ -146,6 +155,109 @@ public final class SdConnectivity implements InvocationHandler {
         return false;
     }
 
+    private static int hintFamily(Object hints) {
+        if (hints == null) return 0;
+        try {
+            Field f = cachedAiFamilyField;
+            if (f == null || f.getDeclaringClass() != hints.getClass()) {
+                f = hints.getClass().getField("ai_family");
+                f.setAccessible(true);
+                cachedAiFamilyField = f;
+            }
+            return f.getInt(hints);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean isGlobalIpv6(java.net.InetAddress addr) {
+        if (!(addr instanceof java.net.Inet6Address)) return false;
+        if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress() || addr.isMulticastAddress()) {
+            return false;
+        }
+        byte[] b = addr.getAddress();
+        if (b == null || b.length != 16) return false;
+        // Skip IPv6 ULA (fc00::/7) and RFC 3849 documentation prefix (2001:db8::/32).
+        if ((b[0] & 0xfe) == 0xfc) return false;
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == (byte) 0xb8) return false;
+        return true;
+    }
+
+    private static boolean isGlobalIpv6Reachable(java.net.InetAddress sampleV6) {
+        int[] ids = publishedIds;
+        int activeId = ids.length > 0 ? ids[0] : 0;
+        long now = System.nanoTime() / 1000000L;
+        int state = ipv6ProbeState;
+        if (state != 0 && ipv6ProbeNetId == activeId) {
+            long ttl = state > 0 ? IPV6_OK_TTL_MS : IPV6_FAIL_TTL_MS;
+            if (now - ipv6ProbeAtMs < ttl) return state > 0;
+        }
+        synchronized (IPV6_PROBE_LOCK) {
+            ids = publishedIds;
+            activeId = ids.length > 0 ? ids[0] : 0;
+            now = System.nanoTime() / 1000000L;
+            state = ipv6ProbeState;
+            if (state != 0 && ipv6ProbeNetId == activeId) {
+                long ttl = state > 0 ? IPV6_OK_TTL_MS : IPV6_FAIL_TTL_MS;
+                if (now - ipv6ProbeAtMs < ttl) return state > 0;
+            }
+            long start = now;
+            boolean reachable = false;
+            java.net.Socket probe = new java.net.Socket();
+            try {
+                probe.connect(new java.net.InetSocketAddress(sampleV6, 443), IPV6_PROBE_TIMEOUT_MS);
+                reachable = true;
+            } catch (java.net.ConnectException refused) {
+                // Active TCP RST from remote host proves IPv6 path is reachable.
+                reachable = true;
+            } catch (Throwable ignored) {
+                reachable = false;
+            } finally {
+                try { probe.close(); } catch (Throwable ignored) { }
+            }
+            long end = System.nanoTime() / 1000000L;
+            int nextState = reachable ? 1 : -1;
+            if (nextState != ipv6ProbeState || activeId != ipv6ProbeNetId) {
+                System.err.println("SDCONNECTIVITY=ipv6_probe|reachable=" + reachable
+                        + "|probe_ms=" + Math.max(0L, end - start)
+                        + "|target=" + sampleV6.getHostAddress());
+            }
+            ipv6ProbeNetId = activeId;
+            ipv6ProbeAtMs = end;
+            ipv6ProbeState = nextState;
+            return reachable;
+        }
+    }
+
+    static Object maybePreferIpv4(Object hints, Object resolved) {
+        if (!(resolved instanceof java.net.InetAddress[])) return resolved;
+        java.net.InetAddress[] addrs = (java.net.InetAddress[]) resolved;
+        if (addrs.length < 2) return resolved;
+        if (hintFamily(hints) != 0) return resolved;
+        if (addrs[0] instanceof java.net.Inet4Address) return resolved;
+        boolean hasV4 = false;
+        java.net.InetAddress firstGlobalV6 = null;
+        for (java.net.InetAddress addr : addrs) {
+            if (addr instanceof java.net.Inet4Address) {
+                hasV4 = true;
+            } else if (firstGlobalV6 == null && isGlobalIpv6(addr)) {
+                firstGlobalV6 = addr;
+            }
+        }
+        if (!hasV4 || firstGlobalV6 == null) return resolved;
+        if (isGlobalIpv6Reachable(firstGlobalV6)) return resolved;
+        java.net.InetAddress[] reordered = new java.net.InetAddress[addrs.length];
+        int out = 0;
+        for (java.net.InetAddress addr : addrs) {
+            if (addr instanceof java.net.Inet4Address) reordered[out++] = addr;
+        }
+        for (java.net.InetAddress addr : addrs) {
+            if (!(addr instanceof java.net.Inet4Address)) reordered[out++] = addr;
+        }
+        return reordered;
+    }
+
     public static void installResolver() {
         synchronized (PUBLISH_LOCK) {
             if (resolverInstalled) return;
@@ -159,15 +271,17 @@ public final class SdConnectivity implements InvocationHandler {
                     Object wrapped = java.lang.reflect.Proxy.newProxyInstance(osInterface.getClassLoader(), new Class<?>[]{osInterface},
                             new InvocationHandler() {
                                 public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
-                                    if ("android_getaddrinfo".equals(method.getName())
-                                            && args != null && args.length == 3 && args[2] instanceof Integer) {
+                                    boolean isGetAddrInfo = "android_getaddrinfo".equals(method.getName())
+                                            && args != null && args.length == 3 && args[2] instanceof Integer;
+                                    if (isGetAddrInfo) {
                                         int netId = (Integer) args[2];
                                         if (netId != 0 && isKnownNetworkId(netId)) {
                                             args = new Object[]{args[0], args[1], Integer.valueOf(0)};
                                         }
                                     }
                                     try {
-                                        return method.invoke(delegate, args);
+                                        Object result = method.invoke(delegate, args);
+                                        return isGetAddrInfo ? maybePreferIpv4(args[1], result) : result;
                                     } catch (InvocationTargetException failure) {
                                         throw failure.getTargetException();
                                     }

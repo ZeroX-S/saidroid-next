@@ -179,7 +179,13 @@ int main(int argc, char **argv) {
     auto configure_fn = (void (*)(const char *, const char *))dlsym(compat, "sd_path_sandbox_configure");
     auto openat_fn = (int (*)(int, const char *, int, ...))dlsym(compat, "bionic_openat");
     auto opendir_fn = (DIR *(*)(const char *))dlsym(compat, "bionic_opendir");
-    require(allowed_fn && configure_fn && openat_fn && opendir_fn, "sandbox path symbols missing");
+    auto unlink_fn = (int (*)(const char *))dlsym(compat, "bionic_unlink");
+    auto rename_fn = (int (*)(const char *, const char *))dlsym(compat, "bionic_rename");
+    auto mkdir_fn = (int (*)(const char *, mode_t))dlsym(compat, "bionic_mkdir");
+    auto rmdir_fn = (int (*)(const char *))dlsym(compat, "bionic_rmdir");
+    auto symlink_fn = (int (*)(const char *, const char *))dlsym(compat, "bionic_symlink");
+    require(allowed_fn && configure_fn && openat_fn && opendir_fn &&
+            unlink_fn && rename_fn && mkdir_fn && rmdir_fn && symlink_fn, "sandbox path symbols missing");
 
     configure_fn("com.example.a", app_a_data.c_str());
     require(allowed_fn(own_file.c_str()) == 1, "Tier2: own file allowed");
@@ -199,6 +205,55 @@ int main(int argc, char **argv) {
     int ok_fd = openat_fn(AT_FDCWD, own_file.c_str(), O_RDONLY);
     require(ok_fd >= 0, "Tier2: bionic_openat own file allowed");
     close(ok_fd);
+
+    // 2b. Verify 2-way 512-slot dir cache across 256+ buckets + selective invalidation
+    std::string buckets_root = app_a_data + "/buckets";
+    require(mkdir(buckets_root.c_str(), 0755) == 0, "mkdir buckets");
+    for (int i = 0; i < 260; ++i) {
+      char sub[32];
+      snprintf(sub, sizeof(sub), "/%03x", i);
+      std::string d = buckets_root + sub;
+      require(mkdir(d.c_str(), 0755) == 0, "mkdir bucket");
+      std::string tmpf = d + "/f.tmp";
+      std::string dstf = d + "/f.bin";
+      write_file(tmpf, "x");
+      require(rename_fn(tmpf.c_str(), dstf.c_str()) == 0, "Tier2: regular-file rename");
+      require(allowed_fn(dstf.c_str()) == 1, "Tier2: renamed bucket file allowed");
+      require(unlink_fn(dstf.c_str()) == 0, "Tier2: regular-file unlink");
+    }
+    // Cached directory replaced via rmdir + symlink MUST invalidate cache!
+    std::string swap_dir = app_a_data + "/swapdir";
+    std::string swap_file = swap_dir + "/ok.txt";
+    require(mkdir(swap_dir.c_str(), 0755) == 0, "mkdir swapdir");
+    write_file(swap_file, "ok");
+    require(allowed_fn(swap_file.c_str()) == 1, "Tier2: warm swapdir in dir cache");
+    require(unlink_fn(swap_file.c_str()) == 0, "Tier2: unlink swapfile");
+    require(rmdir_fn(swap_dir.c_str()) == 0, "Tier2: rmdir swapdir");
+    // Renaming a symlink pointing to .ssh is blocked directly at rename time.
+    std::string tmp_link = app_a_data + "/tmp_ssh_link";
+    require(symlink_fn(ssh_dir.c_str(), tmp_link.c_str()) == 0, "Tier2: create dir symlink");
+    errno = 0;
+    require(rename_fn(tmp_link.c_str(), swap_dir.c_str()) == -1 && errno == EACCES,
+            "Tier2: rename symlink to .ssh blocked with EACCES");
+    require(unlink(tmp_link.c_str()) == 0, "cleanup tmp_ssh_link");
+    // Creating a direct symlink to .ssh at the previously cached dir name MUST invalidate cache and deny access.
+    require(symlink_fn(ssh_dir.c_str(), swap_dir.c_str()) == 0, "Tier2: symlink ssh_dir at cached name");
+    require(allowed_fn((swap_dir + "/id_rsa").c_str()) == 0,
+            "Tier2: cached dir replaced by symlink to .ssh MUST be denied");
+    require(unlink(swap_dir.c_str()) == 0, "cleanup swapdir symlink");
+    // Renaming a symlink to an allowed dir onto a previously cached directory name MUST invalidate cache.
+    std::string dir_b = app_a_data + "/dir_b";
+    require(mkdir_fn(dir_b.c_str(), 0755) == 0, "mkdir dir_b");
+    require(mkdir_fn(swap_dir.c_str(), 0755) == 0, "re-mkdir swapdir");
+    write_file(swap_file, "ok2");
+    require(allowed_fn(swap_file.c_str()) == 1, "Tier2: re-warm swapdir");
+    require(unlink_fn(swap_file.c_str()) == 0, "Tier2: unlink swapfile 2");
+    require(rmdir_fn(swap_dir.c_str()) == 0, "Tier2: rmdir swapdir 2");
+    std::string ok_link = app_a_data + "/ok_dir_link";
+    require(symlink_fn(dir_b.c_str(), ok_link.c_str()) == 0, "Tier2: symlink allowed dir_b");
+    require(rename_fn(ok_link.c_str(), swap_dir.c_str()) == 0, "Tier2: rename allowed dir symlink");
+    require(allowed_fn((swap_dir + "/child.txt").c_str()) == 1, "Tier2: renamed dir symlink child allowed");
+    require(unlink_fn(swap_dir.c_str()) == 0, "Tier2: unlink allowed dir symlink");
 
     // Manager package exempt
     configure_fn("org.saildroid.manager", (apps_dir + "/org.saildroid.manager/data").c_str());

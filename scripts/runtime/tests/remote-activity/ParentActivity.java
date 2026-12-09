@@ -17,7 +17,9 @@ public final class ParentActivity extends Activity {
         super.onCreate(state);visited=true;
         int componentState=getPackageManager().getComponentEnabledSetting(getComponentName());
         if(componentState!=android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)throw new IllegalStateException("Manifest component state differs");
-        try{getPackageManager().getComponentEnabledSetting(new android.content.ComponentName(getPackageName(),getPackageName()+".Missing"));throw new AssertionError("Unknown component accepted");}catch(IllegalArgumentException expected){}
+        int missingState=getPackageManager().getComponentEnabledSetting(new android.content.ComponentName(getPackageName(),getPackageName()+".Missing"));
+        if(missingState!=android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)throw new AssertionError("Unknown component state differs: "+missingState);
+        try{getPackageManager().setComponentEnabledSetting(new android.content.ComponentName(getPackageName(),getPackageName()+".Missing"),android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED,android.content.pm.PackageManager.DONT_KILL_APP);throw new AssertionError("Unknown component accepted");}catch(IllegalArgumentException expected){}
         System.err.println("REMOTE_ACTIVITY=component_state|default=true|unknown_rejected=true");
         android.media.AudioManager audio=(android.media.AudioManager)getSystemService(AUDIO_SERVICE);
         int volume=audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);

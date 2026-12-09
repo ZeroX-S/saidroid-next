@@ -159,7 +159,7 @@ public final class SdServiceHost {
     public static ComponentName start(final Intent intent,String type,boolean foreground,String caller,int user){
         ownUser(user);if(!SdApkPackage.NAME.equals(caller))throw new SecurityException("Service caller mismatch");ServiceInfo info=resolve(intent,type);
         if(!available(info))return null;
-        if(foreground&&!SdNotificationPolicy.isHostAvailable())throw new UnsupportedOperationException("Foreground services require a host notification backend");
+        if(foreground&&!SdNotificationPolicy.isHostBackendAvailable())throw new UnsupportedOperationException("Foreground services require a host notification backend");
         final Hosted current;final int id;
         synchronized(lock){current=hosted(info);current.started=true;id=++current.startId;}
         post(new Work(){public void run()throws Exception{create(current,intent);Object data=data("ServiceArgsData","token",current.token,"startId",id,"flags",0,"args",new Intent(intent));invoke("handleServiceArgs",data,data.getClass());System.err.println("SDSERVICE=started|class="+current.info.name+"|startId="+id);activatePendingBindings(current);}});
@@ -206,7 +206,7 @@ public final class SdServiceHost {
     }
     public static void publish(IBinder token,Intent intent,IBinder binder)throws Exception{
         ArrayList<Connection> targets;Hosted owner;
-        synchronized(lock){owner=token(token);Binding binding=owner.bindings.get(new Intent.FilterComparison(intent));if(binding==null)throw new IllegalArgumentException("Unknown service binding");binding.binder=binder;binding.published=true;binding.nullBound=binder==null;targets=new ArrayList<Connection>(binding.clients);}
+        synchronized(lock){owner=tokens.get(token);if(owner==null){System.err.println("SDSERVICE=publish_stale_token");return;}Binding binding=owner.bindings.get(new Intent.FilterComparison(intent));if(binding==null)throw new IllegalArgumentException("Unknown service binding");binding.binder=binder;binding.published=true;binding.nullBound=binder==null;targets=new ArrayList<Connection>(binding.clients);}
         int delivered=0;
         for(Connection connection:targets)if(notifyConnected(owner,connection,binder,false))delivered++;
         System.err.println("SDSERVICE=bound|class="+owner.info.name+"|clients="+delivered);
@@ -221,8 +221,8 @@ public final class SdServiceHost {
             }
         }});return true;
     }
-    public static void unbindFinished(IBinder token,Intent intent,boolean rebind){synchronized(lock){Hosted owner=token(token);Binding binding=owner.bindings.get(new Intent.FilterComparison(intent));if(binding!=null)binding.rebind=rebind;}}
-    public static void done(IBinder token,int type,int id,int result){synchronized(lock){Hosted owner=token(token);if(type==1){owner.startResult=result;}}}
+    public static void unbindFinished(IBinder token,Intent intent,boolean rebind){synchronized(lock){Hosted owner=tokens.get(token);if(owner==null)return;Binding binding=owner.bindings.get(new Intent.FilterComparison(intent));if(binding!=null)binding.rebind=rebind;}}
+    public static void done(IBinder token,int type,int id,int result){synchronized(lock){Hosted owner=tokens.get(token);if(owner==null)return;if(type==1){owner.startResult=result;}}}
     public static IBinder peek(Intent intent,String type){ServiceInfo info=resolve(intent,type);if(info==null)return null;synchronized(lock){Hosted owner=services.get(new ComponentName(info.packageName,info.name));if(owner==null)return null;Binding binding=owner.bindings.get(new Intent.FilterComparison(intent));return binding==null?null:binding.binder;}}
     public static List<ActivityManager.RunningServiceInfo> running(int max){
         ArrayList<ActivityManager.RunningServiceInfo> result=new ArrayList<ActivityManager.RunningServiceInfo>();synchronized(lock){for(Hosted current:services.values()){if(!current.created||result.size()>=Math.max(0,max))continue;ActivityManager.RunningServiceInfo info=new ActivityManager.RunningServiceInfo();info.service=current.name;info.pid=Process.myPid();info.uid=Process.myUid();info.process=SdApkPackage.processName();info.started=current.started;info.activeSince=current.since;info.lastActivityTime=SystemClock.elapsedRealtime();for(Binding binding:current.bindings.values())for(Connection connection:binding.clients)if(connection.active)info.clientCount++;result.add(info);}}return result;

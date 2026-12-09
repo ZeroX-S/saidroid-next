@@ -73,7 +73,8 @@ final class InstallAot {
         String preferredFilter;
         if (dexSize < SPEED_DEX_LIMIT && memory >= 240 * MIB) {
             preferredFilter = "speed";
-        } else if (dexSize < SUPER_APP_QUICKEN_DEX_LIMIT && profileFile != null && memory >= 380 * MIB) {
+        } else if (profileFile != null && memory >= 380 * MIB
+                && (dexSize < SUPER_APP_QUICKEN_DEX_LIMIT || memory >= 1024 * MIB)) {
             preferredFilter = "speed-profile";
         } else {
             preferredFilter = "quicken";
@@ -119,7 +120,10 @@ final class InstallAot {
 
             long memory = availableMemory();
             long dexMiB = (dexSize + MIB - 1) / MIB;
-            int maxHeapCap = memory >= 800 * MIB ? 320 : (memory >= 520 * MIB ? 256 : 192);
+            int cpus = Runtime.getRuntime().availableProcessors();
+            int maxHeapCap = memory >= 4096 * MIB ? 1024
+                    : (memory >= 2048 * MIB ? 768
+                    : (memory >= 800 * MIB ? 384 : (memory >= 520 * MIB ? 256 : 192)));
             int heapMb;
             if (conservative || memory < 220 * MIB) {
                 heapMb = (int) Math.min(160, Math.max(96, 64 + dexMiB / 3));
@@ -130,8 +134,10 @@ final class InstallAot {
             } else {
                 heapMb = (int) Math.min(maxHeapCap, Math.max(128, 96 + dexMiB));
             }
+            int maxThreads = (memory >= 3072 * MIB && cpus >= 8) ? 6
+                    : ((memory >= 2048 * MIB && cpus >= 6) ? 4 : 3);
             int threads = conservative ? 1
-                    : Math.max(1, Math.min(3, Runtime.getRuntime().availableProcessors() / 2));
+                    : Math.max(1, Math.min(maxThreads, Math.max(2, cpus - 2)));
             if (memory < 240 * MIB) threads = Math.min(threads, 2);
 
             List<String> boot = new ArrayList<String>();
@@ -200,7 +206,11 @@ final class InstallAot {
             if (profileFile != null) {
                 command.add("--profile-file=" + profileFile.getAbsolutePath());
             }
-            if (record.optBoolean("debuggable")) command.add("--debuggable");
+            if (record.optBoolean("debuggable")) {
+                command.add("--debuggable");
+            } else {
+                command.add("--no-generate-debug-info");
+            }
 
             ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log);
             Map<String, String> env = builder.environment();
@@ -345,6 +355,21 @@ final class InstallAot {
         }
         if (backup != null && backup.exists()) {
             SdAppRegistry.deleteTree(backup);
+        }
+    }
+
+    static boolean canUpgradeToProfile(JSONObject record) {
+        if (record == null) return false;
+        JSONObject aot = record.optJSONObject("installAot");
+        if (aot == null || !"quicken".equals(aot.optString("filter"))) return false;
+        String pkg = record.optString("package", "");
+        if (pkg.isEmpty()) return false;
+        File prof = findAppProfile(pkg, record);
+        if (prof == null || prof.length() < 4096L) return false;
+        try {
+            return availableMemory() >= 1024L * MIB;
+        } catch (IOException ignored) {
+            return false;
         }
     }
 

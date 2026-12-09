@@ -39,7 +39,7 @@ static int classify(char *name,int *sub,int *swappable){
     if(type!=UNKNOWN){*swappable=1;return type;}
     if(!strncmp(name,"/dev/kgsl-3d0",13))return GL_DEV;
     if(!strncmp(name,"/dev/ashmem/CursorWindow",23))return CURSOR;
-    if(!strncmp(name,"/dev/ashmem",11))return ASHMEM;
+    if(!strncmp(name,"/dev/ashmem",11)||!strncmp(name,"/memfd:sd_ashmem",16))return ASHMEM;
     if(!strncmp(name,"/dev/",5))return UNKNOWN_DEV;
     if(!strncmp(name,"[anon:dalvik-",13)){
         if(strstr(name,"alloc space")||strstr(name,"main space")){*sub=DALVIK_NORMAL;return DALVIK;}

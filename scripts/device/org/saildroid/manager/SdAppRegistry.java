@@ -234,6 +234,11 @@ public final class SdAppRegistry {
                 // P1-17: reclaim obsolete version directories after atomic commit.
                 cleanupOldVersions(versions,destination);
                 try{Class.forName("SdIntentRegistry").getMethod("indexPackage",PackageParser.Package.class,String.class,String.class).invoke(null,metadata,label,record.getString("apk"));}catch(Throwable ignored){}
+                try{
+                    boolean replacing=previous!=null;
+                    org.saildroid.host.HostApi.notifyPackageChanged(metadata.packageName,Intent.ACTION_PACKAGE_ADDED,replacing);
+                    if(replacing){org.saildroid.host.HostApi.notifyPackageChanged(metadata.packageName,Intent.ACTION_PACKAGE_REPLACED,true);}
+                }catch(Throwable ignored){}
                 emitProgress(progress,"done","安装完成",label+" · 总耗时 "+formatElapsed(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs)),100,false,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startNs));
                 return record;
             }
@@ -258,7 +263,7 @@ public final class SdAppRegistry {
         String text="[Desktop Entry]\nType=Application\nName="+desktopText(record.getString("label"))+"\nExec="+launcher+" --package "+name+" --desktop-token "+name+"\nIcon="+record.getString("icon")+"\nStartupNotify=false\nX-Nemo-Single-Instance=no\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName="+service.substring("org.saildroid.app.".length())+"\n";atomic(desktop,text.getBytes("UTF-8"));if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");
     }
     public static synchronized void refreshLaunchers()throws Exception{for(JSONObject record:installed())writeDesktop(record);}
-    public static synchronized void uninstall(String name)throws Exception{get(name);try(StopLock stopped=new StopLock(name)){File entry=new File(DESKTOP,desktopId(name)+".desktop");File legacy=new File(DESKTOP,"saildroid-"+name+".desktop");if(entry.exists()&&!entry.delete())throw new IOException("无法移除启动图标");if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");File activation=legacyActivationFile(name);if(activation.exists()&&!activation.delete())throw new IOException("无法移除启动入口");deleteTree(app(name));try{AppPermissionManager.clearPermissions(name);}catch(Throwable ignored){}try{Class.forName("SdIntentRegistry").getMethod("removePackage",String.class).invoke(null,name);}catch(Throwable ignored){}}}
+    public static synchronized void uninstall(String name)throws Exception{get(name);try(StopLock stopped=new StopLock(name)){File entry=new File(DESKTOP,desktopId(name)+".desktop");File legacy=new File(DESKTOP,"saildroid-"+name+".desktop");if(entry.exists()&&!entry.delete())throw new IOException("无法移除启动图标");if(legacy.exists()&&!legacy.delete())throw new IOException("无法移除旧启动入口");File activation=legacyActivationFile(name);if(activation.exists()&&!activation.delete())throw new IOException("无法移除启动入口");deleteTree(app(name));try{AppPermissionManager.clearPermissions(name);}catch(Throwable ignored){}try{Class.forName("SdIntentRegistry").getMethod("removePackage",String.class).invoke(null,name);}catch(Throwable ignored){}try{org.saildroid.host.HostApi.notifyPackageChanged(name,Intent.ACTION_PACKAGE_REMOVED,false);}catch(Throwable ignored){}}}
     static void deleteTree(File file)throws IOException{
         Path path=file.toPath();
         // Handle symlinks (including dangling symlinks where File.exists() is false) without traversing targets (P1-17).
@@ -301,7 +306,7 @@ public final class SdAppRegistry {
         int ready=0,skipped=0,failed=0;
         JSONArray details=new JSONArray();
         for(JSONObject rec:apps){
-            if(onlyMissing&&CompatStatusProbe.isAppAotReady(rec)&&"saildroid-installer".equals(rec.optJSONObject("installAot")==null?"":rec.optJSONObject("installAot").optString("generator"))){
+            if(onlyMissing&&CompatStatusProbe.isAppAotReady(rec)&&!InstallAot.canUpgradeToProfile(rec)&&"saildroid-installer".equals(rec.optJSONObject("installAot")==null?"":rec.optJSONObject("installAot").optString("generator"))){
                 skipped++;
             }else{
                 targets.add(rec);

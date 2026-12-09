@@ -349,9 +349,15 @@ public final class SdPermissionController {
                     .setView(scroll)
                     .setPositiveButton("保存", (ignored, button) -> {
                         Map<String, Boolean> choices = new LinkedHashMap<String, Boolean>();
+                        final List<String> brokerGrantConfirm = new ArrayList<String>();
                         for (Map.Entry<String, CheckBox> entry : controls.entrySet()) {
                             if (entry.getValue().isEnabled()) {
-                                choices.put(entry.getKey(), entry.getValue().isChecked());
+                                String perm = entry.getKey();
+                                boolean checked = entry.getValue().isChecked();
+                                choices.put(perm, checked);
+                                if (checked && !state.holds(perm)) {
+                                    brokerGrantConfirm.add(perm);
+                                }
                             }
                         }
                         try {
@@ -359,6 +365,37 @@ public final class SdPermissionController {
                             System.err.println("SDPERMISSION=settings_saved|count=" + choices.size());
                         } catch (RuntimeException failure) {
                             System.err.println("SDPERMISSION=save_failed|type=" + failure.getClass().getName());
+                        }
+                        boolean forceInApp = "1".equals(System.getenv("SAILDROID_FORCE_INAPP_PERMISSION_DIALOG"))
+                                || System.getenv("SAILDROID_DIAG_INPUT") != null;
+                        if (!forceInApp && !brokerGrantConfirm.isEmpty() && ensureNativeLoaded()) {
+                            final String[] batch = brokerGrantConfirm.toArray(new String[0]);
+                            Thread worker = new Thread(() -> {
+                                setProcessFlagSafe("permission-prompt", true);
+                                try {
+                                    int status = nativePromptBatch(SdApkPackage.NAME, batch);
+                                    if (status == 2) {
+                                        state.grantSessionOnly(brokerGrantConfirm);
+                                    }
+                                    System.err.println("SDPERMISSION=settings_broker_confirm|status=" + status
+                                            + "|count=" + batch.length);
+                                } catch (Throwable ignoredErr) {
+                                } finally {
+                                    setProcessFlagSafe("permission-prompt", false);
+                                }
+                            }, "SailDroid SFOS settings permission");
+                            worker.setDaemon(true);
+                            worker.start();
+                        }
+                    })
+                    .setNeutralButton("管理中心", (ignored, button) -> {
+                        try {
+                            Class<?> hostApi = Class.forName("org.saildroid.host.HostApi");
+                            hostApi.getMethod("startCrossAppIntent", String.class, String.class,
+                                    String.class, String.class, String.class).invoke(null,
+                                    SdApkPackage.NAME, "org.saildroid.manager",
+                                    "org.saildroid.manager.InstallerActivity", "{}", "");
+                        } catch (Throwable ignoredErr) {
                         }
                     })
                     .setNegativeButton("取消", null)

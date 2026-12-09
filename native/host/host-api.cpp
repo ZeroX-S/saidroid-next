@@ -66,6 +66,77 @@ Java_org_saildroid_host_HostApi_openHostSettings(JNIEnv *e, jclass,
     error(e, ex);
   }
 }
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_openInstaller(JNIEnv *e, jclass,
+                                              jstring value) {
+  try {
+    auto s = text(e, value);
+    auto c = session();
+    auto v = call(c, "OpenInstaller", g_variant_new("(s)", s.c_str()));
+    g_variant_unref(v);
+    g_object_unref(c);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_notifyPackageChanged(JNIEnv *e, jclass,
+                                                     jstring jpkg,
+                                                     jstring jaction,
+                                                     jboolean jreplacing) {
+  try {
+    auto pkg = text(e, jpkg);
+    auto action = text(e, jaction);
+    auto c = session();
+    auto v = call(c, "NotifyPackageChanged",
+                  g_variant_new("(ssb)", pkg.c_str(), action.c_str(),
+                                jreplacing ? TRUE : FALSE));
+    g_variant_unref(v);
+    g_object_unref(c);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_org_saildroid_host_HostApi_forceStopPackage(JNIEnv *e, jclass,
+                                                 jstring jpkg) {
+  try {
+    auto pkg = text(e, jpkg);
+    auto c = session();
+    auto v = call(c, "ForceStopPackage", g_variant_new("(s)", pkg.c_str()));
+    gint32 count = 0;
+    g_variant_get(v, "(i)", &count);
+    g_variant_unref(v);
+    g_object_unref(c);
+    return (jint)count;
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return 0;
+  }
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_updateMediaSession(
+    JNIEnv *e, jclass, jstring jpkg, jstring japp, jstring jtitle,
+    jstring jartist, jstring jalbum, jint state, jlong duration_us,
+    jlong position_us, jlong actions_mask) {
+  try {
+    auto pkg = text(e, jpkg);
+    auto app = japp ? text(e, japp) : std::string();
+    auto title = jtitle ? text(e, jtitle) : std::string();
+    auto artist = jartist ? text(e, jartist) : std::string();
+    auto album = jalbum ? text(e, jalbum) : std::string();
+    auto c = session();
+    auto v = call(c, "UpdateMediaSession",
+                  g_variant_new("(sssssixxx)", pkg.c_str(), app.c_str(),
+                                title.c_str(), artist.c_str(), album.c_str(),
+                                (gint32)state, (gint64)duration_us,
+                                (gint64)position_us, (gint64)actions_mask));
+    g_variant_unref(v);
+    g_object_unref(c);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
 extern "C" JNIEXPORT jint JNICALL
 Java_org_saildroid_host_HostApi_reclaimMemory(JNIEnv *e, jclass,
                                               jint target_free_mb) {

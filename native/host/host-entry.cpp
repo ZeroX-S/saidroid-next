@@ -1,4 +1,5 @@
 #include "host-common.hpp"
+#include "host-memory-policy.hpp"
 #include "host-thread-identity.hpp"
 #include "instrumentation-policy.hpp"
 #include "app-filesystem-policy.hpp"
@@ -338,6 +339,24 @@ static void permissions() {
     if (setrlimit(RLIMIT_NICE, &requested))
       throw std::runtime_error("Scheduling capability unavailable");
   }
+  // Match Android API 28 zygote (rlimit nofile 32768 32768). Sailfish OS
+  // inherits soft=1024 / hard=32768, which causes asset-heavy games (e.g.
+  // com.tencent.jkchess Cache36 + GCloud/Puffer extraction) to hit EMFILE
+  // (errno=24) at 1024 open FDs, stalling extraction and aborting.
+  rlimit nofile{};
+  if (getrlimit(RLIMIT_NOFILE, &nofile) == 0) {
+    constexpr rlim_t kTargetNofile = 32768;
+    rlim_t target = (nofile.rlim_max == RLIM_INFINITY || nofile.rlim_max > kTargetNofile)
+                        ? kTargetNofile
+                        : nofile.rlim_max;
+    if (nofile.rlim_cur != RLIM_INFINITY && nofile.rlim_cur < target) {
+      rlimit req{target, nofile.rlim_max};
+      if (setrlimit(RLIMIT_NOFILE, &req) != 0 && nofile.rlim_max > nofile.rlim_cur) {
+        rlimit fallback{nofile.rlim_max, nofile.rlim_max};
+        (void)setrlimit(RLIMIT_NOFILE, &fallback);
+      }
+    }
+  }
   __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
   __user_cap_data_struct caps[2]{};
   if (syscall(SYS_capset, &header, caps) ||
@@ -355,14 +374,61 @@ static bool runtime_preload_ready(const fs::path &root) {
   const char *tunables = getenv("GLIBC_TUNABLES");
   if (!tunables || !strstr(tunables, "glibc.pthread.rseq=0"))
     return false;
+  const char *disable_malloc = getenv("SAILDROID_DISABLE_MALLOC_TUNING");
+  if (!(disable_malloc && !strcmp(disable_malloc, "1")) &&
+      !strstr(tunables, "glibc.malloc.arena_max="))
+    return false;
   if (!dlsym(RTLD_DEFAULT, "bionic_dlopen"))
     return false;
   return true;
+}
+static void load_missing_host_gpu_env() {
+  std::error_code ec;
+  fs::path env_dir("/usr/lib/environment.d");
+  if (!fs::is_directory(env_dir, ec) || ec)
+    return;
+  std::vector<fs::path> files;
+  for (const auto &entry : fs::directory_iterator(env_dir, ec)) {
+    if (ec) break;
+    if (entry.is_regular_file(ec) && entry.path().extension() == ".conf")
+      files.push_back(entry.path());
+  }
+  std::sort(files.begin(), files.end());
+  for (const auto &file : files) {
+    struct stat st{};
+    if (stat(file.c_str(), &st) != 0 || st.st_uid != 0 || (st.st_mode & 022))
+      continue;
+    std::ifstream in(file);
+    std::string line;
+    while (std::getline(in, line)) {
+      size_t start = 0;
+      while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
+      size_t end = line.size();
+      while (end > start && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\r' || line[end - 1] == '\n')) --end;
+      if (start >= end || line[start] == '#') continue;
+      std::string s = line.substr(start, end - start);
+      size_t eq = s.find('=');
+      if (eq == std::string::npos || eq == 0) continue;
+      std::string key = s.substr(0, eq);
+      std::string val = s.substr(eq + 1);
+      if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
+                              (val.front() == '\'' && val.back() == '\''))) {
+        val = val.substr(1, val.size() - 2);
+      }
+      bool allow = (key.rfind("MESA_", 0) == 0 || key.rfind("GALLIUM_", 0) == 0 ||
+                    key.rfind("LIBGL_", 0) == 0 || key.rfind("VK_", 0) == 0 ||
+                    key == "SOUP_FORCE_HTTP1");
+      if (allow && !getenv(key.c_str())) {
+        setenv(key.c_str(), val.c_str(), 0);
+      }
+    }
+  }
 }
 static void environment(const fs::path &root) {
   auto account = getpwuid(getuid());
   if (!account)
     throw std::runtime_error("User account unavailable");
+  load_missing_host_gpu_env();
   env("HOME", account->pw_dir);
   env("USER", account->pw_name);
   env("LOGNAME", account->pw_name);
@@ -393,12 +459,28 @@ static void environment(const fs::path &root) {
   env("LD_PRELOAD", preload);
   // glibc >= 2.35 registers rseq per thread on Linux >= 4.18, which Chromium's
   // Android BaselinePolicyAndroid rejects (!BUILDFLAG(IS_ANDROID) guard).
+  // Also cap glibc malloc arenas and pin mmap/trim thresholds to prevent
+  // multi-hundred-MB native RSS retention on 100+ thread Android games.
+  const char *disable_malloc = getenv("SAILDROID_DISABLE_MALLOC_TUNING");
+  bool tune_malloc = !(disable_malloc && !strcmp(disable_malloc, "1"));
   const char *existing_tunables = getenv("GLIBC_TUNABLES");
-  if (!existing_tunables || !existing_tunables[0]) {
-    env("GLIBC_TUNABLES", "glibc.pthread.rseq=0");
-  } else if (!strstr(existing_tunables, "glibc.pthread.rseq=")) {
-    env("GLIBC_TUNABLES", std::string(existing_tunables) + ":glibc.pthread.rseq=0");
+  std::string tunables = (existing_tunables && existing_tunables[0])
+                             ? std::string(existing_tunables)
+                             : std::string();
+  auto ensure_tunable = [&](const char *prefix, const char *kv) {
+    if (tunables.find(prefix) != std::string::npos)
+      return;
+    if (!tunables.empty())
+      tunables.push_back(':');
+    tunables += kv;
+  };
+  ensure_tunable("glibc.pthread.rseq=", "glibc.pthread.rseq=0");
+  if (tune_malloc) {
+    ensure_tunable("glibc.malloc.arena_max=", "glibc.malloc.arena_max=4");
+    ensure_tunable("glibc.malloc.mmap_threshold=", "glibc.malloc.mmap_threshold=262144");
+    ensure_tunable("glibc.malloc.trim_threshold=", "glibc.malloc.trim_threshold=262144");
   }
+  env("GLIBC_TUNABLES", tunables);
   for (auto key : {"SAILDROID_HEADLESS", "SAILDROID_STARTUP_ICON",
                    "SAILDROID_CONTROL_SOCKET", "SAILDROID_APP_LAUNCH_ID",
                    "SAILDROID_PACKAGE", "SAILDROID_DATA_DIR", "SAILDROID_DESKTOP_ID",
@@ -419,6 +501,47 @@ static fs::path app_runtime_dir(const std::string &package) {
   fs::create_directories(dir);
   chmod(dir.c_str(), 0700);
   return dir;
+}
+static std::string ensure_flat_apk_link(const std::string &package,
+                                        const std::string &apk_path) {
+  if (package.empty() || package.rfind("org.saildroid.", 0) == 0)
+    return apk_path;
+  std::error_code ec;
+  fs::path real_apk(apk_path);
+  fs::path ver_dir = real_apk.parent_path();
+  fs::path versions_dir = ver_dir.parent_path();
+  if (real_apk.filename() != "base.apk" || versions_dir.filename() != "versions")
+    return apk_path;
+  fs::path app_dir = versions_dir.parent_path();
+  if (app_dir.filename() != package)
+    return apk_path;
+  std::string rel_ver = "versions/" + ver_dir.filename().string();
+  std::string want_apk_target = rel_ver + "/base.apk";
+  std::string want_oat_target = rel_ver + "/oat";
+  auto sync_link = [&](const fs::path &link_path, const std::string &target) -> bool {
+    std::error_code lec;
+    if (fs::is_symlink(link_path, lec) && !lec) {
+      fs::path cur = fs::read_symlink(link_path, lec);
+      if (!lec && cur.string() == target)
+        return true;
+    }
+    fs::path tmp = link_path.string() + ".tmp." + std::to_string(getpid());
+    fs::remove(tmp, lec);
+    if (symlink(target.c_str(), tmp.c_str()) != 0)
+      return false;
+    if (rename(tmp.c_str(), link_path.c_str()) != 0) {
+      fs::remove(tmp, lec);
+      return false;
+    }
+    return true;
+  };
+  if (fs::is_directory(ver_dir / "oat", ec) && !ec) {
+    (void)sync_link(app_dir / "oat", want_oat_target);
+  }
+  fs::path flat_apk = app_dir / "base.apk";
+  if (sync_link(flat_apk, want_apk_target))
+    return flat_apk.string();
+  return apk_path;
 }
 static std::string prepare_app_jit_profile(const std::string &package) {
   try {
@@ -689,11 +812,36 @@ int sd_host_post_fork_setup(
       return 1;
     }
     registered = true;
+    struct stat prev_log_st{};
+    bool have_prev_log = (fstat(STDERR_FILENO, &prev_log_st) == 0 &&
+                          S_ISREG(prev_log_st.st_mode));
     int fd = open(log.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     if (fd < 0)
       throw std::runtime_error("Cannot open host log");
     dup2(fd, STDOUT_FILENO);
     dup2(fd, STDERR_FILENO);
+    if (have_prev_log) {
+      if (DIR *fds = opendir("/proc/self/fd")) {
+        int dir_fd = dirfd(fds);
+        while (struct dirent *ent = readdir(fds)) {
+          char *end = nullptr;
+          long k = strtol(ent->d_name, &end, 10);
+          if (!end || *end != '\0' || k <= 2 || k == dir_fd || k == fd)
+            continue;
+          struct stat kst{};
+          if (fstat(static_cast<int>(k), &kst) == 0 &&
+              kst.st_dev == prev_log_st.st_dev &&
+              kst.st_ino == prev_log_st.st_ino) {
+            int flags = fcntl(static_cast<int>(k), F_GETFD);
+            if (dup2(fd, static_cast<int>(k)) >= 0 && flags >= 0 &&
+                (flags & FD_CLOEXEC)) {
+              fcntl(static_cast<int>(k), F_SETFD, flags);
+            }
+          }
+        }
+        closedir(fds);
+      }
+    }
     close(fd);
     std::cerr << "SDHOST=registered|pid=" << getpid()
               << "|start_ticks=" << start_ticks(getpid())
@@ -731,7 +879,9 @@ int sd_host_post_fork_setup(
     out_debuggable = app.value("debuggable", false);
     java_props.clear();
     java_props.emplace_back("saidroid.package", package);
-    java_props.emplace_back("saidroid.apk", app.at("apk").get<std::string>());
+    java_props.emplace_back(
+        "saidroid.apk",
+        ensure_flat_apk_link(package, app.at("apk").get<std::string>()));
     java_props.emplace_back("saidroid.native", app.at("native").get<std::string>());
     java_props.emplace_back("saidroid.data", data.string());
     java_props.emplace_back("saidroid.package.debuggable",
@@ -820,52 +970,69 @@ static std::vector<std::string> build_common_art_args(const fs::path &root,
       "-Dsaidroid.ime.library=" + (root / "lib/libsdmaliit.so").string(),
       "-Dsaidroid.native.runtime=" + (root / "android-libs").string()};
   if (app_heap_policy) {
-    int initial_mb = 96, min_free_mb = 12, max_free_mb = 64, max_mb = 512;
-    double target = 0.75;
-    const char *source = "default";
+    SdArtHeapPolicy baseline{};
     if (manifest.contains("art_heap_policy")) {
       const auto &policy = manifest.at("art_heap_policy");
       if (policy.at("schema") != "saidroid-art-heap-policy-v1")
         throw std::runtime_error("Unsupported ART heap policy");
-      initial_mb = policy.at("initial_mb").get<int>();
-      min_free_mb = policy.at("min_free_mb").get<int>();
-      max_free_mb = policy.at("max_free_mb").get<int>();
+      baseline.initial_mb = policy.at("initial_mb").get<int>();
+      baseline.min_free_mb = policy.at("min_free_mb").get<int>();
+      baseline.max_free_mb = policy.at("max_free_mb").get<int>();
       if (policy.contains("max_mb"))
-        max_mb = policy.at("max_mb").get<int>();
-      target = policy.at("target_utilization").get<double>();
-      source = "runtime-json";
+        baseline.max_mb = policy.at("max_mb").get<int>();
+      baseline.target_utilization = policy.at("target_utilization").get<double>();
+      baseline.source = "runtime-json";
     }
-    if (initial_mb < 2 || initial_mb > 128 || min_free_mb < 1 ||
-        max_free_mb < min_free_mb || max_free_mb > 128 ||
-        max_mb < 128 || max_mb > 1024 || max_mb < initial_mb ||
-        target < 0.1 || target > 0.95)
+    if (baseline.initial_mb < 2 || baseline.initial_mb > 256 ||
+        baseline.min_free_mb < 1 || baseline.max_free_mb < baseline.min_free_mb ||
+        baseline.max_free_mb > 128 || baseline.max_mb < 128 ||
+        baseline.max_mb > 2048 || baseline.max_mb < baseline.initial_mb ||
+        baseline.target_utilization < 0.1 || baseline.target_utilization > 0.95)
       throw std::runtime_error("Unsupported ART heap policy values");
+    SdMemInfo meminfo = sd_read_meminfo();
+    SdArtHeapPolicy eff = sd_compute_art_heap_policy(meminfo, baseline, true);
+    setenv("SAILDROID_EFFECTIVE_HEAP_MAX_MB", std::to_string(eff.max_mb).c_str(), 1);
+    setenv("SAILDROID_EFFECTIVE_HEAP_GROWTH_MB",
+           std::to_string(eff.growth_limit_mb).c_str(), 1);
+    setenv("SAILDROID_EFFECTIVE_HEAP_START_MB",
+           std::to_string(eff.initial_mb).c_str(), 1);
+    setenv("SAILDROID_EFFECTIVE_LOW_RAM", eff.low_ram ? "true" : "false", 1);
     char utilization[32];
-    snprintf(utilization, sizeof(utilization), "%.2f", target);
+    snprintf(utilization, sizeof(utilization), "%.2f", eff.target_utilization);
     long ncpu = std::max(sysconf(_SC_NPROCESSORS_CONF),
                          sysconf(_SC_NPROCESSORS_ONLN));
     unsigned par_gc = (ncpu >= 6) ? 4u : (ncpu >= 4 ? 3u : 2u);
     unsigned conc_gc = (ncpu >= 6) ? 2u : 1u;
-    args.push_back("-Xms" + std::to_string(initial_mb) + "m");
-    args.push_back("-Xmx" + std::to_string(max_mb) + "m");
-    args.push_back("-XX:HeapMinFree=" + std::to_string(min_free_mb) + "m");
-    args.push_back("-XX:HeapMaxFree=" + std::to_string(max_free_mb) + "m");
+    args.push_back("-Xms" + std::to_string(eff.initial_mb) + "m");
+    args.push_back("-Xmx" + std::to_string(eff.max_mb) + "m");
+    args.push_back("-XX:HeapMinFree=" + std::to_string(eff.min_free_mb) + "m");
+    args.push_back("-XX:HeapMaxFree=" + std::to_string(eff.max_free_mb) + "m");
     args.push_back(std::string("-XX:HeapTargetUtilization=") + utilization);
     args.push_back("-XX:ParallelGCThreads=" + std::to_string(par_gc));
     args.push_back("-XX:ConcGCThreads=" + std::to_string(conc_gc));
     args.push_back("-XX:FastClassNotFoundException=true");
-    args.push_back("-Xjitthreshold:2500");
-    args.push_back("-Xjitwarmupthreshold:1250");
-    args.push_back("-Xjitmaxsize:32m");
+    // Host-built ART defaults kDefaultGenerateDebugInfo=true, which causes
+    // JitCompiler to open /tmp/jit-<pid>.dump + /tmp/perf-<pid>.map and write
+    // DWARF/ELF debug info to disk on every JIT-compiled method. Disable it
+    // globally (matching AOSP target builds) to eliminate startup JIT I/O.
+    args.push_back("-Xcompiler-option");
+    args.push_back("--no-generate-debug-info");
+    args.push_back("-Xjitthreshold:2000");
+    args.push_back("-Xjitwarmupthreshold:1000");
+    args.push_back(eff.ram_total_mb >= 6144 ? "-Xjitmaxsize:64m" : "-Xjitmaxsize:32m");
     args.push_back("-Xjitsaveprofilinginfo");
-    std::cerr << "SDHOST=heap_policy|initial_mb=" << initial_mb
-              << "|min_free_mb=" << min_free_mb
-              << "|max_free_mb=" << max_free_mb
-              << "|max_mb=" << max_mb
+    std::cerr << "SDHOST=heap_policy|initial_mb=" << eff.initial_mb
+              << "|min_free_mb=" << eff.min_free_mb
+              << "|max_free_mb=" << eff.max_free_mb
+              << "|max_mb=" << eff.max_mb
+              << "|growth_mb=" << eff.growth_limit_mb
               << "|par_gc=" << par_gc
               << "|conc_gc=" << conc_gc
               << "|target=" << utilization
-              << "|source=" << source << '\n';
+              << "|ram_mb=" << eff.ram_total_mb
+              << "|swap_mb=" << eff.swap_total_mb
+              << "|effective_mb=" << eff.effective_total_mb
+              << "|source=" << eff.source << '\n';
   }
   if (manifest.contains("private_art_agent")) {
     auto art_library = fs::canonical(root / "lib/libart.so");
@@ -1309,6 +1476,13 @@ int main(int argc, char **argv) {
               return 0;
             }
             if (control(result, request) == "requested\n") {
+              try {
+                auto activated = call(bus, "ActivateApplication",
+                                      g_variant_new("(ss)", instance.c_str(),
+                                                    result.at("launch_id").get<std::string>().c_str()));
+                g_variant_unref(activated);
+              } catch (...) {
+              }
               std::cerr << "SDHOST=existing_request|kind="
                         << (install.empty() ? "activate" : "open-apk")
                         << "|pid=" << result.at("pid") << "|same_host=true\n";
@@ -1365,7 +1539,8 @@ int main(int argc, char **argv) {
     std::vector<std::string> args =
         build_common_art_args(root, manifest, !broker && !manager, &hidden_api_option);
     args.push_back("-Dsaidroid.package=" + package);
-    args.push_back("-Dsaidroid.apk=" + app.at("apk").get<std::string>());
+    args.push_back("-Dsaidroid.apk=" +
+                   ensure_flat_apk_link(package, app.at("apk").get<std::string>()));
     args.push_back("-Dsaidroid.native=" + app.at("native").get<std::string>());
     args.push_back("-Dsaidroid.data=" + data.string());
     if (!broker && !manager) {

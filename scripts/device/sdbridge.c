@@ -148,6 +148,7 @@ void bionic_free_malloc_leak_info(uint8_t *info) { free(info); }
 
 extern int sd_import_host_hardware_properties(void *private_libc);
 extern int sd_import_host_product_properties(void *private_libc);
+extern int sd_import_host_memory_properties(void *private_libc);
 extern int sd_import_host_timezone_properties(void *private_libc, char timezone[92]);
 extern int sd_apply_host_timezone_id(void *private_libc, const char *identifier, char timezone[92]);
 extern int sd_wait_host_timezone_change(int timeout_ms);
@@ -309,6 +310,7 @@ Java_SdBridge_loadBionicLibrary(JNIEnv* env, jclass cls, jstring jpath, jstring 
                     return JNI_FALSE;
                 }
                 sd_import_host_hardware_properties(gh);
+                sd_import_host_memory_properties(gh);
                 g_private_libc = gh;
                 char timezone[92];
                 if (sd_import_host_timezone_properties(gh, timezone) < 0) {

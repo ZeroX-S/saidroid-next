@@ -206,7 +206,15 @@ public final class SdSurfaceStore {
         layer.references--;collect(layer);
     }
     private static void collect(Layer layer){if(layer.removed&&layer.references==0&&layer.locked==null){if(layer.bitmap!=null)layer.bitmap.recycle();if(layer.hardwareSurface!=0){syncHardware(layer);SdWindowHost.nativeHardwareRelease(layer.hardwareSurface);layer.hardwareSurface=0;}layers.remove(layer.id);}}
-    public static synchronized void remove(long id){Layer layer=layers.get(id);if(layer==null)return;layer.removed=true;layer.visible=false;collect(layer);requestCompose();}
+    public static synchronized void remove(long id){
+        Layer layer=layers.get(id);if(layer==null)return;
+        layer.removed=true;layer.visible=false;
+        syncHardware(layer);
+        if(SdWindowHost.hardware()&&layer.hardwareSurface!=0){
+            try{SdSurfaceViews.retireLayer(id);}catch(Throwable ignored){}
+        }
+        collect(layer);requestCompose();
+    }
     public static synchronized void saveSnapshot(String filename)throws java.io.IOException {
         if(scene==null){scene=Bitmap.createBitmap(SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT,Bitmap.Config.ARGB_8888);scene.setDensity(0);compositor=new Canvas(scene);compositeToScene();}
         try(java.io.FileOutputStream output=new java.io.FileOutputStream(filename)){
@@ -298,7 +306,8 @@ public final class SdSurfaceStore {
     }
     private static void compose(){
         if(perfTrace)composes++;
-        if(pixels==null)pixels=new int[SdDisplayShim.WIDTH*SdDisplayShim.HEIGHT];
+        int expectedPixels=SdDisplayShim.WIDTH*SdDisplayShim.HEIGHT;
+        if(pixels==null||pixels.length!=expectedPixels)pixels=new int[expectedPixels];
         Layer single=singleFullScreenLayer();
         if(perfTrace){observeLayers(single);fastPathFrames+=single!=null?1:0;}
         boolean sent=false;
@@ -338,7 +347,12 @@ public final class SdSurfaceStore {
                 if(perfTrace){long finished=System.nanoTime();composePixelsNs+=startedPresent-startedPixels;composePresentNs+=finished-startedPresent;}
             }
         }else{
-            if(scene==null){scene=Bitmap.createBitmap(SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT,Bitmap.Config.ARGB_8888);scene.setDensity(0);compositor=new Canvas(scene);}
+            if(scene==null||scene.getWidth()!=SdDisplayShim.WIDTH||scene.getHeight()!=SdDisplayShim.HEIGHT){
+                if(scene!=null)scene.recycle();
+                scene=Bitmap.createBitmap(SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT,Bitmap.Config.ARGB_8888);
+                scene.setDensity(0);
+                compositor=new Canvas(scene);
+            }
             compositeToScene();
             long startedPixels=perfTrace?System.nanoTime():0;
             scene.getPixels(pixels,0,SdDisplayShim.WIDTH,0,0,SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT);

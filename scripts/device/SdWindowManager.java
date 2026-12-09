@@ -28,7 +28,7 @@ public final class SdWindowManager implements InvocationHandler {
         }
         if(name.equals("getInitialDisplaySize")||name.equals("getBaseDisplaySize")){
             if((Integer)a[0]!=SdDisplayShim.DISPLAY_ID)throw new IllegalArgumentException("Unknown display");
-            ((Point)a[1]).set(SdDisplayShim.WIDTH,SdDisplayShim.HEIGHT);return null;
+            ((Point)a[1]).set(SdDisplayShim.PHYS_WIDTH,SdDisplayShim.PHYS_HEIGHT);return null;
         }
         if(name.equals("getInitialDisplayDensity")||name.equals("getBaseDisplayDensity"))return SdDisplayShim.DENSITY;
         if(name.equals("setInTouchMode")){SdWindowSession.setInTouchMode((Boolean)a[0]);return null;}
@@ -39,7 +39,7 @@ public final class SdWindowManager implements InvocationHandler {
         if(name.equals("isSafeModeEnabled"))return false;
         if(name.equals("isKeyguardLocked")||name.equals("inKeyguardRestrictedInputMode"))return SdKeyguard.locked();
         if(name.equals("isKeyguardSecure"))return SdKeyguard.secure();
-        if(name.equals("getRotation"))return android.view.Surface.ROTATION_0;
+        if(name.equals("getRotation"))return SdDisplayShim.ROTATION;
         throw SdRuntimeDiagnostics.unsupported("Local WindowManager",m);
     }
 }

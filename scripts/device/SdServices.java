@@ -59,6 +59,7 @@ public final class SdServices {
         register("notification", SdNotificationPolicy.binder());
         register("audio", SdAudio.binder());
         register("media_router", SdMediaRouter.binder());
+        registerMediaSession();
         if (android.os.Build.VERSION.SDK_INT == 28) register("sip", SdSipService.binder());
         register("power", SdPower.binder());
         register("thermalservice", SdThermal.binder());
@@ -76,6 +77,14 @@ public final class SdServices {
         register("device_identifiers", SdDeviceIdentifiers.binder());
         register("webviewupdate", SdWebViewProvider.updateServiceBinder());
         registerOptionalStub("appops", "com.android.internal.app.IAppOpsService");
+        registerOptionalStub("usagestats", "android.app.usage.IUsageStatsManager");
+        registerOptionalStub("storagestats", "android.app.usage.IStorageStatsManager");
+        registerOptionalStub("dropbox", "com.android.internal.os.IDropBoxManagerService");
+        registerOptionalStub("autofill", "android.view.autofill.IAutoFillManager");
+        registerOptionalStub("media_projection", "android.media.projection.IMediaProjectionManager");
+        registerOptionalStub("uimode", "android.app.IUiModeManager");
+        registerOptionalStub("wallpaper", "android.app.IWallpaperManager");
+        registerOptionalStub("search", "android.app.ISearchManager");
         registerOptionalStub("android.security.keystore", "android.security.IKeystoreService");
         registerOptionalStub("netpolicy", "android.net.INetworkPolicyManager");
         registerOptionalStub("isub", "com.android.internal.telephony.ISub");
@@ -135,7 +144,334 @@ public final class SdServices {
         if (rt == Character.TYPE) return Character.valueOf((char) 0);
         if (rt.isArray()) return Array.newInstance(rt.getComponentType(), 0);
         if (rt == List.class) return Collections.emptyList();
+        if ("android.content.pm.ParceledListSlice".equals(rt.getName())) {
+            return new android.content.pm.ParceledListSlice<android.os.Parcelable>(
+                    Collections.<android.os.Parcelable>emptyList());
+        }
         return null;
+    }
+
+    private static int evaluateAppOp(int code, String pkg) {
+        if (pkg != null && !pkg.isEmpty() && !SdApkPackage.NAME.equals(pkg)) {
+            return android.app.AppOpsManager.MODE_IGNORED;
+        }
+        if (code == 11 /* OP_POST_NOTIFICATION */) {
+            return SdNotificationPolicy.isPolicyEnabled()
+                    ? android.app.AppOpsManager.MODE_ALLOWED
+                    : android.app.AppOpsManager.MODE_IGNORED;
+        }
+        if (code == 24 /* OP_SYSTEM_ALERT_WINDOW */) {
+            return android.app.AppOpsManager.MODE_IGNORED;
+        }
+        if (code == 66 /* OP_REQUEST_INSTALL_PACKAGES */) {
+            return android.app.AppOpsManager.MODE_ALLOWED;
+        }
+        String perm = null;
+        switch (code) {
+            case 0: perm = "android.permission.ACCESS_COARSE_LOCATION"; break;
+            case 1: perm = "android.permission.ACCESS_FINE_LOCATION"; break;
+            case 26: perm = "android.permission.CAMERA"; break;
+            case 27: perm = "android.permission.RECORD_AUDIO"; break;
+            case 59: perm = "android.permission.READ_EXTERNAL_STORAGE"; break;
+            case 60: perm = "android.permission.WRITE_EXTERNAL_STORAGE"; break;
+            default: break;
+        }
+        if (perm != null) {
+            SdActivityManagerService am = activityManager;
+            if (am != null && !am.holdsOwnPermission(perm)) {
+                return android.app.AppOpsManager.MODE_IGNORED;
+            }
+        }
+        return android.app.AppOpsManager.MODE_ALLOWED;
+    }
+
+    private static Object handleAppOps(String method, Object[] args, Class<?> rt) {
+        if ("permissionToOpCode".equals(method)) {
+            String perm = (args != null && args.length > 0 && args[0] instanceof String) ? (String) args[0] : null;
+            if (perm == null) return Integer.valueOf(-1);
+            try {
+                return Integer.valueOf(android.app.AppOpsManager.permissionToOpCode(perm));
+            } catch (Throwable ignored) {
+                return Integer.valueOf(-1);
+            }
+        }
+        if ("checkPackage".equals(method)) {
+            int uid = (args != null && args.length > 0 && args[0] instanceof Number) ? ((Number) args[0]).intValue() : -1;
+            String pkg = (args != null && args.length > 1 && args[1] instanceof String) ? (String) args[1] : null;
+            boolean ok = (uid == android.os.Process.myUid()) && (pkg == null || SdApkPackage.NAME.equals(pkg));
+            return Integer.valueOf(ok ? android.app.AppOpsManager.MODE_ALLOWED : android.app.AppOpsManager.MODE_ERRORED);
+        }
+        if ("checkOperation".equals(method) || "noteOperation".equals(method)
+                || "startOperation".equals(method) || "checkAudioOperation".equals(method)) {
+            int code = -1;
+            String pkg = null;
+            if (args != null) {
+                if (args.length > 0 && args[0] instanceof Number) code = ((Number) args[0]).intValue();
+                for (int i = 1; i < args.length; i++) {
+                    if (args[i] instanceof String) { pkg = (String) args[i]; break; }
+                }
+            }
+            return Integer.valueOf(evaluateAppOp(code, pkg));
+        }
+        if ("noteProxyOperation".equals(method)) {
+            int code = (args != null && args.length > 0 && args[0] instanceof Number) ? ((Number) args[0]).intValue() : -1;
+            String pkg = (args != null && args.length > 3 && args[3] instanceof String) ? (String) args[3] : null;
+            return Integer.valueOf(evaluateAppOp(code, pkg));
+        }
+        return safeStubDefault(rt);
+    }
+
+    private static Object handleStorageStats(String method, Class<?> rt) {
+        try {
+            if ("getTotalBytes".equals(method)) {
+                return Long.valueOf(new android.os.StatFs(SdApkPackage.DATA).getTotalBytes());
+            }
+            if ("getFreeBytes".equals(method)) {
+                return Long.valueOf(new android.os.StatFs(SdApkPackage.DATA).getAvailableBytes());
+            }
+            if ("android.app.usage.StorageStats".equals(rt.getName())) {
+                return rt.getDeclaredConstructor().newInstance();
+            }
+        } catch (Throwable ignored) {
+        }
+        return safeStubDefault(rt);
+    }
+
+    private static final class ActiveMediaSession {
+        final Object callback;
+        final String pkg;
+        volatile boolean active;
+        volatile android.media.MediaMetadata metadata;
+        volatile android.media.session.PlaybackState playbackState;
+
+        ActiveMediaSession(String pkg, Object callback) {
+            this.pkg = pkg;
+            this.callback = callback;
+        }
+    }
+
+    private static volatile ActiveMediaSession activeMediaSession;
+    private static final java.util.concurrent.ExecutorService MEDIA_PUSH_EXEC =
+            java.util.concurrent.Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "SailDroid-mpris-sync");
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+
+    private static void pushMprisUpdate(final ActiveMediaSession sess, final boolean forceStop) {
+        if (sess == null) return;
+        final String pkg = (sess.pkg != null && !sess.pkg.isEmpty()) ? sess.pkg : SdApkPackage.NAME;
+        final String appName;
+        String resolvedApp = pkg;
+        try {
+            android.content.pm.ApplicationInfo ai = SdApkPackage.applicationInfo();
+            if (ai != null && ai.nonLocalizedLabel != null && ai.nonLocalizedLabel.length() > 0) {
+                resolvedApp = ai.nonLocalizedLabel.toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        appName = resolvedApp;
+
+        android.media.MediaMetadata meta = sess.metadata;
+        android.media.session.PlaybackState pb = sess.playbackState;
+        String title = "";
+        String artist = "";
+        String album = "";
+        long durationUs = 0L;
+        if (meta != null) {
+            CharSequence t = meta.getText(android.media.MediaMetadata.METADATA_KEY_TITLE);
+            if (t == null) t = meta.getText(android.media.MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
+            if (t != null) title = t.toString();
+            CharSequence ar = meta.getText(android.media.MediaMetadata.METADATA_KEY_ARTIST);
+            if (ar == null) ar = meta.getText(android.media.MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+            if (ar != null) artist = ar.toString();
+            CharSequence al = meta.getText(android.media.MediaMetadata.METADATA_KEY_ALBUM);
+            if (al != null) album = al.toString();
+            long durMs = meta.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION);
+            if (durMs > 0) durationUs = durMs * 1000L;
+        }
+        final int state = (forceStop || !sess.active || pb == null)
+                ? android.media.session.PlaybackState.STATE_STOPPED
+                : pb.getState();
+        final long posUs = (pb != null && pb.getPosition() > 0) ? pb.getPosition() * 1000L : 0L;
+        final long actions = (pb != null) ? pb.getActions() : 0L;
+        final String fTitle = title, fArtist = artist, fAlbum = album;
+        final long fDurUs = durationUs;
+        MEDIA_PUSH_EXEC.execute(new Runnable() {
+            public void run() {
+                try {
+                    org.saildroid.host.HostApi.updateMediaSession(
+                            pkg, appName, fTitle, fArtist, fAlbum, state, fDurUs, posUs, actions);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    public static void onHostMediaCommand(String cmd) {
+        ActiveMediaSession sess = activeMediaSession;
+        if (sess == null || sess.callback == null || cmd == null) return;
+        String methodName = null;
+        if ("play".equals(cmd)) {
+            methodName = "onPlay";
+        } else if ("pause".equals(cmd)) {
+            methodName = "onPause";
+        } else if ("play_pause".equals(cmd)) {
+            android.media.session.PlaybackState pb = sess.playbackState;
+            boolean playing = pb != null && pb.getState() == android.media.session.PlaybackState.STATE_PLAYING;
+            methodName = playing ? "onPause" : "onPlay";
+        } else if ("next".equals(cmd)) {
+            methodName = "onNext";
+        } else if ("previous".equals(cmd)) {
+            methodName = "onPrevious";
+        } else if ("stop".equals(cmd)) {
+            methodName = "onStop";
+        }
+        if (methodName == null) return;
+        try {
+            Class<?> cbIface = Class.forName("android.media.session.ISessionCallback");
+            Class<?> ctrlCbIface = Class.forName("android.media.session.ISessionControllerCallback");
+            Method target = cbIface.getMethod(methodName, String.class, int.class, int.class, ctrlCbIface);
+            target.invoke(sess.callback, SdApkPackage.NAME,
+                    Integer.valueOf(android.os.Process.myPid()),
+                    Integer.valueOf(android.os.Process.myUid()),
+                    null);
+            System.err.println("SDMPRIS=dispatched|cmd=" + cmd + "|method=" + methodName);
+        } catch (Throwable failure) {
+            System.err.println("SDMPRIS=dispatch_failed|cmd=" + cmd + "|error=" + failure);
+        }
+    }
+
+    private static void registerMediaSession() {
+        try {
+            final Class<?> mgrIface = Class.forName("android.media.session.ISessionManager");
+            final Class<?> sessIface = Class.forName("android.media.session.ISession");
+            final Class<?> ctrlIface = Class.forName("android.media.session.ISessionController");
+            final Binder mgrBinder = new Binder();
+            IInterface mgrProxy = (IInterface) Proxy.newProxyInstance(
+                    mgrIface.getClassLoader(),
+                    new Class<?>[]{mgrIface},
+                    new InvocationHandler() {
+                        public Object invoke(Object p, Method m, Object[] a) {
+                            String n = m.getName();
+                            if ("asBinder".equals(n)) return mgrBinder;
+                            if ("toString".equals(n)) return "SailDroidStub:media_session";
+                            if ("hashCode".equals(n)) return Integer.valueOf(System.identityHashCode(p));
+                            if ("equals".equals(n)) return Boolean.valueOf(a != null && a.length > 0 && p == a[0]);
+                            if ("createSession".equals(n)) {
+                                final String pkg = (a != null && a.length > 0 && a[0] instanceof String) ? (String) a[0] : "";
+                                final Object cb = (a != null && a.length > 1) ? a[1] : null;
+                                final String tag = (a != null && a.length > 2 && a[2] instanceof String) ? (String) a[2] : "";
+                                final ActiveMediaSession sessionState = new ActiveMediaSession(pkg, cb);
+                                final long[] flags = new long[1];
+                                final int[] ratingType = new int[1];
+                                final Object[] metadata = new Object[1];
+                                final Object[] playbackState = new Object[1];
+                                final Object[] queueTitle = new Object[1];
+                                final Object[] extras = new Object[1];
+                                final Binder ctrlBinder = new Binder();
+                                final IInterface ctrlProxy = (IInterface) Proxy.newProxyInstance(
+                                        ctrlIface.getClassLoader(),
+                                        new Class<?>[]{ctrlIface},
+                                        new InvocationHandler() {
+                                            public Object invoke(Object cp, Method cm, Object[] ca) {
+                                                String cn = cm.getName();
+                                                if ("asBinder".equals(cn)) return ctrlBinder;
+                                                if ("toString".equals(cn)) return "SailDroidStub:ISessionController";
+                                                if ("hashCode".equals(cn)) return Integer.valueOf(System.identityHashCode(cp));
+                                                if ("equals".equals(cn)) return Boolean.valueOf(ca != null && ca.length > 0 && cp == ca[0]);
+                                                if ("getPackageName".equals(cn)) return pkg;
+                                                if ("getTag".equals(cn)) return tag;
+                                                if ("getFlags".equals(cn)) return Long.valueOf(flags[0]);
+                                                if ("getRatingType".equals(cn)) return Integer.valueOf(ratingType[0]);
+                                                if ("getMetadata".equals(cn)) return metadata[0];
+                                                if ("getPlaybackState".equals(cn)) return playbackState[0];
+                                                if ("getQueueTitle".equals(cn)) return queueTitle[0];
+                                                if ("getExtras".equals(cn)) return extras[0];
+                                                if ("isTransportControlEnabled".equals(cn)) return Boolean.TRUE;
+                                                return safeStubDefault(cm.getReturnType());
+                                            }
+                                        });
+                                ctrlBinder.attachInterface(ctrlProxy, "android.media.session.ISessionController");
+                                final Binder sessBinder = new Binder();
+                                IInterface sessProxy = (IInterface) Proxy.newProxyInstance(
+                                        sessIface.getClassLoader(),
+                                        new Class<?>[]{sessIface},
+                                        new InvocationHandler() {
+                                            public Object invoke(Object sp, Method sm, Object[] sa) {
+                                                String sn = sm.getName();
+                                                if ("asBinder".equals(sn)) return sessBinder;
+                                                if ("toString".equals(sn)) return "SailDroidStub:ISession";
+                                                if ("hashCode".equals(sn)) return Integer.valueOf(System.identityHashCode(sp));
+                                                if ("equals".equals(sn)) return Boolean.valueOf(sa != null && sa.length > 0 && sp == sa[0]);
+                                                if ("getController".equals(sn)) return ctrlProxy;
+                                                if ("setFlags".equals(sn) && sa != null && sa.length > 0 && sa[0] instanceof Number) {
+                                                    flags[0] = ((Number) sa[0]).longValue();
+                                                } else if ("setActive".equals(sn) && sa != null && sa.length > 0 && sa[0] instanceof Boolean) {
+                                                    boolean act = ((Boolean) sa[0]).booleanValue();
+                                                    sessionState.active = act;
+                                                    if (act) {
+                                                        activeMediaSession = sessionState;
+                                                        pushMprisUpdate(sessionState, false);
+                                                    } else if (activeMediaSession == sessionState) {
+                                                        pushMprisUpdate(sessionState, true);
+                                                    }
+                                                } else if ("destroy".equals(sn)) {
+                                                    sessionState.active = false;
+                                                    if (activeMediaSession == sessionState) {
+                                                        activeMediaSession = null;
+                                                        pushMprisUpdate(sessionState, true);
+                                                    }
+                                                } else if ("setRatingType".equals(sn) && sa != null && sa.length > 0 && sa[0] instanceof Number) {
+                                                    ratingType[0] = ((Number) sa[0]).intValue();
+                                                } else if ("setMetadata".equals(sn) && sa != null && sa.length > 0) {
+                                                    metadata[0] = sa[0];
+                                                    if (sa[0] instanceof android.media.MediaMetadata) {
+                                                        sessionState.metadata = (android.media.MediaMetadata) sa[0];
+                                                    } else if (sa[0] == null) {
+                                                        sessionState.metadata = null;
+                                                    }
+                                                    if (sessionState.active) {
+                                                        activeMediaSession = sessionState;
+                                                        pushMprisUpdate(sessionState, false);
+                                                    }
+                                                } else if ("setPlaybackState".equals(sn) && sa != null && sa.length > 0) {
+                                                    playbackState[0] = sa[0];
+                                                    if (sa[0] instanceof android.media.session.PlaybackState) {
+                                                        android.media.session.PlaybackState pb =
+                                                                (android.media.session.PlaybackState) sa[0];
+                                                        sessionState.playbackState = pb;
+                                                        if (pb.getState() == android.media.session.PlaybackState.STATE_PLAYING) {
+                                                            sessionState.active = true;
+                                                        }
+                                                    } else if (sa[0] == null) {
+                                                        sessionState.playbackState = null;
+                                                    }
+                                                    if (sessionState.active || activeMediaSession == sessionState) {
+                                                        activeMediaSession = sessionState;
+                                                        pushMprisUpdate(sessionState, false);
+                                                    }
+                                                } else if ("setQueueTitle".equals(sn) && sa != null && sa.length > 0) {
+                                                    queueTitle[0] = sa[0];
+                                                } else if ("setExtras".equals(sn) && sa != null && sa.length > 0) {
+                                                    extras[0] = sa[0];
+                                                }
+                                                return safeStubDefault(sm.getReturnType());
+                                            }
+                                        });
+                                sessBinder.attachInterface(sessProxy, "android.media.session.ISession");
+                                return sessProxy;
+                            }
+                            if ("isTrusted".equals(n)) return Boolean.TRUE;
+                            return safeStubDefault(m.getReturnType());
+                        }
+                    });
+            mgrBinder.attachInterface(mgrProxy, "android.media.session.ISessionManager");
+            register("media_session", mgrBinder);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void registerOptionalStub(final String serviceName, final String aidlClassName) {
@@ -153,11 +489,34 @@ public final class SdServices {
                             if ("hashCode".equals(n)) return Integer.valueOf(System.identityHashCode(p));
                             if ("equals".equals(n)) return Boolean.valueOf(a != null && a.length > 0 && p == a[0]);
                             if ("appops".equals(serviceName)) {
-                                if ("permissionToOpCode".equals(n)) return Integer.valueOf(-1);
-                                if ("checkOperation".equals(n) || "noteOperation".equals(n)
-                                        || "noteProxyOperation".equals(n) || "startOperation".equals(n)
-                                        || "checkAudioOperation".equals(n) || "checkPackage".equals(n)) {
-                                    return Integer.valueOf(0);
+                                return handleAppOps(n, a, m.getReturnType());
+                            } else if ("storagestats".equals(serviceName)) {
+                                return handleStorageStats(n, m.getReturnType());
+                            } else if ("uimode".equals(serviceName)) {
+                                if ("getCurrentModeType".equals(n)) return Integer.valueOf(1);
+                                if ("getNightMode".equals(n)) return Integer.valueOf(1);
+                            } else if ("autofill".equals(serviceName)) {
+                                if ("addClient".equals(n)) return Integer.valueOf(0);
+                                if ("isServiceSupported".equals(n) || "isServiceEnabled".equals(n)) {
+                                    return Boolean.FALSE;
+                                }
+                            } else if ("media_projection".equals(serviceName)) {
+                                if ("hasProjectionPermission".equals(n) || "isValidMediaProjection".equals(n)) {
+                                    return Boolean.FALSE;
+                                }
+                            } else if ("wallpaper".equals(serviceName)) {
+                                if ("isWallpaperSupported".equals(n) || "isSetWallpaperAllowed".equals(n)) {
+                                    return Boolean.FALSE;
+                                }
+                            } else if ("usagestats".equals(serviceName)) {
+                                if ("getAppStandbyBucket".equals(n)) return Integer.valueOf(10);
+                                if ("isAppInactive".equals(n)) return Boolean.FALSE;
+                                if ("android.app.usage.UsageEvents".equals(m.getReturnType().getName())) {
+                                    try {
+                                        return m.getReturnType().getDeclaredConstructor().newInstance();
+                                    } catch (Throwable ignored) {
+                                        return null;
+                                    }
                                 }
                             } else if ("android.security.keystore".equals(serviceName)) {
                                 if ("state".equals(n) || "isEmpty".equals(n) || "del".equals(n)

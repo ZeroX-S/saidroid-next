@@ -108,12 +108,41 @@ static void prepare_art_preload(const char *root, const char *codec_mode) {
     return;
   setenv("LD_PRELOAD", preload, 1);
 
-  const char *tunables = getenv("GLIBC_TUNABLES");
-  if (!tunables || !tunables[0]) {
-    setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", 1);
-  } else if (!strstr(tunables, "glibc.pthread.rseq=")) {
+  {
+    const char *disable_malloc = getenv("SAILDROID_DISABLE_MALLOC_TUNING");
+    int tune_malloc = !(disable_malloc && !strcmp(disable_malloc, "1"));
+    const char *existing = getenv("GLIBC_TUNABLES");
     char combined[1024];
-    if (snprintf(combined, sizeof(combined), "%s:glibc.pthread.rseq=0", tunables) < (int)sizeof(combined))
+    size_t used_t = 0;
+    combined[0] = '\0';
+    if (existing && existing[0]) {
+      int n = snprintf(combined, sizeof(combined), "%s", existing);
+      if (n > 0 && (size_t)n < sizeof(combined))
+        used_t = (size_t)n;
+    }
+    /* Tune glibc malloc for 100+ thread Android apps/games: cap arenas to 4
+     * and pin mmap/trim thresholds at 256 KiB so glibc does not ratchet
+     * mmap_threshold to 32 MiB and trap freed multi-MB buffers in per-thread
+     * arenas. Respect any user-supplied GLIBC_TUNABLES overrides. */
+    struct {
+      const char *prefix;
+      const char *kv;
+      int enabled;
+    } kTunables[] = {
+        {"glibc.pthread.rseq=", "glibc.pthread.rseq=0", 1},
+        {"glibc.malloc.arena_max=", "glibc.malloc.arena_max=4", tune_malloc},
+        {"glibc.malloc.mmap_threshold=", "glibc.malloc.mmap_threshold=262144", tune_malloc},
+        {"glibc.malloc.trim_threshold=", "glibc.malloc.trim_threshold=262144", tune_malloc},
+    };
+    for (size_t i = 0; i < sizeof(kTunables) / sizeof(kTunables[0]); ++i) {
+      if (!kTunables[i].enabled || strstr(combined, kTunables[i].prefix))
+        continue;
+      int n = snprintf(combined + used_t, sizeof(combined) - used_t, "%s%s",
+                       used_t ? ":" : "", kTunables[i].kv);
+      if (n > 0 && used_t + (size_t)n < sizeof(combined))
+        used_t += (size_t)n;
+    }
+    if (used_t > 0)
       setenv("GLIBC_TUNABLES", combined, 1);
   }
   setenv("SAILDROID_PRELOAD_ROOT", root, 1);

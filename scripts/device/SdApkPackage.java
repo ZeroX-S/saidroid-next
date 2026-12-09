@@ -36,10 +36,17 @@ public final class SdApkPackage {
             PackageParser.Package pkg=new PackageParser().parsePackage(new File(APK),0);
             if(!NAME.equals(pkg.packageName))throw new SecurityException("APK package differs from its installation record");
             // API28 leaves the implicit application/component process unset.
-            // Services without android:process belong to the application's process.
+            // Components without android:process belong to the application's process.
             if(pkg.applicationInfo.processName==null)pkg.applicationInfo.processName=NAME;
+            String defaultProcess=pkg.applicationInfo.processName;
+            for(PackageParser.Activity activity:pkg.activities)
+                if(activity.info.processName==null)activity.info.processName=defaultProcess;
             for(PackageParser.Service service:pkg.services)
-                if(service.info.processName==null)service.info.processName=pkg.applicationInfo.processName;
+                if(service.info.processName==null)service.info.processName=defaultProcess;
+            for(PackageParser.Activity receiver:pkg.receivers)
+                if(receiver.info.processName==null)receiver.info.processName=defaultProcess;
+            for(PackageParser.Provider provider:pkg.providers)
+                if(provider.info.processName==null)provider.info.processName=defaultProcess;
 
             Map<String,PackageParser.Activity> actMap=new HashMap<String,PackageParser.Activity>(pkg.activities.size()*2+1);
             Map<String,PackageParser.Service> svcMap=new HashMap<String,PackageParser.Service>(pkg.services.size()*2+1);
@@ -119,7 +126,7 @@ public final class SdApkPackage {
         ActivityInfo result=new ActivityInfo(source.info);
         result.enabled=enabled;
         result.applicationInfo=sharedAppInfo!=null?sharedAppInfo:applicationInfo();
-        if(result.processName==null)result.processName=NAME;
+        if(result.processName==null)result.processName=result.applicationInfo.processName!=null?result.applicationInfo.processName:NAME;
         result.metaData=source.metaData;
         return result;
     }
@@ -128,6 +135,7 @@ public final class SdApkPackage {
         ServiceInfo result=new ServiceInfo(source.info);
         result.enabled=enabled;
         result.applicationInfo=sharedAppInfo!=null?sharedAppInfo:applicationInfo();
+        if(result.processName==null)result.processName=result.applicationInfo.processName!=null?result.applicationInfo.processName:NAME;
         result.metaData=source.metaData;
         return result;
     }
@@ -136,6 +144,7 @@ public final class SdApkPackage {
         ProviderInfo result=new ProviderInfo(source.info);
         result.enabled=enabled;
         result.applicationInfo=sharedAppInfo!=null?sharedAppInfo:applicationInfo();
+        if(result.processName==null)result.processName=result.applicationInfo.processName!=null?result.applicationInfo.processName:NAME;
         result.metaData=source.metaData;
         return result;
     }
@@ -147,6 +156,7 @@ public final class SdApkPackage {
             if(SdExternalIntents.URL_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.URL_CLASS,"Sailfish 浏览器");
             if(SdExternalIntents.SETTINGS_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.SETTINGS_CLASS,"系统设置");
             if(SdExternalIntents.SHARE_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.SHARE_CLASS,"Sailfish 分享");
+            if(SdExternalIntents.INSTALLER_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.INSTALLER_CLASS,"SailDroid 应用安装器");
         }
         if(component==null||!NAME.equals(component.getPackageName()))return null;
         parsed();
@@ -275,6 +285,11 @@ public final class SdApkPackage {
         List<ResolveInfo> result=new ArrayList<ResolveInfo>();
         Intent unwrapped=SdExternalIntents.unwrapChooser(intent);
         ResolveInfo settings=SdPermissionController.resolveSettings(unwrapped);if(settings!=null){result.add(settings);return result;}
+        if(intent.getComponent()==null&&(intent.getPackage()==null||!NAME.equals(intent.getPackage()))
+                &&SdExternalIntents.isInstallPackageIntent(unwrapped,type)){
+            ResolveInfo installer=SdExternalIntents.resolve(unwrapped,type);
+            if(installer!=null){result.add(installer);return result;}
+        }
         if(intent.getComponent()!=null){
             ActivityInfo info=activityInfo(intent.getComponent(),flags);
             if(info!=null){ResolveInfo resolved=new ResolveInfo();resolved.activityInfo=info;result.add(resolved);return result;}
@@ -376,7 +391,13 @@ public final class SdApkPackage {
             synchronized(SdApkPackage.class){
                 try{if(source.mSigningDetails==PackageParser.SigningDetails.UNKNOWN)PackageParser.collectCertificates(source,false);}
                 catch(Exception failure){throw new IllegalStateException("Cannot verify application signing certificates",failure);}
-                if((flags&PackageManager.GET_SIGNATURES)!=0)result.signatures=source.mSigningDetails.signatures.clone();
+                if((flags&PackageManager.GET_SIGNATURES)!=0){
+                    if(source.mSigningDetails.hasPastSigningCertificates()&&source.mSigningDetails.pastSigningCertificates!=null&&source.mSigningDetails.pastSigningCertificates.length>0){
+                        result.signatures=new android.content.pm.Signature[]{source.mSigningDetails.pastSigningCertificates[0]};
+                    }else if(source.mSigningDetails.signatures!=null){
+                        result.signatures=source.mSigningDetails.signatures.clone();
+                    }
+                }
                 if((flags&PackageManager.GET_SIGNING_CERTIFICATES)!=0)result.signingInfo=new android.content.pm.SigningInfo(source.mSigningDetails);
             }
         }

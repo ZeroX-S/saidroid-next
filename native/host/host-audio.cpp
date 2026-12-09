@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include "audio-connection.hpp"
 
 namespace {
@@ -161,6 +162,8 @@ class AudioMonitor {
   std::condition_variable cv;
   std::string cached_snapshot;
   std::vector<QueryData::Connection> cached_connections;
+  std::unordered_map<uint32_t, int> last_logged_device_state;
+  bool last_logged_device_unavailable = false;
   uint64_t generation = 0;
   bool running = false;
   bool ready = false;
@@ -323,6 +326,35 @@ public:
     return cached_connections;
   }
 
+  int device_connected(uint32_t device, const std::string &requested, bool *should_log) {
+    std::unique_lock<std::mutex> lock(mutex);
+    ensure_locked(lock);
+    int state = 0;
+    for (const auto &row : cached_connections) {
+      if (sd_audio_connection::device_matches(device, row.device) &&
+          sd_audio_connection::address_matches(requested, row.address)) {
+        state = 1;
+        break;
+      }
+    }
+    last_logged_device_unavailable = false;
+    auto it = last_logged_device_state.find(device);
+    if (it == last_logged_device_state.end() || it->second != state) {
+      last_logged_device_state[device] = state;
+      *should_log = true;
+    } else {
+      *should_log = false;
+    }
+    return state;
+  }
+
+  bool mark_device_unavailable_logged() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (last_logged_device_unavailable) return false;
+    last_logged_device_unavailable = true;
+    return true;
+  }
+
   uint64_t await_change(uint64_t known, int64_t timeout_ms) {
     std::unique_lock<std::mutex> lock(mutex);
     ensure_locked(lock);
@@ -362,20 +394,17 @@ static jint connection_state(JNIEnv *env, jclass, jint device, jstring address) 
   std::string requested = chars ? chars : "";
   if (chars) env->ReleaseStringUTFChars(address, chars);
   try {
-    auto rows = audio_monitor().connections();
-    int state = 0;
-    for (const auto &row : rows) {
-      if (sd_audio_connection::device_matches(uint32_t(device), row.device)
-          && sd_audio_connection::address_matches(requested, row.address)) {
-        state = 1;
-        break;
-      }
+    bool should_log = false;
+    int state = audio_monitor().device_connected(uint32_t(device), requested, &should_log);
+    if (should_log) {
+      fprintf(stderr, "SDAUDIO=device_connection|device=%u|state=%d|source=pulseaudio-ports\n",
+              uint32_t(device), state);
     }
-    fprintf(stderr, "SDAUDIO=device_connection|device=%u|state=%d|source=pulseaudio-ports\n",
-            uint32_t(device), state);
     return state;
   } catch (const std::exception &failure) {
-    fprintf(stderr, "SDAUDIO=device_connection_unavailable|reason=%s\n", failure.what());
+    if (audio_monitor().mark_device_unavailable_logged()) {
+      fprintf(stderr, "SDAUDIO=device_connection_unavailable|reason=%s\n", failure.what());
+    }
     return 0;
   }
 }

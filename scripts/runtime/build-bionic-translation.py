@@ -37,6 +37,8 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
         subprocess.run([
             'meson', 'setup', '-Doptimization=2', '-Ddebug=false',
             '-Dc_args=-U_FORTIFY_SOURCE',
+            '-Dc_link_args=-Wl,--hash-style=both',
+            '-Dcpp_link_args=-Wl,--hash-style=both',
             str(build_dir), str(BT_SOURCE),
         ], check=True)
         subprocess.run([
@@ -89,6 +91,10 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
     ):
         assert sym in libc_exports, f'Missing {sym} in libc_bio.so.0'
     assert b'TracerPid:' not in (out_dir / 'libc_bio.so.0').read_bytes(), 'Broken TracerPid override still present in libc_bio.so.0'
+    for forbidden in ('bionic___system_properties_init', '__system_properties_init'):
+        assert forbidden not in libc_exports, (
+            f'Forbidden libhybris-colliding symbol {forbidden} exported by libc_bio.so.0'
+        )
 
     libdl_exports = defined_exports(out_dir / 'libdl_bio.so.0')
     for sym in ('bionic_dl_iterate_phdr', 'sd_mixed_dl_iterate_phdr', 'bionic_cfi_check'):
@@ -105,6 +111,8 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
             if not ref_file.is_file():
                 continue
             ref_syms = defined_exports(ref_file)
+            if name == 'libc_bio.so.0':
+                ref_syms -= {'bionic___system_properties_init', '__system_properties_init'}
             new_syms = defined_exports(out_dir / name)
             missing = sorted(ref_syms - new_syms)
             if missing:

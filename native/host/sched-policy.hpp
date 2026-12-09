@@ -156,10 +156,11 @@ inline void set_ioprio_best_effort(pid_t tid, int ioprio_class, int prio_data) {
 }
 
 inline void apply_single_tid(pid_t tid, const cpu_set_t &mask,
-                             const cpu_set_t &fallback_mask, int policy,
-                             int fallback_policy, int nice_val,
-                             int ioprio_class, int ioprio_data) {
-  if (CPU_COUNT(&mask) > 0) {
+                             const cpu_set_t &fallback_mask, bool set_affinity,
+                             int policy, int fallback_policy, int nice_val,
+                             bool set_nice, int ioprio_class, int ioprio_data,
+                             bool set_ioprio = true) {
+  if (set_affinity && CPU_COUNT(&mask) > 0) {
     if (sched_setaffinity(tid, sizeof(mask), &mask) != 0 && errno == EINVAL &&
         CPU_COUNT(&fallback_mask) > 0) {
       (void)sched_setaffinity(tid, sizeof(fallback_mask), &fallback_mask);
@@ -175,8 +176,25 @@ inline void apply_single_tid(pid_t tid, const cpu_set_t &mask,
     }
   }
 
-  (void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val);
-  set_ioprio_best_effort(tid, ioprio_class, ioprio_data);
+  if (set_nice) {
+    (void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_val);
+  }
+  if (set_ioprio) {
+    set_ioprio_best_effort(tid, ioprio_class, ioprio_data);
+  }
+}
+
+inline std::string read_tid_comm(pid_t pid, pid_t tid) {
+  std::string path = (pid == 0)
+                         ? ("/proc/self/task/" + std::to_string(tid) + "/comm")
+                         : ("/proc/" + std::to_string(pid) + "/task/" +
+                            std::to_string(tid) + "/comm");
+  std::string comm;
+  if (!read_small_file(path, comm))
+    return {};
+  while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r'))
+    comm.pop_back();
+  return comm;
 }
 
 } // namespace sd_sched_detail
@@ -275,11 +293,13 @@ inline cpu_set_t sd_sched_read_present_mask(
 
 namespace sd_sched_detail {
 
-inline bool read_self_cpus_allowed(cpu_set_t *out) {
+inline bool read_tid_cpus_allowed(pid_t tid, cpu_set_t *out) {
   if (!out)
     return false;
   CPU_ZERO(out);
-  std::ifstream f("/proc/self/status");
+  std::string path = tid == 0 ? "/proc/self/status"
+                              : ("/proc/" + std::to_string(tid) + "/status");
+  std::ifstream f(path);
   if (!f)
     return false;
   constexpr const char kPrefix[] = "Cpus_allowed_list:";
@@ -292,6 +312,17 @@ inline bool read_self_cpus_allowed(cpu_set_t *out) {
     }
   }
   return false;
+}
+
+inline bool read_self_cpus_allowed(cpu_set_t *out) {
+  return read_tid_cpus_allowed(0, out);
+}
+
+inline bool mask_contains(const cpu_set_t &superset, const cpu_set_t &subset) {
+  cpu_set_t inter{};
+  CPU_ZERO(&inter);
+  CPU_AND(&inter, &superset, &subset);
+  return CPU_EQUAL(&inter, &subset);
 }
 
 } // namespace sd_sched_detail
@@ -627,6 +658,104 @@ inline cpu_set_t sd_sched_effective_tier_mask(
   return sd_sched_resolve_effective_mask(target, current_online, topo.all_online);
 }
 
+// Decide whether calling sched_setaffinity() should be skipped to avoid
+// permanently clamping p->cpus_allowed on hotplugging kernels (e.g. Qualcomm
+// Linux 4.9 intersects any sched_setaffinity mask with cpu_active_mask, so
+// calling sched_setaffinity(0-7) while cpu3-7 are offline traps the process on
+// only the currently online little cores forever).
+inline bool sd_sched_should_skip_affinity(SdSchedTier tier,
+                                          const cpu_set_t &target,
+                                          const cpu_set_t &current_online,
+                                          const cpu_set_t &tid_allowed,
+                                          const SdCpuTopology &topo) {
+  if (CPU_COUNT(&tid_allowed) == 0)
+    return false;
+  const cpu_set_t &full =
+      CPU_COUNT(&topo.hotplug_allowed) > 0 ? topo.hotplug_allowed : topo.all_online;
+  if (tier == TIER_FOREGROUND_UI || tier == TIER_AUDIO_RT) {
+    // When foreground/audio wants all available CPUs (e.g. 6+2 big.LITTLE or
+    // uniform SMP) and this thread already permits all present CPUs, keep its
+    // kernel cpus_allowed untouched so hotplugged big cores remain usable.
+    if (sd_sched_detail::mask_contains(target, topo.all_online) &&
+        sd_sched_detail::mask_contains(tid_allowed, full)) {
+      return true;
+    }
+    return false;
+  }
+  if (tier == TIER_BACKGROUND) {
+    // If every currently online CPU is already inside bg_mask (no excluded big
+    // core is online right now) while offline CPUs exist, skip clamping
+    // cpus_allowed so returning to foreground does not stay stuck on 2 cores.
+    if (!CPU_EQUAL(&current_online, &full) &&
+        sd_sched_detail::mask_contains(target, current_online) &&
+        sd_sched_detail::mask_contains(tid_allowed, current_online)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+enum SdTaskNiceRole {
+  SD_TASK_ROLE_DEFAULT = 0,
+  SD_TASK_ROLE_UI_RENDER = 1,
+  SD_TASK_ROLE_SW_DECODER = 2,
+  SD_TASK_ROLE_BG_WORKER = 3,
+};
+
+inline SdTaskNiceRole sd_sched_classify_task_comm(const std::string &comm,
+                                                  bool is_main_tid) {
+  if (is_main_tid)
+    return SD_TASK_ROLE_UI_RENDER;
+  if (comm == "RenderThread" || comm == "UnityMain" || comm == "GLThread" ||
+      comm.rfind("UnityGfxDevice", 0) == 0 || comm.rfind("GLThread ", 0) == 0 ||
+      comm == "hwuiTask0" || comm == "hwuiTask1") {
+    return SD_TASK_ROLE_UI_RENDER;
+  }
+  if (comm.rfind("av:", 0) == 0 || comm == "src:src" || comm == "appsrc:src" ||
+      comm.rfind("videoconvert", 0) == 0 || comm.rfind("avdec_", 0) == 0) {
+    return SD_TASK_ROLE_SW_DECODER;
+  }
+  if (comm == "HeapTaskDaemon" || comm == "Jit thread pool" ||
+      comm == "ReferenceQueueD" || comm == "FinalizerDaemon" ||
+      comm == "FinalizerWatchd" || comm == "Profile Saver" ||
+      comm.rfind("CRC_Worker", 0) == 0 || comm.rfind("AsyncTask", 0) == 0) {
+    return SD_TASK_ROLE_BG_WORKER;
+  }
+  return SD_TASK_ROLE_DEFAULT;
+}
+
+// Compute the per-thread nice target when promoting a process to
+// TIER_FOREGROUND_UI across all tasks. Prevents clobbering higher-priority
+// audio/RT threads (nice < -4) and prevents blasting nice -4 onto software
+// video decoders or background workers so they never preempt UI/render threads.
+inline bool sd_sched_foreground_task_nice(SdTaskNiceRole role, int cur_policy,
+                                          int cur_nice, int *out_nice) {
+  if (cur_policy == SCHED_OTHER && cur_nice < -4) {
+    return false;
+  }
+  const bool was_throttled =
+      (cur_policy == SCHED_BATCH || cur_policy == SCHED_IDLE);
+  switch (role) {
+  case SD_TASK_ROLE_UI_RENDER:
+    if (out_nice)
+      *out_nice = -4;
+    return true;
+  case SD_TASK_ROLE_SW_DECODER:
+    if (out_nice)
+      *out_nice = 2;
+    return true;
+  case SD_TASK_ROLE_BG_WORKER:
+  case SD_TASK_ROLE_DEFAULT:
+  default:
+    if (was_throttled) {
+      if (out_nice)
+        *out_nice = 0;
+      return true;
+    }
+    return false;
+  }
+}
+
 inline int sd_sched_apply_tier_with_topology(
     pid_t pid, SdSchedTier tier, bool include_tasks, const SdCpuTopology &topo,
     const std::string &sys_cpu_root = "/sys/devices/system/cpu") {
@@ -675,6 +804,12 @@ inline int sd_sched_apply_tier_with_topology(
   cpu_set_t current_online = sd_sched_read_online_mask(sys_cpu_root);
   cpu_set_t effective =
       sd_sched_effective_tier_mask(tier, target, current_online, topo);
+  cpu_set_t preferred = effective;
+  if ((tier == TIER_FOREGROUND_UI || tier == TIER_AUDIO_RT) &&
+      CPU_COUNT(&topo.hotplug_allowed) > 0 &&
+      sd_sched_detail::mask_contains(target, topo.all_online)) {
+    preferred = topo.hotplug_allowed;
+  }
 
   std::vector<pid_t> tids;
   if (include_tasks) {
@@ -695,10 +830,35 @@ inline int sd_sched_apply_tier_with_topology(
   if (tids.empty())
     tids.push_back(pid);
 
+  const pid_t leader_tid = (pid == 0) ? getpid() : pid;
   for (pid_t tid : tids) {
-    sd_sched_detail::apply_single_tid(tid, effective, current_online, policy,
-                                      fallback_policy, nice_val, ioprio_class,
-                                      ioprio_data);
+    cpu_set_t tid_allowed{};
+    bool have_allowed = sd_sched_detail::read_tid_cpus_allowed(tid, &tid_allowed);
+    bool skip_affinity =
+        have_allowed &&
+        sd_sched_should_skip_affinity(tier, target, current_online, tid_allowed, topo);
+    int task_nice = nice_val;
+    bool set_nice = true;
+    bool set_ioprio = true;
+    if (tier == TIER_FOREGROUND_UI && include_tasks) {
+      int cur_pol = sched_getscheduler(tid);
+      if (cur_pol < 0)
+        cur_pol = SCHED_OTHER;
+      errno = 0;
+      int cur_nice = getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+      if (errno != 0)
+        cur_nice = 0;
+      std::string comm = sd_sched_detail::read_tid_comm(pid, tid);
+      SdTaskNiceRole role = sd_sched_classify_task_comm(comm, tid == leader_tid);
+      set_nice = sd_sched_foreground_task_nice(role, cur_pol, cur_nice, &task_nice);
+      if (!set_nice && cur_pol == SCHED_OTHER) {
+        set_ioprio = false;
+      }
+    }
+    sd_sched_detail::apply_single_tid(tid, preferred, effective, !skip_affinity,
+                                      policy, fallback_policy, task_nice,
+                                      set_nice, ioprio_class, ioprio_data,
+                                      set_ioprio);
   }
   return 0;
 }

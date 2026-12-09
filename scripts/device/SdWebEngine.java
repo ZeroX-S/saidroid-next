@@ -143,37 +143,68 @@ public final class SdWebEngine {
         }
         return 0;
     }
-    private void initSharedBuffers(File fallbackDir) {
-        if (System.getenv("SAILDROID_NO_WEBVIEW_SHM") != null) return;
-        File candidate = null;
-        RandomAccessFile raf = null;
+    private static void createPrivateShmFile(File candidate) throws Exception {
         try {
-            File runtimeDir = new File("/run/user/" + android.os.Process.myUid() + "/saildroid");
-            File parent = runtimeDir.isDirectory() && runtimeDir.canWrite() ? runtimeDir : fallbackDir;
-            candidate = new File(parent, "webview-shm-" + android.os.Process.myPid() + "-" + nextShmId.incrementAndGet() + ".bin");
             java.nio.file.Files.deleteIfExists(candidate.toPath());
             java.nio.file.Files.createFile(candidate.toPath(),
                     java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
                             java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
-            raf = new RandomAccessFile(candidate, "rw");
-            raf.setLength((long) SHM_SLOT_COUNT * MAX_FRAME_BYTES);
-            java.nio.channels.FileChannel channel = raf.getChannel();
-            java.nio.MappedByteBuffer[] mapped = new java.nio.MappedByteBuffer[SHM_SLOT_COUNT];
-            ByteBuffer[] views = new ByteBuffer[SHM_SLOT_COUNT];
-            for (int i = 0; i < SHM_SLOT_COUNT; i++) {
-                mapped[i] = channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY,
-                        (long) i * MAX_FRAME_BYTES, MAX_FRAME_BYTES);
-                views[i] = mapped[i].duplicate();
+            return;
+        } catch (Throwable nioUnavailable) {
+            if (candidate.exists()) candidate.delete();
+            java.io.FileDescriptor fd = android.system.Os.open(
+                    candidate.getAbsolutePath(),
+                    android.system.OsConstants.O_RDWR
+                            | android.system.OsConstants.O_CREAT
+                            | android.system.OsConstants.O_EXCL
+                            | android.system.OsConstants.O_NOFOLLOW,
+                    0600);
+            try {
+                android.system.Os.fchmod(fd, 0600);
+            } finally {
+                android.system.Os.close(fd);
             }
-            shmSlots = mapped;
-            shmSlotViews = views;
-            shmFile = candidate;
-            shmHandle = raf;
-        } catch (Throwable unavailable) {
-            shmSlots = null;
-            shmSlotViews = null;
-            if (raf != null) try { raf.close(); } catch (IOException ignored) {}
-            if (candidate != null) candidate.delete();
+        }
+    }
+    private void initSharedBuffers(File fallbackDir) {
+        if (System.getenv("SAILDROID_NO_WEBVIEW_SHM") != null) return;
+        File runtimeDir = new File("/run/user/" + android.os.Process.myUid() + "/saildroid");
+        File[] parents = (runtimeDir.isDirectory() && runtimeDir.canWrite())
+                ? new File[]{runtimeDir, fallbackDir}
+                : new File[]{fallbackDir};
+        Throwable lastFailure = null;
+        for (File parent : parents) {
+            if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) continue;
+            File candidate = null;
+            RandomAccessFile raf = null;
+            try {
+                candidate = new File(parent, "webview-shm-" + android.os.Process.myPid() + "-" + nextShmId.incrementAndGet() + ".bin");
+                createPrivateShmFile(candidate);
+                raf = new RandomAccessFile(candidate, "rw");
+                raf.setLength((long) SHM_SLOT_COUNT * MAX_FRAME_BYTES);
+                java.nio.channels.FileChannel channel = raf.getChannel();
+                java.nio.MappedByteBuffer[] mapped = new java.nio.MappedByteBuffer[SHM_SLOT_COUNT];
+                ByteBuffer[] views = new ByteBuffer[SHM_SLOT_COUNT];
+                for (int i = 0; i < SHM_SLOT_COUNT; i++) {
+                    mapped[i] = channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY,
+                            (long) i * MAX_FRAME_BYTES, MAX_FRAME_BYTES);
+                    views[i] = mapped[i].duplicate();
+                }
+                shmSlots = mapped;
+                shmSlotViews = views;
+                shmFile = candidate;
+                shmHandle = raf;
+                return;
+            } catch (Throwable unavailable) {
+                lastFailure = unavailable;
+                shmSlots = null;
+                shmSlotViews = null;
+                if (raf != null) try { raf.close(); } catch (IOException ignored) {}
+                if (candidate != null) candidate.delete();
+            }
+        }
+        if (lastFailure != null) {
+            System.err.println("SDWEBVIEW=shm_fallback_pipe|reason=" + lastFailure.getClass().getSimpleName() + ":" + lastFailure.getMessage());
         }
     }
     private void start() {

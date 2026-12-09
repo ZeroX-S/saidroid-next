@@ -39,12 +39,25 @@ static bool rewrite_wpe_exec_path(const char *path, char *out, size_t out_cap) {
     return access(out, X_OK) == 0;
 }
 
+static bool is_wpe_exec_dir_path(const char *path) {
+    if (!path || path[0] != '/')
+        return false;
+    const char *exec_dir = getenv("SD_WEBVIEW_EXEC_DIR");
+    if (!exec_dir || exec_dir[0] != '/')
+        return false;
+    size_t len = strlen(exec_dir);
+    return strncmp(path, exec_dir, len) == 0 && path[len] == '/';
+}
+
 typedef void *(*g_subprocess_launcher_spawnv_fn)(void *, const char *const *, void **);
+typedef void (*g_subprocess_launcher_unsetenv_fn)(void *, const char *);
 
 void *g_subprocess_launcher_spawnv(void *launcher, const char *const *argv, void **error) {
     static g_subprocess_launcher_spawnv_fn real_fn = NULL;
+    static g_subprocess_launcher_unsetenv_fn unsetenv_fn = NULL;
     if (!real_fn) {
         real_fn = (g_subprocess_launcher_spawnv_fn)dlsym(RTLD_NEXT, "g_subprocess_launcher_spawnv");
+        unsetenv_fn = (g_subprocess_launcher_unsetenv_fn)dlsym(RTLD_NEXT, "g_subprocess_launcher_unsetenv");
         if (!real_fn) {
             void *gio = dlopen("libgio-2.0.so.0", RTLD_LAZY | RTLD_NOLOAD);
             if (!gio)
@@ -52,6 +65,8 @@ void *g_subprocess_launcher_spawnv(void *launcher, const char *const *argv, void
             if (gio) {
                 /* Keep libgio resident so real_fn never dangles (P1-5). */
                 real_fn = (g_subprocess_launcher_spawnv_fn)dlsym(gio, "g_subprocess_launcher_spawnv");
+                if (!unsetenv_fn)
+                    unsetenv_fn = (g_subprocess_launcher_unsetenv_fn)dlsym(gio, "g_subprocess_launcher_unsetenv");
             }
         }
     }
@@ -59,7 +74,17 @@ void *g_subprocess_launcher_spawnv(void *launcher, const char *const *argv, void
         return NULL;
 
     char rewritten[PATH_MAX];
-    if (argv && argv[0] && rewrite_wpe_exec_path(argv[0], rewritten, sizeof(rewritten))) {
+    bool wpe_rewritten = argv && argv[0] && rewrite_wpe_exec_path(argv[0], rewritten, sizeof(rewritten));
+    bool wpe_child = wpe_rewritten || (argv && argv[0] && is_wpe_exec_dir_path(argv[0]));
+    /* WPEWebProcess talks to libWPEBackend-fdo's nested zwp_linux_dmabuf_v1
+     * server (never Lipstick). Inheriting MESA_VK_WSI_DEBUG=sw forces Mesa Zink
+     * to fall back to wl_shm buffers, which libqtwpe cannot export (NULL shm
+     * callback -> SIGSEGV). Unset it for WPE child processes while keeping it
+     * intact in sdwebviewd itself. */
+    if (wpe_child && launcher && unsetenv_fn) {
+        unsetenv_fn(launcher, "MESA_VK_WSI_DEBUG");
+    }
+    if (wpe_rewritten) {
         size_t argc = 0;
         while (argv[argc] != NULL)
             argc++;
@@ -121,23 +146,32 @@ static char *strip_preload_value(const char *val) {
     return out;
 }
 
-static char **build_clean_envp(char *const envp[], char **owned_entry) {
+static char **build_clean_envp(char *const envp[], bool strip_preload, bool strip_vk_wsi_debug, char **owned_entry) {
     *owned_entry = NULL;
     if (!envp)
         return NULL;
     size_t count = 0;
     int preload_idx = -1;
+    bool has_vk_wsi_debug = false;
     while (envp[count] != NULL) {
-        if (strncmp(envp[count], "LD_PRELOAD=", 11) == 0)
+        if (strip_preload && strncmp(envp[count], "LD_PRELOAD=", 11) == 0)
             preload_idx = (int)count;
+        if (strip_vk_wsi_debug && strncmp(envp[count], "MESA_VK_WSI_DEBUG=", 18) == 0)
+            has_vk_wsi_debug = true;
         count++;
     }
-    if (preload_idx < 0)
-        return NULL;
-    char *stripped = strip_preload_value(envp[preload_idx] + 11);
-    if (!stripped)
-        return NULL;
-    if (strcmp(stripped, envp[preload_idx] + 11) == 0) {
+    char *stripped = NULL;
+    bool preload_changed = false;
+    if (preload_idx >= 0) {
+        stripped = strip_preload_value(envp[preload_idx] + 11);
+        if (stripped && strcmp(stripped, envp[preload_idx] + 11) != 0) {
+            preload_changed = true;
+        } else {
+            free(stripped);
+            stripped = NULL;
+        }
+    }
+    if (!preload_changed && !has_vk_wsi_debug) {
         free(stripped);
         return NULL;
     }
@@ -148,7 +182,10 @@ static char **build_clean_envp(char *const envp[], char **owned_entry) {
     }
     size_t out_idx = 0;
     for (size_t i = 0; i < count; i++) {
-        if ((int)i == preload_idx) {
+        if (strip_vk_wsi_debug && strncmp(envp[i], "MESA_VK_WSI_DEBUG=", 18) == 0) {
+            continue;
+        }
+        if (preload_changed && (int)i == preload_idx) {
             if (stripped[0] != '\0') {
                 size_t len = 11 + strlen(stripped) + 1;
                 char *entry = (char *)malloc(len);
@@ -188,7 +225,11 @@ int execv(const char *path, char *const argv[]) {
         real_execv = dlsym(RTLD_NEXT, "execv");
     char rewritten[PATH_MAX];
     if (rewrite_wpe_exec_path(path, rewritten, sizeof(rewritten))) {
+        unsetenv("MESA_VK_WSI_DEBUG");
         return real_execv(rewritten, argv);
+    }
+    if (is_wpe_exec_dir_path(path)) {
+        unsetenv("MESA_VK_WSI_DEBUG");
     }
     strip_ld_preload_in_current_env();
     return real_execv(path, argv);
@@ -199,12 +240,11 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
     if (!real_execve)
         real_execve = dlsym(RTLD_NEXT, "execve");
     char rewritten[PATH_MAX];
-    if (rewrite_wpe_exec_path(path, rewritten, sizeof(rewritten))) {
-        return real_execve(rewritten, argv, envp);
-    }
+    bool wpe_rewritten = rewrite_wpe_exec_path(path, rewritten, sizeof(rewritten));
+    bool wpe_child = wpe_rewritten || is_wpe_exec_dir_path(path);
     char *owned_entry = NULL;
-    char **clean_env = build_clean_envp(envp, &owned_entry);
-    int rc = real_execve(path, argv, clean_env ? clean_env : envp);
+    char **clean_env = build_clean_envp(envp, !wpe_rewritten, wpe_child, &owned_entry);
+    int rc = real_execve(wpe_rewritten ? rewritten : path, argv, clean_env ? clean_env : envp);
     free(clean_env);
     free(owned_entry);
     return rc;
@@ -216,7 +256,11 @@ int execvp(const char *file, char *const argv[]) {
         real_execvp = dlsym(RTLD_NEXT, "execvp");
     char rewritten[PATH_MAX];
     if (rewrite_wpe_exec_path(file, rewritten, sizeof(rewritten))) {
+        unsetenv("MESA_VK_WSI_DEBUG");
         return real_execvp(rewritten, argv);
+    }
+    if (is_wpe_exec_dir_path(file)) {
+        unsetenv("MESA_VK_WSI_DEBUG");
     }
     strip_ld_preload_in_current_env();
     return real_execvp(file, argv);
@@ -233,12 +277,11 @@ int posix_spawn(pid_t *pid, const char *path,
     if (!real_spawn)
         real_spawn = dlsym(RTLD_NEXT, "posix_spawn");
     char rewritten[PATH_MAX];
-    if (rewrite_wpe_exec_path(path, rewritten, sizeof(rewritten))) {
-        return real_spawn(pid, rewritten, file_actions, attrp, argv, envp);
-    }
+    bool wpe_rewritten = rewrite_wpe_exec_path(path, rewritten, sizeof(rewritten));
+    bool wpe_child = wpe_rewritten || is_wpe_exec_dir_path(path);
     char *owned_entry = NULL;
-    char **clean_env = build_clean_envp(envp, &owned_entry);
-    int rc = real_spawn(pid, path, file_actions, attrp, argv, clean_env ? clean_env : envp);
+    char **clean_env = build_clean_envp(envp, !wpe_rewritten, wpe_child, &owned_entry);
+    int rc = real_spawn(pid, wpe_rewritten ? rewritten : path, file_actions, attrp, argv, clean_env ? clean_env : envp);
     free(clean_env);
     free(owned_entry);
     return rc;
@@ -255,12 +298,11 @@ int posix_spawnp(pid_t *pid, const char *file,
     if (!real_spawnp)
         real_spawnp = dlsym(RTLD_NEXT, "posix_spawnp");
     char rewritten[PATH_MAX];
-    if (rewrite_wpe_exec_path(file, rewritten, sizeof(rewritten))) {
-        return real_spawnp(pid, rewritten, file_actions, attrp, argv, envp);
-    }
+    bool wpe_rewritten = rewrite_wpe_exec_path(file, rewritten, sizeof(rewritten));
+    bool wpe_child = wpe_rewritten || is_wpe_exec_dir_path(file);
     char *owned_entry = NULL;
-    char **clean_env = build_clean_envp(envp, &owned_entry);
-    int rc = real_spawnp(pid, file, file_actions, attrp, argv, clean_env ? clean_env : envp);
+    char **clean_env = build_clean_envp(envp, !wpe_rewritten, wpe_child, &owned_entry);
+    int rc = real_spawnp(pid, wpe_rewritten ? rewritten : file, file_actions, attrp, argv, clean_env ? clean_env : envp);
     free(clean_env);
     free(owned_entry);
     return rc;

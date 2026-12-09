@@ -37,6 +37,7 @@ package org.saildroid.host;
 public class HostApi {
     public static void openExternalUrl(String u) {}
     public static void openHostSettings(String p) {}
+    public static boolean openInstaller(String p) { return true; }
     public static String startCrossAppIntent(String c, String t, String cls, String j, String tok) { return tok; }
     public static String fetchCrossAppPayload(String tok) { return ""; }
     public static boolean deliverCrossAppResult(String tok, int code, String j) { return true; }

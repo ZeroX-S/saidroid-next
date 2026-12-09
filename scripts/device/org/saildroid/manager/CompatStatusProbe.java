@@ -195,16 +195,23 @@ public final class CompatStatusProbe {
                 "后端: " + renderer + " (" + hwuiProp + ", " + glesStr + ") · GPU: " + gpuName,
                 hwAccel ? LEVEL_OK : LEVEL_WARN));
 
-        boolean hybrisEgl = new File("/usr/lib64/libEGL.so.1").isFile()
-                && new File("/usr/lib64/libGLESv2.so.2").isFile();
+        boolean hasMesaDrm = new File("/dev/dri/renderD128").exists();
+        boolean hasMarbleGpu = new File("/marble-gpu/lib/libEGL.so.1").isFile()
+                && new File("/marble-gpu/lib/libGLESv2.so.2").isFile();
+        boolean hasHybris = new File("/usr/lib64/libhybris-common.so.1").isFile()
+                && !hasMarbleGpu;
+        boolean hostEgl = hasMarbleGpu || (new File("/usr/lib64/libEGL.so.1").isFile()
+                && new File("/usr/lib64/libGLESv2.so.2").isFile());
         File textureHost = new File(root, "lib/libsdtexture-host.so");
         boolean zeroCopyBuf = textureHost.isFile() || new File(root, "lib/libsdwindow.so").isFile();
         gfxItems.add(new StatusItem(
-                "EGL / libhybris / Gralloc 桥接",
-                hybrisEgl && zeroCopyBuf ? "正常" : "受限",
-                "Wayland EGL: " + (hybrisEgl ? "在线" : "缺失")
-                        + " · GraphicBuffer/ANativeWindow: " + (textureHost.isFile() ? "零拷贝映射" : "标准窗口桥接"),
-                hybrisEgl && zeroCopyBuf ? LEVEL_OK : LEVEL_WARN));
+                hasHybris ? "EGL / libhybris / Gralloc 桥接" : "EGL / Mesa GBM / DMA-BUF 桥接",
+                hostEgl && zeroCopyBuf ? "正常" : "受限",
+                (hasHybris ? "Wayland EGL (hybris): " : (hasMesaDrm ? "Wayland EGL (Mesa Zink/Turnip): " : "Wayland EGL: "))
+                        + (hostEgl ? "在线" : "缺失")
+                        + " · GraphicBuffer/ANativeWindow: "
+                        + (textureHost.isFile() ? (hasHybris ? "零拷贝映射" : "DMA-BUF 零拷贝桥接") : "标准窗口桥接"),
+                hostEgl && zeroCopyBuf ? LEVEL_OK : LEVEL_WARN));
 
         File wlSocket = resolveWaylandSocket();
         boolean wlOk = wlSocket != null && wlSocket.exists();
@@ -219,48 +226,96 @@ public final class CompatStatusProbe {
         // 3. Video/Audio Hardware & Software Codecs
         List<StatusItem> mediaItems = new ArrayList<StatusItem>();
         CodecInventory codecs = probeCodecs(root);
-        boolean hasHwVideo = !codecs.hwDecoders.isEmpty();
-        mediaItems.add(new StatusItem(
-                "视频硬件解码 (HW Decode)",
-                hasHwVideo ? ("硬解可用 (" + codecs.hwDecoders.size() + ")") : "仅软解",
-                hasHwVideo
-                        ? ("格式: " + joinSet(codecs.hwDecodeFormats) + " · 节点: " + codecs.hwNodeNote
-                           + " · 示例: " + sampleList(codecs.hwDecoders, 3))
-                        : "未发现硬件 OMX/C2 视频解码组件，自动回退软解",
-                hasHwVideo ? LEVEL_OK : LEVEL_WARN));
-
-        boolean hasHwEnc = !codecs.hwEncoders.isEmpty();
-        mediaItems.add(new StatusItem(
-                "视频硬件编码 (HW Encode)",
-                hasHwEnc ? ("硬编可用 (" + codecs.hwEncoders.size() + ")") : "软编回退",
-                hasHwEnc
-                        ? ("格式: " + joinSet(codecs.hwEncodeFormats) + " · 示例: " + sampleList(codecs.hwEncoders, 2))
-                        : "使用软件视频编码回退",
-                hasHwEnc ? LEVEL_OK : LEVEL_WARN));
-
-        boolean gstBridge = new File(root, "lib/libsdmediaplayer-host.so").isFile();
-        boolean redPlayerCompat = new File(root, "lib/libsdcompat.so").isFile();
+        JSONObject liveCodecJson = null;
         String liveCodecNote = "";
         try {
-            Object raw = Class.forName("SdMediaCodec").getMethod("probeSummary").invoke(null);
+            ClassLoader sysCl = ClassLoader.getSystemClassLoader();
+            Class<?> codecCls = Class.forName("SdMediaCodec", true, sysCl);
+            Object raw = codecCls.getMethod("probeSummary").invoke(null);
             if (raw instanceof String && !((String) raw).isEmpty()) {
-                JSONObject cj = new JSONObject((String) raw);
-                String tier = cj.optString("backend", "none");
-                int hwD = cj.optInt("hw_video_decoders", 0);
-                int hwE = cj.optInt("hw_video_encoders", 0);
-                int swD = cj.optInt("sw_video_decoders", 0);
+                liveCodecJson = new JSONObject((String) raw);
+                String tier = liveCodecJson.optString("backend", "none");
+                int hwD = liveCodecJson.optInt("hw_video_decoders", 0);
+                int hwE = liveCodecJson.optInt("hw_video_encoders", 0);
+                int swD = liveCodecJson.optInt("sw_video_decoders", 0);
                 liveCodecNote = " · MediaCodec 实时后端: " + tier
                         + " (硬解 " + hwD + " / 硬编 " + hwE + " / 软解 " + swD + ")";
+                org.json.JSONArray arr = liveCodecJson.optJSONArray("codecs");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject c = arr.optJSONObject(i);
+                        if (c == null) continue;
+                        String mime = c.optString("mime", "");
+                        if (!mime.startsWith("video/")) continue;
+                        String cname = c.optString("name", "");
+                        String cfact = c.optString("factory", "");
+                        boolean enc = c.optBoolean("encoder", false);
+                        boolean hw = c.optBoolean("hardware", false);
+                        String fmt = prettyFormat(mime);
+                        if (enc) {
+                            if (hw) {
+                                if (!codecs.hwEncoders.contains(cname)) codecs.hwEncoders.add(cname);
+                                if (fmt != null) codecs.hwEncodeFormats.add(fmt);
+                            } else {
+                                if (!codecs.swEncoders.contains(cname + "(" + cfact + ")")) {
+                                    codecs.swEncoders.add(cname + "(" + cfact + ")");
+                                }
+                                if (fmt != null) codecs.swEncodeFormats.add(fmt);
+                            }
+                        } else {
+                            if (hw) {
+                                if (!codecs.hwDecoders.contains(cname)) codecs.hwDecoders.add(cname);
+                                if (fmt != null) codecs.hwDecodeFormats.add(fmt);
+                            } else {
+                                if (!codecs.swDecoders.contains(cname + "(" + cfact + ")")) {
+                                    codecs.swDecoders.add(cname + "(" + cfact + ")");
+                                }
+                                if (fmt != null) codecs.swDecodeFormats.add(fmt);
+                            }
+                        }
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
+        boolean hasHwVideo = !codecs.hwDecoders.isEmpty();
+        boolean hasLiveSwVideo = !codecs.swDecoders.isEmpty();
+        mediaItems.add(new StatusItem(
+                "视频解码 (MediaCodec Decode)",
+                hasHwVideo ? ("硬解可用 (" + codecs.hwDecoders.size() + ")")
+                        : (hasLiveSwVideo ? ("高速软解 (" + codecs.swDecoders.size() + ")") : "未就绪"),
+                hasHwVideo
+                        ? ("格式: " + joinSet(codecs.hwDecodeFormats) + " · 节点: " + codecs.hwNodeNote
+                           + " · 示例: " + sampleList(codecs.hwDecoders, 3))
+                        : (hasLiveSwVideo
+                           ? ("格式: " + joinSet(codecs.swDecodeFormats) + " · 节点: " + codecs.hwNodeNote
+                              + " · 内核未启用 V4L2 VIDC，已启用多线程 NEON/GStreamer 解码 ("
+                              + sampleList(codecs.swDecoders, 3) + ")")
+                           : "未发现硬件或软件视频解码组件"),
+                hasHwVideo ? LEVEL_OK : (hasLiveSwVideo ? LEVEL_OK : LEVEL_WARN)));
+
+        boolean hasHwEnc = !codecs.hwEncoders.isEmpty();
+        boolean hasSwEnc = !codecs.swEncoders.isEmpty();
+        mediaItems.add(new StatusItem(
+                "视频编码 (MediaCodec Encode)",
+                hasHwEnc ? ("硬编可用 (" + codecs.hwEncoders.size() + ")")
+                        : (hasSwEnc ? ("编码就绪 (" + codecs.swEncoders.size() + ")") : "软编回退"),
+                hasHwEnc
+                        ? ("格式: " + joinSet(codecs.hwEncodeFormats) + " · 示例: " + sampleList(codecs.hwEncoders, 2))
+                        : (hasSwEnc
+                           ? ("格式: " + joinSet(codecs.swEncodeFormats) + " · 后端: " + sampleList(codecs.swEncoders, 3))
+                           : "未发现视频编码器"),
+                (hasHwEnc || hasSwEnc) ? LEVEL_OK : LEVEL_WARN));
+
+        boolean gstBridge = new File(root, "lib/libsdmediaplayer-host.so").isFile();
+        boolean redPlayerCompat = new File(root, "lib/libsdcompat.so").isFile();
         mediaItems.add(new StatusItem(
                 "软件编解码与播放器兼容桥",
                 gstBridge ? "软硬协同就绪" : "部分缺失",
                 "GStreamer MediaPlayer: " + (gstBridge ? "在线" : "缺失")
                         + " (" + codecs.gstPluginNote + ")"
                         + liveCodecNote
-                        + " · Stagefright 软解 (" + codecs.swDecoders.size() + " 项)"
+                        + " · 实时视频解码 (" + codecs.swDecoders.size() + " 项)"
                         + (redPlayerCompat ? " · RedPlayer/ijkplayer 桥接已启用" : ""),
                 gstBridge ? LEVEL_OK : LEVEL_ERR));
 
@@ -269,15 +324,17 @@ public final class CompatStatusProbe {
         boolean paLive = audioSnap != null && !audioSnap.isEmpty();
         boolean camBridge = new File(root, "lib/libsdcamera-host.so").isFile()
                 && new File(root, "libexec/sdcamera-helper").canExecute();
+        boolean marbleCamRestricted = new File("/usr/share/jolla-camera/marble.sock").exists();
         mediaItems.add(new StatusItem(
                 "PulseAudio 音频与相机 HAL",
                 (paBridge && camBridge) ? "正常" : "受限",
                 "PulseAudio 低延迟音频: " + (paLive ? "实时连通" : (paBridge ? "库已就绪" : "缺失"))
-                        + " · 相机 DroidMedia HAL: " + (camBridge ? "就绪" : "不可用")
+                        + " · 相机 HAL: " + (camBridge ? (marbleCamRestricted ? "桥已就绪 (宿主 Camera3 仅授权原生相机)" : "DroidMedia 就绪") : "不可用")
                         + " · VoIP/RTP: " + (new File(root, "lib/libsdvoip.so").isFile() ? "就绪" : "缺失"),
                 (paBridge && camBridge) ? LEVEL_OK : LEVEL_WARN));
-        String codecSummary = (hasHwVideo ? ("硬解 " + joinSet(codecs.hwDecodeFormats)) : "纯软解")
-                + " + GStreamer/OMX 软解";
+        String codecSummary = (hasHwVideo ? ("硬解 " + joinSet(codecs.hwDecodeFormats))
+                : (hasLiveSwVideo ? ("多线程软解 " + joinSet(codecs.swDecodeFormats)) : "纯软解"))
+                + (hasSwEnc ? (" / 编码 " + joinSet(codecs.swEncodeFormats)) : "");
         sections.add(new StatusSection("三、音视频软硬解与多媒体桥接", mediaItems));
 
         // 4. SFOS System Bridges
@@ -511,8 +568,11 @@ public final class CompatStatusProbe {
         final List<String> hwDecoders = new ArrayList<String>();
         final List<String> hwEncoders = new ArrayList<String>();
         final List<String> swDecoders = new ArrayList<String>();
+        final List<String> swEncoders = new ArrayList<String>();
         final Set<String> hwDecodeFormats = new LinkedHashSet<String>();
         final Set<String> hwEncodeFormats = new LinkedHashSet<String>();
+        final Set<String> swDecodeFormats = new LinkedHashSet<String>();
+        final Set<String> swEncodeFormats = new LinkedHashSet<String>();
         String hwNodeNote = "未探测到视频设备";
         String gstPluginNote = "GStreamer 1.0";
     }

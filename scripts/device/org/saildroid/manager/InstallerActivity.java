@@ -178,10 +178,14 @@ public final class InstallerActivity extends Activity {
     private JSONObject subpagePermissionApp;
     private AppPermissionManager.AppPermissionSummary subpagePermSummary;
     private boolean subpagePermLoading;
+    private boolean bindingPermControls;
+    private int permSyncPending;
+    private TextView permSyncBadgeView;
     private File browseDir;
     private DashboardData cachedData;
     private boolean initialLoading = true;
     private boolean refreshing;
+    private boolean fastMetaRefreshing;
     private long lastRefreshElapsedMs;
     private boolean busy;
     private String busyMessage = "";
@@ -251,10 +255,21 @@ public final class InstallerActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!initialLoading && !refreshing && !busy && subpagePermissionApp == null
-                && lastRefreshElapsedMs > 0
+        if (initialLoading || busy) return;
+        if (subpagePermissionApp != null) {
+            if (!subpagePermLoading && permSyncPending == 0) {
+                refreshPermissionsSubpageQuietly(subpagePermissionApp);
+            }
+            return;
+        }
+        if (refreshing) return;
+        if (lastRefreshElapsedMs > 0
                 && (SystemClock.elapsedRealtime() - lastRefreshElapsedMs > AUTO_REFRESH_STALE_MS)) {
             requestDashboardRefresh(false);
+        } else if (cachedData != null) {
+            // Immediately sync lightweight per-app permissions, notifications, and live state
+            // whenever returning from an Android app or native Lipstick permission dialog.
+            requestFastAppMetaRefresh();
         }
     }
 
@@ -262,7 +277,11 @@ public final class InstallerActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) {
+        if (intent == null || intent.getData() == null) {
+            return;
+        }
+        String action = intent.getAction();
+        if (!Intent.ACTION_VIEW.equals(action) && !Intent.ACTION_INSTALL_PACKAGE.equals(action)) {
             return;
         }
         try {
@@ -295,7 +314,9 @@ public final class InstallerActivity extends Activity {
             subpagePermissionApp = null;
             subpagePermSummary = null;
             subpagePermLoading = false;
+            permSyncBadgeView = null;
             showActiveSurface(false);
+            requestFastAppMetaRefresh();
             return;
         }
         if (activeTab != TAB_APPS) {
@@ -680,6 +701,7 @@ public final class InstallerActivity extends Activity {
         subpagePermissionApp = null;
         subpagePermSummary = null;
         subpagePermLoading = false;
+        permSyncBadgeView = null;
         showActiveSurface(false);
 
         if ((tab == TAB_OPTIMIZE || tab == TAB_STATUS) && !refreshing
@@ -919,6 +941,95 @@ public final class InstallerActivity extends Activity {
                 });
             }
         });
+    }
+
+    /** Lightweight refresh of per-app permissions, notification policy, and live process state (~5-15ms). */
+    private void requestFastAppMetaRefresh() {
+        final DashboardData base = cachedData;
+        if (base == null || base.apps.isEmpty() || fastMetaRefreshing || refreshing) return;
+        final int gen = dataGeneration;
+        fastMetaRefreshing = true;
+        final List<JSONObject> appsSnapshot = new ArrayList<JSONObject>(base.apps);
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                Map<String, AppSnapshot> nextMeta = new HashMap<String, AppSnapshot>(base.meta);
+                boolean changed = false;
+                for (JSONObject app : appsSnapshot) {
+                    String pkg = app.optString("package", "");
+                    AppSnapshot prev = base.meta.get(pkg);
+                    boolean aotReady = prev != null ? prev.aotReady : CompatStatusProbe.isAppAotReady(app);
+                    String aotBadge = prev != null ? prev.aotBadge : CompatStatusProbe.appAotBadge(app);
+                    String runBadge = null;
+                    int runLevel = 0;
+                    try {
+                        JSONObject st = new JSONObject(NativeHost.state(pkg));
+                        if (st.optBoolean("tombstoned", false)) {
+                            runBadge = "墓碑休眠";
+                            runLevel = CompatStatusProbe.LEVEL_WARN;
+                        } else if (st.optBoolean("running", false)) {
+                            if (st.optBoolean("frozen", false)) {
+                                runBadge = "后台冻结";
+                                runLevel = -1;
+                            } else {
+                                runBadge = "运行中";
+                                runLevel = -2;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    int permSup = prev != null ? prev.permSupported : 0;
+                    int permGrant = prev != null ? prev.permGranted : 0;
+                    try {
+                        AppPermissionManager.AppPermissionSummary ps = AppPermissionManager.inspect(app);
+                        permSup = ps.supportedCount;
+                        permGrant = ps.grantedCount;
+                    } catch (Throwable ignored) {
+                    }
+                    boolean notifEnabled = readAppNotificationsEnabled(app);
+                    AppSnapshot updated = new AppSnapshot(
+                            pkg, aotReady, aotBadge, runBadge, runLevel, permSup, permGrant, notifEnabled);
+                    if (prev == null
+                            || prev.permSupported != updated.permSupported
+                            || prev.permGranted != updated.permGranted
+                            || prev.notificationsEnabled != updated.notificationsEnabled
+                            || prev.runLevel != updated.runLevel
+                            || !TextUtils.equals(prev.runBadge, updated.runBadge)) {
+                        changed = true;
+                    }
+                    nextMeta.put(pkg, updated);
+                }
+                final boolean didChange = changed;
+                final DashboardData merged = new DashboardData(base.apps, base.report, nextMeta);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        fastMetaRefreshing = false;
+                        if (gen != dataGeneration) return;
+                        cachedData = merged;
+                        if (didChange) {
+                            tabDirty[TAB_APPS] = true;
+                            if (subpagePermissionApp == null && activeTab == TAB_APPS) {
+                                showActiveSurface(false);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void updateCachedAppPermSnapshot(String pkg, AppPermissionManager.AppPermissionSummary summary,
+                                             Boolean notifEnabledOverride) {
+        if (cachedData == null || pkg == null) return;
+        AppSnapshot prev = cachedData.meta.get(pkg);
+        if (prev == null) return;
+        int sup = summary != null ? summary.supportedCount : prev.permSupported;
+        int gr = summary != null ? summary.grantedCount : prev.permGranted;
+        boolean notif = notifEnabledOverride != null ? notifEnabledOverride.booleanValue() : prev.notificationsEnabled;
+        cachedData.meta.put(pkg, new AppSnapshot(
+                pkg, prev.aotReady, prev.aotBadge, prev.runBadge, prev.runLevel, sup, gr, notif));
+        tabDirty[TAB_APPS] = true;
     }
 
     // -------------------------------------------------------------------------
@@ -1220,6 +1331,9 @@ public final class InstallerActivity extends Activity {
         final boolean notifOn = snap != null ? snap.notificationsEnabled : readAppNotificationsEnabled(app);
 
         final String[] items = new String[]{
+                "强制停止运行",
+                "清理应用缓存",
+                "查看诊断与崩溃日志",
                 "重新编译 AOT 缓存",
                 notifOn ? "静音 Lipstick 通知" : "开启 Lipstick 通知",
                 "权限与通知设置",
@@ -1233,26 +1347,206 @@ public final class InstallerActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         if (which == 0) {
-                            compileSingleAppAot(pkg, label);
+                            forceStopApp(pkg, label);
                         } else if (which == 1) {
+                            clearAppCache(app, label);
+                        } else if (which == 2) {
+                            showAppDiagnosticLogs(app, label);
+                        } else if (which == 3) {
+                            compileSingleAppAot(pkg, label);
+                        } else if (which == 4) {
                             boolean next = !notifOn;
                             if (writeAppNotificationsEnabled(app, next)) {
+                                updateCachedAppPermSnapshot(pkg, null, Boolean.valueOf(next));
                                 Toast.makeText(InstallerActivity.this,
                                         label + (next ? " 已开启 Lipstick 通知" : " 已静音 Lipstick 通知"),
                                         Toast.LENGTH_SHORT).show();
-                                requestDashboardRefresh(false);
+                                requestFastAppMetaRefresh();
                             } else {
                                 Toast.makeText(InstallerActivity.this, "无法写入通知策略文件", Toast.LENGTH_SHORT).show();
                             }
-                        } else if (which == 2) {
+                        } else if (which == 5) {
                             openPermissionsSubpage(app);
-                        } else if (which == 3) {
+                        } else if (which == 6) {
                             confirmUninstall(pkg, label);
                         }
                     }
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    private void forceStopApp(final String pkg, final String label) {
+        if (pkg == null || pkg.isEmpty()) return;
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final int stopped = NativeHost.forceStopPackageSafe(pkg);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        String msg = stopped > 0
+                                ? (label + " 已强制停止 (" + stopped + " 个进程组)")
+                                : (stopped == 0 ? (label + " 当前未运行") : "强制停止调用失败");
+                        Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_SHORT).show();
+                        requestFastAppMetaRefresh();
+                    }
+                });
+            }
+        });
+    }
+
+    private static long deleteCacheChildrenSafe(File dir, String preserveName) {
+        if (dir == null || !dir.isDirectory()) return 0L;
+        try {
+            if (java.nio.file.Files.isSymbolicLink(dir.toPath())) return 0L;
+        } catch (Throwable ignored) {
+        }
+        File[] kids = dir.listFiles();
+        if (kids == null) return 0L;
+        long freed = 0L;
+        for (File child : kids) {
+            if (preserveName != null && preserveName.equals(child.getName())) continue;
+            try {
+                java.nio.file.Path p = child.toPath();
+                if (java.nio.file.Files.isSymbolicLink(p)) {
+                    child.delete();
+                } else if (child.isDirectory()) {
+                    freed += deleteCacheChildrenSafe(child, null);
+                    child.delete();
+                } else if (child.isFile()) {
+                    long len = child.length();
+                    if (child.delete()) freed += Math.max(0L, len);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return freed;
+    }
+
+    private void clearAppCache(final JSONObject app, final String label) {
+        final String dataPath = app.optString("data", "");
+        if (dataPath.isEmpty()) {
+            Toast.makeText(this, "未找到应用数据目录", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                File dataDir = new File(dataPath);
+                long freed = 0L;
+                freed += deleteCacheChildrenSafe(new File(dataDir, "cache"), null);
+                freed += deleteCacheChildrenSafe(new File(dataDir, "code_cache"), "compiled-permissions.bin");
+                final long totalFreed = freed;
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(InstallerActivity.this,
+                                totalFreed > 0
+                                        ? (label + " 已清理缓存 " + formatFileSize(totalFreed))
+                                        : (label + " 缓存已为空"),
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+    }
+
+    private static String readTailLines(File file, int maxLines, int maxBytes) {
+        if (file == null || !file.isFile() || !file.canRead()) return "";
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "r")) {
+            long len = raf.length();
+            long start = Math.max(0L, len - maxBytes);
+            raf.seek(start);
+            byte[] buf = new byte[(int) (len - start)];
+            raf.readFully(buf);
+            String text = new String(buf, java.nio.charset.StandardCharsets.UTF_8);
+            String[] lines = text.split("\\r?\\n");
+            int from = Math.max(0, lines.length - maxLines);
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i < lines.length; i++) {
+                sb.append(lines[i]).append('\n');
+            }
+            return sb.toString();
+        } catch (Throwable err) {
+            return "(读取失败: " + err.getMessage() + ")\n";
+        }
+    }
+
+    private void showAppDiagnosticLogs(final JSONObject app, final String label) {
+        final String pkg = app.optString("package");
+        final String dataPath = app.optString("data", "");
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                StringBuilder report = new StringBuilder();
+                File logDir = new File("/home/art/data/logs", pkg);
+                File latestLog = null;
+                if (logDir.isDirectory()) {
+                    File[] files = logDir.listFiles();
+                    if (files != null) {
+                        for (File f : files) {
+                            if (f.isFile() && f.getName().endsWith(".log")) {
+                                if (latestLog == null || f.lastModified() > latestLog.lastModified()) {
+                                    latestLog = f;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (latestLog != null) {
+                    report.append("=== 最近运行日志: ").append(latestLog.getName())
+                            .append(" (").append(formatFileSize(latestLog.length())).append(") ===\n");
+                    report.append(readTailLines(latestLog, 65, 24576));
+                } else {
+                    report.append("=== 暂无原生运行日志 ===\n");
+                }
+                if (!dataPath.isEmpty()) {
+                    File tomb = new File(dataPath, "app_bugly/tombstone.txt");
+                    if (tomb.isFile()) {
+                        report.append("\n=== Bugly 崩溃快照 (tail) ===\n");
+                        report.append(readTailLines(tomb, 30, 12288));
+                    }
+                }
+                final String content = report.toString();
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        ScrollView sv = new ScrollView(InstallerActivity.this);
+                        TextView tv = new TextView(InstallerActivity.this);
+                        tv.setText(content);
+                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                        tv.setTypeface(Typeface.MONOSPACE);
+                        tv.setTextColor(M3_ON_SURFACE);
+                        tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+                        tv.setTextIsSelectable(true);
+                        sv.addView(tv);
+                        dismissActiveDialog();
+                        activeDialog = new AlertDialog.Builder(InstallerActivity.this)
+                                .setTitle(label + " · 诊断日志")
+                                .setView(sv)
+                                .setNeutralButton("复制日志", new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface dialog, int which) {
+                                        try {
+                                            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                                                    getSystemService(CLIPBOARD_SERVICE);
+                                            if (cm != null) {
+                                                cm.setPrimaryClip(android.content.ClipData.newPlainText(
+                                                        "SailDroid Log " + pkg, content));
+                                                Toast.makeText(InstallerActivity.this,
+                                                        "已复制诊断日志到剪贴板", Toast.LENGTH_SHORT).show();
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                })
+                                .setPositiveButton("关闭", null)
+                                .show();
+                    }
+                });
+            }
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -1703,6 +1997,8 @@ public final class InstallerActivity extends Activity {
         subpagePermissionApp = app;
         subpagePermSummary = null;
         subpagePermLoading = true;
+        permSyncPending = 0;
+        permSyncBadgeView = null;
         final int gen = ++permGeneration;
         showActiveSurface(true);
 
@@ -1717,6 +2013,7 @@ public final class InstallerActivity extends Activity {
                             if (gen != permGeneration || subpagePermissionApp == null) return;
                             subpagePermSummary = summary;
                             subpagePermLoading = false;
+                            updateCachedAppPermSnapshot(summary.packageName, summary, null);
                             showActiveSurface(false);
                         }
                     });
@@ -1732,6 +2029,95 @@ public final class InstallerActivity extends Activity {
                         }
                     });
                 }
+            }
+        });
+    }
+
+    private void refreshPermissionsSubpageQuietly(final JSONObject app) {
+        final int gen = ++permGeneration;
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final AppPermissionManager.AppPermissionSummary summary = AppPermissionManager.inspect(app);
+                    postSafe(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (gen != permGeneration || subpagePermissionApp == null) return;
+                            if (!summary.packageName.equals(subpagePermissionApp.optString("package"))) return;
+                            subpagePermSummary = summary;
+                            subpagePermLoading = false;
+                            updateCachedAppPermSnapshot(summary.packageName, summary, null);
+                            showActiveSurface(false);
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
+    private void setPermSyncBadge(String text, int level) {
+        if (permSyncBadgeView == null) return;
+        int bg = level == CompatStatusProbe.LEVEL_OK ? M3_OK_BG
+                : (level == CompatStatusProbe.LEVEL_WARN ? M3_WARN_BG : M3_INFO_BG);
+        int fg = level == CompatStatusProbe.LEVEL_OK ? M3_OK_FG
+                : (level == CompatStatusProbe.LEVEL_WARN ? M3_WARN_FG : M3_INFO_FG);
+        setTextIfChanged(permSyncBadgeView, text);
+        permSyncBadgeView.setTextColor(fg);
+        permSyncBadgeView.setBackground(roundedBg(bg, 10, 0, 0));
+    }
+
+    private void persistPermissionsImmediately(final JSONObject app, final Map<String, String> updates,
+                                               final boolean announceToast) {
+        if (updates == null || updates.isEmpty()) return;
+        final String pkg = app.optString("package");
+        permSyncPending++;
+        setPermSyncBadge("同步中…", -1);
+        final int gen = permGeneration;
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                boolean brokerOk = false;
+                AppPermissionManager.AppPermissionSummary refreshed = null;
+                Exception saveErr = null;
+                try {
+                    brokerOk = AppPermissionManager.updatePermissions(app, updates);
+                    refreshed = AppPermissionManager.inspect(app);
+                } catch (Exception err) {
+                    saveErr = err;
+                }
+                final boolean finalBrokerOk = brokerOk;
+                final AppPermissionManager.AppPermissionSummary finalSummary = refreshed;
+                final Exception finalErr = saveErr;
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        permSyncPending = Math.max(0, permSyncPending - 1);
+                        if (finalErr != null) {
+                            setPermSyncBadge("同步失败", CompatStatusProbe.LEVEL_WARN);
+                            failure(finalErr);
+                            return;
+                        }
+                        if (finalSummary != null) {
+                            updateCachedAppPermSnapshot(pkg, finalSummary, null);
+                            if (subpagePermissionApp != null
+                                    && pkg.equals(subpagePermissionApp.optString("package"))
+                                    && gen == permGeneration) {
+                                subpagePermSummary = finalSummary;
+                            }
+                        }
+                        if (permSyncPending == 0) {
+                            setPermSyncBadge(finalBrokerOk ? "Lipstick 已同步" : "本地已保存",
+                                    finalBrokerOk ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN);
+                        }
+                        if (announceToast) {
+                            Toast.makeText(InstallerActivity.this,
+                                    finalBrokerOk ? "权限已即时同步至 SFOS 系统服务" : "权限已即时保存（本地模式）",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
             }
         });
     }
@@ -1758,10 +2144,10 @@ public final class InstallerActivity extends Activity {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 if (writeAppNotificationsEnabled(app, isChecked)) {
+                    updateCachedAppPermSnapshot(pkg, null, Boolean.valueOf(isChecked));
                     Toast.makeText(InstallerActivity.this,
                             isChecked ? "已开启 Lipstick 通知" : "已静音 Lipstick 通知",
                             Toast.LENGTH_SHORT).show();
-                    requestDashboardRefresh(false);
                 } else {
                     Toast.makeText(InstallerActivity.this, "保存通知策略失败", Toast.LENGTH_SHORT).show();
                 }
@@ -1770,6 +2156,33 @@ public final class InstallerActivity extends Activity {
         notifRow.addView(notifSwitch);
         notifCard.addView(notifRow);
         addSpaced(body, notifCard, 12);
+
+        // Card 1b: App Lifecycle & Diagnostics Quick Actions
+        final String appLabel = app.optString("label", pkg);
+        LinearLayout opsCard = m3Card();
+        opsCard.addView(labelView("进程控制与诊断", 14.5f, M3_ON_SURFACE, true));
+        LinearLayout opsRow = new LinearLayout(this);
+        opsRow.setOrientation(LinearLayout.HORIZONTAL);
+        opsRow.setPadding(0, dp(10), 0, 0);
+        Button stopBtn = m3OutlinedButton("强制停止", new View.OnClickListener() {
+            @Override public void onClick(View v) { forceStopApp(pkg, appLabel); }
+        });
+        Button cacheBtn = m3OutlinedButton("清理缓存", new View.OnClickListener() {
+            @Override public void onClick(View v) { clearAppCache(app, appLabel); }
+        });
+        Button logBtn = m3OutlinedButton("查看日志", new View.OnClickListener() {
+            @Override public void onClick(View v) { showAppDiagnosticLogs(app, appLabel); }
+        });
+        LinearLayout.LayoutParams op1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        op1.rightMargin = dp(8);
+        LinearLayout.LayoutParams op2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        op2.rightMargin = dp(8);
+        LinearLayout.LayoutParams op3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        opsRow.addView(stopBtn, op1);
+        opsRow.addView(cacheBtn, op2);
+        opsRow.addView(logBtn, op3);
+        opsCard.addView(opsRow);
+        addSpaced(body, opsCard, 12);
 
         if (subpagePermLoading || subpagePermSummary == null) {
             addSpaced(body, loadingCard("正在读取应用权限清单与 SFOS 授权状态…"), 12);
@@ -1786,13 +2199,14 @@ public final class InstallerActivity extends Activity {
         pHead.setGravity(Gravity.CENTER_VERTICAL);
         pHead.addView(labelView("SFOS 受控系统权限", 15.5f, M3_ON_SURFACE, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        pHead.addView(semanticPill(
-                summary.sfosBrokerOnline ? "Lipstick 在线" : "本地同步",
-                summary.sfosBrokerOnline ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN));
+        permSyncBadgeView = semanticPill(
+                summary.sfosBrokerOnline ? "Lipstick 已同步" : "本地同步",
+                summary.sfosBrokerOnline ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN);
+        pHead.addView(permSyncBadgeView);
         permCard.addView(pHead);
 
         TextView pHint = labelView(
-                "开启即授权访问对应硬件/共享目录；勾选“下次请求时询问”将在应用申请时弹出 Sailfish OS 原生确认窗。",
+                "所有开关切换后立即生效并自动同步至 Sailfish OS 权限服务；勾选“未固定”将在应用下次请求时弹出原生确认窗。",
                 12f, M3_ON_SURFACE_VARIANT, false);
         pHint.setLineSpacing(dp(2), 1.0f);
         pHint.setPadding(0, dp(6), 0, dp(8));
@@ -1835,13 +2249,31 @@ public final class InstallerActivity extends Activity {
             toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    if (isChecked) askBox.setChecked(false);
+                    if (bindingPermControls) return;
+                    bindingPermControls = true;
+                    try {
+                        if (isChecked) askBox.setChecked(false);
+                    } finally {
+                        bindingPermControls = false;
+                    }
+                    Map<String, String> single = new LinkedHashMap<String, String>(2);
+                    single.put(entry.name, isChecked ? "granted" : (askBox.isChecked() ? "default" : "denied"));
+                    persistPermissionsImmediately(app, single, false);
                 }
             });
             askBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    if (isChecked) toggle.setChecked(false);
+                    if (bindingPermControls) return;
+                    bindingPermControls = true;
+                    try {
+                        if (isChecked) toggle.setChecked(false);
+                    } finally {
+                        bindingPermControls = false;
+                    }
+                    Map<String, String> single = new LinkedHashMap<String, String>(2);
+                    single.put(entry.name, toggle.isChecked() ? "granted" : (isChecked ? "default" : "denied"));
+                    persistPermissionsImmediately(app, single, false);
                 }
             });
             askBoxes.put(entry.name, askBox);
@@ -1860,18 +2292,38 @@ public final class InstallerActivity extends Activity {
             Button grantAll = m3OutlinedButton("全部允许", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    for (Switch s : switches.values()) s.setChecked(true);
-                    for (CheckBox cb : askBoxes.values()) cb.setChecked(false);
+                    Map<String, String> updates = new LinkedHashMap<String, String>();
+                    bindingPermControls = true;
+                    try {
+                        for (Map.Entry<String, Switch> e : switches.entrySet()) {
+                            e.getValue().setChecked(true);
+                            if (askBoxes.get(e.getKey()) != null) askBoxes.get(e.getKey()).setChecked(false);
+                            updates.put(e.getKey(), "granted");
+                        }
+                    } finally {
+                        bindingPermControls = false;
+                    }
+                    persistPermissionsImmediately(app, updates, true);
                 }
             });
             Button askAll = m3OutlinedButton("全部重询", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    for (Switch s : switches.values()) s.setChecked(false);
-                    for (CheckBox cb : askBoxes.values()) cb.setChecked(true);
+                    Map<String, String> updates = new LinkedHashMap<String, String>();
+                    bindingPermControls = true;
+                    try {
+                        for (Map.Entry<String, Switch> e : switches.entrySet()) {
+                            e.getValue().setChecked(false);
+                            if (askBoxes.get(e.getKey()) != null) askBoxes.get(e.getKey()).setChecked(true);
+                            updates.put(e.getKey(), "default");
+                        }
+                    } finally {
+                        bindingPermControls = false;
+                    }
+                    persistPermissionsImmediately(app, updates, true);
                 }
             });
-            Button save = m3FilledButton("保存同步", new View.OnClickListener() {
+            Button save = m3FilledButton("强制重同步", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     final Map<String, String> updates = new LinkedHashMap<String, String>();
@@ -1881,7 +2333,7 @@ public final class InstallerActivity extends Activity {
                         boolean ask = askBoxes.get(perm) != null && askBoxes.get(perm).isChecked();
                         updates.put(perm, granted ? "granted" : (ask ? "default" : "denied"));
                     }
-                    savePermissionsAsync(app, updates);
+                    persistPermissionsImmediately(app, updates, true);
                 }
             });
 
@@ -1917,40 +2369,6 @@ public final class InstallerActivity extends Activity {
         body.addView(footer);
     }
 
-    private void savePermissionsAsync(final JSONObject app, final Map<String, String> updates) {
-        if (busy) return;
-        setBusy(true, "正在保存并同步权限至 SFOS 系统服务…");
-        bgExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    final boolean brokerOk = AppPermissionManager.updatePermissions(app, updates);
-                    postSafe(new Runnable() {
-                        @Override
-                        public void run() {
-                            setBusy(false, "");
-                            Toast.makeText(InstallerActivity.this,
-                                    brokerOk ? "权限已保存并同步至 SFOS 系统服务" : "权限已保存（本地模式）",
-                                    Toast.LENGTH_SHORT).show();
-                            subpagePermissionApp = null;
-                            subpagePermSummary = null;
-                            showActiveSurface(false);
-                            requestDashboardRefresh(false);
-                        }
-                    });
-                } catch (final Exception error) {
-                    postSafe(new Runnable() {
-                        @Override
-                        public void run() {
-                            setBusy(false, "");
-                            failure(error);
-                        }
-                    });
-                }
-            }
-        });
-    }
-
     // -------------------------------------------------------------------------
     // Async Operations (Install, Uninstall, AOT, Memory Reclaim)
     // -------------------------------------------------------------------------
@@ -1977,6 +2395,24 @@ public final class InstallerActivity extends Activity {
         });
     }
 
+    private static void cleanupStagedApkIfTemporary(File file) {
+        if (file == null) return;
+        try {
+            String canon = file.getCanonicalPath();
+            String stagingRoot = new File("/var/tmp/saildroid-install-staging").getCanonicalPath();
+            if (canon.startsWith(stagingRoot + File.separator)) {
+                File parent = file.getParentFile();
+                file.delete();
+                if (parent != null && !parent.getCanonicalPath().equals(stagingRoot)
+                        && parent.getCanonicalPath().startsWith(stagingRoot + File.separator)) {
+                    String[] rest = parent.list();
+                    if (rest == null || rest.length == 0) parent.delete();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void confirmInstall(final File file) {
         if (busy) return;
         dismissActiveDialog();
@@ -1987,7 +2423,12 @@ public final class InstallerActivity extends Activity {
         activeDialog = new AlertDialog.Builder(this)
                 .setTitle("安装 Android 应用")
                 .setMessage(detail)
-                .setNegativeButton("取消", null)
+                .setNegativeButton("取消", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        cleanupStagedApkIfTemporary(file);
+                    }
+                })
                 .setPositiveButton("安装", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
@@ -2047,6 +2488,8 @@ public final class InstallerActivity extends Activity {
                             requestDashboardRefresh(false);
                         }
                     });
+                } finally {
+                    cleanupStagedApkIfTemporary(file);
                 }
             }
         });

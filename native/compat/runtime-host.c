@@ -7,16 +7,20 @@
 #include <malloc.h>
 #include <math.h>
 #include <errno.h>
+#include <elf.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <unistd.h>
 #include <netdb.h>
+#include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <jni.h>
 #include <pthread.h>
 
@@ -325,6 +329,79 @@ char *bionic___gnu_strerror_r(int errnum, char *buf, size_t buflen) {
     return strerror_r(errnum, buf, buflen);
 }
 
+/* Transparent ashmem -> memfd_create fallback for modern Linux/Sailfish hosts
+ * where /dev/ashmem is mode 0600 root:root (e.g. Redmi Note 12 Turbo Linux 5.10
+ * GKI) or absent entirely (Linux 5.15+/6.x). When /dev/ashmem is accessible
+ * (e.g. libhybris Sailfish), real kernel ashmem is used untouched with zero
+ * overhead. When /dev/ashmem open fails, memfd_create("sd_ashmem") backs the
+ * fd; libcutils's S_ISCHR/st_rdev validation and ASHMEM_* ioctls are satisfied
+ * transparently across dup(), fork(), and cross-process Binder SCM_RIGHTS. */
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_SEAL_FUTURE_WRITE
+#define F_SEAL_FUTURE_WRITE 0x0010
+#endif
+#define SD_ASHMEM_SET_NAME        0x41007701U
+#define SD_ASHMEM_GET_NAME        0x81007702U
+#define SD_ASHMEM_SET_SIZE        0x40087703U
+#define SD_ASHMEM_GET_SIZE        0x00007704U
+#define SD_ASHMEM_SET_PROT_MASK   0x40087705U
+#define SD_ASHMEM_GET_PROT_MASK   0x00007706U
+#define SD_ASHMEM_PIN             0x40087707U
+#define SD_ASHMEM_UNPIN           0x40087708U
+#define SD_ASHMEM_GET_PIN_STATUS  0x00007709U
+#define SD_ASHMEM_PURGE_ALL       0x0000770aU
+
+static int sd_is_ashmem_memfd(int fd) {
+    if (fd < 0) return 0;
+    char proc_path[64];
+    char link_target[64];
+    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc_path, link_target, sizeof(link_target) - 1);
+    if (n < 16) return 0;
+    return memcmp(link_target, "/memfd:sd_ashmem", 16) == 0;
+}
+
+int sd_ashmem_open_fallback(int flags) {
+    static _Atomic int logged = 0;
+    unsigned int mfd_flags = MFD_ALLOW_SEALING | ((flags & O_CLOEXEC) ? MFD_CLOEXEC : 0U);
+    int fd = (int)syscall(SYS_memfd_create, "sd_ashmem", mfd_flags);
+    if (fd < 0 && errno == EINVAL) {
+        fd = (int)syscall(SYS_memfd_create, "sd_ashmem", (flags & O_CLOEXEC) ? MFD_CLOEXEC : 0U);
+    }
+    if (fd >= 0 && __atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL) == 0) {
+        fprintf(stderr, "SDASHMEM=memfd_fallback|reason=dev_ashmem_unavailable|memfd=true\n");
+    }
+    return fd;
+}
+
+static void sd_ashmem_fixup_stat(int fd, struct stat *buf) {
+    if (buf && S_ISREG(buf->st_mode) && buf->st_nlink == 0 && sd_is_ashmem_memfd(fd)) {
+        buf->st_mode = (buf->st_mode & ~(mode_t)S_IFMT) | S_IFCHR;
+        buf->st_rdev = makedev(10, 250);
+        buf->st_size = 0;
+    }
+}
+
+int bionic_fstat(int fd, struct stat *buf) {
+    int rc = fstat(fd, buf);
+    if (rc == 0) sd_ashmem_fixup_stat(fd, buf);
+    return rc;
+}
+
+int bionic_fstat64(int fd, struct stat *buf) {
+    int rc = fstat(fd, buf);
+    if (rc == 0) sd_ashmem_fixup_stat(fd, buf);
+    return rc;
+}
+
 /* Bionic declares ioctl(int, int, ...); zero-extend 32-bit request codes so
  * negative signed ints (e.g. 0xc0306201) are not sign-extended to 64 bits. */
 int bionic_ioctl(int fd, int request, ...) {
@@ -332,7 +409,53 @@ int bionic_ioctl(int fd, int request, ...) {
     va_start(ap, request);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    return ioctl(fd, (unsigned long)(unsigned int)request, arg);
+    unsigned int req = (unsigned int)request;
+    if (((req >> 8) & 0xffU) == 0x77U && sd_is_ashmem_memfd(fd)) {
+        switch (req) {
+        case SD_ASHMEM_SET_NAME:
+            return 0;
+        case SD_ASHMEM_GET_NAME:
+            if (!arg) { errno = EFAULT; return -1; }
+            snprintf((char *)arg, 256, "sd_ashmem");
+            return 0;
+        case SD_ASHMEM_SET_SIZE: {
+            size_t sz = (size_t)(uintptr_t)arg;
+            if (sz > (size_t)INT_MAX) { errno = EINVAL; return -1; }
+            return ftruncate(fd, (off_t)sz);
+        }
+        case SD_ASHMEM_GET_SIZE: {
+            struct stat st;
+            if (fstat(fd, &st) != 0) return -1;
+            return (int)st.st_size;
+        }
+        case SD_ASHMEM_SET_PROT_MASK: {
+            unsigned long prot = (unsigned long)(uintptr_t)arg;
+            if ((prot & ~(unsigned long)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
+                errno = EINVAL;
+                return -1;
+            }
+            if (!(prot & PROT_WRITE)) {
+                int saved = errno;
+                (void)fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);
+                errno = saved;
+            }
+            return 0;
+        }
+        case SD_ASHMEM_GET_PROT_MASK:
+            return PROT_READ | PROT_WRITE | PROT_EXEC;
+        case SD_ASHMEM_PIN:
+            return 0; /* ASHMEM_NOT_PURGED */
+        case SD_ASHMEM_UNPIN:
+            return 0; /* ASHMEM_IS_UNPINNED */
+        case SD_ASHMEM_GET_PIN_STATUS:
+            return 1; /* ASHMEM_IS_PINNED */
+        case SD_ASHMEM_PURGE_ALL:
+            return 0;
+        default:
+            break;
+        }
+    }
+    return ioctl(fd, (unsigned long)req, arg);
 }
 
 static const char *sd_resolve_exec_path(const char *pathname, char *buf, size_t cap) {
@@ -628,4 +751,29 @@ int bionic___cxa_thread_atexit_impl(void (*dtor)(void *), void *obj, void *dso_h
         return -1;
     }
     return 0;
+}
+
+/* Native anti-tamper libraries (e.g. Alibaba SecurityGuard in Alipay/Taobao)
+ * locate the library owning fopen()/open() via /proc/self/maps and manually
+ * resolve libc symbols such as getauxval(AT_BASE) from that library's ELF
+ * dynamic symbol table. Since libsdcompat.so owns bionic_fopen/bionic_open,
+ * exporting getauxval here avoids an STN_UNDEF (st_value == 0) lookup jumping
+ * to the ELF header (SIGILL).
+ *
+ * For AT_BASE, AT_PHDR, and AT_PHNUM: glibc's ld-linux-aarch64.so.1 relocates
+ * PT_DYNAMIC d_ptr entries in-place (d_ptr = base + vaddr) on both ld.so and
+ * every DSO in _r_debug.r_map, unlike Android's bionic linker64 where d_ptr
+ * stays a relative offset. Android ELF parsers inspecting AT_BASE (e.g.
+ * Alibaba SecurityGuard) or AT_PHDR -> DT_DEBUG -> _r_debug.r_map (e.g.
+ * Alipay libmyjsi) compute (base + d_ptr) = (2*base + vaddr) and SIGSEGV
+ * immediately. Returning 0 (with errno = ENOENT, standard for absent auxv
+ * entries) lets those parsers skip the glibc linker walk and fall back to
+ * standard dlopen()/dlsym() through bionic_translation cleanly. */
+extern unsigned long __getauxval(unsigned long type);
+unsigned long getauxval(unsigned long type) {
+    if (type == AT_BASE || type == AT_PHDR || type == AT_PHNUM) {
+        errno = ENOENT;
+        return 0;
+    }
+    return __getauxval(type);
 }

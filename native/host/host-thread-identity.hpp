@@ -89,9 +89,13 @@ inline int sd_label_host_workers() {
 #ifdef SD_HOST_THREAD_IDENTITY_INTERPOSE
 extern "C" __attribute__((visibility("default"))) int pthread_setname_np(
     pthread_t thread, const char *name) {
+  if (!thread)
+    return ESRCH;
   char mapped[16];
   const char *volatile raw_name = name;
-  if (raw_name && sd_host_thread_name(raw_name, mapped))
+  if (!raw_name)
+    return EINVAL;
+  if (sd_host_thread_name(raw_name, mapped))
     name = mapped;
   using SetNameFn = int (*)(pthread_t, const char *);
   static SetNameFn real_setname =

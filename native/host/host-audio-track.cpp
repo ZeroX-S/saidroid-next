@@ -114,8 +114,7 @@ const char *media_role_for_usage(jint usage) {
     case 9:
     case 10:
         return "event";
-    case 14:  // USAGE_GAME
-        return "game";
+    case 14:  // USAGE_GAME — route on Sailfish's x-maemo mainvolume group
     default:
         return kSailfishMediaRole;
     }

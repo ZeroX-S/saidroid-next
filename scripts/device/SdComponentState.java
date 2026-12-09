@@ -129,11 +129,17 @@ public final class SdComponentState {
         }
         if (component == null) throw new IllegalArgumentException("ComponentName is required");
         if (!SdApkPackage.NAME.equals(component.getPackageName())) {
-            throw new SecurityException("Component package differs: " + component);
+            // AOSP PackageManagerService.getComponentEnabledSetting allows read queries
+            // across packages and returns COMPONENT_ENABLED_STATE_DEFAULT when no override
+            // exists; only setComponentEnabledSetting enforces own-package ownership.
+            System.err.println("SDPACKAGE=component_state|package=" + component.getPackageName()
+                    + "|class=" + component.getClassName() + "|state=0|foreign=true");
+            return PackageManager.COMPONENT_ENABLED_STATE_DEFAULT;
         }
-        if (!SdApkPackage.hasDeclaredComponent(component)) {
-            throw new IllegalArgumentException("Unknown declared component: " + component);
-        }
+        // AOSP Settings.getComponentEnabledSettingLPr returns the persisted override if any,
+        // otherwise COMPONENT_ENABLED_STATE_DEFAULT (including for undeclared/legacy component
+        // names such as CoolApk probing its removed com.coolapk.market.service.DownloadService).
+        // Only set() requires the component to be declared in the manifest.
         Integer stored = readCurrentStates().get(component.getClassName());
         int result = stored == null ? PackageManager.COMPONENT_ENABLED_STATE_DEFAULT : stored;
         System.err.println("SDPACKAGE=component_state|class=" + component.getClassName() + "|state=" + result);

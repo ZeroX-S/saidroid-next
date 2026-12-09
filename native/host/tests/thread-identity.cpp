@@ -101,6 +101,13 @@ int main() {
   assert(!sd_host_thread_name("RenderThread", out) &&
          !strcmp(out, "RenderThread"));
 
+  // Guard invalid NULL thread / NULL name handles (e.g. ByteDance VMSDK)
+  // without crashing inside glibc pthread_setname_np.
+  assert(pthread_setname_np(static_cast<pthread_t>(0), "VMSDK_JS_THREAD") ==
+         ESRCH);
+  const char *volatile null_name = nullptr;
+  assert(pthread_setname_np(pthread_self(), null_name) == EINVAL);
+
   // Preserve ERANGE semantics on overlong non-reserved names.
   assert(pthread_setname_np(pthread_self(),
                             "this_thread_name_is_way_too_long") == ERANGE);

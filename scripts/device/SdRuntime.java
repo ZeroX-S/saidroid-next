@@ -57,7 +57,14 @@ public final class SdRuntime {
     public static void ensureUiHost(){
         if(SdWindowHost.isStarted())return;
         ensureUiBackends();
+        SdAudio.install();
         SdRuntimeControl.stop();
+        if(SdWindowHost.hardware()){
+            android.view.ThreadedRenderer.sRendererDisabled=false;
+            android.view.ThreadedRenderer.sSystemRendererDisabled=false;
+            android.view.ThreadedRenderer.setIsolatedProcess(true);
+            System.err.println("SDHWUI=enabled|pipeline=android-hwui-gles-wayland|cpu_readback=0|promoted=service");
+        }
         SdWindowHost.install(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));
         SdWindowHost.start(SdApkPackage.NAME,"org.saildroid.app.p"+packageHash());
         org.saildroid.host.HostApi.activateSelf();
@@ -293,6 +300,7 @@ public final class SdRuntime {
             // the first private Binder use.
             if(SdKernelServices.enabled()){org.saildroid.host.HostApi.awaitBroker();SdStartup.phase("broker_ready");SdBridge.startBinderPool();}
             if(!serviceProcess&&!SdInstrumentation.requested()){SdWindowHost.install(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));String desktopId=System.getenv("SAILDROID_DESKTOP_ID");SdWindowHost.start(SdApkPackage.NAME,desktopId!=null?desktopId:"saildroid-"+SdApkPackage.NAME);}
+            else if(serviceProcess&&!SdInstrumentation.requested()){SdWindowHost.installHeadless(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));}
             try{org.saildroid.host.HostApi.releaseHeavy();}catch(LinkageError | RuntimeException ignored){}
             // This is an application process. systemMain() initializes Android's
             // system-process renderer and is not its application attach path.
@@ -319,6 +327,7 @@ public final class SdRuntime {
             android.app.LoadedApk loaded=thread.getPackageInfoNoCheck(app,CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO);
             SdBridge.addBionicLibraryPath(app.nativeLibraryDir);
             SdClassLoaderNamespaces.registerApplicationCodeCache(app);
+            SdClassLoaderNamespaces.registerApplicationPrivateLibRoots(app);
             SdStartup.phase("apk_classloader_start");ClassLoader loader=loaded.getClassLoader();SdStartup.phase("apk_classloader_ready");
             // Preserve the actual loader ownership required by MMKV's JNI registration.
             SdStartup.phase("mmkv_start");

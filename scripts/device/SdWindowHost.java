@@ -7,6 +7,7 @@ import dalvik.annotation.optimization.FastNative;
 public final class SdWindowHost {
     private static Handler main;
     private static volatile boolean installed;
+    private static volatile boolean hardwareInitialized;
     private static boolean started;
     private static volatile long focusSerial;
     private static volatile boolean focused;
@@ -55,7 +56,13 @@ public final class SdWindowHost {
     private static native long nativeCoverFrame(int[] pixels,int width,int height);
     private static native void nativeCoverLifecycleComplete(long generation);
     private static native void nativeCoverCancel();
+    private static native void nativeMarkAppWindow(int id);
+    private static native int[] nativeCoverSubsurfaces();
+    private static native int[] nativeCoverCaptureLayer(int id,int maxW,int maxH,int[] outDims);
+    private static native void nativeCoverCaptureEnd();
     private static native boolean nativeMoveTaskToBack();
+    private static native void nativeSetOrientation(int rotation);
+    private static native void nativeUpdateBackIndicator(int side, int y, float progress, boolean armed);
     @FastNative
     private static native int nativeClientHeight();
     private static native void nativeHardwareInitialize();
@@ -72,19 +79,30 @@ public final class SdWindowHost {
     }
     public static native long nativeHardwareSurface(int id,int width,int height);
     public static native void nativeHardwareRelease(long pointer);
-    public static synchronized void install(String library) {
+    public static synchronized void installHeadless(String library) {
         if(installed)return;
         System.load(library);
-        nativeSelectHardware(hardwareSelected);
+        nativeSelectHardware(false);
         nativeInstall();
-        if(hardware()) {
+        installed=true;
+    }
+    public static synchronized void install(String library) {
+        if(!installed) {
+            System.load(library);
+            nativeSelectHardware(hardwareSelected);
+            nativeInstall();
+            installed=true;
+        } else {
+            nativeSelectHardware(hardwareSelected);
+        }
+        if(hardware() && !hardwareInitialized) {
             nativeHardwareInitialize();
             // Restore BufferQueue Surface natives after the window replacements.
             SdTexture.install();
             SdCamera.install();
             SdSurfaceViews.install();
+            hardwareInitialized=true;
         }
-        installed=true;
     }
     public static synchronized void start(String title,String appId) {
         if(started)return;
@@ -124,6 +142,30 @@ public final class SdWindowHost {
     }
     static void cancelCover(){
         if(started&&hardware())nativeCoverCancel();
+    }
+    static void markAppWindow(long id){
+        if(!installed||!hardware()||id<=0||id>Integer.MAX_VALUE)return;
+        try{nativeMarkAppWindow((int)id);}catch(UnsatisfiedLinkError ignored){}
+    }
+    static int[] coverSubsurfaces(){
+        if(!started||!hardware())return null;
+        try{return nativeCoverSubsurfaces();}catch(UnsatisfiedLinkError ignored){return null;}
+    }
+    static int[] captureCoverLayer(int id,int maxW,int maxH,int[] outDims){
+        if(!started||!hardware()||id<=0)return null;
+        try{return nativeCoverCaptureLayer(id,maxW,maxH,outDims);}catch(UnsatisfiedLinkError ignored){return null;}
+    }
+    static void coverCaptureEnd(){
+        if(!started||!hardware())return;
+        try{nativeCoverCaptureEnd();}catch(UnsatisfiedLinkError ignored){}
+    }
+    static void setOrientation(int rotation){
+        if(!installed)return;
+        try{nativeSetOrientation(rotation);}catch(UnsatisfiedLinkError ignored){}
+    }
+    static void updateBackIndicator(int side, int y, float progress, boolean armed){
+        if(!started||!installed)return;
+        try{nativeUpdateBackIndicator(side,y,progress,armed);}catch(UnsatisfiedLinkError ignored){}
     }
     private static void postEvent(Runnable callback){Message event=Message.obtain(main,callback);event.setAsynchronous(true);main.sendMessage(event);}
     private static void onNativeFrame(long timestamp){SdDisplayFrames.onFrame(timestamp);}

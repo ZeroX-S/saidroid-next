@@ -118,6 +118,9 @@ public final class RuntimePermissionsProbe {
         check(one.waitFor()==0&&two.waitFor()==0,"Concurrent writer failed");
         check(first.holds(READ)&&first.holds(CAMERA)&&first.holds(WRITE),"Concurrent processes lost a grant");
         other.decide(choice(READ,false));check(!first.holds(READ)&&first.shouldShowRationale(READ),"Revocation did not propagate");
+        // Explicit revocation must immediately override an in-memory session grant.
+        first.grantSessionOnly(Arrays.asList(READ));
+        check(!first.holds(READ),"Explicit denied decision must take precedence over session grant");
         Path record=Paths.get(SdApkPackage.DATA,"saildroid-runtime-permissions.properties");
         Properties previous=new Properties();try(java.io.InputStream input=Files.newInputStream(record)){previous.load(input);}
         check(previous.getProperty(WRITE).equals("granted"),"API 28 record compatibility lost");

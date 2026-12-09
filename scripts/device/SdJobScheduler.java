@@ -41,9 +41,12 @@ public final class SdJobScheduler implements InvocationHandler {
     private final IJobScheduler service;
     private final Object lock = new Object();
     private final LinkedHashMap<Integer, TrackedJob> jobs = new LinkedHashMap<Integer, TrackedJob>();
+    private static final int PERSIST_MAGIC = 0x53444A31; // "SDJ1"
+    private static final int MAX_PERSISTED_JOBS = 128;
     private HandlerThread workerThread;
     private Handler workerHandler;
     private int nextWorkId = 1;
+    private boolean persistedLoaded = false;
     private final Runnable evaluateTask = new Runnable() {
         @Override public void run() { evaluateJobs(); }
     };
@@ -95,6 +98,127 @@ public final class SdJobScheduler implements InvocationHandler {
     }
 
     public static IBinder binder() { return INSTANCE.binder; }
+
+    private static java.io.File persistFile() {
+        String data = SdApkPackage.DATA;
+        if (data == null || data.isEmpty()) return null;
+        java.io.File dir = new java.io.File(data);
+        if (!dir.isDirectory()) return null;
+        return new java.io.File(dir, "saildroid-persisted-jobs.bin");
+    }
+
+    private void ensurePersistedLoadedLocked() {
+        if (persistedLoaded) return;
+        persistedLoaded = true;
+        java.io.File file = persistFile();
+        if (file == null) return;
+        try {
+            java.nio.file.Path p = file.toPath();
+            if (!java.nio.file.Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    || !java.nio.file.Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return;
+            }
+            byte[] raw = java.nio.file.Files.readAllBytes(p);
+            if (raw.length < 8 || raw.length > 4 * 1024 * 1024) return;
+            java.io.DataInputStream in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(raw));
+            if (in.readInt() != PERSIST_MAGIC) return;
+            int count = in.readInt();
+            if (count <= 0 || count > MAX_PERSISTED_JOBS) return;
+            long now = SystemClock.elapsedRealtime();
+            int restored = 0;
+            for (int i = 0; i < count; i++) {
+                long remEarliest = in.readLong();
+                long remLatest = in.readLong();
+                int len = in.readInt();
+                if (len <= 0 || len > 512 * 1024) break;
+                byte[] blob = new byte[len];
+                in.readFully(blob);
+                Parcel parcel = Parcel.obtain();
+                JobInfo info = null;
+                try {
+                    parcel.unmarshall(blob, 0, blob.length);
+                    parcel.setDataPosition(0);
+                    info = JobInfo.CREATOR.createFromParcel(parcel);
+                } finally {
+                    parcel.recycle();
+                }
+                if (info == null) continue;
+                try {
+                    validateJob(info);
+                } catch (RuntimeException invalid) {
+                    continue;
+                }
+                if (jobs.containsKey(info.getId())) continue;
+                TrackedJob tj = new TrackedJob(info, now);
+                tj.earliestElapsed = remEarliest <= 0 ? now
+                        : (Long.MAX_VALUE - now < remEarliest ? Long.MAX_VALUE : now + remEarliest);
+                tj.latestElapsed = remLatest < 0 ? Long.MAX_VALUE
+                        : (Long.MAX_VALUE - now < remLatest ? Long.MAX_VALUE : now + remLatest);
+                jobs.put(info.getId(), tj);
+                restored++;
+            }
+            if (restored > 0) {
+                kickEvaluatorLocked(500L);
+                System.err.println("SDJOB=persisted_restored|count=" + restored);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void savePersistedJobsLocked() {
+        java.io.File file = persistFile();
+        if (file == null) return;
+        try {
+            ArrayList<TrackedJob> persisted = new ArrayList<TrackedJob>();
+            for (TrackedJob tj : jobs.values()) {
+                if (tj.info != null && tj.info.isPersisted() && persisted.size() < MAX_PERSISTED_JOBS) {
+                    persisted.add(tj);
+                }
+            }
+            java.nio.file.Path target = file.toPath();
+            if (java.nio.file.Files.isSymbolicLink(target)) return;
+            if (persisted.isEmpty()) {
+                java.nio.file.Files.deleteIfExists(target);
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(2048);
+            java.io.DataOutputStream out = new java.io.DataOutputStream(baos);
+            out.writeInt(PERSIST_MAGIC);
+            out.writeInt(persisted.size());
+            for (TrackedJob tj : persisted) {
+                long remEarliest = tj.earliestElapsed == Long.MAX_VALUE ? Long.MAX_VALUE
+                        : Math.max(0L, tj.earliestElapsed - now);
+                long remLatest = tj.latestElapsed == Long.MAX_VALUE ? -1L
+                        : Math.max(0L, tj.latestElapsed - now);
+                Parcel parcel = Parcel.obtain();
+                byte[] blob;
+                try {
+                    tj.info.writeToParcel(parcel, 0);
+                    blob = parcel.marshall();
+                } finally {
+                    parcel.recycle();
+                }
+                out.writeLong(remEarliest);
+                out.writeLong(remLatest);
+                out.writeInt(blob.length);
+                out.write(blob);
+            }
+            out.flush();
+            java.io.File tmp = java.io.File.createTempFile(".saildroid-jobs-", ".tmp", file.getParentFile());
+            boolean renamed = false;
+            try {
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+                    fos.write(baos.toByteArray());
+                    fos.getFD().sync();
+                }
+                renamed = tmp.renameTo(file);
+            } finally {
+                if (!renamed && tmp.exists()) tmp.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
 
     private static JobInfo cloneJob(JobInfo job) {
         Parcel p = Parcel.obtain();
@@ -153,6 +277,7 @@ public final class SdJobScheduler implements InvocationHandler {
         }
         long now = SystemClock.elapsedRealtime();
         synchronized (lock) {
+            ensurePersistedLoadedLocked();
             TrackedJob existing = jobs.get(job.getId());
             if (workItem == null) {
                 if (existing != null) stopAndUnbindLocked(existing, JobParameters.REASON_CANCELED);
@@ -169,6 +294,7 @@ public final class SdJobScheduler implements InvocationHandler {
                 }
                 existing.pendingWork.addLast(copy);
             }
+            savePersistedJobsLocked();
             kickEvaluatorLocked(0L);
         }
         return JobScheduler.RESULT_SUCCESS;
@@ -455,6 +581,7 @@ public final class SdJobScheduler implements InvocationHandler {
                     job.executingWork.clear();
                     jobs.remove(job.info.getId());
                 }
+                savePersistedJobsLocked();
             }
         }
         unbindQuietly(conn);
@@ -479,21 +606,28 @@ public final class SdJobScheduler implements InvocationHandler {
         }
         if ("cancel".equals(name)) {
             synchronized (lock) {
+                ensurePersistedLoadedLocked();
                 TrackedJob removed = jobs.remove((Integer) args[0]);
-                if (removed != null) stopAndUnbindLocked(removed, JobParameters.REASON_CANCELED);
+                if (removed != null) {
+                    stopAndUnbindLocked(removed, JobParameters.REASON_CANCELED);
+                    savePersistedJobsLocked();
+                }
             }
             return null;
         }
         if ("cancelAll".equals(name)) {
             synchronized (lock) {
+                ensurePersistedLoadedLocked();
                 ArrayList<TrackedJob> all = new ArrayList<TrackedJob>(jobs.values());
                 jobs.clear();
                 for (TrackedJob job : all) stopAndUnbindLocked(job, JobParameters.REASON_CANCELED);
+                savePersistedJobsLocked();
             }
             return null;
         }
         if ("getAllPendingJobs".equals(name)) {
             synchronized (lock) {
+                ensurePersistedLoadedLocked();
                 ArrayList<JobInfo> list = new ArrayList<JobInfo>(jobs.size());
                 for (TrackedJob job : jobs.values()) list.add(cloneJob(job.info));
                 return list;
@@ -501,6 +635,7 @@ public final class SdJobScheduler implements InvocationHandler {
         }
         if ("getPendingJob".equals(name)) {
             synchronized (lock) {
+                ensurePersistedLoadedLocked();
                 TrackedJob job = jobs.get((Integer) args[0]);
                 return job == null ? null : cloneJob(job.info);
             }

@@ -327,12 +327,21 @@ public final class SdRuntimeDiagnostics {
                     android.app.Application app = android.app.ActivityThread.currentApplication();
                     if (app != null) {
                         try { app.onTrimMemory(level); } catch (Throwable ignored) {}
+                        if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                                || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+                            try { app.onLowMemory(); } catch (Throwable ignored) {}
+                        }
+                    }
+                    try {
+                        SdActivityHost.dispatchTrimMemory(level);
+                    } catch (Throwable ignored) {
                     }
                     try {
                         android.view.WindowManagerGlobal.getInstance().trimMemory(level);
                     } catch (Throwable ignored) {
                     }
-                    if (level >= 60) {
+                    if (level >= 60
+                            || level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
                         try {
                             dalvik.system.VMRuntime.getRuntime().requestConcurrentGC();
                         } catch (Throwable ignored) {
@@ -371,6 +380,22 @@ public final class SdRuntimeDiagnostics {
                         String token = payload.substring("cross_result:".length());
                         Class<?> cls = Class.forName("SdExternalIntents");
                         cls.getMethod("onHostCrossAppResult", String.class).invoke(null, token);
+                    } else if (payload.startsWith("pkg_changed:")) {
+                        String rest = payload.substring("pkg_changed:".length());
+                        int c1 = rest.indexOf(':');
+                        int c2 = c1 >= 0 ? rest.indexOf(':', c1 + 1) : -1;
+                        if (c1 > 0 && c2 > c1 + 1 && c2 + 1 < rest.length()) {
+                            String action = rest.substring(0, c1);
+                            boolean replacing = "1".equals(rest.substring(c1 + 1, c2));
+                            String pkg = rest.substring(c2 + 1);
+                            Class<?> cls = Class.forName("SdActivityManagerService");
+                            cls.getMethod("onHostPackageChanged", String.class, String.class, boolean.class)
+                                    .invoke(null, action, pkg, replacing);
+                        }
+                    } else if (payload.startsWith("media_cmd:")) {
+                        String cmd = payload.substring("media_cmd:".length());
+                        Class<?> cls = Class.forName("SdServices");
+                        cls.getMethod("onHostMediaCommand", String.class).invoke(null, cmd);
                     }
                 } catch (Throwable failure) {
                     write("SDHOST_EVENT=error|payload=" + payload + "|error=" + failure);

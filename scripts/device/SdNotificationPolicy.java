@@ -101,9 +101,16 @@ public final class SdNotificationPolicy implements InvocationHandler {
         final PendingIntent contentIntent;
         final boolean autoCancel;
         final boolean ongoing;
+        final String lastTitle;
+        final String lastBody;
+        final int lastProgress;
+        final int lastProgressMax;
+        final long lastPostedMs;
 
         Posted(String key, String tag, int id, StatusBarNotification sbn,
-               PendingIntent contentIntent, boolean autoCancel, boolean ongoing) {
+               PendingIntent contentIntent, boolean autoCancel, boolean ongoing,
+               String lastTitle, String lastBody, int lastProgress, int lastProgressMax,
+               long lastPostedMs) {
             this.key = key;
             this.tag = tag;
             this.id = id;
@@ -111,6 +118,11 @@ public final class SdNotificationPolicy implements InvocationHandler {
             this.contentIntent = contentIntent;
             this.autoCancel = autoCancel;
             this.ongoing = ongoing;
+            this.lastTitle = lastTitle;
+            this.lastBody = lastBody;
+            this.lastProgress = lastProgress;
+            this.lastProgressMax = lastProgressMax;
+            this.lastPostedMs = lastPostedMs;
         }
     }
 
@@ -140,6 +152,10 @@ public final class SdNotificationPolicy implements InvocationHandler {
             instance.active.clear();
         }
         hostNotifier = DEFAULT_NOTIFIER;
+    }
+
+    public static boolean isHostBackendAvailable() {
+        return hostNotifier.available();
     }
 
     public static boolean isHostAvailable() {
@@ -403,7 +419,10 @@ public final class SdNotificationPolicy implements InvocationHandler {
                 }
             }
             boolean indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false);
-            if (!indeterminate) {
+            if (indeterminate) {
+                progress = 0;
+                progressMax = 100;
+            } else {
                 progress = extras.getInt(Notification.EXTRA_PROGRESS, 0);
                 progressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0);
             }
@@ -427,15 +446,31 @@ public final class SdNotificationPolicy implements InvocationHandler {
         }
 
         String key = makeKey(tag, id);
-        String iconPath = exportIconPath(notification, key);
+        long nowMs = System.currentTimeMillis();
+        Posted previous = active.get(key);
+        boolean throttled = false;
+        if (previous != null && (nowMs - previous.lastPostedMs) < 500L) {
+            boolean sameText = title.equals(previous.lastTitle) && body.equals(previous.lastBody);
+            boolean midProgress = progressMax > 0 && previous.lastProgressMax == progressMax
+                    && progress > 0 && progress < progressMax
+                    && Math.abs(progress - previous.lastProgress) * 20 < progressMax;
+            if ((sameText && progress == previous.lastProgress && progressMax == previous.lastProgressMax)
+                    || (midProgress && title.equals(previous.lastTitle))) {
+                throttled = true;
+            }
+        }
         UserHandle userHandle = UserHandle.of(userId);
         StatusBarNotification sbn = new StatusBarNotification(
                 pkg, opPkg != null ? opPkg : pkg, id, tag,
                 android.os.Process.myUid(), 0, notification, userHandle,
-                null, System.currentTimeMillis());
-        active.put(key, new Posted(key, tag, id, sbn, notification.contentIntent, autoCancel, ongoing));
-        hostNotifier.post(pkg, key, tag != null ? tag : "", id, appName, title, body,
-                iconPath, channelId, priority, progress, progressMax, ongoing);
+                null, nowMs);
+        active.put(key, new Posted(key, tag, id, sbn, notification.contentIntent, autoCancel, ongoing,
+                title, body, progress, progressMax, throttled ? previous.lastPostedMs : nowMs));
+        if (!throttled) {
+            String iconPath = exportIconPath(notification, key);
+            hostNotifier.post(pkg, key, tag != null ? tag : "", id, appName, title, body,
+                    iconPath, channelId, priority, progress, progressMax, ongoing);
+        }
     }
 
     public static void postForegroundServiceNotification(String tag, int id, Notification notification) {

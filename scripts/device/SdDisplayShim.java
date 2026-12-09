@@ -11,8 +11,16 @@ import java.util.*;
 public final class SdDisplayShim {
     public static volatile int WIDTH=dimension("SAILDROID_DISPLAY_WIDTH",1080);
     public static volatile int HEIGHT=dimension("SAILDROID_DISPLAY_HEIGHT",2160);
+    public static volatile int PHYS_WIDTH=WIDTH;
+    public static volatile int PHYS_HEIGHT=HEIGHT;
+    public static volatile int ROTATION=android.view.Surface.ROTATION_0;
+    public static volatile float REFRESH_RATE=refreshRate("SAILDROID_DISPLAY_REFRESH_HZ",60.0f);
     public static final int DENSITY=420,DISPLAY_ID=0;
     private SdDisplayShim(){}
+    public static boolean isLandscape() {
+        return ROTATION == android.view.Surface.ROTATION_90
+                || ROTATION == android.view.Surface.ROTATION_270;
+    }
     static int dimension(String name, int fallback) {
         String value = System.getenv(name);
         if (value == null) return fallback;
@@ -20,12 +28,28 @@ public final class SdDisplayShim {
         if (pixels <= 0) throw new IllegalArgumentException("Invalid display dimension: " + name);
         return pixels;
     }
+    static float refreshRate(String name, float fallback) {
+        String value = System.getenv(name);
+        if (value == null || value.isEmpty()) return fallback;
+        try {
+            float hz = Float.parseFloat(value);
+            if (Float.isFinite(hz) && hz >= 30.0f && hz <= 240.0f) return hz;
+        } catch (NumberFormatException ignored) {}
+        return fallback;
+    }
     public static void configureFromHost() {
-        int width = dimension("SAILDROID_DISPLAY_WIDTH", WIDTH);
-        int height = dimension("SAILDROID_DISPLAY_HEIGHT", HEIGHT);
-        if (width == WIDTH && height == HEIGHT) return;
+        int physW = dimension("SAILDROID_DISPLAY_WIDTH", PHYS_WIDTH);
+        int physH = dimension("SAILDROID_DISPLAY_HEIGHT", PHYS_HEIGHT);
+        float hz = refreshRate("SAILDROID_DISPLAY_REFRESH_HZ", REFRESH_RATE);
+        boolean land = isLandscape();
+        int width = land ? physH : physW;
+        int height = land ? physW : physH;
+        if (physW == PHYS_WIDTH && physH == PHYS_HEIGHT && width == WIDTH && height == HEIGHT && hz == REFRESH_RATE) return;
+        PHYS_WIDTH = physW;
+        PHYS_HEIGHT = physH;
         WIDTH = width;
         HEIGHT = height;
+        REFRESH_RATE = hz;
         local.displayChanged();
         android.app.ActivityThread thread = android.app.ActivityThread.currentActivityThread();
         if (thread != null) {
@@ -36,14 +60,38 @@ public final class SdDisplayShim {
             }
         }
     }
+    public static synchronized boolean setRotation(int rotation) {
+        int normalized = (rotation == android.view.Surface.ROTATION_90
+                || rotation == android.view.Surface.ROTATION_270)
+                ? rotation : android.view.Surface.ROTATION_0;
+        if (normalized == ROTATION) return false;
+        ROTATION = normalized;
+        boolean land = (normalized == android.view.Surface.ROTATION_90
+                || normalized == android.view.Surface.ROTATION_270);
+        WIDTH = land ? PHYS_HEIGHT : PHYS_WIDTH;
+        HEIGHT = land ? PHYS_WIDTH : PHYS_HEIGHT;
+        SdWindowHost.setOrientation(normalized);
+        local.displayChanged();
+        System.err.println("SDDISPLAY=rotation|rot=" + normalized
+                + "|logical=" + WIDTH + "x" + HEIGHT
+                + "|physical=" + PHYS_WIDTH + "x" + PHYS_HEIGHT);
+        return true;
+    }
     public static DisplayInfo makeDisplayInfo(){
         DisplayInfo d=new DisplayInfo();d.name="SailDroid";d.uniqueId="saildroid:wayland";
-        d.appWidth=d.logicalWidth=d.smallestNominalAppWidth=d.largestNominalAppWidth=WIDTH;
-        d.appHeight=d.logicalHeight=d.smallestNominalAppHeight=d.largestNominalAppHeight=HEIGHT;
+        int rot=ROTATION;
+        int w=WIDTH,h=HEIGHT;
+        int minDim=Math.min(PHYS_WIDTH,PHYS_HEIGHT),maxDim=Math.max(PHYS_WIDTH,PHYS_HEIGHT);
+        d.rotation=rot;
+        d.appWidth=d.logicalWidth=w;
+        d.appHeight=d.logicalHeight=h;
+        d.smallestNominalAppWidth=minDim;d.smallestNominalAppHeight=minDim;
+        d.largestNominalAppWidth=maxDim;d.largestNominalAppHeight=maxDim;
         d.logicalDensityDpi=DENSITY;d.physicalXDpi=d.physicalYDpi=DENSITY;
         d.type=android.view.Display.TYPE_BUILT_IN;d.state=android.view.Display.STATE_ON;d.ownerUid=android.os.Process.myUid();
-        d.supportedModes=new android.view.Display.Mode[]{new android.view.Display.Mode(1,WIDTH,HEIGHT,60.0f)};d.modeId=d.defaultModeId=1;
-        d.supportedColorModes=new int[]{0};d.colorMode=0;d.appVsyncOffsetNanos=0;d.presentationDeadlineNanos=16666666L;return d;
+        float hz=REFRESH_RATE;
+        d.supportedModes=new android.view.Display.Mode[]{new android.view.Display.Mode(1,PHYS_WIDTH,PHYS_HEIGHT,hz)};d.modeId=d.defaultModeId=1;
+        d.supportedColorModes=new int[]{0};d.colorMode=0;d.appVsyncOffsetNanos=0;d.presentationDeadlineNanos=Math.round(1_000_000_000.0/hz);return d;
     }
     public static final class LocalDisplayManager implements InvocationHandler {
         private final Binder binder=new Binder();private final IDisplayManager service;
@@ -76,7 +124,7 @@ public final class SdDisplayShim {
                 }
                 return null;
             }
-            if(n.equals("getStableDisplaySize"))return new android.graphics.Point(WIDTH,HEIGHT);
+            if(n.equals("getStableDisplaySize"))return new android.graphics.Point(PHYS_WIDTH,PHYS_HEIGHT);
             if(n.equals("isUidPresentOnDisplay"))return (Integer)a[0]==android.os.Process.myUid()&&(Integer)a[1]==DISPLAY_ID;
             if(n.equals("getPreferredWideGamutColorSpaceId"))return android.graphics.ColorSpace.Named.SRGB.ordinal();
             if(n.equals("getWifiDisplayStatus"))return new android.hardware.display.WifiDisplayStatus();

@@ -272,6 +272,25 @@ public final class SdClassLoaderNamespaces {
                 optionalStringArrayField(app, "splitSourceDirs"));
         System.err.println("SDNAMESPACE=code_cache_bound|package="+app.packageName+"|roots="+roots.size()+"|cacheDirectories="+(paths.size()/2)+"|scope=private-application-native-cache");
     }
+    /** Allow System.load() of app-extracted Bionic libraries under private app data
+     * (e.g. Context.getDir("lib", ...) -> data/app_lib, data/files/*). The native linker
+     * canonicalizes dirname(path) via realpath() before matching, preventing symlink escapes. */
+    public static void registerApplicationPrivateLibRoots(android.content.pm.ApplicationInfo app)throws java.io.IOException {
+        if(app==null||app.dataDir==null||app.dataDir.isEmpty())return;
+        File data=new File(app.dataDir).getCanonicalFile();
+        ArrayList<String> paths=new ArrayList<String>();
+        paths.add(data.getPath()+"/*");
+        if(app.deviceProtectedDataDir!=null&&!app.deviceProtectedDataDir.isEmpty()){
+            File device=new File(app.deviceProtectedDataDir).getCanonicalFile();
+            if(device.equals(new File(data,"device-protected"))){
+                paths.add(device.getPath()+"/*");
+            }
+        }
+        if(!SdBridge.addBionicLibraryPath(String.join(File.pathSeparator,paths))){
+            throw new IllegalStateException("Application private data library path registration failed");
+        }
+        System.err.println("SDNAMESPACE=private_data_libs_bound|package="+app.packageName+"|roots="+paths.size());
+    }
     private static final WeakHashMap<ClassLoader,Binding> bindings=new WeakHashMap<ClassLoader,Binding>();
     public static String bindLegacy(ClassLoader loader,int sdk,String libraries,String permitted,boolean shared,boolean vendor){
         if(!(loader instanceof dalvik.system.BaseDexClassLoader))return "Only DEX class loaders are supported";
