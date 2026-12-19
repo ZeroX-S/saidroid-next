@@ -165,19 +165,21 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_saildroid_host_HostApi_updateMediaSession(
     JNIEnv *e, jclass, jstring jpkg, jstring japp, jstring jtitle,
     jstring jartist, jstring jalbum, jint state, jlong duration_us,
-    jlong position_us, jlong actions_mask) {
+    jlong position_us, jlong actions_mask, jstring jart_url) {
   try {
     auto pkg = text(e, jpkg);
     auto app = japp ? text(e, japp) : std::string();
     auto title = jtitle ? text(e, jtitle) : std::string();
     auto artist = jartist ? text(e, jartist) : std::string();
     auto album = jalbum ? text(e, jalbum) : std::string();
+    auto art_url = jart_url ? text(e, jart_url) : std::string();
     auto c = session();
     auto v = call(c, "UpdateMediaSession",
-                  g_variant_new("(sssssixxx)", pkg.c_str(), app.c_str(),
+                  g_variant_new("(sssssixxxs)", pkg.c_str(), app.c_str(),
                                 title.c_str(), artist.c_str(), album.c_str(),
                                 (gint32)state, (gint64)duration_us,
-                                (gint64)position_us, (gint64)actions_mask));
+                                (gint64)position_us, (gint64)actions_mask,
+                                art_url.c_str()));
     g_variant_unref(v);
     g_object_unref(c);
   } catch (const std::exception &ex) {

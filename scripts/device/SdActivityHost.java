@@ -945,6 +945,9 @@ public final class SdActivityHost {
     public static void hostVisibility(boolean active){hostVisibility(active,true);}
     public static void hostVisibility(boolean active,boolean captureCover){
         SdRuntimeDiagnostics.captureUncaught();
+        if(!active&&SdUiModeManager.isCarMode()){
+            return;
+        }
         if(!active&&SdPermissionController.isPromptActive()){
             // Native SFOS permission prompt behaves like Android's translucent
             // GrantPermissionsActivity: pause top Activity without Cover readback or onStop.
@@ -1578,6 +1581,28 @@ public final class SdActivityHost {
             }catch(Exception restoreFailure){
                 System.err.println("SDTOMBSTONE=launch_fallback|cause="+restoreFailure.getClass().getSimpleName());
             }
+        }
+        if(SdUiModeManager.isCarMode()){
+            Intent[] carIntents=new Intent[]{
+                new Intent("com.ucar.intent.action.UCAR").addCategory("com.ucar.intent.category.UCAR").setPackage(SdApkPackage.NAME),
+                new Intent("com.ucar.intent.action.UCAR").setPackage(SdApkPackage.NAME),
+                new Intent("huawei.intent.action.hicar.MAP").addCategory("huawei.intent.category.hicar.MAP").setPackage(SdApkPackage.NAME),
+                new Intent("huawei.intent.action.hicar.MAP").setPackage(SdApkPackage.NAME),
+                new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.CAR_MODE").setPackage(SdApkPackage.NAME),
+                new Intent("com.baidu.carlife.action.MAIN").setPackage(SdApkPackage.NAME),
+            };
+            for(Intent ci:carIntents){
+                List<ResolveInfo> resolved=SdApkPackage.resolveActivities(ci,null,0);
+                if(resolved!=null&&!resolved.isEmpty()){
+                    String cls=resolved.get(0).activityInfo.name;
+                    ci.setComponent(new ComponentName(SdApkPackage.NAME,cls));
+                    ci.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    System.err.println("SDCAR=launch|action="+ci.getAction()+"|activity="+cls);
+                    launch(ci);
+                    return;
+                }
+            }
+            System.err.println("SDCAR=launch_fallback|reason=no_car_activity_matched");
         }
         Intent intent=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(SdApkPackage.NAME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);launch(intent);
     }

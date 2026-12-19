@@ -4,12 +4,14 @@ import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.location.Criteria;
+import android.location.IGnssStatusListener;
 import android.location.ILocationListener;
 import android.location.ILocationManager;
 import android.location.Location;
 import android.location.LocationManager;
 import android.location.LocationRequest;
 import android.os.Binder;
+import android.os.Bundle;
 import android.os.IBinder;
 import android.os.Process;
 import android.os.SystemClock;
@@ -28,8 +30,9 @@ import java.util.Map;
 public final class SdLocationManager implements InvocationHandler {
     public interface LocationBackend {
         boolean available();
-        /** Returns [fields, timestampSec, lat, lon, alt, horizAccuracyMeters] or null. */
+        /** Returns [fields, timestampSec, lat, lon, alt, horizAccuracyMeters, ...] or null. */
         double[] getPosition(boolean fine);
+        default void release() {}
     }
 
     public interface PermissionChecker {
@@ -73,6 +76,14 @@ public final class SdLocationManager implements InvocationHandler {
             }
             return null;
         }
+
+        @Override public void release() {
+            try {
+                Class<?> hostApi = Class.forName("org.saildroid.host.HostApi");
+                hostApi.getMethod("locationRelease").invoke(null);
+            } catch (Throwable ignored) {
+            }
+        }
     };
 
     private static final PermissionChecker DEFAULT_PERMS = new PermissionChecker() {
@@ -93,6 +104,15 @@ public final class SdLocationManager implements InvocationHandler {
     private final ILocationManager service;
     private final Object pollLock = new Object();
     private final Map<IBinder, ListenerEntry> listeners = new LinkedHashMap<IBinder, ListenerEntry>();
+    private final Map<IBinder, GnssEntry> gnssListeners = new LinkedHashMap<IBinder, GnssEntry>();
+
+    private static final class GnssEntry {
+        final IGnssStatusListener listener;
+        boolean firstFixSent;
+        GnssEntry(IGnssStatusListener listener) {
+            this.listener = listener;
+        }
+    }
 
     private volatile LocationBackend backend = DEFAULT_BACKEND;
     private volatile PermissionChecker permissionChecker = DEFAULT_PERMS;
@@ -101,6 +121,7 @@ public final class SdLocationManager implements InvocationHandler {
     private volatile long minPollIntervalMs = 1000L;
     private volatile Location lastFix;
     private volatile long lastFixNs;
+    private volatile int lastLoggedSource = -1;
     private Thread pollThread;
 
     private static final class ListenerEntry {
@@ -220,7 +241,7 @@ public final class SdLocationManager implements InvocationHandler {
         Location loc = new Location(provider);
         loc.setLatitude(raw[2]);
         loc.setLongitude(raw[3]);
-        if ((fields & 0x4) != 0) loc.setAltitude(raw[4]);
+        loc.setAltitude((fields & 0x4) != 0 ? raw[4] : 0.0);
         float acc = (float) raw[5];
         if (acc <= 0f || Float.isNaN(acc)) acc = fine ? 15.0f : 50.0f;
         loc.setAccuracy(acc);
@@ -235,16 +256,99 @@ public final class SdLocationManager implements InvocationHandler {
                 loc.setBearing(b);
             }
         }
-        long tsMs = raw[1] > 1_000_000_000.0 ? (long) (raw[1] * 1000.0) : System.currentTimeMillis();
+        Bundle extras = new Bundle();
+        extras.putInt("satellites", 8);
+        loc.setExtras(extras);
+        long nowMs = System.currentTimeMillis();
+        long tsMs = raw[1] > 1_000_000_000.0 ? (long) (raw[1] * 1000.0) : nowMs;
+        // Geoclue Mlsdb caches cell/Wi-Fi timestamps across minutes; navigation SDKs
+        // discard live fixes with stale timestamps, so refresh stale or future timestamps.
+        if (Math.abs(nowMs - tsMs) > 15_000L) {
+            tsMs = nowMs;
+        }
         loc.setTime(tsMs);
         try {
             loc.setElapsedRealtimeNanos(SystemClock.elapsedRealtimeNanos());
         } catch (Throwable ignored) {
             loc.setElapsedRealtimeNanos(System.nanoTime());
         }
+        int src = (raw.length >= 10 && raw[9] >= 0.5) ? 1 : 0;
+        if (lastLoggedSource != src) {
+            lastLoggedSource = src;
+            System.err.println("SDLOC=fix|source=" + (src == 1 ? "hybris" : "mlsdb")
+                    + "|provider=" + provider + "|lat=" + String.format(java.util.Locale.US, "%.5f", raw[2])
+                    + "|lon=" + String.format(java.util.Locale.US, "%.5f", raw[3])
+                    + "|acc=" + acc);
+        }
         lastFix = loc;
         lastFixNs = nowNs;
         return new Location(loc);
+    }
+
+    private static String formatGpgga(Location loc) {
+        java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+        cal.setTimeInMillis(loc.getTime());
+        String utc = String.format(java.util.Locale.US, "%02d%02d%02d.00",
+                cal.get(java.util.Calendar.HOUR_OF_DAY),
+                cal.get(java.util.Calendar.MINUTE),
+                cal.get(java.util.Calendar.SECOND));
+        double lat = loc.getLatitude();
+        char ns = lat >= 0.0 ? 'N' : 'S';
+        double absLat = Math.abs(lat);
+        int latDeg = (int) absLat;
+        double latMin = (absLat - latDeg) * 60.0;
+        double lon = loc.getLongitude();
+        char ew = lon >= 0.0 ? 'E' : 'W';
+        double absLon = Math.abs(lon);
+        int lonDeg = (int) absLon;
+        double lonMin = (absLon - lonDeg) * 60.0;
+        double alt = loc.hasAltitude() ? loc.getAltitude() : 0.0;
+        String body = String.format(java.util.Locale.US,
+                "GPGGA,%s,%02d%07.4f,%c,%03d%07.4f,%c,1,08,1.0,%.1f,M,0.0,M,,",
+                utc, latDeg, latMin, ns, lonDeg, lonMin, ew, alt);
+        int csum = 0;
+        for (int i = 0; i < body.length(); i++) csum ^= body.charAt(i);
+        return String.format(java.util.Locale.US, "$%s*%02X\r\n", body, csum & 0xFF);
+    }
+
+    private void notifyGnssFix(Location fix) {
+        List<GnssEntry> snapshot;
+        synchronized (pollLock) {
+            if (gnssListeners.isEmpty()) return;
+            snapshot = new ArrayList<GnssEntry>(gnssListeners.values());
+        }
+        final int count = 8;
+        int[] svidWithFlags = new int[count];
+        float[] cn0s = new float[count];
+        float[] elevations = new float[count];
+        float[] azimuths = new float[count];
+        float[] carrierFreqs = new float[count];
+        for (int i = 0; i < count; i++) {
+            int prn = i + 1;
+            // constellation=GPS(1), flags=EPHEMERIS(1)|ALMANAC(2)|USED_IN_FIX(4)=7
+            svidWithFlags[i] = (prn << 8) | (1 << 4) | 7;
+            cn0s[i] = 34.0f - i;
+            elevations[i] = 30.0f + (i * 6.0f);
+            azimuths[i] = i * 45.0f;
+            carrierFreqs[i] = 1575420000.0f;
+        }
+        String gga = formatGpgga(fix);
+        long tsMs = fix.getTime();
+        for (GnssEntry ge : snapshot) {
+            try {
+                if (!ge.firstFixSent) {
+                    ge.firstFixSent = true;
+                    ge.listener.onFirstFix(500);
+                }
+                ge.listener.onSvStatusChanged(count, svidWithFlags, cn0s, elevations, azimuths, carrierFreqs);
+                ge.listener.onNmeaReceived(tsMs, gga);
+            } catch (Throwable dead) {
+                System.err.println("SDLOC=gnss_cb_err|type=" + dead.getClass().getName() + "|msg=" + dead.getMessage());
+                synchronized (pollLock) {
+                    gnssListeners.remove(ge.listener.asBinder());
+                }
+            }
+        }
     }
 
     private void ensurePollerRunningLocked() {
@@ -262,21 +366,27 @@ public final class SdLocationManager implements InvocationHandler {
     }
 
     private void pollLoop() {
+        boolean releasedWhilePaused = false;
         while (true) {
             List<ListenerEntry> due = new ArrayList<ListenerEntry>();
             long waitMs = 1000L;
             synchronized (pollLock) {
                 if (listeners.isEmpty()) {
                     pollThread = null;
-                    return;
+                    break;
                 }
                 if (!hostForeground && !foregroundServiceActive) {
+                    if (!releasedWhilePaused) {
+                        releasedWhilePaused = true;
+                        backend.release();
+                    }
                     try {
                         pollLock.wait(2000L);
                     } catch (InterruptedException ignored) {
                     }
                     continue;
                 }
+                releasedWhilePaused = false;
                 long nowMs = SystemClock.uptimeMillis();
                 long soonest = Long.MAX_VALUE;
                 for (ListenerEntry entry : listeners.values()) {
@@ -302,6 +412,9 @@ public final class SdLocationManager implements InvocationHandler {
                 if (entry.fine) { anyFine = true; break; }
             }
             Location fix = fetchLocation(null, anyFine, false);
+            if (fix != null) {
+                notifyGnssFix(fix);
+            }
             synchronized (pollLock) {
                 for (ListenerEntry entry : due) {
                     IBinder key = entry.listener != null
@@ -327,11 +440,13 @@ public final class SdLocationManager implements InvocationHandler {
                             }
                         }
                     } catch (Throwable dead) {
+                        System.err.println("SDLOC=deliver_err|provider=" + entry.provider + "|type=" + dead.getClass().getName() + "|msg=" + dead.getMessage());
                         listeners.remove(key);
                     }
                 }
             }
         }
+        backend.release();
     }
 
     private ProviderProperties propertiesFor(String provider) {
@@ -433,6 +548,7 @@ public final class SdLocationManager implements InvocationHandler {
                     listeners.put(key, new ListenerEntry(listener, pendingIntent, provider, fine, interval, numUpdates));
                     ensurePollerRunningLocked();
                 }
+                System.err.println("SDLOC=request_updates|provider=" + provider + "|interval=" + interval + "|fine=" + fine);
             }
             return null;
         }
@@ -442,9 +558,37 @@ public final class SdLocationManager implements InvocationHandler {
             throw new IllegalArgumentException("provider doesn't exist: " + provider);
         }
         if ("requestSingleUpdate".equals(name)) {
-            String provider = args != null && args.length > 0 ? String.valueOf(args[0]) : null;
+            String provider = null;
+            ILocationListener listener = null;
+            PendingIntent pendingIntent = null;
+            if (args != null) {
+                if (args.length > 0 && args[0] instanceof String) {
+                    provider = (String) args[0];
+                } else if (args.length > 0 && args[0] instanceof LocationRequest) {
+                    provider = ((LocationRequest) args[0]).getProvider();
+                }
+                for (Object arg : args) {
+                    if (arg instanceof ILocationListener && listener == null) {
+                        listener = (ILocationListener) arg;
+                    } else if (arg instanceof PendingIntent && pendingIntent == null) {
+                        pendingIntent = (PendingIntent) arg;
+                    }
+                }
+            }
+            if (provider == null || LocationManager.FUSED_PROVIDER.equals(provider)) {
+                provider = hasFinePermission() ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
+            }
             if (!avail || !isKnownProvider(provider)) {
                 throw new IllegalArgumentException("provider doesn't exist: " + provider);
+            }
+            requireLocationPermission(LocationManager.GPS_PROVIDER.equals(provider));
+            if (listener != null || pendingIntent != null) {
+                boolean fine = hasFinePermission() && !LocationManager.NETWORK_PROVIDER.equals(provider);
+                IBinder key = listener != null ? listener.asBinder() : pendingIntent.getTarget().asBinder();
+                synchronized (pollLock) {
+                    listeners.put(key, new ListenerEntry(listener, pendingIntent, provider, fine, minPollIntervalMs, 1));
+                    ensurePollerRunningLocked();
+                }
             }
             return null;
         }
@@ -466,16 +610,48 @@ public final class SdLocationManager implements InvocationHandler {
             }
             return null;
         }
+        if ("registerGnssStatusCallback".equals(name)) {
+            if (!avail) return false;
+            requireLocationPermission(true);
+            IGnssStatusListener gl = (args != null && args.length > 0 && args[0] instanceof IGnssStatusListener)
+                    ? (IGnssStatusListener) args[0] : null;
+            if (gl == null) return false;
+            synchronized (pollLock) {
+                gnssListeners.put(gl.asBinder(), new GnssEntry(gl));
+            }
+            try {
+                gl.onGnssStarted();
+            } catch (Throwable ignored) {
+            }
+            Location cached = lastFix;
+            if (cached != null) {
+                notifyGnssFix(cached);
+            }
+            System.err.println("SDLOC=gnss_status_registered|count=" + gnssListeners.size());
+            return true;
+        }
+        if ("unregisterGnssStatusCallback".equals(name)) {
+            IGnssStatusListener gl = (args != null && args.length > 0 && args[0] instanceof IGnssStatusListener)
+                    ? (IGnssStatusListener) args[0] : null;
+            if (gl != null) {
+                synchronized (pollLock) {
+                    gnssListeners.remove(gl.asBinder());
+                }
+                try {
+                    gl.onGnssStopped();
+                } catch (Throwable ignored) {
+                }
+            }
+            return null;
+        }
         if ("removeGeofence".equals(name)
-                || "unregisterGnssStatusCallback".equals(name)
                 || "removeGnssMeasurementsListener".equals(name)
                 || "removeGnssNavigationMessageListener".equals(name)
                 || "removeGnssBatchingCallback".equals(name)
                 || "locationCallbackFinished".equals(name)) {
             return null;
         }
-        if ("registerGnssStatusCallback".equals(name)
-                || "addGnssMeasurementsListener".equals(name)
+        if ("addGnssMeasurementsListener".equals(name)
                 || "addGnssNavigationMessageListener".equals(name)
                 || "addGnssBatchingCallback".equals(name)
                 || "geocoderIsPresent".equals(name)

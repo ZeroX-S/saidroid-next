@@ -281,6 +281,23 @@ static bool all_family_windows_backgrounded(const std::string &package) {
   return has_win;
 }
 
+static std::map<std::string, Entry>::iterator
+find_live_activity_owner(const std::string &package,
+                         const std::string &owner_launch_id = "") {
+  const std::string keys[2] = {package, package + ".car"};
+  for (const auto &k : keys) {
+    auto it = entries.find(k);
+    if (it != entries.end() && !it->second.cleaned && alive(it->second.record) &&
+        it->second.record.value("role", "") == "activity") {
+      if (owner_launch_id.empty() ||
+          it->second.record.value("launch_id", "") == owner_launch_id) {
+        return it;
+      }
+    }
+  }
+  return entries.end();
+}
+
 static void retire_entry(const std::string &key);
 static void evaluate_freeze(const std::string &package);
 static void thaw_family(const std::string &package, const char *reason,
@@ -516,6 +533,7 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
   <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
   <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='i' direction='in'/>
   <arg type='x' direction='in'/><arg type='x' direction='in'/><arg type='x' direction='in'/>
+  <arg type='s' direction='in'/>
  </method>
  <method name='KernelCaps'><arg type='s' direction='out'/></method>
  <method name='NotificationsAvailable'><arg type='b' direction='out'/></method>
@@ -1953,7 +1971,7 @@ static int reclaim_foreground_memory() {
     if (role == "activity") {
       is_fg_target = !is_entry_backgrounded(e);
     } else if (role == "service" && !e.record.value("activity_component", "").empty()) {
-      auto owner_it = entries.find(pkg);
+      auto owner_it = find_live_activity_owner(pkg, e.record.value("owner_launch_id", ""));
       bool owner_fg = owner_it != entries.end() && !owner_it->second.cleaned &&
                       !owner_it->second.frozen && !is_entry_backgrounded(owner_it->second);
       is_fg_target = owner_fg && !is_entry_backgrounded(e);
@@ -2109,7 +2127,7 @@ static bool send_host_event_now(const std::string &package,
       payload.find('\n') != std::string::npos)
     return false;
   const bool activity_only = is_activity_only_host_event(payload);
-  auto act_it = entries.find(package);
+  auto act_it = find_live_activity_owner(package);
   if (act_it != entries.end() && !act_it->second.cleaned &&
       alive(act_it->second.record) &&
       act_it->second.record.value("role", "") == "activity" &&
@@ -2683,9 +2701,11 @@ struct MprisState {
   std::string title;
   std::string artist;
   std::string album;
+  std::string art_url;
   std::string status = "Stopped"; // "Playing" | "Paused" | "Stopped"
   int64_t duration_us = 0;
   int64_t position_us = 0;
+  int64_t position_updated_mono_us = 0;
   int64_t actions_mask = 0;
   uint64_t track_seq = 1;
 };
@@ -2714,6 +2734,7 @@ static const char mpris_xml[] = R"(<node>
   <method name='Seek'><arg name='Offset' type='x' direction='in'/></method>
   <method name='SetPosition'><arg name='TrackId' type='o' direction='in'/><arg name='Position' type='x' direction='in'/></method>
   <method name='OpenUri'><arg name='Uri' type='s' direction='in'/></method>
+  <signal name='Seeked'><arg name='Position' type='x'/></signal>
   <property name='PlaybackStatus' type='s' access='read'/>
   <property name='LoopStatus' type='s' access='readwrite'/>
   <property name='Rate' type='d' access='readwrite'/>
@@ -2754,7 +2775,30 @@ static GVariant *build_mpris_metadata() {
   if (!mpris_state.album.empty()) {
     g_variant_builder_add(&b, "{sv}", "xesam:album", g_variant_new_string(mpris_state.album.c_str()));
   }
+  if (!mpris_state.art_url.empty()) {
+    g_variant_builder_add(&b, "{sv}", "mpris:artUrl", g_variant_new_string(mpris_state.art_url.c_str()));
+  }
   return g_variant_builder_end(&b);
+}
+
+static int64_t current_mpris_position_us() {
+  int64_t pos = mpris_state.position_us;
+  if (mpris_state.status == "Playing" && mpris_state.position_updated_mono_us > 0) {
+    int64_t delta = g_get_monotonic_time() - mpris_state.position_updated_mono_us;
+    if (delta > 0) pos += delta;
+  }
+  if (pos < 0) pos = 0;
+  if (mpris_state.duration_us > 0 && pos > mpris_state.duration_us)
+    pos = mpris_state.duration_us;
+  return pos;
+}
+
+static void mpris_emit_seeked(int64_t pos_us) {
+  if (!connection || !mpris_state.objects_registered)
+    return;
+  g_dbus_connection_emit_signal(
+      connection, nullptr, MPRIS_OBJECT, "org.mpris.MediaPlayer2.Player",
+      "Seeked", g_variant_new("(x)", (gint64)pos_us), nullptr);
 }
 
 static bool mpris_has_action(int64_t bit) {
@@ -2791,6 +2835,8 @@ static void mpris_emit_properties_changed(bool include_root) {
                         g_variant_new_boolean(active && mpris_has_action(32) ? TRUE : FALSE));
   g_variant_builder_add(&changed, "{sv}", "CanGoPrevious",
                         g_variant_new_boolean(active && mpris_has_action(16) ? TRUE : FALSE));
+  g_variant_builder_add(&changed, "{sv}", "CanSeek",
+                        g_variant_new_boolean(active && mpris_has_action(256) ? TRUE : FALSE));
   g_variant_builder_add(&changed, "{sv}", "CanControl",
                         g_variant_new_boolean(active ? TRUE : FALSE));
   g_dbus_connection_emit_signal(
@@ -2838,9 +2884,11 @@ static void clear_mpris_for_package(const std::string &pkg) {
   mpris_state.title.clear();
   mpris_state.artist.clear();
   mpris_state.album.clear();
+  mpris_state.art_url.clear();
   mpris_state.status = "Stopped";
   mpris_state.duration_us = 0;
   mpris_state.position_us = 0;
+  mpris_state.position_updated_mono_us = 0;
   mpris_state.actions_mask = 0;
   mpris_emit_properties_changed(true);
   mpris_set_bus_claimed(false);
@@ -2851,7 +2899,7 @@ static void update_mpris_media_session(const std::string &pkg, const std::string
                                        const std::string &title, const std::string &artist,
                                        const std::string &album, int32_t pb_state,
                                        int64_t duration_us, int64_t position_us,
-                                       int64_t actions_mask) {
+                                       int64_t actions_mask, const std::string &art_url) {
   if (!valid_package(pkg))
     return;
   std::string next_status = "Stopped";
@@ -2870,9 +2918,17 @@ static void update_mpris_media_session(const std::string &pkg, const std::string
   mpris_state.title = sanitize_notif_text(title, 192);
   mpris_state.artist = sanitize_notif_text(artist, 192);
   mpris_state.album = sanitize_notif_text(album, 192);
+  if (art_url.size() <= 2048 &&
+      (art_url.rfind("http://", 0) == 0 || art_url.rfind("https://", 0) == 0 ||
+       art_url.rfind("file://", 0) == 0)) {
+    mpris_state.art_url = art_url;
+  } else {
+    mpris_state.art_url.clear();
+  }
   mpris_state.status = next_status;
   mpris_state.duration_us = duration_us > 0 ? duration_us : 0;
   mpris_state.position_us = position_us > 0 ? position_us : 0;
+  mpris_state.position_updated_mono_us = g_get_monotonic_time();
   mpris_state.actions_mask = actions_mask;
   if (track_changed)
     mpris_state.track_seq++;
@@ -2900,14 +2956,14 @@ static void mpris_dispatch_command(const std::string &cmd) {
 
 static void mpris_method_call(GDBusConnection *, const gchar *, const gchar *,
                               const gchar *interface_name, const gchar *method_name,
-                              GVariant *, GDBusMethodInvocation *invocation, gpointer) {
+                              GVariant *parameters, GDBusMethodInvocation *invocation, gpointer) {
   std::string iface = interface_name ? interface_name : "";
   std::string method = method_name ? method_name : "";
   if (iface == "org.mpris.MediaPlayer2") {
     if (method == "Raise" && !mpris_state.package.empty()) {
       std::string pkg = mpris_state.package;
       thaw_family(pkg, "mpris-raise", true);
-      auto it = entries.find(pkg);
+      auto it = find_live_activity_owner(pkg);
       if (it != entries.end() && !it->second.cleaned && alive(it->second.record)) {
         try { control(it->second.record, "activate"); } catch (...) {}
       }
@@ -2922,6 +2978,29 @@ static void mpris_method_call(GDBusConnection *, const gchar *, const gchar *,
     else if (method == "Next") mpris_dispatch_command("next");
     else if (method == "Previous") mpris_dispatch_command("previous");
     else if (method == "Stop") mpris_dispatch_command("stop");
+    else if (method == "Seek" && parameters) {
+      gint64 offset_us = 0;
+      g_variant_get(parameters, "(x)", &offset_us);
+      int64_t target_us = current_mpris_position_us() + offset_us;
+      if (target_us < 0) target_us = 0;
+      if (mpris_state.duration_us > 0 && target_us > mpris_state.duration_us)
+        target_us = mpris_state.duration_us;
+      mpris_state.position_us = target_us;
+      mpris_state.position_updated_mono_us = g_get_monotonic_time();
+      mpris_emit_seeked(target_us);
+      mpris_dispatch_command("seek:" + std::to_string(target_us / 1000));
+    } else if (method == "SetPosition" && parameters) {
+      const char *track_id = nullptr;
+      gint64 pos_us = 0;
+      g_variant_get(parameters, "(&ox)", &track_id, &pos_us);
+      int64_t target_us = pos_us < 0 ? 0 : pos_us;
+      if (mpris_state.duration_us > 0 && target_us > mpris_state.duration_us)
+        target_us = mpris_state.duration_us;
+      mpris_state.position_us = target_us;
+      mpris_state.position_updated_mono_us = g_get_monotonic_time();
+      mpris_emit_seeked(target_us);
+      mpris_dispatch_command("seek:" + std::to_string(target_us / 1000));
+    }
     g_dbus_method_invocation_return_value(invocation, nullptr);
     return;
   }
@@ -2953,8 +3032,9 @@ static GVariant *mpris_get_property(GDBusConnection *, const gchar *, const gcha
     if (prop == "LoopStatus") return g_variant_new_string("None");
     if (prop == "Rate" || prop == "MinimumRate" || prop == "MaximumRate" || prop == "Volume")
       return g_variant_new_double(1.0);
-    if (prop == "Shuffle" || prop == "CanSeek") return g_variant_new_boolean(FALSE);
-    if (prop == "Position") return g_variant_new_int64(mpris_state.position_us);
+    if (prop == "Shuffle") return g_variant_new_boolean(FALSE);
+    if (prop == "CanSeek") return g_variant_new_boolean(active && mpris_has_action(256) ? TRUE : FALSE);
+    if (prop == "Position") return g_variant_new_int64(current_mpris_position_us());
     if (prop == "Metadata") return build_mpris_metadata();
     if (prop == "CanPlay") return g_variant_new_boolean(active && mpris_has_action(4 | 512) ? TRUE : FALSE);
     if (prop == "CanPause") return g_variant_new_boolean(active && mpris_has_action(2 | 512) ? TRUE : FALSE);
@@ -3355,12 +3435,11 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         return;
       }
       if (role == "service") {
-        std::string owner = package;
-        if (!entries.count(owner) || !alive(entries[owner].record) ||
-            entries[owner].record.value("launch_id", "") !=
-                r.value("owner_launch_id", ""))
+        std::string owner_lid = r.value("owner_launch_id", "");
+        auto owner_it = find_live_activity_owner(package, owner_lid);
+        if (owner_it == entries.end())
           throw std::runtime_error("Service owner ended");
-        if (r.at("component") != entries[owner].record.at("component"))
+        if (r.at("component") != owner_it->second.record.at("component"))
           throw std::runtime_error("Service component differs");
         thaw_family(package, "service-register", false);
       }
@@ -3462,15 +3541,15 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       g_dbus_method_invocation_return_value(reply, g_variant_new("(i)", count));
       return;
     } else if (m == "UpdateMediaSession") {
-      const char *mpkg = "", *mapp = "", *mtitle = "", *martist = "", *malbum = "";
+      const char *mpkg = "", *mapp = "", *mtitle = "", *martist = "", *malbum = "", *mart_url = "";
       gint32 mstate = 0;
       gint64 mdur = 0, mpos = 0, mact = 0;
-      g_variant_get(params, "(&s&s&s&s&sixxx)", &mpkg, &mapp, &mtitle, &martist,
-                    &malbum, &mstate, &mdur, &mpos, &mact);
+      g_variant_get(params, "(&s&s&s&s&sixxx&s)", &mpkg, &mapp, &mtitle, &martist,
+                    &malbum, &mstate, &mdur, &mpos, &mact, &mart_url);
       if (!is_privileged_host_caller(caller_pkg) && caller_pkg != mpkg)
         throw std::runtime_error("Media session package differs from caller");
       update_mpris_media_session(mpkg, mapp, mtitle, martist, malbum, mstate,
-                                 mdur, mpos, mact);
+                                 mdur, mpos, mact, mart_url);
     } else if (m == "KernelCaps") {
       std::string caps_json = sd_kernel_caps().to_json().dump();
       g_dbus_method_invocation_return_value(
@@ -3548,16 +3627,39 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       g_variant_get(params, "(&s&s&s)", &a, &b, &c);
       if (!valid_package(a) || !valid_component(b) || !valid_process_name(c))
         throw std::runtime_error("Invalid service identity");
-      auto it = entries.find(a);
+      auto it = entries.end();
+      bool caller_owned = false;
+      const std::string owner_keys[2] = {std::string(a), std::string(a) + ".car"};
+      for (const auto &ok : owner_keys) {
+        auto cand = entries.find(ok);
+        if (cand != entries.end() && !cand->second.cleaned &&
+            alive(cand->second.record) && cand->second.record.at("pid") == pid) {
+          it = cand;
+          caller_owned = true;
+          break;
+        }
+      }
+      if (!caller_owned) {
+        for (auto &[key, entry] : entries) {
+          if (!entry.cleaned && alive(entry.record) &&
+              entry.record.at("pid") == pid &&
+              entry.record.value("package", "") == a) {
+            std::string olid = entry.record.value("owner_launch_id", "");
+            if (!olid.empty()) {
+              auto cand = find_live_activity_owner(a, olid);
+              if (cand != entries.end()) {
+                it = cand;
+                caller_owned = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (it == entries.end())
+        it = find_live_activity_owner(a);
       if (it == entries.end() || !alive(it->second.record))
         throw std::runtime_error("Service application owner ended");
-      bool caller_owned = it->second.record.at("pid") == pid;
-      for (auto &[key, entry] : entries)
-        if (alive(entry.record) && entry.record.at("pid") == pid &&
-            entry.record.value("package", "") == a &&
-            entry.record.value("owner_launch_id", "") ==
-                it->second.record.value("launch_id", ""))
-          caller_owned = true;
       if (!caller_owned)
         throw std::runtime_error(
             "Service caller differs from application family");

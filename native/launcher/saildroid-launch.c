@@ -52,7 +52,10 @@ int main(int argc,char **argv){
         setenv("HYBRIS_EGLPLATFORM","wayland",1);
     }
     setenv("EXTERNAL_STORAGE","/home/art/data/shared",1);
-    setenv("XDG_RUNTIME_DIR",runtime_directory,1);setenv("WAYLAND_DISPLAY","../../display/wayland-0",1);
+    setenv("XDG_RUNTIME_DIR",runtime_directory,1);
+    const char *custom_wl=getenv("SAILDROID_WAYLAND_DISPLAY");
+    if(custom_wl&&*custom_wl)setenv("WAYLAND_DISPLAY",custom_wl,1);
+    else setenv("WAYLAND_DISPLAY","../../display/wayland-0",1);
     char **arguments=calloc((size_t)argc+1,sizeof(char*));if(!arguments)return 1;
     arguments[0]=(char*)binary;for(int i=1;i<argc;i++)arguments[i]=argv[i];
     execv(binary,arguments);perror("SailDroid exec");return 1;

@@ -27,7 +27,7 @@ public final class HostApi {
     public static native int forceStopPackage(String packageName);
     public static native void updateMediaSession(String packageName, String appName,
             String title, String artist, String album, int playbackState,
-            long durationUs, long positionUs, long actionsMask);
+            long durationUs, long positionUs, long actionsMask, String artUrl);
     public static native void startService(String packageName,String service,String process);
     public static native void startActivityProcess(String packageName,String activity,String process);
     public static native void startProviderProcess(String packageName,String provider,String process);
@@ -57,6 +57,7 @@ public final class HostApi {
     public static native boolean notifyMediaFile(String filePath);
     public static native boolean locationAvailable();
     public static native double[] locationGetPosition(boolean fine);
+    public static native void locationRelease();
     public static native String[] sensorsAvailable();
     public static native String bluetoothSnapshot();
     public static native boolean ngfAvailable();

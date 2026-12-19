@@ -199,6 +199,7 @@ public final class SdServices {
     }
 
     public static void onHostPowerState(long seq, boolean interactive, boolean locked, boolean isResume) {
+        if (SdUiModeManager.isCarMode()) return;
         if (!installed || activityManager == null) return;
         boolean applyState = false;
         boolean seqCurrent = false;
@@ -397,6 +398,7 @@ public final class SdServices {
         String title = "";
         String artist = "";
         String album = "";
+        String artUrl = "";
         long durationUs = 0L;
         if (meta != null) {
             CharSequence t = meta.getText(android.media.MediaMetadata.METADATA_KEY_TITLE);
@@ -409,19 +411,50 @@ public final class SdServices {
             if (al != null) album = al.toString();
             long durMs = meta.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION);
             if (durMs > 0) durationUs = durMs * 1000L;
+            String uri = meta.getString(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART_URI);
+            if (uri == null || uri.isEmpty()) uri = meta.getString(android.media.MediaMetadata.METADATA_KEY_ART_URI);
+            if (uri == null || uri.isEmpty()) uri = meta.getString(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI);
+            if (uri != null && (uri.startsWith("http://") || uri.startsWith("https://") || uri.startsWith("file://"))) {
+                artUrl = uri;
+            } else {
+                android.graphics.Bitmap bmp = meta.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART);
+                if (bmp == null) bmp = meta.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART);
+                if (bmp == null) bmp = meta.getBitmap(android.media.MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                if (bmp != null && !bmp.isRecycled()) {
+                    try {
+                        String dataDir = System.getenv("SAILDROID_DATA_DIR");
+                        if (dataDir != null && !dataDir.isEmpty()) {
+                            java.io.File cacheDir = new java.io.File(dataDir, "cache");
+                            if (!cacheDir.exists()) cacheDir.mkdirs();
+                            java.io.File tmpFile = new java.io.File(cacheDir, "mpris-art.png.tmp");
+                            java.io.File outFile = new java.io.File(cacheDir, "mpris-art.png");
+                            java.io.FileOutputStream fos = new java.io.FileOutputStream(tmpFile);
+                            try {
+                                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, fos);
+                            } finally {
+                                fos.close();
+                            }
+                            if (tmpFile.renameTo(outFile)) {
+                                artUrl = "file://" + outFile.getAbsolutePath();
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
         }
         final int state = (forceStop || !sess.active || pb == null)
                 ? android.media.session.PlaybackState.STATE_STOPPED
                 : pb.getState();
         final long posUs = (pb != null && pb.getPosition() > 0) ? pb.getPosition() * 1000L : 0L;
         final long actions = (pb != null) ? pb.getActions() : 0L;
-        final String fTitle = title, fArtist = artist, fAlbum = album;
+        final String fTitle = title, fArtist = artist, fAlbum = album, fArtUrl = artUrl;
         final long fDurUs = durationUs;
         MEDIA_PUSH_EXEC.execute(new Runnable() {
             public void run() {
                 try {
                     org.saildroid.host.HostApi.updateMediaSession(
-                            pkg, appName, fTitle, fArtist, fAlbum, state, fDurUs, posUs, actions);
+                            pkg, appName, fTitle, fArtist, fAlbum, state, fDurUs, posUs, actions, fArtUrl);
                 } catch (Throwable ignored) {
                 }
             }
@@ -431,6 +464,23 @@ public final class SdServices {
     public static void onHostMediaCommand(String cmd) {
         ActiveMediaSession sess = activeMediaSession;
         if (sess == null || sess.callback == null || cmd == null) return;
+        if (cmd.startsWith("seek:")) {
+            try {
+                long posMs = Long.parseLong(cmd.substring("seek:".length()));
+                if (posMs < 0L) posMs = 0L;
+                Class<?> cbIface = Class.forName("android.media.session.ISessionCallback");
+                Class<?> ctrlCbIface = Class.forName("android.media.session.ISessionControllerCallback");
+                Method target = cbIface.getMethod("onSeekTo", String.class, int.class, int.class, ctrlCbIface, long.class);
+                target.invoke(sess.callback, SdApkPackage.NAME,
+                        Integer.valueOf(android.os.Process.myPid()),
+                        Integer.valueOf(android.os.Process.myUid()),
+                        null, Long.valueOf(posMs));
+                System.err.println("SDMPRIS=dispatched|cmd=" + cmd + "|method=onSeekTo|pos_ms=" + posMs);
+            } catch (Throwable failure) {
+                System.err.println("SDMPRIS=dispatch_failed|cmd=" + cmd + "|error=" + failure);
+            }
+            return;
+        }
         String methodName = null;
         if ("play".equals(cmd)) {
             methodName = "onPlay";
@@ -611,8 +661,8 @@ public final class SdServices {
                             } else if ("storagestats".equals(serviceName)) {
                                 return handleStorageStats(n, m.getReturnType());
                             } else if ("uimode".equals(serviceName)) {
-                                if ("getCurrentModeType".equals(n)) return Integer.valueOf(1);
-                                if ("getNightMode".equals(n)) return Integer.valueOf(1);
+                                if ("getCurrentModeType".equals(n)) return Integer.valueOf(SdUiModeManager.isCarMode() ? 3 : 1);
+                                if ("getNightMode".equals(n)) return Integer.valueOf(SdUiModeManager.currentNightMode());
                             } else if ("autofill".equals(serviceName)) {
                                 if ("addClient".equals(n)) return Integer.valueOf(0);
                                 if ("isServiceSupported".equals(n) || "isServiceEnabled".equals(n)) {

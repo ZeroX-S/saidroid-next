@@ -78,6 +78,7 @@ public final class SdSettingsProvider extends ContentProvider {
         putDefault("secure/default_input_method","org.saildroid.ime/.MaliitInputMethodService");
         putDefault("secure/enabled_input_methods","org.saildroid.ime/.MaliitInputMethodService");
         putDefault("secure/location_mode","3");
+        putDefault("secure/location_providers_allowed","gps,network");
         putDefault("secure/bluetooth_name",model);
     }
     @Override public boolean onCreate(){

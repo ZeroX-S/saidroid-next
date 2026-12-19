@@ -364,6 +364,17 @@ public final class SdAppPermissions {
         if (SdApkPackage.NAME.equals(owner) && SESSION_GRANTS.contains(owner + "|" + permission)) {
             return true;
         }
+        // Granting ACCESS_FINE_LOCATION implies ACCESS_COARSE_LOCATION unless explicitly denied.
+        if (decision == null && COARSE_LOCATION.equals(permission)) {
+            String fineDecision = state.getProperty(FINE_LOCATION);
+            if ("denied".equals(fineDecision)) {
+                SESSION_GRANTS.remove(owner + "|" + FINE_LOCATION);
+            } else if (SESSION_GRANTS.contains(owner + "|" + FINE_LOCATION)
+                    || (canRequest(FINE_LOCATION) && "granted".equals(fineDecision)
+                    && supported(FINE_LOCATION))) {
+                return true;
+            }
+        }
         // An explicit READ denial remains authoritative for existing records.
         String writeDecision = state.getProperty(WRITE_STORAGE);
         if ("denied".equals(writeDecision)) {

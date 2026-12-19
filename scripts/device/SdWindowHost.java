@@ -373,4 +373,7 @@ public final class SdWindowHost {
     private static void onNativeActivated(){if(main!=null)postEvent(new Runnable(){@Override public void run(){
         SdActivityHost.onHostActivated();
     }});}
+    private static void onNativeResize(final int w,final int h){if(main!=null)postEvent(new Runnable(){@Override public void run(){
+        SdDisplayShim.resizeFromHost(w,h);
+    }});}
 }

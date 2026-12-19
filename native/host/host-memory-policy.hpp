@@ -139,29 +139,14 @@ static inline SdArtHeapPolicy sd_compute_art_heap_policy(
       out.max_free_mb = 32;
       out.max_mb = 512;
       out.target_utilization = 0.75;
-    } else if (eff < 7200) {
+    } else {
+      // ART 9 (API 28) requires contiguous low_4gb mappings for its main and
+      // secondary heap spaces; capping max_mb at 512MB matches standard Android
+      // largeHeap limits and avoids low_4gb exhaustion on 8GB/12GB devices.
       out.initial_mb = 96;
       out.min_free_mb = 12;
       out.max_free_mb = 48;
-      out.max_mb = 640;
-      out.target_utilization = 0.75;
-    } else if (eff < 9600) {
-      out.initial_mb = 96;
-      out.min_free_mb = 12;
-      out.max_free_mb = 64;
-      out.max_mb = 768;
-      out.target_utilization = 0.75;
-    } else if (eff < 14000) {
-      out.initial_mb = 128;
-      out.min_free_mb = 16;
-      out.max_free_mb = 64;
-      out.max_mb = 1024;
-      out.target_utilization = 0.75;
-    } else {
-      out.initial_mb = 128;
-      out.min_free_mb = 16;
-      out.max_free_mb = 96;
-      out.max_mb = 1536;
+      out.max_mb = 512;
       out.target_utilization = 0.75;
     }
     if (!mem.has_swap()) {

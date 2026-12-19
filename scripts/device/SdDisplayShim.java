@@ -15,11 +15,21 @@ public final class SdDisplayShim {
     public static volatile int PHYS_HEIGHT=HEIGHT;
     public static volatile int ROTATION=android.view.Surface.ROTATION_0;
     public static volatile float REFRESH_RATE=refreshRate("SAILDROID_DISPLAY_REFRESH_HZ",60.0f);
-    public static final int DENSITY=420,DISPLAY_ID=0;
+    public static volatile int DENSITY=density("SAILDROID_DISPLAY_DENSITY",420);
+    public static final int DISPLAY_ID=0;
     private SdDisplayShim(){}
     public static boolean isLandscape() {
         return ROTATION == android.view.Surface.ROTATION_90
                 || ROTATION == android.view.Surface.ROTATION_270;
+    }
+    static int density(String name, int fallback) {
+        String value = System.getenv(name);
+        if (value == null || value.isEmpty()) return fallback;
+        try {
+            int dpi = Integer.parseInt(value);
+            if (dpi >= 120 && dpi <= 640) return dpi;
+        } catch (NumberFormatException ignored) {}
+        return fallback;
     }
     static int dimension(String name, int fallback) {
         String value = System.getenv(name);
@@ -40,15 +50,17 @@ public final class SdDisplayShim {
     public static void configureFromHost() {
         int physW = dimension("SAILDROID_DISPLAY_WIDTH", PHYS_WIDTH);
         int physH = dimension("SAILDROID_DISPLAY_HEIGHT", PHYS_HEIGHT);
+        int dpi = density("SAILDROID_DISPLAY_DENSITY", DENSITY);
         float hz = refreshRate("SAILDROID_DISPLAY_REFRESH_HZ", REFRESH_RATE);
         boolean land = isLandscape();
         int width = land ? physH : physW;
         int height = land ? physW : physH;
-        if (physW == PHYS_WIDTH && physH == PHYS_HEIGHT && width == WIDTH && height == HEIGHT && hz == REFRESH_RATE) return;
+        if (physW == PHYS_WIDTH && physH == PHYS_HEIGHT && width == WIDTH && height == HEIGHT && hz == REFRESH_RATE && dpi == DENSITY) return;
         PHYS_WIDTH = physW;
         PHYS_HEIGHT = physH;
         WIDTH = width;
         HEIGHT = height;
+        DENSITY = dpi;
         REFRESH_RATE = hz;
         local.displayChanged();
         android.app.ActivityThread thread = android.app.ActivityThread.currentActivityThread();
@@ -59,6 +71,29 @@ public final class SdDisplayShim {
                 throw new IllegalStateException("Display configuration failed", failure);
             }
         }
+    }
+    public static void resizeFromHost(int physW, int physH) {
+        if (physW <= 0 || physH <= 0) return;
+        boolean land = isLandscape();
+        int width = land ? physH : physW;
+        int height = land ? physW : physH;
+        if (physW == PHYS_WIDTH && physH == PHYS_HEIGHT && width == WIDTH && height == HEIGHT) return;
+        PHYS_WIDTH = physW;
+        PHYS_HEIGHT = physH;
+        WIDTH = width;
+        HEIGHT = height;
+        local.displayChanged();
+        android.app.ActivityThread thread = android.app.ActivityThread.currentActivityThread();
+        if (thread != null) {
+            try {
+                SdActivityHost.applyDisplayConfiguration(thread);
+            } catch (Exception failure) {
+                System.err.println("SDDISPLAY=resize_config_failed|error=" + failure.getClass().getSimpleName());
+            }
+        }
+        SdWindowSession.onDisplayRotationChanged();
+        System.err.println("SDDISPLAY=resized|logical=" + WIDTH + "x" + HEIGHT
+                + "|physical=" + PHYS_WIDTH + "x" + PHYS_HEIGHT);
     }
     public static synchronized boolean setRotation(int rotation) {
         int normalized = (rotation == android.view.Surface.ROTATION_90
@@ -100,13 +135,16 @@ public final class SdDisplayShim {
         public LocalDisplayManager(){service=(IDisplayManager)Proxy.newProxyInstance(IDisplayManager.class.getClassLoader(),new Class<?>[]{IDisplayManager.class},this);binder.attachInterface(service,"android.hardware.display.IDisplayManager");}
         public IBinder asBinder(){return binder;}public IDisplayManager service(){return service;}
         public void displayChanged() {
+            displayEvent(DISPLAY_ID, 2);
+        }
+        public void displayEvent(int displayId, int event) {
             ArrayList<IDisplayManagerCallback> snapshot;
             synchronized (callbacks) {
                 snapshot = new ArrayList<IDisplayManagerCallback>(callbacks.values());
             }
             for (IDisplayManagerCallback callback : snapshot) {
                 try {
-                    callback.onDisplayEvent(DISPLAY_ID, 2);
+                    callback.onDisplayEvent(displayId, event);
                 } catch (android.os.RemoteException failure) {
                     synchronized (callbacks) {
                         callbacks.remove(callback.asBinder());

@@ -65,7 +65,7 @@ static void host_window_event(const char *event,int value){
 }
 static jclass host_class,frame_class,surface_class,diagnostics_class;
 static jmethodID dump_method,trim_method,host_event_method;
-static jmethodID frame_done,input_event,focus_event,visibility_event,closed_event,open_event,activated_event;
+static jmethodID frame_done,input_event,focus_event,visibility_event,closed_event,open_event,activated_event,resize_event;
 static jmethodID display_init_method,display_dispose_method,display_schedule_method;
 static jmethodID surface_lock_method,surface_unlock_method,surface_release_method;
 static jmethodID surface_valid_method,surface_behind_method,surface_width_method,surface_height_method,surface_allocate_method;
@@ -3938,6 +3938,40 @@ static void native_shell_configure(void *data, struct wl_shell_surface *role,
     (void)data;
     (void)role;
     (void)edges;
+    const char *proj = getenv("SAILDROID_PROJECTION");
+    int is_proj = proj && strcmp(proj, "1") == 0;
+    if (is_proj && w > 0 && h > 0 && (w != width || h != height)) {
+        int was_mapped = 0;
+        pthread_mutex_lock(&lock);
+        width = w;
+        height = h;
+        source_w = w;
+        source_h = h;
+        was_mapped = gpu_parent_mapped;
+        if (was_mapped && surface) {
+            if (ensure_parent_backdrop_locked() == 0) {
+                commit_parent_backdrop_locked();
+            } else if (gpu_background_window) {
+                void (*resize)(void*,int,int,int,int) = cached_wl_egl_window_resize();
+                if (resize) resize(gpu_background_window, w, h, 0, 0);
+                sd_hwui_background_present();
+            }
+        }
+        pthread_mutex_unlock(&lock);
+        char pixels[32];
+        snprintf(pixels, sizeof(pixels), "%d", source_w);
+        setenv("SAILDROID_DISPLAY_WIDTH", pixels, 1);
+        snprintf(pixels, sizeof(pixels), "%d", source_h);
+        setenv("SAILDROID_DISPLAY_HEIGHT", pixels, 1);
+        if (display) wl_display_flush(display);
+        configured = 1;
+        fprintf(stderr, "SDWINDOW=projection_resize|size=%dx%d|mapped=%d\n", w, h, was_mapped);
+        if (callbacks_available() && resize_event) {
+            (*thread_env)->CallStaticVoidMethod(thread_env, host_class, resize_event, (jint)w, (jint)h);
+            check_callback();
+        }
+        return;
+    }
     configure_dimensions(w, h);
     configured = 1;
     fprintf(stderr, "SDWINDOW=configure|shell=wl_shell|size=%dx%d|fullscreen=requested\n", w, h);
@@ -3958,9 +3992,16 @@ static void create_window_role(void) {
         wl_shell_surface_set_title(native_shell_surface, title);
         wl_shell_surface_set_class(native_shell_surface, app_id);
         wl_shell_surface_set_toplevel(native_shell_surface);
-        wl_shell_surface_set_fullscreen(native_shell_surface,
-                WL_SHELL_SURFACE_FULLSCREEN_METHOD_DEFAULT, 0, NULL);
-        fprintf(stderr, "SDWINDOW=role|shell=wl_shell|wrapper=native\n");
+        const char *proj = getenv("SAILDROID_PROJECTION");
+        if (!proj || strcmp(proj, "1") != 0) {
+            wl_shell_surface_set_fullscreen(native_shell_surface,
+                    WL_SHELL_SURFACE_FULLSCREEN_METHOD_DEFAULT, 0, NULL);
+        } else if (source_w > 0 && source_h > 0) {
+            configure_dimensions(source_w, source_h);
+            configured = 1;
+        }
+        fprintf(stderr, "SDWINDOW=role|shell=wl_shell|wrapper=native|projection=%s|configured=%d\n",
+                (proj && !strcmp(proj, "1")) ? "true" : "false", configured);
     } else {
         xdg_surface = xdg_wm_base_get_xdg_surface(shell, surface);
         xdg_surface_add_listener(xdg_surface, &surface_listener, NULL);
@@ -5880,6 +5921,7 @@ JNIEXPORT void JNICALL Java_SdWindowHost_nativeInstall(JNIEnv *e, jclass c) {
     visibility_event = (*e)->GetStaticMethodID(e, c, "onNativeVisibility", "(I)V");
     open_event = (*e)->GetStaticMethodID(e, c, "onNativeOpenUri", "(Ljava/lang/String;)Z");
     activated_event = (*e)->GetStaticMethodID(e, c, "onNativeActivated", "()V");
+    resize_event = (*e)->GetStaticMethodID(e, c, "onNativeResize", "(II)V");
     JNINativeMethod dm[] = {
         {"nativeInit", "(Ljava/lang/ref/WeakReference;Landroid/os/MessageQueue;I)J", display_init},
         {"nativeDispose", "(J)V", display_dispose},

@@ -616,7 +616,18 @@ static void environment(const fs::path &root) {
   env("HYBRIS_EGLPLATFORM", "wayland");
   env("EXTERNAL_STORAGE", "/home/art/data/shared");
   env("XDG_RUNTIME_DIR", "/run/user/" + std::to_string(getuid()));
-  env("WAYLAND_DISPLAY", "../../display/wayland-0");
+  const char *custom_wl = getenv("SAILDROID_WAYLAND_DISPLAY");
+  if (custom_wl && *custom_wl) {
+    env("WAYLAND_DISPLAY", custom_wl);
+  } else {
+    const char *proj = getenv("SAILDROID_PROJECTION");
+    const char *existing_wl = getenv("WAYLAND_DISPLAY");
+    if (proj && !strcmp(proj, "1") && existing_wl && *existing_wl) {
+      env("WAYLAND_DISPLAY", existing_wl);
+    } else {
+      env("WAYLAND_DISPLAY", "../../display/wayland-0");
+    }
+  }
 }
 static bool valid(const std::string &s) {
   return valid_package_ident(s);
@@ -949,9 +960,11 @@ int sd_host_post_fork_setup(
       throw std::runtime_error("Missing package");
     is_fg_activity_subprocess = !activity.empty();
 
+    const char *proj_env = getenv("SAILDROID_PROJECTION");
+    const bool is_car_projection = (proj_env && !strcmp(proj_env, "1") && process.empty() && package.rfind("org.saildroid.", 0) != 0);
     instance =
         package +
-        (process.empty() ? "" : ".service." + sha(process).substr(0, 16));
+        (is_car_projection ? ".car" : (process.empty() ? "" : ".service." + sha(process).substr(0, 16)));
     connect_manager(root);
     Json app = app_record(package);
     std::string id = "org.saildroid.app.p" + sha(package).substr(0, 20),
@@ -960,6 +973,8 @@ int sd_host_post_fork_setup(
     if (setsid() < 0 && getpgrp() != getpid())
       throw std::runtime_error("Cannot establish host process group");
     fs::path app_rt = app_runtime_dir(package);
+    const char *wl_env = getenv("SAILDROID_WAYLAND_DISPLAY");
+    std::string current_wl = (wl_env && *wl_env) ? std::string(wl_env) : std::string("../../display/wayland-0");
     Json record = {{"package", package},
                    {"role", role},
                    {"service", service},
@@ -971,6 +986,7 @@ int sd_host_post_fork_setup(
                    {"owner_launch_id", owner},
                    {"component", root.string()},
                    {"app_id", id},
+                   {"wayland_display", current_wl},
                    {"socket", (app_rt /
                                ("window-" + launch.substr(0, 20) + ".sock"))
                                   .string()}};
@@ -1337,7 +1353,25 @@ int main(int argc, char **argv) {
         action = a;
       else if (a == "--debug-log")
         env("SAILDROID_ANDROID_LOG_STDERR", "1");
-      else if (a.empty() || a[0] != '-') {
+      else if (a == "--projection") {
+        env("SAILDROID_PROJECTION", "1");
+        env("SAILDROID_USE_ZYGOTE", "0");
+      } else if (a == "--wayland-display") {
+        std::string wd = value();
+        env("SAILDROID_WAYLAND_DISPLAY", wd);
+        env("SAILDROID_PROJECTION", "1");
+        env("SAILDROID_USE_ZYGOTE", "0");
+      } else if (a == "--display-size") {
+        std::string sz = value();
+        auto x = sz.find('x');
+        if (x == std::string::npos) x = sz.find('X');
+        if (x == std::string::npos || x == 0 || x + 1 >= sz.size())
+          throw std::runtime_error("Invalid --display-size, expected WxH: " + sz);
+        env("SAILDROID_DISPLAY_WIDTH", sz.substr(0, x));
+        env("SAILDROID_DISPLAY_HEIGHT", sz.substr(x + 1));
+      } else if (a == "--display-density") {
+        env("SAILDROID_DISPLAY_DENSITY", value());
+      } else if (a.empty() || a[0] != '-') {
         if (!install.empty())
           throw std::runtime_error("Only one APK source is accepted");
         install = a;
@@ -1452,9 +1486,11 @@ int main(int argc, char **argv) {
     if (!receiver.empty() && (!valid_component(receiver) || !service.empty() || !activity.empty() || !provider.empty() || process.empty() ||
                               (owner.empty() && action.empty())))
       throw std::runtime_error("Receiver process ownership required");
+    const char *proj_env = getenv("SAILDROID_PROJECTION");
+    const bool is_car_projection = (proj_env && !strcmp(proj_env, "1") && process.empty() && package.rfind("org.saildroid.", 0) != 0);
     instance =
         package +
-        (process.empty() ? "" : ".service." + sha(process).substr(0, 16));
+        (is_car_projection ? ".car" : (process.empty() ? "" : ".service." + sha(process).substr(0, 16)));
     if (broker && action.empty()) {
       connect_manager(root);
       fs::path broker_exe = root / "libexec/saildroid-binder-broker";
@@ -1627,6 +1663,8 @@ int main(int argc, char **argv) {
     if (setsid() < 0 && getpgrp() != getpid())
       throw std::runtime_error("Cannot establish host process group");
     fs::path app_rt = app_runtime_dir(package);
+    const char *wl_env = getenv("SAILDROID_WAYLAND_DISPLAY");
+    std::string current_wl = (wl_env && *wl_env) ? std::string(wl_env) : std::string("../../display/wayland-0");
     Json record = {{"package", package},
                    {"role", role},
                    {"service", service},
@@ -1638,6 +1676,7 @@ int main(int argc, char **argv) {
                    {"owner_launch_id", owner},
                    {"component", root.string()},
                    {"app_id", id},
+                   {"wayland_display", current_wl},
                    {"socket", (app_rt /
                                ("window-" + launch.substr(0, 20) + ".sock"))
                                   .string()}};

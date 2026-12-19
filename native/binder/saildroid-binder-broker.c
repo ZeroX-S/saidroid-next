@@ -99,6 +99,7 @@ struct sensor_conn {
     int receive_fd;
     int send_fd;
     uint32_t enabled_mask;
+    int32_t interval_ms[MAX_HOST_SENSORS];
 };
 
 struct ctrl_client {
@@ -714,7 +715,9 @@ enum sfw_fmt {
     SFW_FMT_ACCEL = 1,    /* 24B: u64 ts_us, f32 x,y,z (mG), i32 pad */
     SFW_FMT_GYRO = 2,     /* 24B: u64 ts_us, f32 x,y,z (mdeg/s), i32 pad */
     SFW_FMT_MAG = 3,      /* 40B: u64 ts_us, i32 x,y,z (nT), i32 rx,ry,rz, i32 lvl, i32 pad */
-    SFW_FMT_ROT = 4,      /* 24B: u64 ts_us, f32 x,y,z (deg), i32 pad */
+    SFW_FMT_COMPASS = 4,  /* 24B: u64 ts_us, i32 headings[3], i32 level */
+    SFW_FMT_ROT = 9,      /* legacy fallback without compasssensor */
+    SFW_FMT_VECTOR = 8,   /* virtual, shares compass and accelerometer */
     SFW_FMT_ALS = 5,      /* 16B: u64 ts_us, u32 lux, u32 pad */
     SFW_FMT_PROX = 6,     /* 16B: u64 ts_us, u32 val, u8 within, u8 pad[3] */
     SFW_FMT_PRESSURE = 7, /* 16B: u64 ts_us, u32 pressure_pa, u32 pad */
@@ -890,6 +893,13 @@ static void *sfw_dbus_call(const char *path, const char *iface, const char *meth
     return rep;
 }
 
+/* Keep the broker libc-only on systems without sensorfw. */
+static float (*angle2)(float, float);
+static float (*rootf)(float);
+static float (*sine)(float), (*cosine)(float);
+static int compass_slot = -1, accel_slot = -1, vector_slot = -1;
+static struct sd_asensor_event gravity;
+
 static void sfw_add_sensor(const char *plugin) {
     if (g_host_sensor_count >= MAX_HOST_SENSORS || !plugin) {
         return;
@@ -914,13 +924,17 @@ static void sfw_add_sensor(const char *plugin) {
         s.max_range = 4900.0f; s.resolution = 0.1f; s.power_ma = 0.5f;
         s.min_delay_us = 20000; s.max_delay_us = 1000000; s.flags = 0U;
         s.fmt = SFW_FMT_MAG; s.rec_size = 40U;
-    } else if (strcmp(plugin, "rotationsensor") == 0) {
+    } else if (!strcmp(plugin, "compasssensor") || !strcmp(plugin, "rotationsensor")) {
         s.handle = 3; s.android_type = 3;
-        s.plugin = "rotationsensor"; s.dbus_iface = "local.RotationSensor";
+        s.plugin = "compasssensor"; s.dbus_iface = "local.CompassSensor";
         s.name = "Sailfish Orientation"; s.string_type = "android.sensor.orientation";
         s.max_range = 360.0f; s.resolution = 0.1f; s.power_ma = 0.5f;
         s.min_delay_us = 20000; s.max_delay_us = 1000000; s.flags = 0U;
-        s.fmt = SFW_FMT_ROT; s.rec_size = 24U;
+        s.fmt = SFW_FMT_COMPASS; s.rec_size = 24U;
+        if (!strcmp(plugin, "rotationsensor")) {
+            s.plugin = "rotationsensor"; s.dbus_iface = "local.RotationSensor";
+            s.fmt = SFW_FMT_ROT;
+        }
     } else if (strcmp(plugin, "gyroscopesensor") == 0) {
         s.handle = 4; s.android_type = 4;
         s.plugin = "gyroscopesensor"; s.dbus_iface = "local.GyroscopeSensor";
@@ -957,6 +971,8 @@ static void sfw_add_sensor(const char *plugin) {
             return;
         }
     }
+    if (s.fmt == SFW_FMT_ACCEL) accel_slot = (int)g_host_sensor_count;
+    if (s.fmt == SFW_FMT_COMPASS) compass_slot = (int)g_host_sensor_count;
     g_host_sensors[g_host_sensor_count++] = s;
 }
 
@@ -974,17 +990,39 @@ static void sensorfw_discover_once(void) {
     if (!rep) {
         return;
     }
+    bool has_rotation = false;
     struct sd_dbus_iter it, sub;
     if (g_dbus.iter_init(rep, &it) && g_dbus.iter_get_arg_type(&it) == 'a') {
         g_dbus.iter_recurse(&it, &sub);
         while (g_dbus.iter_get_arg_type(&sub) == 's') {
             const char *name = NULL;
             g_dbus.iter_get_basic(&sub, &name);
+            if (name && !strcmp(name, "rotationsensor")) has_rotation = true;
             sfw_add_sensor(name);
             g_dbus.iter_next(&sub);
         }
     }
     g_dbus.msg_unref(rep);
+    if (compass_slot < 0 && has_rotation) sfw_add_sensor("rotationsensor");
+    if (compass_slot >= 0 && accel_slot >= 0 && g_host_sensor_count < MAX_HOST_SENSORS) {
+        void *math = dlopen("libm.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (math) {
+            angle2 = dlsym(math, "atan2f");
+            rootf = dlsym(math, "sqrtf");
+            sine = dlsym(math, "sinf");
+            cosine = dlsym(math, "cosf");
+        }
+        if (angle2 && rootf && sine && cosine) {
+            vector_slot = (int)g_host_sensor_count++;
+            g_host_sensors[vector_slot] = (struct host_sensor){
+                .handle = 11, .android_type = 11, .name = "Sailfish Rotation Vector",
+                .string_type = "android.sensor.rotation_vector", .fmt = SFW_FMT_VECTOR,
+                .max_range = 1.f, .resolution = 0.0001f, .power_ma = 0.75f,
+                .min_delay_us = 20000, .max_delay_us = 1000000,
+                .sock_fd = -1, .session_id = -1
+            };
+        }
+    }
     if (g_host_sensor_count > 0U) {
         fprintf(stderr, "SDSENSOR=discovered|backend=sensorfw|count=%zu\n",
                 g_host_sensor_count);
@@ -1081,6 +1119,7 @@ static void sfw_push_initial_onchange(size_t slot, const struct sensor_conn *con
 }
 
 static void sfw_stop_stream(size_t slot) {
+    if ((int)slot == accel_slot) gravity.timestamp = 0;
     struct host_sensor *s = &g_host_sensors[slot];
     if (s->sock_fd >= 0) {
         if (g_epoll_fd >= 0) {
@@ -1212,16 +1251,81 @@ static bool sfw_start_stream(size_t slot, int32_t interval_ms) {
 }
 
 static void sensorfw_sync_active_streams(void) {
-    uint32_t combined = 0U;
-    for (size_t i = 0; i < g_sensor_conn_count; i++) {
-        combined |= g_sensor_conns[i].enabled_mask;
-    }
+    /* Shared sources run at the fastest active subscriber's rate. */
     for (size_t slot = 0; slot < g_host_sensor_count; slot++) {
-        bool want = (combined & (1U << slot)) != 0U;
-        if (!want && (g_host_sensors[slot].sock_fd >= 0 || g_host_sensors[slot].session_id >= 0)) {
+        struct host_sensor *s = &g_host_sensors[slot];
+        if (s->session_id < 0) continue;
+        uint32_t mask = 1U << slot;
+        if (vector_slot >= 0 && ((int)slot == accel_slot || (int)slot == compass_slot))
+            mask |= (1U << compass_slot) | (1U << vector_slot);
+        int32_t fastest = INT32_MAX;
+        for (size_t i = 0; i < g_sensor_conn_count; i++) {
+            struct sensor_conn *conn = &g_sensor_conns[i];
+            for (size_t j = 0; j < g_host_sensor_count; j++)
+                if ((conn->enabled_mask & mask & (1U << j)) && conn->interval_ms[j] < fastest)
+                    fastest = conn->interval_ms[j];
+        }
+        if (fastest == INT32_MAX) {
             sfw_stop_stream(slot);
+        } else if (fastest != s->interval_ms) {
+            char path[96];
+            snprintf(path, sizeof(path), "/SensorManager/%s", s->plugin);
+            const void *args[] = { &s->session_id, &fastest };
+            void *r = sfw_dbus_call(path, s->dbus_iface, "setInterval", "ii", args);
+            if (r) {
+                s->interval_ms = fastest;
+                g_dbus.msg_unref(r);
+            }
         }
     }
+}
+
+static int32_t sfw_interval(int64_t ns) {
+    if (ns <= 0) return 50;
+    if (ns < 10000000LL) return 10;
+    if (ns > 1000000000LL) return 1000;
+    return (int32_t)(ns / 1000000LL);
+}
+
+static int8_t sfw_accuracy(const uint8_t *field) {
+    int32_t level;
+    memcpy(&level, field, sizeof(level));
+    return level >= 0 && level <= 3 ? (int8_t)level : 0;
+}
+
+static void sfw_heading(struct sd_asensor_event *ev, const uint8_t *rec) {
+    int32_t degrees;
+    memcpy(&degrees, rec + 8, 4);
+    if (degrees < 0 || degrees > 360) return;
+    const float rad = 0.01745329252f;
+    ev->u.vec.x = (float)(degrees % 360);
+    ev->u.vec.status = sfw_accuracy(rec + 20);
+    if (vector_slot < 0) {
+        sfw_broadcast_event(compass_slot, ev);
+        return;
+    }
+    if (!gravity.timestamp || ev->timestamp - gravity.timestamp > 2000000000LL) return;
+    float x = gravity.u.vec.x, y = gravity.u.vec.y, z = gravity.u.vec.z;
+    if (!(x*x + y*y + z*z > 1.f)) return;
+    float pitch = angle2(-y, rootf(x*x + z*z));
+    float roll = angle2(-x, z);
+    ev->u.vec.y = pitch / rad;
+    ev->u.vec.z = roll / rad;
+    sfw_broadcast_event(compass_slot, ev);
+
+    /* Android device-to-world rotation Rz(-azimuth) Rx(-pitch) Ry(roll). */
+    float a = -ev->u.vec.x * rad / 2, b = -pitch / 2, c = roll / 2;
+    float sa = sine(a), ca = cosine(a), sb = sine(b), cb = cosine(b);
+    float sc = sine(c), cc = cosine(c);
+    ev->sensor = ev->type = 11;
+    ev->u.data[0] = ca*sb*cc - sa*cb*sc;
+    ev->u.data[1] = ca*cb*sc + sa*sb*cc;
+    ev->u.data[2] = sa*cb*cc + ca*sb*sc;
+    ev->u.data[3] = ca*cb*cc - sa*sb*sc;
+    if (ev->u.data[3] < 0)
+        for (int i = 0; i < 4; ++i) ev->u.data[i] = -ev->u.data[i];
+    ev->u.data[4] = -1.f; /* no heading uncertainty estimate */
+    sfw_broadcast_event(vector_slot, ev);
 }
 
 static void sfw_decode_and_broadcast(size_t slot, const uint8_t *rec) {
@@ -1244,6 +1348,7 @@ static void sfw_decode_and_broadcast(size_t slot, const uint8_t *rec) {
         ev.u.vec.y = y * k;
         ev.u.vec.z = z * k;
         ev.u.vec.status = 3;
+        gravity = ev;
     } else if (s->fmt == SFW_FMT_GYRO) {
         float x = 0.0f, y = 0.0f, z = 0.0f;
         memcpy(&x, rec + 8, 4);
@@ -1264,16 +1369,13 @@ static void sfw_decode_and_broadcast(size_t slot, const uint8_t *rec) {
         ev.u.vec.x = (float)x * 0.001f;
         ev.u.vec.y = (float)y * 0.001f;
         ev.u.vec.z = (float)z * 0.001f;
-        ev.u.vec.status = 3;
+        ev.u.vec.status = sfw_accuracy(rec + 32);
     } else if (s->fmt == SFW_FMT_ROT) {
-        float x = 0.0f, y = 0.0f, z = 0.0f;
-        memcpy(&x, rec + 8, 4);
-        memcpy(&y, rec + 12, 4);
-        memcpy(&z, rec + 16, 4);
-        ev.u.vec.x = x;
-        ev.u.vec.y = y;
-        ev.u.vec.z = z;
+        memcpy(ev.u.data, rec + 8, 3 * sizeof(float));
         ev.u.vec.status = 3;
+    } else if (s->fmt == SFW_FMT_COMPASS) {
+        sfw_heading(&ev, rec);
+        return;
     } else if (s->fmt == SFW_FMT_ALS) {
         uint32_t lux = 0;
         memcpy(&lux, rec + 8, 4);
@@ -1941,13 +2043,18 @@ static void handle_sensor_conn(const struct binder_transaction_data *txn,
         }
         int32_t rc = 0;
         if (enabled != 0) {
-            int32_t interval_ms = (sampling_ns > 0LL)
-                ? (int32_t)(sampling_ns / 1000000LL) : 50;
-            if (!sfw_start_stream((size_t)slot, interval_ms)) {
+            int32_t interval_ms = sfw_interval(sampling_ns);
+            bool fused = vector_slot >= 0 && (slot == compass_slot || slot == vector_slot);
+            if (!(fused ? sfw_start_stream(accel_slot, interval_ms) &&
+                          sfw_start_stream(compass_slot, interval_ms)
+                        : sfw_start_stream(slot, interval_ms))) {
+                sensorfw_sync_active_streams();
                 rc = -22;
             } else {
                 g_sensor_conns[idx].enabled_mask |= (1U << (unsigned)slot);
-                sfw_push_initial_onchange((size_t)slot, &g_sensor_conns[idx]);
+                g_sensor_conns[idx].interval_ms[slot] = interval_ms;
+                sensorfw_sync_active_streams();
+                if (!fused) sfw_push_initial_onchange((size_t)slot, &g_sensor_conns[idx]);
             }
         } else {
             g_sensor_conns[idx].enabled_mask &= ~(1U << (unsigned)slot);
@@ -1975,20 +2082,8 @@ static void handle_sensor_conn(const struct binder_transaction_data *txn,
             else *reply_status = STATUS_ERROR;
             return;
         }
-        struct host_sensor *s = &g_host_sensors[slot];
-        if (s->session_id >= 0) {
-            int32_t interval_ms = (sampling_ns > 0LL)
-                ? (int32_t)(sampling_ns / 1000000LL) : 50;
-            if (interval_ms < 10) interval_ms = 10;
-            if (interval_ms > 1000) interval_ms = 1000;
-            s->interval_ms = interval_ms;
-            char obj_path[96];
-            snprintf(obj_path, sizeof(obj_path), "/SensorManager/%s", s->plugin);
-            int32_t sid = s->session_id;
-            const void *int_args[2] = { &sid, &interval_ms };
-            void *r = sfw_dbus_call(obj_path, s->dbus_iface, "setInterval", "ii", int_args);
-            if (r) g_dbus.msg_unref(r);
-        }
+        g_sensor_conns[idx].interval_ms[slot] = sfw_interval(sampling_ns);
+        sensorfw_sync_active_streams();
         if (pout_write_i32(reply, 0)) *send_parcel = true;
         else *reply_status = STATUS_ERROR;
         return;

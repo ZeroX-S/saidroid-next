@@ -115,65 +115,101 @@ static jstring jstring_from_utf8(JNIEnv *e, const std::string &utf8) {
   return result;
 }
 
-static bool query_geoclue_provider(GDBusConnection *bus, const char *service,
-                                   const char *path, bool fine, double out[9]) {
-  GError *e = nullptr;
-  // Geoclue 0.12 requires AddReference + optional SetOptions before GetPosition.
-  // Keep a short-lived reference cached across consecutive polls (15s TTL) so
-  // GPS lock is not torn down between updates.
-  static std::mutex ref_lock;
-  static std::string held_service;
-  static std::string held_path;
-  static std::chrono::steady_clock::time_point held_at;
-  bool added_ref = false;
+struct GeoclueProviderState {
+  const char *service;
+  const char *path;
+  bool held = false;
+  std::chrono::steady_clock::time_point last_used{};
+  std::chrono::steady_clock::time_point backoff_until{};
+};
+
+static std::mutex g_geoclue_lock;
+static GeoclueProviderState g_hybris_state{
+    "org.freedesktop.Geoclue.Providers.Hybris",
+    "/org/freedesktop/Geoclue/Providers/Hybris"};
+static GeoclueProviderState g_mlsdb_state{
+    "org.freedesktop.Geoclue.Providers.Mlsdb",
+    "/org/freedesktop/Geoclue/Providers/Mlsdb"};
+
+static bool is_dbus_timeout_error(const GError *e) {
+  if (!e) return false;
+  if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_TIMED_OUT)) return true;
+  if (g_error_matches(e, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY)) return true;
+  if (g_error_matches(e, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT)) return true;
+  return false;
+}
+
+static void release_geoclue_provider_locked(GDBusConnection *bus,
+                                            GeoclueProviderState &st) {
+  if (!st.held) return;
+  st.held = false;
+  if (!bus) return;
+  g_dbus_connection_call(
+      bus, st.service, st.path, "org.freedesktop.Geoclue", "RemoveReference",
+      nullptr, nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 800, nullptr, nullptr,
+      nullptr);
+}
+
+static bool query_geoclue_provider(GDBusConnection *bus,
+                                   GeoclueProviderState &st, bool fine,
+                                   double out[10]) {
+  auto now = std::chrono::steady_clock::now();
+  bool need_add_ref = false;
   {
-    std::lock_guard<std::mutex> g(ref_lock);
-    auto now = std::chrono::steady_clock::now();
-    bool already = (held_service == service && held_path == path &&
-                    (now - held_at) < std::chrono::seconds(15));
-    if (!already) {
-      if (!held_service.empty()) {
-        g_dbus_connection_call(
-            bus, held_service.c_str(), held_path.c_str(),
-            "org.freedesktop.Geoclue", "RemoveReference",
-            nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, nullptr, nullptr);
-        held_service.clear();
-        held_path.clear();
-      }
-      GVariant *ref_res = g_dbus_connection_call_sync(
-          bus, service, path, "org.freedesktop.Geoclue", "AddReference",
-          nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &e);
-      if (ref_res) {
-        added_ref = true;
-        held_service = service;
-        held_path = path;
-        held_at = now;
-        g_variant_unref(ref_res);
-      } else {
-        g_clear_error(&e);
-      }
+    std::lock_guard<std::mutex> g(g_geoclue_lock);
+    if (st.backoff_until > now) {
+      return false;
+    }
+    if (!st.held) {
+      need_add_ref = true;
     } else {
-      held_at = now;
+      st.last_used = now;
     }
   }
-  if (added_ref) {
+
+  GError *e = nullptr;
+  if (need_add_ref) {
+    GVariant *ref_res = g_dbus_connection_call_sync(
+        bus, st.service, st.path, "org.freedesktop.Geoclue", "AddReference",
+        nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &e);
+    if (!ref_res) {
+      bool timed_out = is_dbus_timeout_error(e);
+      g_clear_error(&e);
+      if (timed_out) {
+        std::lock_guard<std::mutex> g(g_geoclue_lock);
+        st.backoff_until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+      }
+      return false;
+    }
+    g_variant_unref(ref_res);
+    {
+      std::lock_guard<std::mutex> g(g_geoclue_lock);
+      st.held = true;
+      st.last_used = now;
+    }
     GVariantBuilder opts;
     g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&opts, "{sv}", "UpdateInterval", g_variant_new_uint32(1000));
     g_variant_builder_add(&opts, "{sv}", "AccuracyLevel", g_variant_new_int32(fine ? 6 : 4));
     GVariant *opt_res = g_dbus_connection_call_sync(
-        bus, service, path, "org.freedesktop.Geoclue", "SetOptions",
+        bus, st.service, st.path, "org.freedesktop.Geoclue", "SetOptions",
         g_variant_new("(a{sv})", &opts), nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, &e);
     if (opt_res) g_variant_unref(opt_res);
     else g_clear_error(&e);
   }
 
   GVariant *res = g_dbus_connection_call_sync(
-      bus, service, path, "org.freedesktop.Geoclue.Position", "GetPosition",
-      nullptr, G_VARIANT_TYPE("(iiddd(idd))"), G_DBUS_CALL_FLAGS_NONE, 2000,
+      bus, st.service, st.path, "org.freedesktop.Geoclue.Position", "GetPosition",
+      nullptr, G_VARIANT_TYPE("(iiddd(idd))"), G_DBUS_CALL_FLAGS_NONE, 1500,
       nullptr, &e);
   if (!res) {
+    bool timed_out = is_dbus_timeout_error(e);
     g_clear_error(&e);
+    if (timed_out) {
+      std::lock_guard<std::mutex> g(g_geoclue_lock);
+      st.held = false;
+      st.backoff_until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    }
     return false;
   }
   gint32 fields = 0, timestamp = 0, acc_level = 0;
@@ -193,10 +229,11 @@ static bool query_geoclue_provider(GDBusConnection *bus, const char *service,
   out[6] = 0.0;
   out[7] = 0.0;
   out[8] = 0.0;
+  out[9] = fine ? 1.0 : 0.0;
 
   // Query optional Velocity interface (speed in knots per Geoclue 0.12 spec, direction in degrees).
   GVariant *vel = g_dbus_connection_call_sync(
-      bus, service, path, "org.freedesktop.Geoclue.Velocity", "GetVelocity",
+      bus, st.service, st.path, "org.freedesktop.Geoclue.Velocity", "GetVelocity",
       nullptr, G_VARIANT_TYPE("(iiddd)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 500,
       nullptr, &e);
   if (vel) {
@@ -243,23 +280,55 @@ Java_org_saildroid_host_HostApi_locationGetPosition(JNIEnv *e, jclass,
                                                     jboolean fine) {
   GDBusConnection *bus = get_bus(G_BUS_TYPE_SESSION);
   if (!bus) return nullptr;
-  double pos[9] = {};
-  bool got = false;
+  double hybris_pos[10] = {};
+  double mlsdb_pos[10] = {};
+  bool got_hybris = false;
+  bool got_mlsdb = false;
+  const double now_sec = static_cast<double>(time(nullptr));
+
   if (fine == JNI_TRUE) {
-    got = query_geoclue_provider(
-        bus, "org.freedesktop.Geoclue.Providers.Hybris",
-        "/org/freedesktop/Geoclue/Providers/Hybris", true, pos);
+    got_hybris = query_geoclue_provider(bus, g_hybris_state, true, hybris_pos);
   }
-  if (!got) {
-    got = query_geoclue_provider(
-        bus, "org.freedesktop.Geoclue.Providers.Mlsdb",
-        "/org/freedesktop/Geoclue/Providers/Mlsdb", false, pos);
+  bool hybris_fresh = got_hybris && hybris_pos[1] > 1000000000.0 &&
+                      std::fabs(now_sec - hybris_pos[1]) <= 30.0;
+  bool hybris_good = hybris_fresh && hybris_pos[5] <= 50.0;
+
+  if (!hybris_good) {
+    got_mlsdb = query_geoclue_provider(bus, g_mlsdb_state, false, mlsdb_pos);
   }
   g_object_unref(bus);
-  if (!got) return nullptr;
-  jdoubleArray arr = e->NewDoubleArray(9);
-  if (arr) e->SetDoubleArrayRegion(arr, 0, 9, pos);
+
+  const double *chosen = nullptr;
+  if (hybris_good) {
+    chosen = hybris_pos;
+  } else if (got_mlsdb && got_hybris) {
+    // Prefer Mlsdb when Hybris is stale (>30s) or has worse horizontal accuracy.
+    if (!hybris_fresh || mlsdb_pos[5] < hybris_pos[5]) {
+      chosen = mlsdb_pos;
+    } else {
+      chosen = hybris_pos;
+    }
+  } else if (got_hybris) {
+    chosen = hybris_pos;
+  } else if (got_mlsdb) {
+    chosen = mlsdb_pos;
+  }
+
+  if (!chosen) return nullptr;
+  jdoubleArray arr = e->NewDoubleArray(10);
+  if (arr) e->SetDoubleArrayRegion(arr, 0, 10, chosen);
   return arr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_locationRelease(JNIEnv *, jclass) {
+  GDBusConnection *bus = get_bus(G_BUS_TYPE_SESSION);
+  {
+    std::lock_guard<std::mutex> g(g_geoclue_lock);
+    release_geoclue_provider_locked(bus, g_hybris_state);
+    release_geoclue_provider_locked(bus, g_mlsdb_state);
+  }
+  if (bus) g_object_unref(bus);
 }
 
 // ---------------------------------------------------------------------------

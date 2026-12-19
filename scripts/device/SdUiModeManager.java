@@ -65,11 +65,16 @@ public final class SdUiModeManager implements InvocationHandler {
         return UiModeManager.MODE_NIGHT_NO;
     }
 
+    public static boolean isCarMode() {
+        return "1".equals(System.getenv("SAILDROID_PROJECTION"));
+    }
+
     public static int effectiveUiMode() {
         int night = currentNightMode() == UiModeManager.MODE_NIGHT_YES
                 ? Configuration.UI_MODE_NIGHT_YES
                 : Configuration.UI_MODE_NIGHT_NO;
-        return Configuration.UI_MODE_TYPE_NORMAL | night;
+        int type = isCarMode() ? Configuration.UI_MODE_TYPE_CAR : Configuration.UI_MODE_TYPE_NORMAL;
+        return type | night;
     }
 
     public static void refreshFromHost() {
