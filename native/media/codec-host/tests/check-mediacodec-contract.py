@@ -11,12 +11,18 @@ HARNESS = r'''
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
+bool sd_codec_reap_killed_bounded(pid_t child, int *status, int grace_ms);
 void *sd_AMediaFormat_new(void);
 void sd_AMediaFormat_delete(void *);
 void sd_AMediaFormat_setString(void *, const char *, const char *);
@@ -72,7 +78,36 @@ static std::vector<uint8_t> generate_encoded_packet(const char *pipeline_desc) {
   return out;
 }
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 4 && !strcmp(argv[1], "--codec-probe")) {
+    if (getenv("SD_TEST_HANG_PROBE")) {
+      sleep(30);
+      _exit(0);
+    }
+    sd_codec_probe_child(argv[2], argv[3]);
+  }
+  if (argc == 2 && !strcmp(argv[1], "--test-bounded-reap")) {
+    // Simulate a child wedged in uninterruptible D-state that does not exit
+    // within the post-SIGKILL grace window: bounded reap MUST return false
+    // promptly instead of hanging in blocking waitpid(0).
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      sleep(30);
+      _exit(0);
+    }
+    int status = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    bool reaped = sd_codec_reap_killed_bounded(pid, &status, 40);
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    assert(!reaped);
+    assert(elapsed >= 30 && elapsed < 1000);
+    kill(pid, SIGKILL);
+    assert(sd_codec_reap_killed_bounded(pid, &status, 500));
+    std::cout << "BOUNDED_REAP=PASS|elapsed_ms=" << elapsed << "\n";
+    return 0;
+  }
   std::string inv_json = sd_codec_inventory_json();
   std::cout << inv_json << "\n";
   assert(inv_json.find("\"schema\":\"saildroid-codec-inventory-v1\"") != std::string::npos);
@@ -251,6 +286,21 @@ def main():
         inv = json.loads(lines[0])
         assert inv['schema'] == 'saildroid-codec-inventory-v1', inv
         assert any(ln.startswith('MEDIACODEC_CONTRACT=PASS|') for ln in lines), out
+
+        # Verify bounded post-SIGKILL reap never hangs on an unkillable child.
+        reap_out = subprocess.check_output([str(exe), '--test-bounded-reap'], text=True, timeout=5)
+        assert 'BOUNDED_REAP=PASS|' in reap_out, reap_out
+
+        # Verify a hung --codec-probe child times out cleanly instead of hanging startup.
+        hang_env = dict(os.environ, SD_TEST_HANG_PROBE='1', SAILDROID_CODEC_PROBE_TIMEOUT_MS='150')
+        hang_res = subprocess.run([str(exe)], env=hang_env, capture_output=True, text=True, timeout=5)
+        assert hang_res.returncode == 0, hang_res.stderr
+        hang_lines = [ln.strip() for ln in hang_res.stdout.splitlines() if ln.strip()]
+        assert json.loads(hang_lines[0])['schema'] == 'saildroid-codec-inventory-v1', hang_res.stdout
+        if os.environ.get('GST_PLUGIN_PATH_1_0'):
+            assert 'SDCODEC=plugin_probe_failed|' in hang_res.stderr and 'reason=timeout' in hang_res.stderr, (
+                hang_res.stderr
+            )
         print(lines[-1])
 
 

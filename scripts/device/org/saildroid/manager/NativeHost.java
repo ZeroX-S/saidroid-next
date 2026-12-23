@@ -18,6 +18,8 @@ final class NativeHost {
     private static volatile Method mSensorsAvailable;
     private static volatile Method mBluetoothSnapshot;
     private static volatile Method mNgfAvailable;
+    private static volatile Method mFingerprintDetected;
+    private static volatile Method mFingerprintEnrolled;
     private static volatile Method mForceStopPackage;
 
     private NativeHost() {}
@@ -164,6 +166,33 @@ final class NativeHost {
             return Boolean.TRUE.equals(m.invoke(null));
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    static boolean fingerprintHardwareDetectedSafe() {
+        try {
+            Method m = mFingerprintDetected;
+            if (m == null) {
+                m = hostApiClass().getMethod("fingerprintHardwareDetected");
+                mFingerprintDetected = m;
+            }
+            return Boolean.TRUE.equals(m.invoke(null));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static int fingerprintEnrolledCountSafe() {
+        try {
+            Method m = mFingerprintEnrolled;
+            if (m == null) {
+                m = hostApiClass().getMethod("fingerprintEnrolledNames");
+                mFingerprintEnrolled = m;
+            }
+            Object res = m.invoke(null);
+            return res instanceof String[] ? ((String[]) res).length : 0;
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 

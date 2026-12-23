@@ -27,11 +27,34 @@ public final class SdWebCookies extends CookieManager {
         }
     };
 
+    private static final Object INSTANCES_LOCK = new Object();
+    private static final ArrayList<java.lang.ref.WeakReference<SdWebCookies>> INSTANCES =
+            new ArrayList<java.lang.ref.WeakReference<SdWebCookies>>();
+
+    public static void flushAllSync() {
+        ArrayList<SdWebCookies> live = new ArrayList<SdWebCookies>();
+        synchronized (INSTANCES_LOCK) {
+            for (int i = INSTANCES.size() - 1; i >= 0; i--) {
+                SdWebCookies inst = INSTANCES.get(i).get();
+                if (inst == null) INSTANCES.remove(i);
+                else live.add(inst);
+            }
+        }
+        for (int i = 0; i < live.size(); i++) {
+            try { live.get(i).flushIfDirty(); } catch (Throwable ignored) {}
+        }
+    }
+
     private final Map<String, JSONObject> jar = new LinkedHashMap<String, JSONObject>();
     private final Map<String, ArrayList<JSONObject>> domainIndex = new HashMap<String, ArrayList<JSONObject>>();
+    private final java.util.HashSet<String> tombstones = new java.util.HashSet<String>();
     private final ArrayList<Listener> listeners = new ArrayList<Listener>();
     private final Object persistLock = new Object();
     private final File file;
+    private final File lockFile;
+    private long lastLoadedMtime = -1L;
+    private long lastLoadedLength = -1L;
+    private boolean clearAllSinceSync;
     private long version;
     private long dirtyGeneration;
     private long persistedGeneration;
@@ -53,23 +76,46 @@ public final class SdWebCookies extends CookieManager {
     }
 
     public SdWebCookies() {
-        File directory = new File(System.getProperty("saidroid.data", "/home/art/data/shared"), "saidroid-webview");
+        String dataRoot = System.getProperty("saidroid.data");
+        if (dataRoot == null || dataRoot.isEmpty()) dataRoot = System.getenv("SAILDROID_DATA_DIR");
+        if (dataRoot == null || dataRoot.isEmpty()) dataRoot = "/home/art/data/shared";
+        File directory = new File(dataRoot, "saidroid-webview");
         directory.mkdirs();
         file = new File(directory, "cookie-mirror.json");
+        lockFile = new File(directory, "cookie-mirror.lock");
+        synchronized (this) {
+            mergeFromDiskLocked(true);
+        }
+        synchronized (INSTANCES_LOCK) {
+            INSTANCES.add(new java.lang.ref.WeakReference<SdWebCookies>(this));
+        }
+    }
+
+    private void mergeFromDiskLocked(boolean initialLoad) {
         try {
-            if (file.isFile() && file.length() < 2 * 1024 * 1024) {
-                byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
-                JSONArray entries = new JSONArray(new String(bytes, StandardCharsets.UTF_8));
-                long nowSec = System.currentTimeMillis() / 1000L;
-                for (int i = 0; i < entries.length(); i++) {
-                    JSONObject c = entries.getJSONObject(i);
-                    if (c.optLong("expires", 0) == 0 || c.optLong("expires") > nowSec) {
+            if (!file.isFile() || file.length() >= 2 * 1024 * 1024) return;
+            long mtime = file.lastModified();
+            long len = file.length();
+            if (!initialLoad && mtime == lastLoadedMtime && len == lastLoadedLength) return;
+            byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+            JSONArray entries = new JSONArray(new String(bytes, StandardCharsets.UTF_8));
+            long nowSec = System.currentTimeMillis() / 1000L;
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject c = entries.getJSONObject(i);
+                long exp = c.optLong("expires", 0);
+                if (exp == 0 || exp > nowSec) {
+                    String k = key(c);
+                    if (initialLoad || (!jar.containsKey(k) && !tombstones.contains(k) && !clearAllSinceSync)) {
                         putIndexedLocked(c);
                     }
                 }
             }
+            lastLoadedMtime = mtime;
+            lastLoadedLength = len;
         } catch (Exception failure) {
-            System.err.println("SDWEBVIEW=cookie_store_read_failed|type=" + failure.getClass().getSimpleName());
+            if (initialLoad) {
+                System.err.println("SDWEBVIEW=cookie_store_read_failed|type=" + failure.getClass().getSimpleName());
+            }
         }
     }
 
@@ -132,22 +178,54 @@ public final class SdWebCookies extends CookieManager {
         return entries.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    private void writeSnapshotBytes(byte[] payload, long gen) {
+    private void writeSnapshotBytes(byte[] unusedPayload, long gen) {
         synchronized (persistLock) {
             if (gen < persistedGeneration) return;
+            java.io.RandomAccessFile raf = null;
+            java.nio.channels.FileLock flock = null;
             try {
-                File temp = new File(file.getParentFile(), ".cookie-mirror.tmp");
+                try {
+                    raf = new java.io.RandomAccessFile(lockFile, "rw");
+                    flock = raf.getChannel().lock();
+                } catch (java.nio.channels.OverlappingFileLockException sameJvm) {
+                    // Already locked in another thread inside this process; persistLock serializes us.
+                } catch (Throwable lockUnavailable) {
+                }
+                byte[] payload;
+                long actualGen;
+                synchronized (this) {
+                    if (!clearAllSinceSync) {
+                        mergeFromDiskLocked(false);
+                    }
+                    long[] outGen = new long[1];
+                    payload = serializeJarBytes(outGen);
+                    actualGen = Math.max(gen, outGen[0]);
+                    tombstones.clear();
+                    clearAllSinceSync = false;
+                }
+                File temp = new File(file.getParentFile(), ".cookie-mirror.tmp." + android.os.Process.myPid());
                 try (FileOutputStream out = new FileOutputStream(temp)) {
                     out.write(payload);
+                    out.getFD().sync();
                 }
                 temp.setReadable(false, false);
                 temp.setWritable(false, false);
                 temp.setReadable(true, true);
                 temp.setWritable(true, true);
-                if (!temp.renameTo(file)) throw new java.io.IOException("cookie mirror rename failed");
-                persistedGeneration = gen;
+                if (!temp.renameTo(file)) {
+                    temp.delete();
+                    throw new java.io.IOException("cookie mirror rename failed");
+                }
+                synchronized (this) {
+                    lastLoadedMtime = file.lastModified();
+                    lastLoadedLength = file.length();
+                }
+                persistedGeneration = actualGen;
             } catch (Exception failure) {
                 System.err.println("SDWEBVIEW=cookie_store_write_failed|type=" + failure.getClass().getSimpleName());
+            } finally {
+                if (flock != null) { try { flock.release(); } catch (Throwable ignored) {} }
+                if (raf != null) { try { raf.close(); } catch (Throwable ignored) {} }
             }
         }
     }
@@ -184,6 +262,14 @@ public final class SdWebCookies extends CookieManager {
         worker.start();
     }
 
+    private void flushIfDirty() {
+        long targetGen;
+        synchronized (this) {
+            if (persistedGeneration >= dirtyGeneration) return;
+            targetGen = dirtyGeneration;
+        }
+        writeSnapshotBytes(null, targetGen);
+    }
     private void persistImmediate() {
         long[] gen = new long[1];
         byte[] payload;
@@ -336,8 +422,14 @@ public final class SdWebCookies extends CookieManager {
                         .put("httpOnly", httpOnly)
                         .put("expires", expires)
                         .put("session", session);
-                if (expiredNow) removeIndexedLocked(key(item));
-                else putIndexedLocked(item);
+                String itemKey = key(item);
+                if (expiredNow) {
+                    removeIndexedLocked(itemKey);
+                    tombstones.add(itemKey);
+                } else {
+                    tombstones.remove(itemKey);
+                    putIndexedLocked(item);
+                }
                 version++;
                 operation = new JSONObject().put("op", "cookie_set").put("version", version).put("cookie", item);
                 schedulePersistLocked();
@@ -352,6 +444,9 @@ public final class SdWebCookies extends CookieManager {
 
     public synchronized String getCookie(String url) {
         if (url == null) return null;
+        if (!clearAllSinceSync) {
+            mergeFromDiskLocked(false);
+        }
         try {
             URI uri = normalizeUri(url);
             if (uri == null) return null;
@@ -410,10 +505,15 @@ public final class SdWebCookies extends CookieManager {
         boolean changed = false;
         JSONObject op = null;
         synchronized (this) {
+            if (!sessions) {
+                clearAllSinceSync = true;
+                tombstones.clear();
+            }
             Iterator<JSONObject> it = jar.values().iterator();
             while (it.hasNext()) {
                 JSONObject c = it.next();
                 if (!sessions || c.optLong("expires") == 0) {
+                    if (sessions) tombstones.add(key(c));
                     it.remove();
                     changed = true;
                 }

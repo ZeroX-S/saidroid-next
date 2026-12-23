@@ -332,3 +332,117 @@ int32_t bionic_AMediaCodec_setInputSurface(void *c, void *surface) {
     (void)c; (void)surface;
     return -10004;
 }
+
+/* ---- AMediaCrypto ---- */
+bool bionic_AMediaCrypto_isCryptoSchemeSupported(const uint8_t *uuid) {
+    MDK_CALL(bool, false, "sd_AMediaCrypto_isCryptoSchemeSupported", bool(*)(const uint8_t *), uuid);
+}
+bool bionic_AMediaCrypto_requiresSecureDecoderComponent(const char *mime) {
+    MDK_CALL(bool, false, "sd_AMediaCrypto_requiresSecureDecoderComponent", bool(*)(const char *), mime);
+}
+void *bionic_AMediaCrypto_new(const uint8_t *uuid, const void *initData, size_t initDataSize) {
+    MDK_CALL(void *, NULL, "sd_AMediaCrypto_new", void *(*)(const uint8_t *, const void *, size_t), uuid, initData, initDataSize);
+}
+void bionic_AMediaCrypto_delete(void *crypto) {
+    MDK_VOID("sd_AMediaCrypto_delete", void(*)(void *), crypto);
+}
+
+/* ---- AMediaDrm ---- */
+bool bionic_AMediaDrm_isCryptoSchemeSupported(const uint8_t *uuid, const char *mimeType) {
+    MDK_CALL(bool, false, "sd_AMediaDrm_isCryptoSchemeSupported", bool(*)(const uint8_t *, const char *), uuid, mimeType);
+}
+void *bionic_AMediaDrm_createByUUID(const uint8_t *uuid) {
+    MDK_CALL(void *, NULL, "sd_AMediaDrm_createByUUID", void *(*)(const uint8_t *), uuid);
+}
+void bionic_AMediaDrm_release(void *drm) {
+    MDK_VOID("sd_AMediaDrm_release", void(*)(void *), drm);
+}
+int32_t bionic_AMediaDrm_setOnEventListener(void *drm, void *listener) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_setOnEventListener", int32_t(*)(void *, void *), drm, listener);
+}
+int32_t bionic_AMediaDrm_openSession(void *drm, void *id) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_openSession", int32_t(*)(void *, void *), drm, id);
+}
+int32_t bionic_AMediaDrm_closeSession(void *drm, const void *id) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_closeSession", int32_t(*)(void *, const void *), drm, id);
+}
+int32_t bionic_AMediaDrm_getKeyRequest(void *drm, const void *scope, const uint8_t *init, size_t initSize,
+                                       const char *mimeType, int keyType, const void *optParams,
+                                       size_t numOptParams, const uint8_t **keyReq, size_t *keyReqSize) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_getKeyRequest",
+             int32_t(*)(void *, const void *, const uint8_t *, size_t, const char *, int,
+                        const void *, size_t, const uint8_t **, size_t *),
+             drm, scope, init, initSize, mimeType, keyType, optParams, numOptParams, keyReq, keyReqSize);
+}
+int32_t bionic_AMediaDrm_provideKeyResponse(void *drm, const void *scope, const uint8_t *resp,
+                                            size_t respSize, void *keySetId) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_provideKeyResponse",
+             int32_t(*)(void *, const void *, const uint8_t *, size_t, void *),
+             drm, scope, resp, respSize, keySetId);
+}
+int32_t bionic_AMediaDrm_restoreKeys(void *drm, const void *id, const void *keySetId) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_restoreKeys", int32_t(*)(void *, const void *, const void *), drm, id, keySetId);
+}
+int32_t bionic_AMediaDrm_removeKeys(void *drm, const void *id) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_removeKeys", int32_t(*)(void *, const void *), drm, id);
+}
+int32_t bionic_AMediaDrm_queryKeyStatus(void *drm, const void *id, void *keyStatus, size_t *numPairs) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_queryKeyStatus",
+             int32_t(*)(void *, const void *, void *, size_t *), drm, id, keyStatus, numPairs);
+}
+int32_t bionic_AMediaDrm_getProvisionRequest(void *drm, const uint8_t **req, size_t *reqSize, const char **url) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_getProvisionRequest",
+             int32_t(*)(void *, const uint8_t **, size_t *, const char **), drm, req, reqSize, url);
+}
+int32_t bionic_AMediaDrm_provideProvisionResponse(void *drm, const uint8_t *resp, size_t respSize) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_provideProvisionResponse",
+             int32_t(*)(void *, const uint8_t *, size_t), drm, resp, respSize);
+}
+int32_t bionic_AMediaDrm_getSecureStops(void *drm, void *stops, size_t *numStops) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_getSecureStops",
+             int32_t(*)(void *, void *, size_t *), drm, stops, numStops);
+}
+int32_t bionic_AMediaDrm_releaseSecureStops(void *drm, const void *ssRelease) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_releaseSecureStops",
+             int32_t(*)(void *, const void *), drm, ssRelease);
+}
+int32_t bionic_AMediaDrm_getPropertyString(void *drm, const char *name, const char **val) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_getPropertyString",
+             int32_t(*)(void *, const char *, const char **), drm, name, val);
+}
+int32_t bionic_AMediaDrm_getPropertyByteArray(void *drm, const char *name, void *val) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_getPropertyByteArray",
+             int32_t(*)(void *, const char *, void *), drm, name, val);
+}
+int32_t bionic_AMediaDrm_setPropertyString(void *drm, const char *name, const char *val) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_setPropertyString",
+             int32_t(*)(void *, const char *, const char *), drm, name, val);
+}
+int32_t bionic_AMediaDrm_setPropertyByteArray(void *drm, const char *name, const uint8_t *val, size_t valSize) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_setPropertyByteArray",
+             int32_t(*)(void *, const char *, const uint8_t *, size_t), drm, name, val, valSize);
+}
+int32_t bionic_AMediaDrm_encrypt(void *drm, const void *sid, const char *algo, uint8_t *kid,
+                                 uint8_t *iv, const uint8_t *in, uint8_t *out, size_t sz) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_encrypt",
+             int32_t(*)(void *, const void *, const char *, uint8_t *, uint8_t *, const uint8_t *, uint8_t *, size_t),
+             drm, sid, algo, kid, iv, in, out, sz);
+}
+int32_t bionic_AMediaDrm_decrypt(void *drm, const void *sid, const char *algo, uint8_t *kid,
+                                 uint8_t *iv, const uint8_t *in, uint8_t *out, size_t sz) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_decrypt",
+             int32_t(*)(void *, const void *, const char *, uint8_t *, uint8_t *, const uint8_t *, uint8_t *, size_t),
+             drm, sid, algo, kid, iv, in, out, sz);
+}
+int32_t bionic_AMediaDrm_sign(void *drm, const void *sid, const char *algo, uint8_t *kid,
+                              const uint8_t *msg, size_t msgSz, uint8_t *sig, size_t *sigSz) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_sign",
+             int32_t(*)(void *, const void *, const char *, uint8_t *, const uint8_t *, size_t, uint8_t *, size_t *),
+             drm, sid, algo, kid, msg, msgSz, sig, sigSz);
+}
+int32_t bionic_AMediaDrm_verify(void *drm, const void *sid, const char *algo, uint8_t *kid,
+                                const uint8_t *msg, size_t msgSz, const uint8_t *sig, size_t sigSz) {
+    MDK_CALL(int32_t, -10004, "sd_AMediaDrm_verify",
+             int32_t(*)(void *, const void *, const char *, uint8_t *, const uint8_t *, size_t, const uint8_t *, size_t),
+             drm, sid, algo, kid, msg, msgSz, sig, sigSz);
+}

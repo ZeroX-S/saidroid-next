@@ -43,6 +43,10 @@ final class SdHostNetworkObservation {
         appendSmallFile(sb, "/proc/net/if_inet6");
         File resolv = new File("/etc/resolv.conf");
         sb.append(resolv.lastModified()).append(':').append(resolv.length());
+        for (File file : new File[]{SdConnectivity.appProxyFile(), SdConnectivity.globalProxyFile()}) {
+            if (file != null && file.isFile())
+                sb.append('|').append(file.getPath()).append(':').append(file.lastModified()).append(':').append(file.length());
+        }
         return sb.toString();
     }
 

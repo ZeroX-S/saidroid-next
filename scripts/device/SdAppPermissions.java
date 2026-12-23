@@ -319,14 +319,21 @@ public final class SdAppPermissions {
             }
             if (!verified) throw new SecurityException("Missing manifest identity");
         } finally {
-            if (xml != null) xml.close();
-            assets.close();
+            if (xml != null) {
+                try { xml.close(); } catch (Throwable ignored) {}
+            }
+            // Avoid racing AssetManager.close() with FinalizerDaemon's ApkAssets.finalize();
+            // let GC finalize the native AssetManager handle cleanly (matching SdAppRegistry).
+            assets = null;
         }
     }
 
     public boolean holds(String permission) {
         if (permission == null) return true;
         if (!requested.contains(permission)) return false;
+        if (SdGmsPolicy.FAKE_SIGNATURE_PERMISSION.equals(permission)) {
+            return SdGmsPolicy.isFakeSignatureAllowed(owner);
+        }
         Integer protection = declarations.get(permission);
         if (protection == null) {
             protection = platformDeclarations.get(permission);
@@ -613,6 +620,7 @@ public final class SdAppPermissions {
         if ("android.permission.RECORD_AUDIO".equals(name)) return SdAudio.recordingAvailable();
         if ("android.permission.USE_SIP".equals(name)) return android.os.Build.VERSION.SDK_INT == 28 && SdSipService.available();
         if (FINE_LOCATION.equals(name) || COARSE_LOCATION.equals(name)) return locationBackendAvailable();
+        if ("android.permission.GET_ACCOUNTS".equals(name)) return true;
         boolean write = "android.permission.WRITE_EXTERNAL_STORAGE".equals(name);
         if (!write && !"android.permission.READ_EXTERNAL_STORAGE".equals(name)) return false;
         String shared = System.getenv("EXTERNAL_STORAGE");

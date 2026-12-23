@@ -1043,6 +1043,7 @@ class SdWindowHost {
         updateStatusBar(visible, width, height, lightIcons, bgColor);
     }
     public static void setDimLayer(int belowZ, float dimAmount) {}
+    public static void requestFrame() {}
     public static void stop() {}
     public static boolean moveTaskToBack() { return true; }
     public static void unmapIdle() { unmapIdleCount++; }
@@ -1056,11 +1057,16 @@ class SdWindowHost {
     public static int[] unpackCoverFd(int fd, int count) { return null; }
 }
 class SdUiModeManager {
+    public static boolean isCarMode() { return false; }
     public static int effectiveUiMode() { return android.content.res.Configuration.UI_MODE_TYPE_NORMAL | android.content.res.Configuration.UI_MODE_NIGHT_NO; }
 }
 class SdRuntime {
     public static void ensureUiHost() {}
     public static void ensureUiHost(boolean embedded) {}
+    public static void flushPendingPersistenceBeforeExit() {}
+}
+class SdGmsPolicy {
+    public static boolean isGmsPackage(String pkg) { return false; }
 }
 class SdRemoteActivities {
     interface Lifecycle {
@@ -1131,6 +1137,7 @@ class SdInstrumentation {
 }
 class SdServiceHost {
     public static void closeAll() {}
+    public static boolean hasLiveServices() { return false; }
 }
 class SdSurfaceStore {
     private static long nextId = 1;
@@ -1165,6 +1172,10 @@ class SdSurfaceViews {
 class SdViewDump {
     public static void dump() {}
     public static android.view.View windowView(Object client) { return null; }
+}
+class SdPower {
+    public static volatile boolean lastWindowKeepScreenOn;
+    public static void setWindowKeepScreenOn(boolean active) { lastWindowKeepScreenOn = active; }
 }
 ''',
     'org/saildroid/host/HostApi.java': r'''

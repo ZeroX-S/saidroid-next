@@ -1,5 +1,6 @@
 // Public opaque WebKit/GLib/libsoup C APIs. Qt and ART objects never cross ABI.
 #pragma once
+#include "qt56-compat.h"
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QHash>
@@ -32,8 +33,8 @@ struct List {void *data;List *next,*previous;};
 using Async=void(*)(void*,void*,void*);
 }
 class WebBoundary : public QObject {
-    using Emit=std::function<void(QJsonObject)>;
-    using Load=std::function<void(QJsonObject)>;
+    using Emit=std::function<void(const QJsonObject &)>;
+    using Load=std::function<void(const QJsonObject &)>;
     void *view=nullptr,*content=nullptr,*cookieManager=nullptr,*script=nullptr,*interceptScript=nullptr;
     Emit send;Load load;
     quint64 sequence=0;long long cookieVersion=0;int cookieWrites=0;
@@ -64,7 +65,7 @@ class WebBoundary : public QObject {
         auto confirm=SdWebApi::web<void(*)(void*,int)>("webkit_script_dialog_confirm_set_confirmed");
         auto close=SdWebApi::web<void(*)(void*)>("webkit_script_dialog_close");
         auto unref=SdWebApi::web<void(*)(void*)>("webkit_script_dialog_unref");
-        if(type&&type(dialog)==2&&answer.value("confirmed").toBool()&&setText){QByteArray text=answer.value("text").toString().toUtf8();setText(dialog,text.constData());}
+        if(type&&type(dialog)==2&&answer.value("confirmed").toBool()&&setText){QByteArray text=sdJsonStr(answer.value("text")).toUtf8();setText(dialog,text.constData());}
         else if(confirm&&type&&type(dialog)!=0&&type(dialog)!=2)confirm(dialog,answer.value("confirmed").toBool());
         if(close)close(dialog);
         if(unref)unref(dialog);
@@ -78,7 +79,7 @@ class WebBoundary : public QObject {
             QList<QByteArray> storage;
             std::vector<const char*> ptrs;
             for(const auto &v:files){
-                QByteArray p=v.toString().toUtf8();
+                QByteArray p=sdJsonStr(v).toUtf8();
                 if(!p.isEmpty())storage.append(p);
             }
             for(const auto &s:storage)ptrs.push_back(s.constData());
@@ -103,7 +104,7 @@ class WebBoundary : public QObject {
         bool multi=getMulti&&getMulti(req)!=0;
         const quint64 id=++sequence;
         fileChoosers.insert(id,ref(req));
-        send(QJsonObject{{"event","file_chooser"},{"id",double(id)},{"accept",accept},{"multiple",multi}});
+        send(sdJsonObj({{"event","file_chooser"},{"id",double(id)},{"accept",accept},{"multiple",multi}}));
         QTimer::singleShot(120000,this,[this,id]{if(fileChoosers.contains(id))releaseFileChooser(id,QJsonArray());});
         return true;
     }
@@ -137,7 +138,7 @@ class WebBoundary : public QObject {
         const char *sugg=getSuggested?getSuggested(resp):nullptr;
         if(disposition.isEmpty()&&sugg&&*sugg)disposition=QString("attachment; filename=\"%1\"").arg(QString::fromUtf8(sugg));
         quint64 len=getLen?getLen(resp):0;
-        send(QJsonObject{{"event","download"},{"url",QString::fromUtf8(u?u:"")},{"mimeType",QString::fromUtf8(mime?mime:"application/octet-stream")},{"contentDisposition",disposition},{"contentLength",double(len)}});
+        send(sdJsonObj({{"event","download"},{"url",QString::fromUtf8(u?u:"")},{"mimeType",QString::fromUtf8(mime?mime:"application/octet-stream")},{"contentDisposition",disposition},{"contentLength",double(len)}}));
         ignore(decision);
         return true;
     }
@@ -161,10 +162,10 @@ class WebBoundary : public QObject {
         if(method!="GET"||url=="about:blank")return false;
         const quint64 id=++sequence;policies.insert(id,ref(decision));
         const char *frame=frameName?frameName(action):nullptr;
-        send(QJsonObject{{"event","navigation"},{"id",double(id)},{"url",url},{"method",method},
+        send(sdJsonObj({{"event","navigation"},{"id",double(id)},{"url",url},{"method",method},
             {"gesture",bool(gesture&&gesture(action))},{"redirect",bool(redirect&&redirect(action))},
-            {"mainFrame",!frame||!*frame},{"newWindow",type==1}});
-        QTimer::singleShot(8000,this,[this,id]{if(policies.contains(id)){releasePolicy(id,true);send(QJsonObject{{"event","navigation_timeout"}});}});
+            {"mainFrame",!frame||!*frame},{"newWindow",type==1}}));
+        QTimer::singleShot(8000,this,[this,id]{if(policies.contains(id)){releasePolicy(id,true);send(sdJsonObj({{"event","navigation_timeout"}}));}});
         return true;
     }
     void popup(void *action){
@@ -173,7 +174,7 @@ class WebBoundary : public QObject {
         auto gesture=SdWebApi::web<int(*)(void*)>("webkit_navigation_action_is_user_gesture");
         void *r=request?request(action):nullptr;if(!r||!uri)return;
         QString url=QString::fromUtf8(uri(r));quint64 id=++sequence;popups.insert(id,url);
-        send(QJsonObject{{"event","navigation"},{"id",double(id)},{"url",url},{"method","GET"},{"gesture",bool(gesture&&gesture(action))},{"redirect",false},{"mainFrame",true},{"newWindow",true}});
+        send(sdJsonObj({{"event","navigation"},{"id",double(id)},{"url",url},{"method","GET"},{"gesture",bool(gesture&&gesture(action))},{"redirect",false},{"mainFrame",true},{"newWindow",true}}));
         QTimer::singleShot(8000,this,[this,id]{popups.remove(id);});
     }
     bool dialog(void *object){
@@ -189,13 +190,13 @@ class WebBoundary : public QObject {
         if(kind==2&&text=="__SAILDROID_NATIVE_BRIDGE_V1__"){
             const auto doc=QJsonDocument::fromJson(initial.toUtf8());
             if(initial.size()>1024*1024||!doc.isObject()){releaseDialog(id,QJsonObject());return true;}
-            send(QJsonObject{{"event","js_interface"},{"id",double(id)},{"request",doc.object()}});
+            send(sdJsonObj({{"event","js_interface"},{"id",double(id)},{"request",doc.object()}}));
         }else if(kind==2&&text=="__SAILDROID_RESOURCE_INTERCEPT_V1__"){
             const auto doc=QJsonDocument::fromJson(initial.toUtf8());
             if(initial.size()>65536||!doc.isObject()){releaseDialog(id,QJsonObject());return true;}
-            send(QJsonObject{{"event","resource_intercept"},{"id",double(id)},{"request",doc.object()}});
-        }else send(QJsonObject{{"event","js_dialog"},{"id",double(id)},{"kind",kind},{"message",text},{"default",initial},{"url",uri?QString::fromUtf8(uri(view)):QString()}});
-        QTimer::singleShot(8000,this,[this,id]{if(dialogs.contains(id)){releaseDialog(id,QJsonObject());send(QJsonObject{{"event","script_callback_timeout"}});}});
+            send(sdJsonObj({{"event","resource_intercept"},{"id",double(id)},{"request",doc.object()}}));
+        }else send(sdJsonObj({{"event","js_dialog"},{"id",double(id)},{"kind",kind},{"message",text},{"default",initial},{"url",uri?QString::fromUtf8(uri(view)):QString()}}));
+        QTimer::singleShot(8000,this,[this,id]{if(dialogs.contains(id)){releaseDialog(id,QJsonObject());send(sdJsonObj({{"event","script_callback_timeout"}}));}});
         return true;
     }
     void scripts(const QJsonObject &interfaces){
@@ -203,7 +204,7 @@ class WebBoundary : public QObject {
         auto add=SdWebApi::web<void(*)(void*,void*)>("webkit_user_content_manager_add_script");
         auto remove=SdWebApi::web<void(*)(void*,void*)>("webkit_user_content_manager_remove_script");
         auto unref=SdWebApi::web<void(*)(void*)>("webkit_user_script_unref");
-        if(!content||!create||!add||!remove||!unref){send(QJsonObject{{"event","error"},{"message","Java interface injection ABI unavailable"}});return;}
+        if(!content||!create||!add||!remove||!unref){send(sdJsonObj({{"event","error"},{"message","Java interface injection ABI unavailable"}}));return;}
         if(script){remove(content,script);unref(script);script=nullptr;}
         QByteArray source="(function(){'use strict';const nativePrompt=window.prompt.bind(window);const interfaces=";
         source+=QJsonDocument(interfaces).toJson(QJsonDocument::Compact);
@@ -218,7 +219,7 @@ class WebBoundary : public QObject {
         if(!content||!create||!add||!remove||!unref)return;
         if(interceptScript){remove(content,interceptScript);unref(interceptScript);interceptScript=nullptr;}
         if(host.isEmpty())return;
-        QByteArray hostJson=QJsonDocument(QJsonArray{host}).toJson(QJsonDocument::Compact);
+        QByteArray hostJson=QJsonDocument(sdJsonArr({host})).toJson(QJsonDocument::Compact);
         QByteArray source="(function(){'use strict';const targetHost=(";
         source+=hostJson;
         source+=")[0];const nativePrompt=window.prompt.bind(window);const blobCache=Object.create(null);const rawCache=Object.create(null);";
@@ -239,12 +240,12 @@ class WebBoundary : public QObject {
     void drainCookies(){
         if(cookieWrites)return;
         snapshot();
-        if(!delayedLoad.isEmpty()){QJsonObject next=delayedLoad;delayedLoad=QJsonObject();if(!command(next))load(next);}
+        if(!delayedLoad.isEmpty()){QJsonObject next(delayedLoad);const QJsonObject empty;delayedLoad=empty;if(!command(next))load(next);}
     }
     void cookieFinished(void *result,bool replacing){
         auto finish=SdWebApi::web<int(*)(void*,void*,void**)>(replacing?"webkit_cookie_manager_replace_cookies_finish":"webkit_cookie_manager_add_cookie_finish");
         void *error=nullptr;bool success=finish&&finish(cookieManager,result,&error);freeError(error);
-        if(!success)send(QJsonObject{{"event","cookie_error"},{"message","Cookie operation rejected by WebKit"}});
+        if(!success)send(sdJsonObj({{"event","cookie_error"},{"message","Cookie operation rejected by WebKit"}}));
         if(cookieWrites>0)--cookieWrites;
         drainCookies();
     }
@@ -255,7 +256,7 @@ class WebBoundary : public QObject {
         auto add=SdWebApi::web<void(*)(void*,void*,void*,SdWebApi::Async,void*)>("webkit_cookie_manager_add_cookie");
         auto free=SdWebApi::soup<void(*)(void*)>("soup_cookie_free");
         if(!create||!secure||!http||!add||!free||!cookieManager)return;
-        const QByteArray name=cookie.value("name").toString().toUtf8(),value=cookie.value("value").toString().toUtf8(),domain=cookie.value("domain").toString().toUtf8(),path=cookie.value("path").toString().toUtf8();
+        const QByteArray name=sdJsonStr(cookie.value("name")).toUtf8(),value=sdJsonStr(cookie.value("value")).toUtf8(),domain=sdJsonStr(cookie.value("domain")).toUtf8(),path=sdJsonStr(cookie.value("path")).toUtf8();
         qint64 expires=qint64(cookie.value("expires").toDouble());
         int age=cookie.value("session").toBool(expires==0)?-1:int(qBound<qint64>(0,expires-QDateTime::currentMSecsSinceEpoch()/1000,2147483647));
         void *item=create(name.constData(),value.constData(),domain.constData(),path.constData(),age);if(!item)return;
@@ -302,8 +303,8 @@ class WebBoundary : public QObject {
             auto freeCookie=SdWebApi::soup<void(*)(void*)>("soup_cookie_free");auto freeList=SdWebApi::glib<void(*)(SdWebApi::List*)>("g_list_free");
             void *error=nullptr;auto *list=finish?finish(manager,result,&error):nullptr;QJsonArray entries;
             if(!error&&name&&value&&domain&&path&&secure&&http&&expires&&unixTime){
-                for(auto *p=list;p;p=p->next){void *c=p->data,*expiry=expires(c);entries.append(QJsonObject{{"name",QString::fromUtf8(name(c))},{"value",QString::fromUtf8(value(c))},{"domain",QString::fromUtf8(domain(c))},{"path",QString::fromUtf8(path(c))},{"secure",bool(secure(c))},{"httpOnly",bool(http(c))},{"expires",expiry?double(unixTime(expiry)):0.0},{"session",!expiry}});}
-                self->send(QJsonObject{{"event","cookies"},{"version",double(call->version)},{"entries",entries}});
+                for(auto *p=list;p;p=p->next){void *c=p->data,*expiry=expires(c);entries.append(sdJsonObj({{"name",QString::fromUtf8(name(c))},{"value",QString::fromUtf8(value(c))},{"domain",QString::fromUtf8(domain(c))},{"path",QString::fromUtf8(path(c))},{"secure",bool(secure(c))},{"httpOnly",bool(http(c))},{"expires",expiry?double(unixTime(expiry)):0.0},{"session",!expiry}}));}
+                self->send(sdJsonObj({{"event","cookies"},{"version",double(call->version)},{"entries",entries}}));
             }
             self->freeError(error);for(auto *p=list;p;p=p->next)if(freeCookie)freeCookie(p->data);if(freeList)freeList(list);
             auto finished=self->finishedLoads;self->finishedLoads.clear();for(auto event:finished)self->send(event);
@@ -333,30 +334,32 @@ public:
                 self->flushFinishedLoads();
                 auto uri=SdWebApi::web<const char*(*)(void*)>("webkit_web_view_get_uri");
                 const char *u=uri?uri(webView):nullptr;
-                self->send(QJsonObject{{"event","document_committed"},{"url",QString::fromUtf8(u?u:"")}});
+                self->send(sdJsonObj({{"event","document_committed"},{"url",QString::fromUtf8(u?u:"")}}));
             }
         })&&ok;
         ok=connectSignal(cookieManager,"changed",+[](void*,void *data){auto *self=static_cast<WebBoundary*>(data);QTimer::singleShot(0,self,[self]{self->snapshot();});})&&ok;
         (void)connectSignal(view,"run-file-chooser",+[](void*,void *req,void *data)->int{return static_cast<WebBoundary*>(data)->fileChooser(req);});
-        (void)connectSignal(view,"resource-load-started",+[](void*,void *resource,void *request,void *data){
-            auto *self=static_cast<WebBoundary*>(data);
-            static const bool traceResources = (::getenv("SAILDROID_WEBVIEW_CONSOLE") && std::strcmp(::getenv("SAILDROID_WEBVIEW_CONSOLE"), "1") == 0);
-            auto getUri=SdWebApi::web<const char*(*)(void*)>("webkit_uri_request_get_uri");
-            const char *u=getUri&&request?getUri(request):nullptr;
-            if(u&&strncmp(u,"data:",5)!=0&&strncmp(u,"blob:",5)!=0){
-                if(traceResources){fprintf(stderr,"SDWEBHOST=resource_start|uri=%s\n",u);fflush(stderr);}
-                if(resource){
-                    self->connectSignal(resource,"failed",+[](void *res,void *error,void*){
-                        auto resUri=SdWebApi::web<const char*(*)(void*)>("webkit_web_resource_get_uri");
-                        const char *ru=resUri&&res?resUri(res):nullptr;
-                        struct GErr{unsigned domain;int code;char *message;};
-                        const char *msg=error&&static_cast<GErr*>(error)->message?static_cast<GErr*>(error)->message:"unknown";
-                        fprintf(stderr,"SDWEBHOST=resource_failed|uri=%s|err=%s\n",ru?ru:"",msg);
-                        fflush(stderr);
-                    });
+        static const bool traceResources = (::getenv("SAILDROID_WEBVIEW_CONSOLE") && std::strcmp(::getenv("SAILDROID_WEBVIEW_CONSOLE"), "1") == 0);
+        if (traceResources) {
+            (void)connectSignal(view,"resource-load-started",+[](void*,void *resource,void *request,void *data){
+                auto *self=static_cast<WebBoundary*>(data);
+                auto getUri=SdWebApi::web<const char*(*)(void*)>("webkit_uri_request_get_uri");
+                const char *u=getUri&&request?getUri(request):nullptr;
+                if(u&&strncmp(u,"data:",5)!=0&&strncmp(u,"blob:",5)!=0){
+                    fprintf(stderr,"SDWEBHOST=resource_start|uri=%s\n",u);fflush(stderr);
+                    if(resource){
+                        self->connectSignal(resource,"failed",+[](void *res,void *error,void*){
+                            auto resUri=SdWebApi::web<const char*(*)(void*)>("webkit_web_resource_get_uri");
+                            const char *ru=resUri&&res?resUri(res):nullptr;
+                            struct GErr{unsigned domain;int code;char *message;};
+                            const char *msg=error&&static_cast<GErr*>(error)->message?static_cast<GErr*>(error)->message:"unknown";
+                            fprintf(stderr,"SDWEBHOST=resource_failed|uri=%s|err=%s\n",ru?ru:"",msg);
+                            fflush(stderr);
+                        });
+                    }
                 }
-            }
-        });
+            });
+        }
         return ok;
     }
     void history(){
@@ -368,12 +371,12 @@ public:
         auto original=SdWebApi::web<const char*(*)(void*)>("webkit_back_forward_list_item_get_original_uri");
         auto title=SdWebApi::web<const char*(*)(void*)>("webkit_back_forward_list_item_get_title");
         auto freeList=SdWebApi::glib<void(*)(SdWebApi::List*)>("g_list_free");
-        if(!listFor||!length||!back||!nth||!uri||!original||!title||!freeList){send(QJsonObject{{"event","error"},{"message","WebKit history ABI unavailable"}});return;}
-        void *list=listFor(view);unsigned size=length(list);if(size>10000){send(QJsonObject{{"event","error"},{"message","WebKit history exceeds transport bound"}});return;}
+        if(!listFor||!length||!back||!nth||!uri||!original||!title||!freeList){send(sdJsonObj({{"event","error"},{"message","WebKit history ABI unavailable"}}));return;}
+        void *list=listFor(view);unsigned size=length(list);if(size>10000){send(sdJsonObj({{"event","error"},{"message","WebKit history exceeds transport bound"}}));return;}
         int index=0;auto *prior=back(list,size);for(auto *entry=prior;entry;entry=entry->next)index++;freeList(prior);
         auto ref=SdWebApi::object<void*(*)(void*)>("g_object_ref");if(!ref)return;
-        QJsonArray items;for(unsigned i=0;i<size;i++){void *item=nth(list,int(i)-index);if(!item)return;if(!historyIds.contains(item)){historyIds.insert(ref(item),nextHistoryId++);}const char *u=uri(item),*o=original(item),*t=title(item);items.append(QJsonObject{{"id",historyIds.value(item)},{"url",QString::fromUtf8(u?u:"")},{"original",QString::fromUtf8(o?o:"")},{"title",QString::fromUtf8(t?t:"")}});}
-        send(QJsonObject{{"event","history"},{"index",size?index:-1},{"items",items},{"back",index>0},{"forward",index+1<int(size)}});
+        QJsonArray items;for(unsigned i=0;i<size;i++){void *item=nth(list,int(i)-index);if(!item)return;if(!historyIds.contains(item)){historyIds.insert(ref(item),nextHistoryId++);}const char *u=uri(item),*o=original(item),*t=title(item);items.append(sdJsonObj({{"id",historyIds.value(item)},{"url",QString::fromUtf8(u?u:"")},{"original",QString::fromUtf8(o?o:"")},{"title",QString::fromUtf8(t?t:"")}}));}
+        send(sdJsonObj({{"event","history"},{"index",size?index:-1},{"items",items},{"back",index>0},{"forward",index+1<int(size)}}));
     }
     void flushFinishedLoads(){
         if(finishedLoads.isEmpty())return;
@@ -382,10 +385,10 @@ public:
     }
     void loaded(const QJsonObject &event){history();finishedLoads.append(event);snapshot();}
     bool command(const QJsonObject &object){
-        QString op=object.value("op").toString();
+        QString op=sdJsonStr(object.value("op"));
         if(op=="history_go"){
             auto listFor=SdWebApi::web<void*(*)(void*)>("webkit_web_view_get_back_forward_list");auto nth=SdWebApi::web<void*(*)(void*,int)>("webkit_back_forward_list_get_nth_item");auto go=SdWebApi::web<void(*)(void*,void*)>("webkit_web_view_go_to_back_forward_list_item");
-            if(!listFor||!nth||!go){send(QJsonObject{{"event","error"},{"message","WebKit history navigation ABI unavailable"}});return true;}void *item=nth(listFor(view),object.value("steps").toInt());if(item)go(view,item);return true;
+            if(!listFor||!nth||!go){send(sdJsonObj({{"event","error"},{"message","WebKit history navigation ABI unavailable"}}));return true;}void *item=nth(listFor(view),object.value("steps").toInt());if(item)go(view,item);return true;
         }
         if(op=="interfaces"){scripts(object.value("interfaces").toObject());return true;}
         if(op=="js_interface_reply"||op=="js_dialog_reply"){releaseDialog(quint64(object.value("id").toDouble()),object);return true;}
@@ -393,9 +396,9 @@ public:
         if(op=="navigation_reply"){
             const quint64 id=quint64(object.value("id").toDouble());bool handled=object.value("handled").toBool();
             if(popups.contains(id)){
-                QString url=popups.take(id);if(!handled){QJsonObject next{{"op","load"},{"url",url}};if(!command(next))load(next);}return true;
+                QString url=popups.take(id);if(!handled){QJsonObject next=sdJsonObj({{"op","load"},{"url",url}});if(!command(next))load(next);}return true;
             }
-            if(object.value("newWindow").toBool()&&!handled){releasePolicy(id,true);QJsonObject next{{"op","load"},{"url",object.value("url")}};programmatic=object.value("url").toString();load(next);}
+            if(object.value("newWindow").toBool()&&!handled){releasePolicy(id,true);QJsonObject next=sdJsonObj({{"op","load"},{"url",object.value("url")}});programmatic=sdJsonStr(object.value("url"));load(next);}
             else releasePolicy(id,handled);
             return true;
         }
@@ -410,25 +413,28 @@ public:
         if(op=="load"||op=="post"){
             if(cookieWrites){delayedLoad=object;return true;}
             programmatic = object.contains("html")
-                ? object.value("base").toString("about:blank")
-                : object.value("url").toString();
+                ? object.value("base").toString(QStringLiteral("about:blank"))
+                : sdJsonStr(object.value("url"));
             if (op == "load" && object.value("intercepted").toBool()) {
                 auto createBytes = SdWebApi::glib<void*(*)(const void*,size_t)>("g_bytes_new");
                 auto freeBytes = SdWebApi::glib<void(*)(void*)>("g_bytes_unref");
                 auto loadBytes = SdWebApi::web<void(*)(void*,void*,const char*,const char*,const char*)>("webkit_web_view_load_bytes");
                 if (!createBytes || !freeBytes || !loadBytes) {
-                    send(QJsonObject{{"event","error"},{"message","WebKit intercepted document API unavailable"}});
+                    send(sdJsonObj({{"event","error"},{"message","WebKit intercepted document API unavailable"}}));
                     return true;
                 }
-                const QByteArray data = QByteArray::fromBase64(object.value("body").toString().toLatin1());
-                const QByteArray mime = object.value("mime").toString("text/html").toUtf8();
-                const QByteArray encoding = object.value("encoding").toString("UTF-8").toUtf8();
+                const QByteArray data = QByteArray::fromBase64(sdJsonStr(object.value("body")).toLatin1());
+                const QByteArray mime = object.value("mime").toString(QStringLiteral("text/html")).toUtf8();
+                const QByteArray encoding = object.value("encoding").toString(QStringLiteral("UTF-8")).toUtf8();
                 const QByteArray base = programmatic.toUtf8();
                 installResourceInterceptor(QUrl(programmatic).host());
                 void *bytes = createBytes(data.constData(), size_t(data.size()));
                 loadBytes(view, bytes, mime.constData(), encoding.constData(), base.constData());
                 freeBytes(bytes);
                 return true;
+            }
+            if (interceptScript) {
+                installResourceInterceptor(QString());
             }
             if(op=="load"&&!object.value("headers").toObject().isEmpty()){
                 auto requestNew=SdWebApi::web<void*(*)(const char*)>("webkit_uri_request_new");
@@ -437,9 +443,13 @@ public:
                 auto loadRequest=SdWebApi::web<void(*)(void*,void*)>("webkit_web_view_load_request");
                 auto unref=SdWebApi::object<void(*)(void*)>("g_object_unref");
                 if(!requestNew||!headers||!replace||!loadRequest||!unref)return false;
-                QByteArray url=programmatic.toUtf8();void *request=requestNew(url.constData());void *h=headers(request);
-                QJsonObject values=object.value("headers").toObject();
-                for(auto i=values.begin();i!=values.end();++i){QByteArray key=i.key().toUtf8(),value=i.value().toString().toUtf8();if(!key.contains('\r')&&!key.contains('\n')&&!value.contains('\r')&&!value.contains('\n'))replace(h,key.constData(),value.constData());}
+                QByteArray url=programmatic.toUtf8();void *request=requestNew(url.constData());
+                if(!request)return false;
+                void *h=headers(request);
+                if(h){
+                    QJsonObject values=object.value("headers").toObject();
+                    for(auto i=values.begin();i!=values.end();++i){QByteArray key=i.key().toUtf8(),value=sdJsonStr(i.value()).toUtf8();if(!key.isEmpty()&&!key.contains('\r')&&!key.contains('\n')&&!value.contains('\r')&&!value.contains('\n'))replace(h,key.constData(),value.constData());}
+                }
                 loadRequest(view,request);unref(request);return true;
             }
         }

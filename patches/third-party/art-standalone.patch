@@ -6785,3 +6785,116 @@ diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
          input_array_length = input_virtual_methods.size();
        } else {
          // For a new interface, however, we need the whole vtable in case a new
+diff --git a/libcore/luni/src/main/native/libcore_io_Linux.cpp b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+index 4e1937fa..1b769aac 100644
+--- a/libcore/luni/src/main/native/libcore_io_Linux.cpp
++++ b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+@@ -66,6 +66,24 @@
+ #include "NetworkUtilities.h"
+ #include "Portability.h"
+
++// The host preloads libsdcompat globally before ART starts. Bind once at
++// relocation time, including for System.<clinit> in the zygote. Only path
++// operations wait for application binding; never cache the pre-fork verdict.
++extern "C" {
++    int bionic_uname(struct utsname*) __attribute__((weak));
++    int sd_java_path_view_active() __attribute__((weak));
++    int bionic_openat(int, const char*, int, ...) __attribute__((weak));
++    int bionic_access(const char*, int) __attribute__((weak));
++    int bionic_stat(const char*, void*) __attribute__((weak));
++    int bionic_statvfs(const char*, struct statvfs*) __attribute__((weak));
++    int bionic_lstat(const char*, void*) __attribute__((weak));
++    ssize_t bionic_readlink(const char*, char*, size_t) __attribute__((weak));
++}
++
++static bool useGuestPaths() {
++    return sd_java_path_view_active && sd_java_path_view_active();
++}
++
+ #ifndef __unused
+ #define __unused __attribute__((__unused__))
+ #endif
+@@ -730,8 +748,15 @@ static jobject doStat(JNIEnv* env, jstring javaPath, bool isLstat) {
+         return NULL;
+     }
+     struct stat64 sb;
+-    int rc = isLstat ? TEMP_FAILURE_RETRY(lstat64(path.c_str(), &sb))
++    auto guestStat = isLstat ? bionic_lstat : bionic_stat;
++    int rc;
++    if (guestStat && useGuestPaths()) {
++        static_assert(sizeof(struct stat64) == sizeof(struct stat), "host stat ABI mismatch");
++        rc = TEMP_FAILURE_RETRY(guestStat(path.c_str(), &sb));
++    } else {
++        rc = isLstat ? TEMP_FAILURE_RETRY(lstat64(path.c_str(), &sb))
+                      : TEMP_FAILURE_RETRY(stat64(path.c_str(), &sb));
++    }
+     if (rc == -1) {
+         throwErrnoException(env, isLstat ? "lstat" : "stat");
+         return NULL;
+@@ -957,7 +982,8 @@ static jboolean Linux_access(JNIEnv* env, jobject, jstring javaPath, jint mode)
+     if (path.c_str() == NULL) {
+         return JNI_FALSE;
+     }
+-    int rc = TEMP_FAILURE_RETRY(access(path.c_str(), mode));
++    auto check = bionic_access && useGuestPaths() ? bionic_access : access;
++    int rc = TEMP_FAILURE_RETRY(check(path.c_str(), mode));
+     if (rc == -1) {
+         throwErrnoException(env, "access");
+     }
+@@ -1826,7 +1852,10 @@ static jobject Linux_open(JNIEnv* env, jobject, jstring javaPath, jint flags, ji
+     if (path.c_str() == NULL) {
+         return NULL;
+     }
+-    int fd = throwIfMinusOne(env, "open", TEMP_FAILURE_RETRY(open(path.c_str(), flags, mode)));
++    bool guest = bionic_openat && useGuestPaths();
++    int fd = throwIfMinusOne(env, "open", TEMP_FAILURE_RETRY(
++            guest ? bionic_openat(AT_FDCWD, path.c_str(), flags, static_cast<mode_t>(mode))
++                  : open(path.c_str(), flags, mode)));
+     return fd != -1 ? jniCreateFileDescriptor(env, fd) : NULL;
+ }
+
+@@ -1985,7 +2014,23 @@ static jstring Linux_readlink(JNIEnv* env, jobject, jstring javaPath) {
+     }
+
+     std::string result;
+-    if (!android::base::Readlink(path.c_str(), &result)) {
++    if (bionic_readlink && useGuestPaths()) {
++        // Like android::base::Readlink, retry a full buffer and never rely on
++        // readlink to append a terminator.
++        result.resize(PATH_MAX);
++        for (;;) {
++            ssize_t n = TEMP_FAILURE_RETRY(bionic_readlink(path.c_str(), &result[0], result.size()));
++            if (n < 0) {
++                throwErrnoException(env, "readlink");
++                return NULL;
++            }
++            if (static_cast<size_t>(n) < result.size()) {
++                result.resize(n);
++                break;
++            }
++            result.resize(result.size() * 2);
++        }
++    } else if (!android::base::Readlink(path.c_str(), &result)) {
+         throwErrnoException(env, "readlink");
+         return NULL;
+     }
+@@ -2350,7 +2395,8 @@ static jobject Linux_statvfs(JNIEnv* env, jobject, jstring javaPath) {
+         return NULL;
+     }
+     struct statvfs sb;
+-    int rc = TEMP_FAILURE_RETRY(statvfs(path.c_str(), &sb));
++    auto query = bionic_statvfs && useGuestPaths() ? bionic_statvfs : statvfs;
++    int rc = TEMP_FAILURE_RETRY(query(path.c_str(), &sb));
+     if (rc == -1) {
+         throwErrnoException(env, "statvfs");
+         return NULL;
+@@ -2406,7 +2452,8 @@ static jint Linux_umaskImpl(JNIEnv*, jobject, jint mask) {
+
+ static jobject Linux_uname(JNIEnv* env, jobject) {
+     struct utsname buf;
+-    if (TEMP_FAILURE_RETRY(uname(&buf)) == -1) {
++    auto query = bionic_uname ? bionic_uname : uname;
++    if (TEMP_FAILURE_RETRY(query(&buf)) == -1) {
+         return NULL; // Can't happen.
+     }
+     return makeStructUtsname(env, buf);

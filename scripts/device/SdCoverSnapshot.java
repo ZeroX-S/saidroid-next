@@ -844,6 +844,10 @@ final class SdCoverSnapshot {
         }
         lastCaptureSecure = false;
         long started = android.os.SystemClock.uptimeMillis();
+        try {
+            Class<?> wvCls = Class.forName("SdWebViewProvider");
+            wvCls.getMethod("prepareCoverSnapshots").invoke(null);
+        } catch (Throwable ignored) {}
         IdentityHashMap<View, TextureCapture> textureBitmaps = new IdentityHashMap<View, TextureCapture>();
         IdentityHashMap<View, Boolean> textureAncestors = new IdentityHashMap<View, Boolean>();
         try {

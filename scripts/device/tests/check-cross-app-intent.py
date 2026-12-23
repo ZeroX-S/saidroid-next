@@ -235,7 +235,7 @@ def main():
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(code, encoding='utf-8', newline='\n')
             sources.append(p)
-        for real in ('SdIntentRegistry.java', 'SdExternalIntents.java'):
+        for real in ('SdGmsPolicy.java', 'SdIntentRegistry.java', 'SdExternalIntents.java'):
             p = root / real
             p.write_bytes((repo / 'scripts/device' / real).read_bytes())
             sources.append(p)

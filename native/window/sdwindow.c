@@ -25,7 +25,11 @@
 #endif
 #include "native-display-events.h"
 #include "sdclipboard.h"
+#include "sdframegrant.h"
 #include "sdgpu-graveyard.h"
+#include "sdsyncobj.h"
+#include "sdtiming.h"
+#include "sdwebview-dmabuf.h"
 #include "sdwlproxy.h"
 #include "../saidroid-host-stack.h"
 void sd_control_install(JNIEnv *env);
@@ -96,7 +100,9 @@ static void set_start_phase(const char *phase){
     start_phase=phase;
     pthread_mutex_unlock(&lock);
 }
-static int wake_fd=-1,ready,want_frame,dirty,want_raise,want_lower;
+static int wake_fd=-1,ready,dirty,want_raise,want_lower;
+static struct sd_frame_grant frame_grant;
+static int host_display_interactive=1;
 static pthread_mutex_t wake_lock=PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int running;
 static int source_w,source_h,width,height,configured;
@@ -139,10 +145,15 @@ static int cover_restore_requested,cover_resume_frame;
 static int64_t monotonic_ns(void);
 
 void sd_window_set_gpu_timing(int enabled) {
-    atomic_store_explicit(&gpu_timing, enabled, memory_order_relaxed);
+    if (enabled == 2) {
+        sd_timing_dump();
+        return;
+    }
+    atomic_store_explicit(&gpu_timing, enabled ? 1 : 0, memory_order_relaxed);
+    sd_timing_set_enabled(enabled ? 1 : 0);
 }
 
-int sd_window_gpu_timing_enabled(void) {
+static int sd_window_legacy_gpu_timing(void) {
     int current = atomic_load_explicit(&gpu_timing, memory_order_relaxed);
     if (current < 0) {
         const char *value = getenv("SAILDROID_GPU_TIMING");
@@ -153,10 +164,14 @@ int sd_window_gpu_timing_enabled(void) {
     return current;
 }
 
+int sd_window_gpu_timing_enabled(void) {
+    return sd_timing_is_enabled() || sd_window_legacy_gpu_timing();
+}
+
 enum { FRAME_TRACE_LIMIT = 30000 };
 
 static void gpu_clock_event(const char *kind, int64_t timestamp) {
-    if (!sd_window_gpu_timing_enabled()) return;
+    if (!sd_window_legacy_gpu_timing()) return;
     uint64_t sequence = atomic_fetch_add_explicit(&gpu_clock_count, 1, memory_order_relaxed) + 1;
     if (sequence <= FRAME_TRACE_LIMIT) {
         fprintf(stderr, "SDGPU=clock|sequence=%llu|time_ns=%lld|kind=%s\n",
@@ -164,7 +179,7 @@ static void gpu_clock_event(const char *kind, int64_t timestamp) {
     }
 }
 
-static int64_t bootstrap_next_ns;
+/* Frame pacing is owned by struct sd_frame_grant (sdframegrant.h). */
 static unsigned bootstrap_frames;
 static int software_first_frame;
 static void *(*cached_wl_egl_window_create(void))(struct wl_surface*,int,int) {
@@ -302,6 +317,45 @@ static uint64_t gpu_next_gen;
 static int legacy_subsurface_stack;
 static struct wl_subcompositor *subcompositor;
 static struct wp_viewporter *viewporter;
+static struct sd_syncobj_ctx syncobj_ctx;
+static struct sd_wv_dmabuf_ctx *wv_dmabuf_ctx;
+static char wv_dmabuf_sock_path[108];
+static char wv_proxy_sock_path[108];
+static uint32_t wv_caps_cache;
+
+struct wv_pending_layout {
+    int used;
+    int dirty;
+    int removed;
+    uint32_t view_id;
+    int32_t x, y, w, h;
+    int visible;
+};
+static struct wv_pending_layout wv_pending_layouts[SDWV_MAX_VIEWS];
+static int wv_last_host_hidden = -1;
+
+static int compute_wv_dmabuf_socket_path(char *out, size_t cap) {
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || rt[0] != '/') return 0;
+    char dir[108];
+    int dn = snprintf(dir, sizeof(dir), "%s/saildroid", rt);
+    if (dn <= 0 || (size_t)dn >= sizeof(dir)) return 0;
+    (void)mkdir(dir, 0700);
+    int n = snprintf(out, cap, "%s/wv-frame-%d.sock", dir, (int)getpid());
+    return (n > 0 && (size_t)n < cap);
+}
+
+static void wv_scale_rect_locked(int32_t lx, int32_t ly, int32_t lw, int32_t lh,
+                                 int32_t *ox, int32_t *oy, int32_t *ow, int32_t *oh) {
+    int sw = source_w > 0 ? source_w : (width > 0 ? width : 1080);
+    int sh = source_h > 0 ? source_h : (height > 0 ? height : 2160);
+    int pw = width > 0 ? width : sw;
+    int ph = height > 0 ? height : sh;
+    *ox = (int32_t)(((int64_t)lx * pw) / sw);
+    *oy = (int32_t)(((int64_t)ly * ph) / sh);
+    *ow = lw > 0 ? (int32_t)(((int64_t)lw * pw) / sw) : 0;
+    *oh = lh > 0 ? (int32_t)(((int64_t)lh * ph) / sh) : 0;
+}
 static struct sd_gpu_graveyard gpu_graveyard;
 static int gpu_graveyard_ready;
 static int gpu_busy_reported;
@@ -696,11 +750,18 @@ void *sd_window_gpu_wl_surface(int id){
  return result;
 }
 void sd_window_gpu_swap_started(int id, uint64_t gen) {
-    uint64_t sequence = atomic_fetch_add_explicit(&gpu_swap_start_count, 1, memory_order_relaxed) + 1;
-    if (sequence <= FRAME_TRACE_LIMIT) {
-        fprintf(stderr,"SDGPU=swap_start|sequence=%llu|time_ns=%lld|queue=%d|generation=%llu|tid=%ld\n",
-                (unsigned long long)sequence,(long long)monotonic_ns(),id,
-                (unsigned long long)gen,syscall(SYS_gettid));
+    int64_t now = monotonic_ns();
+    if (sd_timing_is_enabled()) {
+        sd_timing_record(SD_TIMING_T4_SWAP_BEGIN, now, sd_timing_current_frame_id(),
+                         SD_TIMING_FLAG_GPU, (int64_t)id, (int64_t)gen);
+    }
+    if (sd_window_legacy_gpu_timing()) {
+        uint64_t sequence = atomic_fetch_add_explicit(&gpu_swap_start_count, 1, memory_order_relaxed) + 1;
+        if (sequence <= FRAME_TRACE_LIMIT) {
+            fprintf(stderr,"SDGPU=swap_start|sequence=%llu|time_ns=%lld|queue=%d|generation=%llu|tid=%ld\n",
+                    (unsigned long long)sequence,(long long)now,id,
+                    (unsigned long long)gen,syscall(SYS_gettid));
+        }
     }
 }
 
@@ -709,7 +770,11 @@ void sd_window_gpu_swap_started(int id, uint64_t gen) {
  * subsurface outside the parent preserves that buffer for a correct reveal. */
 void sd_window_gpu_presented_gen(int id,uint64_t gen) {
     int wake=0;
-    if (sd_window_gpu_timing_enabled()) {
+    if (sd_timing_is_enabled()) {
+        sd_timing_record(SD_TIMING_T5_SWAP_END, 0, sd_timing_current_frame_id(),
+                         SD_TIMING_FLAG_GPU, (int64_t)id, (int64_t)gen);
+    }
+    if (sd_window_legacy_gpu_timing()) {
         uint64_t sequence = atomic_fetch_add_explicit(&gpu_present_count, 1, memory_order_relaxed) + 1;
         if (sequence <= FRAME_TRACE_LIMIT) {
             fprintf(stderr,"SDGPU=swap_done|sequence=%llu|time_ns=%lld|queue=%d|generation=%llu|tid=%ld\n",
@@ -2327,7 +2392,7 @@ static int cpu_present(int layer_id){
  return 0;
 }
 struct stack_item {
-    int z,id,x,y,visible;
+    int z,id,x,y,w,h,visible;
     uint64_t gen;
     unsigned *stack_order_ptr;
     struct wl_surface *surface;
@@ -2337,6 +2402,37 @@ static int stack_item_less(const struct stack_item *a,const struct stack_item *b
     if(a->z!=b->z)return a->z<b->z;
     if(a->id!=b->id)return a->id<b->id;
     return a->gen<b->gen;
+}
+static int layer_is_onscreen_locked(int visible,int x,int y,int w,int h){
+    if(!visible||w<=0||h<=0)return 0;
+    int sw=width>0?width:source_w;
+    int sh=height>0?height:source_h;
+    if(sw<=0||sh<=0)return 1;
+    return x<sw&&y<sh&&(x+w)>0&&(y+h)>0;
+}
+static uint64_t max_onscreen_gpu_stack_order_locked(void){
+    uint64_t max_order=0;
+    for(struct gpu_layer *p=gpu_layers;p;p=p->next){
+        if(p->retired)continue;
+        if((p->color_layer||p->cpu_layer)&&p->subsurface){
+            int show=p->visible&&(!p->color_layer||gpu_parent_mapped);
+            int lw=p->phys_w>0?p->phys_w:p->width;
+            int lh=p->phys_h>0?p->phys_h:p->height;
+            if(layer_is_onscreen_locked(show,p->phys_x,p->phys_y,lw,lh)&&p->stack_order>max_order){
+                max_order=p->stack_order;
+            }
+        }
+        for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
+            if(g->subsurface&&g->state<=SD_GPU_GEN_R0_KEEP){
+                int lw=p->phys_w>0?p->phys_w:g->width;
+                int lh=p->phys_h>0?p->phys_h:g->height;
+                if(layer_is_onscreen_locked(p->visible,g->x,g->y,lw,lh)&&g->stack_order>max_order){
+                    max_order=g->stack_order;
+                }
+            }
+        }
+    }
+    return max_order;
 }
 /* Keep retired child roles outside the parent until fenced graveyard reap.
  * A frame callback alone is a pacing event; the graveyard detaches NULL and
@@ -2539,11 +2635,20 @@ static void gpu_apply_layout(void) {
                 for(struct gpu_layer *p=gpu_layers;p;p=p->next){
                     if(p->retired)continue;
                     if((p->color_layer||p->cpu_layer)&&p->subsurface){
-                        items[used++]=(struct stack_item){p->z,p->id,p->phys_x,p->phys_y,p->visible,0,&p->stack_order,p->surface,&p->subsurface};
+                        int show=p->visible&&(!p->color_layer||gpu_parent_mapped);
+                        int lw=p->phys_w>0?p->phys_w:p->width;
+                        int lh=p->phys_h>0?p->phys_h:p->height;
+                        if(!legacy_subsurface_stack||layer_is_onscreen_locked(show,p->phys_x,p->phys_y,lw,lh)){
+                            items[used++]=(struct stack_item){p->z,p->id,p->phys_x,p->phys_y,lw,lh,show,0,&p->stack_order,p->surface,&p->subsurface};
+                        }
                     }
                     for(struct sd_gpu_gen *g=p->gens;g;g=g->layer_next){
                         if(g->subsurface&&g->state<=SD_GPU_GEN_R0_KEEP){
-                            items[used++]=(struct stack_item){p->z,p->id,g->x,g->y,p->visible,g->gen,&g->stack_order,(struct wl_surface*)g->surface,(struct wl_subsurface**)&g->subsurface};
+                            int lw=p->phys_w>0?p->phys_w:g->width;
+                            int lh=p->phys_h>0?p->phys_h:g->height;
+                            if(!legacy_subsurface_stack||layer_is_onscreen_locked(p->visible,g->x,g->y,lw,lh)){
+                                items[used++]=(struct stack_item){p->z,p->id,g->x,g->y,lw,lh,p->visible,g->gen,&g->stack_order,(struct wl_surface*)g->surface,(struct wl_subsurface**)&g->subsurface};
+                            }
                         }
                     }
                 }
@@ -2565,6 +2670,7 @@ static void gpu_apply_layout(void) {
                         *items[i].stack_order_ptr=++gpu_stack_order;
                         wl_subsurface_set_desync(*items[i].subsurface_ptr);
                         wl_subsurface_set_position(*items[i].subsurface_ptr,items[i].visible?items[i].x:-4*source_w,items[i].visible?items[i].y:-4*source_h);
+                        if(items[i].visible&&items[i].w>0&&items[i].h>0)wl_surface_damage(items[i].surface,0,0,items[i].w,items[i].h);
                         wl_surface_commit(items[i].surface);
                         fprintf(stderr,"SDHWUI=layer_restack|id=%d|gen=%llu|z=%d|mode=qt-role-order|retained_prefix=%zu\n",items[i].id,(unsigned long long)items[i].gen,items[i].z,keep);
                     }
@@ -2937,6 +3043,11 @@ static void back_ind_render(uint32_t *px, int side, float progress, int armed) {
     }
 }
 
+static struct wl_surface *status_bar_surface;
+static struct wl_subsurface *status_bar_sub;
+static int status_bar_visible;
+static uint64_t status_bar_stack_order;
+
 static void back_ind_apply_locked(void) {
     if (!back_ind_dirty) return;
     back_ind_dirty = 0;
@@ -2973,7 +3084,11 @@ static void back_ind_apply_locked(void) {
         if (!back_ind_surface) return;
         set_empty_input_region(back_ind_surface);
     }
-    if (back_ind_sub && legacy_subsurface_stack && back_ind_stack_order < gpu_stack_order) {
+    uint64_t top_below_back = max_onscreen_gpu_stack_order_locked();
+    if (status_bar_visible && status_bar_sub && status_bar_stack_order > top_below_back) {
+        top_below_back = status_bar_stack_order;
+    }
+    if (back_ind_sub && legacy_subsurface_stack && back_ind_stack_order < top_below_back) {
         wl_subsurface_destroy(back_ind_sub);
         back_ind_sub = NULL;
     }
@@ -2998,6 +3113,10 @@ static void back_ind_apply_locked(void) {
                     top_surf = (struct wl_surface *)g->surface;
                 }
             }
+        }
+        if (status_bar_visible && status_bar_surface && status_bar_stack_order > best_order) {
+            best_order = status_bar_stack_order;
+            top_surf = status_bar_surface;
         }
         wl_subsurface_place_above(back_ind_sub, top_surf);
     }
@@ -3054,14 +3173,11 @@ static void back_ind_apply_locked(void) {
  * Pixels arrive from Java as unpremultiplied ARGB8888 (Bitmap.getPixels) and
  * are premultiplied into on-demand double-buffered WL_SHM_FORMAT_ARGB8888 with
  * an empty input region so touches pass through to Lipstick and Android. */
-static struct wl_surface *status_bar_surface;
-static struct wl_subsurface *status_bar_sub;
 static struct buffer status_bar_bufs[2];
 static int status_bar_cur_slot = -1;
 static uint32_t *status_bar_pending_pixels;
 static int status_bar_pending_w, status_bar_pending_h;
-static int status_bar_wanted, status_bar_pixels_dirty, status_bar_dirty, status_bar_visible;
-static uint64_t status_bar_stack_order;
+static int status_bar_wanted, status_bar_pixels_dirty, status_bar_dirty;
 static const struct wl_buffer_listener buffer_listener;
 
 static void status_bar_free_slot_locked(struct buffer *slot) {
@@ -3150,8 +3266,9 @@ static void status_bar_apply_locked(void) {
         status_bar_dirty = 0;
         return;
     }
+    uint64_t top_gpu_order = max_onscreen_gpu_stack_order_locked();
     int need_restack = status_bar_visible && status_bar_sub && !embedded_hides
-            && status_bar_stack_order < gpu_stack_order;
+            && status_bar_stack_order < top_gpu_order;
     if (!status_bar_dirty && !status_bar_pixels_dirty && status_bar_visible && !need_restack) {
         return;
     }
@@ -3195,7 +3312,7 @@ static void status_bar_apply_locked(void) {
     int raised = 0;
     int recreated_sub = 0;
     if (status_bar_sub && legacy_subsurface_stack && !embedded_hides
-            && status_bar_stack_order < gpu_stack_order) {
+            && status_bar_stack_order < top_gpu_order) {
         wl_subsurface_destroy(status_bar_sub);
         status_bar_sub = NULL;
     }
@@ -3574,6 +3691,15 @@ static void perf_dump(void){
     }
     fprintf(stderr,"SDPERF=summary|samples=%zu|lost=%zu|dropped=%lld|touch=%lld|file=%s\n",
             perf_count,perf_lost,(long long)perf_dropped,(long long)perf_touch_events,path?path:"(none)");
+    fprintf(stderr,"SDFRAMEGRANT=stats|state=%s|req=%llu|arms=%llu|grants=%llu|startup=%llu|watchdog=%llu|quiesce=%llu|drains=%llu\n",
+            sd_fg_state_name(frame_grant.state),
+            (unsigned long long)frame_grant.requests,
+            (unsigned long long)frame_grant.host_arms,
+            (unsigned long long)frame_grant.host_grants,
+            (unsigned long long)frame_grant.startup_grants,
+            (unsigned long long)frame_grant.watchdog_fires,
+            (unsigned long long)frame_grant.quiesce_entries,
+            (unsigned long long)frame_grant.quiesce_drains);
     fflush(stderr);
 }
 static void wake_host(void){
@@ -3650,7 +3776,7 @@ static void cancel_cover(void){
             cover_resume_frame=0;
             atomic_store_explicit(&host_needs_child_frame_wake,1,memory_order_release);
         }
-        want_frame=1;
+        sd_fg_request(&frame_grant);
         atomic_store_explicit(&gpu_steady_fastpath,0,memory_order_release);
     }
     int clear_ready=cover_ready_reported;
@@ -3704,7 +3830,10 @@ static void emit_input(int action,int id,float x,float y){
     if(!callbacks_available())return;
     perf_mark_input();
     int64_t now=monotonic_ns();
-    if((action==0||action==1)&&sd_window_gpu_timing_enabled()){
+    if(sd_timing_is_enabled()){
+        sd_timing_record(SD_TIMING_T0_INPUT_RECV,now,sd_timing_current_frame_id(),0,(int64_t)action,(int64_t)id);
+    }
+    if((action==0||action==1)&&sd_window_legacy_gpu_timing()){
         fprintf(stderr,"SDINPUT_PHASE=motion|action=%s|id=%d|time_ns=%lld\n",
                 action==0?"down":"up",id,(long long)now);
     }
@@ -3772,7 +3901,30 @@ static int request_trim(int level){
     if(!success){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
     if(attached)(*vm)->DetachCurrentThread(vm);return success;
 }
+static uint32_t compute_quiesce_mask_locked(void){
+    uint32_t mask=0;
+    int mapped=gpu_parent_mapped||software_first_frame;
+    int bg=is_visibility_background(cached_visibility)&&cached_focus!=1;
+    if(bg&&mapped)mask|=SD_FG_QUIESCE_BACKGROUND;
+    if(!host_display_interactive&&mapped)mask|=SD_FG_QUIESCE_SCREEN_OFF;
+    if(cover_attached&&bg)mask|=SD_FG_QUIESCE_COVER;
+    return mask;
+}
 static int request_host_event(const char *payload){
+    if(payload&&(!strncmp(payload,"host_power:",11)||!strncmp(payload,"host_resume:",12))){
+        const char *rest=payload+(payload[5]=='r'?12:11);
+        const char *c1=strchr(rest,':');
+        const char *c2=c1?strchr(c1+1,':'):NULL;
+        if(c1&&c2&&c2>c1+1){
+            int interactive=(c1[1]=='1')?1:0;
+            pthread_mutex_lock(&lock);
+            int changed=(host_display_interactive!=interactive);
+            host_display_interactive=interactive;
+            int need_wake=sd_fg_set_quiesce(&frame_grant,compute_quiesce_mask_locked());
+            pthread_mutex_unlock(&lock);
+            if(changed||need_wake)wake_host();
+        }
+    }
     if(!atomic_load(&callbacks_ready)||!host_event_method||!payload)return 0;
     JNIEnv *env=NULL;
     int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
@@ -3860,16 +4012,17 @@ static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_
         }
     }
     pthread_mutex_unlock(&lock);
+    int prev_bg = (prev >= 0 && is_visibility_background(prev));
     if(flush_wl&&display)wl_display_flush(display);
     if(bg){
-        emit_focus(0);
+        if(!prev_bg)emit_focus(0);
         if(need_wake)wake_host();
     }else if(prev!=visible){
         cancel_cover();
     }
-    if(prev!=visible)host_window_event("visibility",visible);
+    if(prev!=visible && !(bg && prev_bg))host_window_event("visibility",visible);
     if(!bg)wake_host();
-    if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}
+    if(callbacks_available() && !(bg && prev_bg)){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)visible);check_callback();}
 }
 static void generic_property(void *data,struct qt_extended_surface *ext,const char *name,struct wl_array *value){(void)data;(void)ext;(void)name;(void)value;}
 static void extended_close(void *data,struct qt_extended_surface *ext){(void)data;(void)ext;request_close();}
@@ -4168,6 +4321,10 @@ static void global(void *d, struct wl_registry *r, uint32_t name, const char *if
     } else if (!strcmp(iface, "wl_data_device_manager")) {
         sd_clipboard_bind_global(r, name, iface, version);
         sd_clipboard_ensure_device(display, seat, keyboard != NULL);
+    } else if (sd_syncobj_bind_global(&syncobj_ctx, r, name, iface, version)) {
+        return;
+    } else if (wv_dmabuf_ctx && sd_wv_dmabuf_bind_global(wv_dmabuf_ctx, r, name, iface, version)) {
+        return;
     }
 }
 static void global_remove(void*d,struct wl_registry*r,uint32_t name){(void)d;(void)r;(void)name;}
@@ -4270,18 +4427,24 @@ static void restore_cover_backdrop_locked(void){
             cover_resume_frame);
     cover_resume_frame=0;
 }
-static int64_t frame_callback_armed_ns;
 static void frame_complete(void *d, struct wl_callback *callback, uint32_t time) {
     (void)d;
     (void)time;
     wl_callback_destroy(callback);
+    int should_dispatch = 0;
     pthread_mutex_lock(&lock);
     if (frame_callback == callback) {
         frame_callback = NULL;
-        frame_callback_armed_ns = 0;
+        should_dispatch = sd_fg_on_host_callback(&frame_grant);
     }
     pthread_mutex_unlock(&lock);
+    if (!should_dispatch) return;
     int64_t now = monotonic_ns();
+    if (sd_timing_is_enabled()) {
+        uint64_t fid = sd_timing_next_frame_id();
+        sd_timing_record(SD_TIMING_T1_VSYNC_GRANT, now, fid,
+                         hardware_mode() ? SD_TIMING_FLAG_GPU : SD_TIMING_FLAG_SOFTWARE, 0, 0);
+    }
     gpu_clock_event("wayland", now);
     if (perf_on) {
         perf_frame_callbacks++;
@@ -4295,6 +4458,9 @@ static void frame_complete(void *d, struct wl_callback *callback, uint32_t time)
         (*thread_env)->CallStaticVoidMethod(thread_env, host_class, frame_done, (jlong)now);
         check_callback();
     }
+    pthread_mutex_lock(&lock);
+    sd_fg_on_grant_dispatched(&frame_grant);
+    pthread_mutex_unlock(&lock);
 }
 static const struct wl_callback_listener frame_listener={frame_complete};
 static void apply_orientation_locked(void){
@@ -4327,11 +4493,54 @@ static void apply_orientation_locked(void){
   fprintf(stderr,"SDWINDOW=orientation|rot=%d|wl_transform=0|qt_mask=%d\n",rot,mask);
  }
 }
+static void wv_apply_layouts_locked(void) {
+    int rot = atomic_load_explicit(&display_rotation, memory_order_acquire);
+    int host_hidden = cover_attached || !host_display_interactive ||
+                      (is_visibility_background(cached_visibility) && cached_focus != 1) ||
+                      (rot != 0);
+    if (wv_dmabuf_ctx) {
+        sd_wv_dmabuf_set_host_hidden(wv_dmabuf_ctx, host_hidden, width, height);
+    }
+    int hidden_toggled = (wv_last_host_hidden != host_hidden);
+    wv_last_host_hidden = host_hidden;
+    for (int i = 0; i < (int)SDWV_MAX_VIEWS; i++) {
+        struct wv_pending_layout *l = &wv_pending_layouts[i];
+        if (!l->used) continue;
+        if (l->removed) {
+            uint32_t vid = l->view_id;
+            l->used = 0;
+            l->dirty = 0;
+            l->removed = 0;
+            if (wv_dmabuf_ctx) sd_wv_dmabuf_remove_view(wv_dmabuf_ctx, vid);
+            pthread_mutex_lock(&proxy_lock);
+            if (wl_proxy) sd_wl_proxy_remove_webview(wl_proxy, vid);
+            pthread_mutex_unlock(&proxy_lock);
+            continue;
+        }
+        if (l->dirty || hidden_toggled) {
+            l->dirty = 0;
+            int32_t px, py, pw, ph;
+            wv_scale_rect_locked(l->x, l->y, l->w, l->h, &px, &py, &pw, &ph);
+            int vis = (l->visible && !host_hidden && pw > 0 && ph > 0) ? 1 : 0;
+            if (wv_dmabuf_ctx) {
+                sd_wv_dmabuf_set_layout(wv_dmabuf_ctx, l->view_id, px, py, pw, ph, vis, width, height);
+            }
+            pthread_mutex_lock(&proxy_lock);
+            if (wl_proxy) sd_wl_proxy_set_webview_layout(wl_proxy, l->view_id, px, py, pw, ph, vis);
+            pthread_mutex_unlock(&proxy_lock);
+        }
+    }
+}
 static void publish(void){
  if(callbacks_available()&&early_window==1){
   early_window=2;
-  if(cached_focus>=0)emit_focus(cached_focus);
-  if(cached_visibility>=0){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)cached_visibility);check_callback();}
+  int replay_focus,replay_vis;
+  pthread_mutex_lock(&lock);
+  replay_focus=cached_focus;
+  replay_vis=cached_visibility;
+  pthread_mutex_unlock(&lock);
+  if(replay_focus>=0){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,focus_event,(jboolean)replay_focus);check_callback();}
+  if(replay_vis>=0){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,visibility_event,(jint)replay_vis);check_callback();}
  }
  sd_clipboard_pump(callbacks_available()?thread_env:NULL);
  int emit_cover_ready=0,emit_gpu_busy=0,gpu_busy_val=0,emit_unmapped=0;
@@ -4355,6 +4564,7 @@ static void publish(void){
  }
  restore_cover_backdrop_locked();
  gpu_apply_layout();
+ wv_apply_layouts_locked();
  status_bar_apply_locked();
  back_ind_apply_locked();
  emit_gpu_busy=sync_gpu_busy_locked(&gpu_busy_val);
@@ -4474,37 +4684,27 @@ static void publish(void){
  }
  if(want_lower&&extended_surface){qt_extended_surface_lower(extended_surface);want_lower=0;}
  if(want_raise&&extended_surface&&(!hardware_mode()||gpu_startup_mapped||gpu_parent_mapped)){qt_extended_surface_raise(extended_surface);want_raise=0;}
- int frame=want_frame,has_frame=0,bootstrap=0;struct buffer*b=NULL;
+ int frame=0,has_frame=0,bootstrap=0;struct buffer*b=NULL;
  const char *synthetic_frame_source="startup";
- int is_bg=is_visibility_background(cached_visibility)&&cached_focus!=1&&(gpu_parent_mapped||software_first_frame);
+ uint64_t fg_watchdog_count=0;
+ int fg_is_watchdog=0;
  int64_t now_vsync=monotonic_ns();
- if(is_bg){
-  synthetic_frame_source="background";
-  frame=0;
-  if(frame_callback){
-   wl_callback_destroy(frame_callback);
-   frame_callback=NULL;
-   frame_callback_armed_ns=0;
-   want_frame=0;
-   bootstrap=1;
-   bootstrap_next_ns=now_vsync+33333333LL;
-  }else if(want_frame){
-   if(bootstrap_next_ns<=0||bootstrap_next_ns>now_vsync+33333333LL)bootstrap_next_ns=now_vsync+16666667LL;
-   if(now_vsync>=bootstrap_next_ns){want_frame=0;bootstrap=1;bootstrap_next_ns=now_vsync+33333333LL;}
-  }
- }else if(frame_callback&&frame_callback_armed_ns>0&&now_vsync-frame_callback_armed_ns>=48000000LL){
-  synthetic_frame_source="wayland-timeout";
+ int unmapped_hw_startup=(hardware_mode()&&!gpu_parent_mapped);
+ sd_fg_set_quiesce(&frame_grant,compute_quiesce_mask_locked());
+ struct sd_frame_grant_decision fg_dec;
+ sd_fg_decide(&frame_grant,now_vsync,unmapped_hw_startup,output_refresh_mhz,&fg_dec);
+ if(fg_dec.cancel_cb&&frame_callback){
   wl_callback_destroy(frame_callback);
   frame_callback=NULL;
-  frame_callback_armed_ns=0;
-  want_frame=0;
-  frame=0;
-  bootstrap=1;
-  bootstrap_next_ns=now_vsync+16666667LL;
  }
- if(hardware_mode()&&!gpu_parent_mapped&&frame){
-  frame=0;
-  if(now_vsync>=bootstrap_next_ns){want_frame=0;bootstrap=1;bootstrap_next_ns=now_vsync+16666667LL;}
+ if(fg_dec.arm_cb){
+  frame=1;
+ }
+ if(fg_dec.grant_synthetic){
+  bootstrap=1;
+  synthetic_frame_source=fg_dec.source?fg_dec.source:"startup";
+  fg_is_watchdog=fg_dec.is_watchdog;
+  fg_watchdog_count=frame_grant.watchdog_fires;
  }
  int ready_buffer=-1;
  for(int i=0;i<buffer_count;i++)if(buffers[i].ready&&!buffers[i].busy){ready_buffer=i;break;}
@@ -4525,9 +4725,7 @@ static void publish(void){
  }
  if(frame&&!frame_callback){
     frame_callback=wl_surface_frame(surface);
-    frame_callback_armed_ns=now_vsync;
     wl_callback_add_listener(frame_callback,&frame_listener,NULL);
-    want_frame=0;
     gpu_clock_event("arm",now_vsync);
  }
  force_commit_init();
@@ -4535,25 +4733,53 @@ static void publish(void){
  int commit_needed=has_frame||frame;
  if(commit_needed){
   if(!has_frame&&force_commit_mode==1&&last_attached){wl_surface_attach(surface,last_attached->object,0,0);wl_surface_damage(surface,0,0,1,1);}
-  wl_surface_commit(surface);}
+  wl_surface_commit(surface);
+  if(sd_timing_is_enabled()){
+   sd_timing_record(SD_TIMING_T6_WL_COMMIT,0,sd_timing_current_frame_id(),
+                    has_frame?SD_TIMING_FLAG_SOFTWARE:SD_TIMING_FLAG_GPU,(int64_t)has_frame,(int64_t)frame);
+  }
+ }
  if(perf_on){if(has_frame)perf_frame_commits++;else if(commit_needed)perf_empty_commits++;}
  if(perf_on&&has_frame&&b)perf_record_commit(b);
  pthread_mutex_unlock(&lock);
  if(emit_unmapped)host_window_event("unmapped",1);
  if(emit_gpu_busy)host_window_event("gpu-busy",gpu_busy_val);
- if(emit_cover_ready)host_window_event("cover-ready",1);
+ if(emit_cover_ready){
+  if(display)wl_display_flush(display);
+  host_window_event("cover-ready",1);
+ }
  if(bootstrap){
   if(++bootstrap_frames<=3)fprintf(stderr,"SDHWUI=unmapped_vsync_bootstrap|sequence=%u|presented=false\n",bootstrap_frames);
   int64_t timestamp=monotonic_ns();
+  if(sd_timing_is_enabled()){
+   uint64_t fid=sd_timing_next_frame_id();
+   sd_timing_record(SD_TIMING_T1_VSYNC_GRANT,timestamp,fid,
+                    SD_TIMING_FLAG_SYNTHETIC|(hardware_mode()?SD_TIMING_FLAG_GPU:SD_TIMING_FLAG_SOFTWARE),
+                    fg_is_watchdog?(int64_t)fg_watchdog_count:0,(int64_t)fg_is_watchdog);
+  }
   gpu_clock_event(synthetic_frame_source, timestamp);
   sd_native_display_frame(timestamp);
   if(callbacks_available()){(*thread_env)->CallStaticVoidMethod(thread_env,host_class,frame_done,(jlong)timestamp);check_callback();}
+  pthread_mutex_lock(&lock);
+  sd_fg_on_grant_dispatched(&frame_grant);
+  pthread_mutex_unlock(&lock);
  }
 }
 static void *run_window(void *unused) {
     (void)unused;
     struct wl_registry *r = NULL;
     pthread_once(&ready_cond_once, init_ready_condition);
+    pthread_mutex_lock(&lock);
+    sd_fg_init(&frame_grant);
+    sd_syncobj_init(&syncobj_ctx);
+    wv_dmabuf_sock_path[0] = '\0';
+    wv_proxy_sock_path[0] = '\0';
+    wv_caps_cache = 0;
+    wv_last_host_hidden = -1;
+    memset(wv_pending_layouts, 0, sizeof(wv_pending_layouts));
+    host_display_interactive = 1;
+    pthread_mutex_unlock(&lock);
+    wv_dmabuf_ctx = sd_wv_dmabuf_create();
     set_start_phase("connect");
     if (!early_window) callbacks_available();
     if (!display) {
@@ -4577,6 +4803,7 @@ static void *run_window(void *unused) {
         goto failed;
     }
     if (primary_output) (void)wl_display_roundtrip(display);
+    sd_syncobj_finalize_probe(&syncobj_ctx);
     sd_clipboard_ensure_device(display, seat, keyboard != NULL);
     set_start_phase("surface");
     surface = wl_compositor_create_surface(compositor);
@@ -4654,9 +4881,30 @@ static void *run_window(void *unused) {
         if (compute_embed_socket_path(psock, sizeof(psock))) {
             if (sd_wl_proxy_listen(wl_proxy, psock) < 0) {
                 fprintf(stderr, "SDWLPROXY=listen_failed|path=%s|errno=%d\n", psock, errno);
+            } else {
+                pthread_mutex_lock(&lock);
+                snprintf(wv_proxy_sock_path, sizeof(wv_proxy_sock_path), "%s", psock);
+                wv_caps_cache |= 2u; /* wlproxy available */
+                pthread_mutex_unlock(&lock);
             }
         }
     }
+    if (wv_dmabuf_ctx && subcompositor && (sd_wv_dmabuf_caps(wv_dmabuf_ctx) & SDWV_CAP_DMABUF)) {
+        char wvsock[108];
+        if (compute_wv_dmabuf_socket_path(wvsock, sizeof(wvsock))) {
+            if (sd_wv_dmabuf_start(wv_dmabuf_ctx, wvsock, compositor, subcompositor, surface,
+                                   viewporter, &syncobj_ctx, width, height) == 0) {
+                pthread_mutex_lock(&lock);
+                snprintf(wv_dmabuf_sock_path, sizeof(wv_dmabuf_sock_path), "%s", wvsock);
+                wv_caps_cache |= 1u; /* dmabuf available */
+                pthread_mutex_unlock(&lock);
+            }
+        }
+    }
+    pthread_mutex_lock(&lock);
+    if (sd_syncobj_is_active(&syncobj_ctx)) wv_caps_cache |= 4u;
+    if (viewporter) wv_caps_cache |= 8u;
+    pthread_mutex_unlock(&lock);
     int is_emb_start = atomic_load_explicit(&embedded_mode, memory_order_acquire);
     if (hardware_mode() && !is_emb_start) {
         set_start_phase("gpu-bg");
@@ -4709,26 +4957,28 @@ static void *run_window(void *unused) {
             wayland_io_broken = 1;
             goto done;
         }
-        struct pollfd fds[] = {{wl_display_get_fd(display), POLLIN, 0}, {wake_fd, POLLIN, 0}};
+        struct pollfd fds[2 + SDWV_MAX_CLIENTS + 1];
+        fds[0].fd = wl_display_get_fd(display);
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        fds[1].fd = wake_fd;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        int wv_nfds = wv_dmabuf_ctx ? sd_wv_dmabuf_collect_pollfds(wv_dmabuf_ctx, fds + 2, (int)(SDWV_MAX_CLIENTS + 1)) : 0;
         /* Perf #1: sleep indefinitely (-1) when no timer is armed (0 idle wakeups/sec). */
         int wait_ms = -1;
         pthread_mutex_lock(&lock);
-        int bg_poll = is_visibility_background(cached_visibility) && cached_focus != 1 && (gpu_parent_mapped || software_first_frame);
-        if (((hardware_mode() && !gpu_parent_mapped) || bg_poll) && want_frame) {
-            int64_t left = bootstrap_next_ns - monotonic_ns();
-            int ms = left > 0 ? (int)((left + 999999) / 1000000) : 0;
-            if (wait_ms < 0 || ms < wait_ms) wait_ms = ms;
-        }
-        if (frame_callback && frame_callback_armed_ns > 0) {
-            int64_t cb_left = (frame_callback_armed_ns + 48000000LL) - monotonic_ns();
-            int cb_ms = cb_left > 0 ? (int)((cb_left + 999999) / 1000000) : 0;
-            if (wait_ms < 0 || cb_ms < wait_ms) wait_ms = cb_ms;
+        int fg_wait = sd_fg_next_timeout_ms(&frame_grant, monotonic_ns(),
+                                            hardware_mode() && !gpu_parent_mapped,
+                                            output_refresh_mhz);
+        if (fg_wait >= 0 && (wait_ms < 0 || fg_wait < wait_ms)) {
+            wait_ms = fg_wait;
         }
         if (graveyard_timeout_ms >= 0 && (wait_ms < 0 || graveyard_timeout_ms < wait_ms)) {
             wait_ms = graveyard_timeout_ms;
         }
         pthread_mutex_unlock(&lock);
-        int n = poll(fds, 2, wait_ms);
+        int n = poll(fds, (nfds_t)(2 + wv_nfds), wait_ms);
         if (n < 0 && errno == EINTR) {
             wl_display_cancel_read(display);
             continue;
@@ -4747,6 +4997,9 @@ static void *run_window(void *unused) {
         if (fds[1].revents & POLLIN) {
             uint64_t value;
             while (read(wake_fd, &value, sizeof(value)) > 0) {}
+        }
+        if (wv_nfds > 0 && wv_dmabuf_ctx) {
+            sd_wv_dmabuf_dispatch_pollfds(wv_dmabuf_ctx, fds + 2, wv_nfds);
         }
         if (wl_display_dispatch_pending(display) < 0) { wayland_io_broken = 1; break; }
     }
@@ -4773,8 +5026,10 @@ done:
     if (frame_callback) {
         wl_callback_destroy(frame_callback);
         frame_callback = NULL;
-        frame_callback_armed_ns = 0;
     }
+    pthread_mutex_lock(&lock);
+    sd_fg_reset_callback(&frame_grant);
+    pthread_mutex_unlock(&lock);
     pthread_mutex_lock(&lock);
     back_ind_destroy_locked();
     status_bar_destroy_locked();
@@ -4791,7 +5046,9 @@ done:
     if (toplevel) { xdg_toplevel_destroy(toplevel); toplevel = NULL; }
     if (xdg_surface) { xdg_surface_destroy(xdg_surface); xdg_surface = NULL; }
     if (old_surface) { wl_surface_destroy(old_surface); }
+    if (wv_dmabuf_ctx) { sd_wv_dmabuf_destroy(wv_dmabuf_ctx); wv_dmabuf_ctx = NULL; }
     if (viewporter) { wp_viewporter_destroy(viewporter); viewporter = NULL; }
+    sd_syncobj_shutdown(&syncobj_ctx);
     if (primary_output) { wl_output_destroy(primary_output); primary_output = NULL; output_refresh_mhz = 0; }
     if (parent_backdrop) { wl_buffer_destroy(parent_backdrop); parent_backdrop = NULL; }
     sd_clipboard_shutdown();
@@ -4855,13 +5112,18 @@ failed:
     status_bar_destroy_locked();
     free_main_buffers_locked();
     pthread_mutex_unlock(&lock);
-    if (frame_callback) { wl_callback_destroy(frame_callback); frame_callback = NULL; frame_callback_armed_ns = 0; }
+    if (frame_callback) { wl_callback_destroy(frame_callback); frame_callback = NULL; }
+    pthread_mutex_lock(&lock);
+    sd_fg_reset_callback(&frame_grant);
+    pthread_mutex_unlock(&lock);
     if (extended_surface) { qt_extended_surface_destroy(extended_surface); extended_surface = NULL; }
     if (native_shell_surface) { wl_shell_surface_destroy(native_shell_surface); native_shell_surface = NULL; }
     if (toplevel) { xdg_toplevel_destroy(toplevel); toplevel = NULL; }
     if (xdg_surface) { xdg_surface_destroy(xdg_surface); xdg_surface = NULL; }
     if (fail_surface) { wl_surface_destroy(fail_surface); }
+    if (wv_dmabuf_ctx) { sd_wv_dmabuf_destroy(wv_dmabuf_ctx); wv_dmabuf_ctx = NULL; }
     if (viewporter) { wp_viewporter_destroy(viewporter); viewporter = NULL; }
+    sd_syncobj_shutdown(&syncobj_ctx);
     if (primary_output) { wl_output_destroy(primary_output); primary_output = NULL; output_refresh_mhz = 0; }
     if (parent_backdrop) { wl_buffer_destroy(parent_backdrop); parent_backdrop = NULL; }
     sd_clipboard_shutdown();
@@ -4993,6 +5255,7 @@ static int start_window(const char *ts, const char *as, int w, int h) {
             if (watch_wl && wfd >= 0) watch_wl(wfd);
         }
         const char *control = getenv("SAILDROID_CONTROL_SOCKET");
+        sd_timing_configure(app_id, NULL);
         sd_activation_set_trim(request_trim);
         sd_activation_set_event(request_host_event);
         sd_activation_set_gpu_timing(sd_window_set_gpu_timing);
@@ -5320,16 +5583,102 @@ int sd_window_display_available(void){return atomic_load(&running);}
 void sd_window_request_display_frame(void) {
     pthread_mutex_lock(&lock);
     if (perf_on) perf_request_frame_calls++;
-    int new_request = !want_frame;
-    want_frame = 1;
+    int new_request = sd_fg_request(&frame_grant);
     pthread_mutex_unlock(&lock);
     if (new_request && sd_window_gpu_timing_enabled()) gpu_clock_event("request", monotonic_ns());
-    wake_host();
+    if (new_request) wake_host();
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeRequestFrame(JNIEnv*e,jclass c){(void)e;(void)c;sd_window_request_display_frame();}
 JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeActivityTimingEnabled(JNIEnv *e,jclass c){
     (void)e;(void)c;
     return sd_window_gpu_timing_enabled()?JNI_TRUE:JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeTimingEnabled(JNIEnv *e,jclass c){
+    (void)e;(void)c;
+    return sd_timing_is_enabled()?JNI_TRUE:JNI_FALSE;
+}
+JNIEXPORT jlong JNICALL Java_SdWindowHost_nativeTimingFrameId(JNIEnv *e,jclass c){
+    (void)e;(void)c;
+    return (jlong)sd_timing_current_frame_id();
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeRecordTimingStage(
+        JNIEnv *e,jclass c,jint stage,jlong frameId,jlong aux0,jlong aux1){
+    (void)e;(void)c;
+    if (stage < 0 || stage >= SD_TIMING_STAGE_COUNT) return;
+    sd_timing_record((sd_timing_stage_t)stage, 0,
+                     frameId > 0 ? (uint64_t)frameId : sd_timing_current_frame_id(),
+                     0, (int64_t)aux0, (int64_t)aux1);
+}
+JNIEXPORT jstring JNICALL Java_SdWindowHost_nativeWebViewTransportSocket(JNIEnv *e, jclass c) {
+    (void)c;
+    char copy[108];
+    pthread_mutex_lock(&lock);
+    snprintf(copy, sizeof(copy), "%s", wv_dmabuf_sock_path);
+    pthread_mutex_unlock(&lock);
+    return copy[0] ? (*e)->NewStringUTF(e, copy) : NULL;
+}
+JNIEXPORT jstring JNICALL Java_SdWindowHost_nativeWebViewProxySocket(JNIEnv *e, jclass c) {
+    (void)c;
+    char copy[108];
+    pthread_mutex_lock(&lock);
+    snprintf(copy, sizeof(copy), "%s", wv_proxy_sock_path);
+    pthread_mutex_unlock(&lock);
+    return copy[0] ? (*e)->NewStringUTF(e, copy) : NULL;
+}
+JNIEXPORT jint JNICALL Java_SdWindowHost_nativeWebViewCapabilities(JNIEnv *e, jclass c) {
+    (void)e;(void)c;
+    pthread_mutex_lock(&lock);
+    uint32_t caps = wv_caps_cache;
+    pthread_mutex_unlock(&lock);
+    return (jint)caps;
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeWebViewSetLayout(
+        JNIEnv *e, jclass c, jint viewId, jint x, jint y, jint w, jint h, jboolean visible) {
+    (void)e;(void)c;
+    if (viewId < 0) return;
+    uint32_t vid = (uint32_t)viewId;
+    pthread_mutex_lock(&lock);
+    int slot = -1;
+    for (int i = 0; i < (int)SDWV_MAX_VIEWS; i++) {
+        if (wv_pending_layouts[i].used && wv_pending_layouts[i].view_id == vid) { slot = i; break; }
+        if (!wv_pending_layouts[i].used && slot < 0) slot = i;
+    }
+    int changed = 0;
+    if (slot >= 0) {
+        struct wv_pending_layout *l = &wv_pending_layouts[slot];
+        int vis = visible ? 1 : 0;
+        if (!l->used || l->removed || l->x != x || l->y != y || l->w != w || l->h != h || l->visible != vis) {
+            l->used = 1;
+            l->removed = 0;
+            l->view_id = vid;
+            l->x = x;
+            l->y = y;
+            l->w = w;
+            l->h = h;
+            l->visible = vis;
+            l->dirty = 1;
+            changed = 1;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (changed) wake_host();
+}
+JNIEXPORT void JNICALL Java_SdWindowHost_nativeWebViewRemove(JNIEnv *e, jclass c, jint viewId) {
+    (void)e;(void)c;
+    if (viewId < 0) return;
+    uint32_t vid = (uint32_t)viewId;
+    int changed = 0;
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < (int)SDWV_MAX_VIEWS; i++) {
+        if (wv_pending_layouts[i].used && wv_pending_layouts[i].view_id == vid) {
+            wv_pending_layouts[i].removed = 1;
+            wv_pending_layouts[i].dirty = 1;
+            changed = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (changed) wake_host();
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativePresent(JNIEnv*e,jclass c,jintArray data,jint w,jint h){
     (void)c;
@@ -5424,6 +5773,7 @@ static void stop_window_sync(int wait_ms) {
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeStop(JNIEnv*e,jclass c){
     (void)e;(void)c;
     stop_window_sync(500);
+    sd_timing_shutdown();
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeSetOrientation(JNIEnv *e, jclass c, jint rotation) {
     (void)e; (void)c;
@@ -5618,6 +5968,125 @@ int sd_window_test_run_graveyard_shm_cycle(void) {
     sd_window_gpu_release(1, g2->gen, (void *)0x1, b2, test_destroy_shm_buf);
     stop_window_sync(500);
     return gpu_graveyard.reaped_count >= 2 ? 0 : -3;
+}
+int sd_window_test_run_legacy_restack_policy(void) {
+    if (!start_window("LegacyRestackProbe", "org.saildroid.restack", 240, 320)) return -1;
+    pthread_mutex_lock(&lock);
+    ensure_gpu_graveyard_locked();
+    if (!subcompositor || !shm || !surface) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -2;
+    }
+    atomic_store(&selected_hardware, 1);
+    legacy_subsurface_stack = 1;
+    gpu_parent_mapped = 1;
+    cached_visibility = 1;
+    cached_focus = 1;
+
+    /* Layer 1: onscreen visible main UI (z=10000). */
+    struct gpu_layer *p1 = gpu_layer(1);
+    p1->x = 0; p1->y = 0; p1->width = 240; p1->height = 320; p1->visible = 1; p1->z = 10000;
+    struct sd_gpu_gen *g1 = calloc(1, sizeof(*g1));
+    g1->id = 1; g1->gen = ++gpu_next_gen; g1->bound_egl = 1; g1->state = SD_GPU_GEN_LIVE;
+    g1->x = 0; g1->y = 0; g1->width = 240; g1->height = 320; g1->visible = 1; g1->z = 10000;
+    g1->surface = wl_compositor_create_surface(compositor);
+    g1->subsurface = wl_subcompositor_get_subsurface(subcompositor, (struct wl_surface *)g1->surface, surface);
+    g1->stack_order = ++gpu_stack_order;
+    g1->layer_next = p1->gens; p1->gens = g1; p1->current = g1;
+    p1->pending = 1;
+    gpu_apply_layout();
+
+    void *orig_g1_sub = g1->subsurface;
+    unsigned orig_g1_order = g1->stack_order;
+
+    /* Activate status bar and back indicator on top of Layer 1. */
+    status_bar_pending_pixels = calloc(160u * 12u, sizeof(uint32_t));
+    status_bar_pending_w = 160;
+    status_bar_pending_h = 12;
+    status_bar_wanted = 1;
+    status_bar_pixels_dirty = 1;
+    status_bar_dirty = 1;
+    status_bar_apply_locked();
+    struct wl_subsurface *orig_sb_sub = status_bar_sub;
+    uint64_t orig_sb_order = status_bar_stack_order;
+    if (!orig_sb_sub || orig_sb_order <= orig_g1_order) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -10;
+    }
+
+    back_ind_side = 1; back_ind_y = 120; back_ind_progress = 0.5f; back_ind_armed = 1; back_ind_dirty = 1;
+    back_ind_apply_locked();
+    struct wl_subsurface *orig_bi_sub = back_ind_sub;
+    uint64_t orig_bi_order = back_ind_stack_order;
+    if (!orig_bi_sub || orig_bi_order <= orig_sb_order) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -11;
+    }
+
+    /* Repeated status_bar/back_ind passes must NEVER ping-pong restack. */
+    for (int i = 0; i < 3; i++) {
+        status_bar_apply_locked();
+        back_ind_dirty = 1;
+        back_ind_apply_locked();
+    }
+    if (status_bar_sub != orig_sb_sub || status_bar_stack_order != orig_sb_order ||
+        back_ind_sub != orig_bi_sub || back_ind_stack_order != orig_bi_order) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -12;
+    }
+
+    /* Layer 2: INVISIBLE lower-z color layer must NOT restack Layer 1 or status_bar. */
+    struct gpu_layer *p2 = gpu_layer(2);
+    p2->color_layer = 1; p2->x = 0; p2->y = 0; p2->width = 240; p2->height = 320; p2->visible = 0; p2->z = 9997;
+    p2->surface = wl_compositor_create_surface(compositor);
+    p2->subsurface = wl_subcompositor_get_subsurface(subcompositor, p2->surface, surface);
+    p2->stack_order = ++gpu_stack_order;
+    p2->pending = 1;
+    gpu_apply_layout();
+    status_bar_apply_locked();
+    if (g1->subsurface != orig_g1_sub || g1->stack_order != orig_g1_order ||
+        status_bar_sub != orig_sb_sub || status_bar_stack_order != orig_sb_order) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -13;
+    }
+
+    /* Layer 3: OFFSCREEN lower-z preloaded SurfaceView (y=400 > 320) must NOT restack Layer 1 or status_bar. */
+    struct gpu_layer *p3 = gpu_layer(3);
+    p3->x = 0; p3->y = 400; p3->width = 240; p3->height = 320; p3->visible = 1; p3->z = 9998;
+    struct sd_gpu_gen *g3 = calloc(1, sizeof(*g3));
+    g3->id = 3; g3->gen = ++gpu_next_gen; g3->bound_egl = 1; g3->state = SD_GPU_GEN_LIVE;
+    g3->x = 0; g3->y = 400; g3->width = 240; g3->height = 320; g3->visible = 1; g3->z = 9998;
+    g3->surface = wl_compositor_create_surface(compositor);
+    g3->subsurface = wl_subcompositor_get_subsurface(subcompositor, (struct wl_surface *)g3->surface, surface);
+    g3->stack_order = ++gpu_stack_order;
+    g3->layer_next = p3->gens; p3->gens = g3; p3->current = g3;
+    p3->pending = 1;
+    gpu_apply_layout();
+    status_bar_apply_locked();
+    if (g1->subsurface != orig_g1_sub || g1->stack_order != orig_g1_order ||
+        status_bar_sub != orig_sb_sub || status_bar_stack_order != orig_sb_order) {
+        pthread_mutex_unlock(&lock);
+        stop_window_sync(500);
+        return -14;
+    }
+
+    /* Moving Layer 3 ONSCREEN (y=0) MUST restack Layer 1 above Layer 3, then status_bar above Layer 1. */
+    p3->y = 0;
+    p3->pending = 1;
+    gpu_apply_layout();
+    status_bar_apply_locked();
+    int rc = (g1->stack_order > g3->stack_order && status_bar_stack_order > g1->stack_order) ? 0 : -15;
+    fprintf(stderr, "SDTEST=legacy-restack-policy|rc=%d|g3=%u|g1=%u|sb=%llu\n",
+            rc, g3->stack_order, g1->stack_order, (unsigned long long)status_bar_stack_order);
+    wl_display_flush(display);
+    pthread_mutex_unlock(&lock);
+    stop_window_sync(500);
+    return rc;
 }
 JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeMoveTaskToBack(JNIEnv*e,jclass c){
  (void)e;(void)c;

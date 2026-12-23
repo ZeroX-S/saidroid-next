@@ -79,6 +79,8 @@ def main():
             'SAILDROID_DISABLE_CLOSE_RANGE': '1',
             'SAILDROID_DISABLE_LANDLOCK': '1',
             'SAILDROID_DISABLE_CGROUP_FREEZE': '1',
+            'SAILDROID_DISABLE_USERNS': '1',
+            'SAILDROID_DISABLE_BINDERFS': '1',
             'SAILDROID_OVERRIDE_PAGE_SIZE': '4096',
         })
         out_49 = subprocess.check_output([str(exe)], env=env_49, text=True).strip()
@@ -88,6 +90,9 @@ def main():
         assert j49['pidfd_open'] is False, j49
         assert j49['close_range'] is False, j49
         assert j49['landlock_abi'] == 0, j49
+        assert j49['unpriv_userns'] is False, j49
+        assert j49['binderfs'] is False, j49
+        assert j49['ns_sandbox_eligible'] is False, j49
         assert j49['freeze_backend'] == 'sigstop', j49
         assert j49['sandbox_tier'] == 'tier2-seccomp-path', j49
 

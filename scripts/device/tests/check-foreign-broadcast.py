@@ -165,11 +165,12 @@ public final class ForeignBroadcastProbe {
         require(localCount[0] == 3, "Granted receiver delivery failed");
         foreignUser(api, foreign);
         foreignUser(api, own);
-        try {
-            api.broadcastIntent(null, foreign, null, null, 0, null, null,
-                    null, -1, null, true, false, 1);
-            throw new AssertionError("Ordered foreign broadcast accepted");
-        } catch (UnsupportedOperationException expected) { cases++; }
+        int[] orderedFinal = {0};
+        IIntentReceiver resultReceiver = receiver(orderedFinal);
+        require(api.broadcastIntent(null, foreign, null, resultReceiver, 0, null, null,
+                null, -1, null, true, false, 1) == ActivityManager.BROADCAST_SUCCESS
+                && orderedFinal[0] == 1 && localCount[0] == 3,
+                "Ordered foreign broadcast did not skip local receivers while completing resultTo");
         Intent explicit = new Intent(ACTION).setComponent(new ComponentName(PACKAGE, PACKAGE + ".Receiver"));
         require(send(api, explicit, null, 1) == ActivityManager.BROADCAST_SUCCESS
                 && SdManifestReceivers.calls == 1 && localCount[0] == 3,

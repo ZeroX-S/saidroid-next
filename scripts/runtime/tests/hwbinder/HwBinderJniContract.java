@@ -8,7 +8,7 @@ import android.system.Os;
 import java.util.ArrayList;
 import java.util.Arrays;
 
-/** JNI memory/value/lifetime boundaries; deliberately opens no hardware driver. */
+/** JNI memory/value/lifetime boundaries and optional driverless service lookup. */
 public final class HwBinderJniContract {
     private static int checks;
     private static void check(boolean value, String why) {
@@ -19,8 +19,13 @@ public final class HwBinderJniContract {
         try { call.run(); throw new AssertionError("Native access escaped blob bounds"); }
         catch (IndexOutOfBoundsException expected) { checks++; }
     }
-    public static void main(String[] unused) throws Exception {
+    public static void main(String[] args) throws Exception {
         check(Os.getuid() == 65534, "Ordinary contract UID required");
+        check("android-build".equals(android.os.Build.USER), "guest Build.USER");
+        check("abfarm-0001".equals(android.os.Build.HOST), "guest Build.HOST");
+        check(android.os.Build.USER.equals(android.os.SystemProperties.get("ro.build.user")), "native build user");
+        check(android.os.Build.HOST.equals(android.os.SystemProperties.get("ro.build.host")), "native build host");
+        System.out.println("BUILD_PROVENANCE=PASS|user=" + android.os.Build.USER + "|host=" + android.os.Build.HOST);
         // The actual original libhidlbase's function branches directly to getpid,
         // independently recorded by its ELF disassembly; no disclosure override.
         check(HidlSupport.getPidIfSharable() == Os.getpid(), "Native HIDL process identity");
@@ -75,6 +80,15 @@ public final class HwBinderJniContract {
             checks++; // Every write/release above used the actual original native implementation.
         }
         check(HidlSupport.getPidIfSharable() == Os.getpid(), "Identity after native allocation/release");
+        if (args.length == 1 && args[0].equals("missing-service")) {
+            try {
+                HwBinder.getService("org.saildroid.contract@1.0::IMissing", "default", false);
+                throw new AssertionError("Missing service lookup returned normally");
+            } catch (java.util.NoSuchElementException | android.os.RemoteException expected) {
+                checks++;
+                System.out.println("HWBINDER_MISSING_SERVICE=PASS|exception=" + expected.getClass().getName());
+            }
+        }
         System.out.println("HWBINDER_JNI_CONTRACT=PASS|checks="+checks+"|pid="+Os.getpid()
                 +"|uid="+Os.getuid()+"|hardware_driver_opened=false|remote_service_claim=false");
     }

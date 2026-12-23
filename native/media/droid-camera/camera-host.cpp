@@ -415,7 +415,7 @@ struct Client{
  void shutdown(bool send_close=true){
   if(send_close&&open_active.exchange(false)&&!quit&&fd>=0){Reply reply;call(CLOSE,reply);}
   quit=true;if(fd>=0)::shutdown(fd,SHUT_RDWR);reply_ready.notify_all();if(reader.joinable())reader.join();if(fd>=0){close(fd);fd=-1;}
-  if(child>0){int status;bool exited=false;for(int i=0;i<25;i++){pid_t rc=waitpid(child,&status,WNOHANG);if(rc==child||(rc<0&&errno==ECHILD)){exited=true;break;}usleep(i<5?500:8000);}if(!exited){kill(child,SIGTERM);for(int i=0;i<30;i++){if(waitpid(child,&status,WNOHANG)==child){exited=true;break;}usleep(10000);}if(!exited){kill(child,SIGKILL);waitpid(child,&status,0);}}child=-1;}
+  if(child>0){int status;bool exited=false;for(int i=0;i<25;i++){pid_t rc=waitpid(child,&status,WNOHANG);if(rc==child||(rc<0&&errno==ECHILD)){exited=true;break;}usleep(i<5?500:8000);}if(!exited){kill(child,SIGTERM);for(int i=0;i<30;i++){if(waitpid(child,&status,WNOHANG)==child){exited=true;break;}usleep(10000);}if(!exited){kill(child,SIGKILL);for(int i=0;i<50;i++){pid_t rc=waitpid(child,&status,WNOHANG);if(rc==child||(rc<0&&errno==ECHILD)){exited=true;break;}usleep(2000);}}}child=-1;}
   clear_session_resources();
  }
  ~Client(){shutdown();}

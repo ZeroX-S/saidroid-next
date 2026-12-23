@@ -101,7 +101,7 @@ public final class SdApkPackage {
             if(proto.className==null)proto.className="android.app.Application";
             if(proto.processName==null)proto.processName=NAME;
             proto.metaData=pkg.mAppMetaData;
-            proto.flags|=ApplicationInfo.FLAG_INSTALLED;
+            proto.flags|=ApplicationInfo.FLAG_INSTALLED|SdGmsPolicy.extraAppFlags(NAME);
             SdSharedLibraries.apply(proto,pkg);
 
             activityIndex=actMap;
@@ -138,7 +138,8 @@ public final class SdApkPackage {
         if(!declared&&activity!=null){PackageParser.Activity a=activityIndex.get(activity);if(a!=null&&requested.equals(a.info.processName))declared=true;}
         if(!declared&&provider!=null){PackageParser.Provider p=providerIndex.get(provider);if(p!=null&&requested.equals(providerProcess(p.info)))declared=true;}
         if(!declared&&receiver!=null){PackageParser.Activity r=receiverIndex.get(receiver);if(r!=null&&requested.equals(r.info.processName))declared=true;}
-        if(!declared||requested.equals(main))throw new SecurityException("Secondary process differs from its declared component");
+        boolean headless=Boolean.getBoolean("saidroid.headless");
+        if(!declared||(!headless&&requested.equals(main)))throw new SecurityException("Secondary process differs from its declared component");
         return requested;
     }
 
@@ -208,7 +209,8 @@ public final class SdApkPackage {
     }
 
     public static ServiceInfo serviceInfo(ComponentName component,int flags){
-        if(component==null||!NAME.equals(component.getPackageName()))return null;
+        if(component==null)return null;
+        if(!NAME.equals(component.getPackageName()))return SdIntentRegistry.resolveServiceInfo(component,NAME);
         parsed();
         PackageParser.Service source=serviceIndex.get(component.getClassName());
         if(source!=null){
@@ -221,7 +223,10 @@ public final class SdApkPackage {
     public static List<ResolveInfo> resolveServices(Intent intent,String type,int flags){
         ArrayList<ResolveInfo> result=new ArrayList<ResolveInfo>();
         if(intent.getComponent()!=null){ServiceInfo info=serviceInfo(intent.getComponent(),flags);if(info!=null){ResolveInfo item=new ResolveInfo();item.serviceInfo=info;result.add(item);}return result;}
-        if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage()))return result;
+        if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage())){
+            result.addAll(SdIntentRegistry.queryServices(intent,type,NAME,flags));
+            return result;
+        }
         SdComponentState.Snapshot states=new SdComponentState.Snapshot();
         for(PackageParser.Service source:parsed().services){
             boolean enabled=states.enabled(source.info.name,source.info.enabled);
@@ -239,11 +244,15 @@ public final class SdApkPackage {
                 }
             }
         }
+        if(intent.getPackage()==null){
+            result.addAll(SdIntentRegistry.queryServices(intent,type,NAME,flags));
+        }
         return result;
     }
 
     public static ActivityInfo receiverInfo(ComponentName component,int flags){
-        if(component==null||!NAME.equals(component.getPackageName()))return null;
+        if(component==null)return null;
+        if(!NAME.equals(component.getPackageName()))return SdIntentRegistry.resolveReceiverInfo(component,NAME);
         parsed();
         PackageParser.Activity source=receiverIndex.get(component.getClassName());
         if(source!=null){
@@ -260,7 +269,10 @@ public final class SdApkPackage {
             if(info!=null){ResolveInfo item=new ResolveInfo();item.activityInfo=info;result.add(item);}
             return result;
         }
-        if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage()))return result;
+        if(intent.getPackage()!=null&&!NAME.equals(intent.getPackage())){
+            result.addAll(SdIntentRegistry.queryReceivers(intent,type,NAME,flags));
+            return result;
+        }
         SdComponentState.Snapshot states=new SdComponentState.Snapshot();
         for(PackageParser.Activity source:parsed().receivers){
             boolean enabled=states.enabled(source.info.name,source.info.enabled);
@@ -278,11 +290,15 @@ public final class SdApkPackage {
                 }
             }
         }
+        if(intent.getPackage()==null){
+            result.addAll(SdIntentRegistry.queryReceivers(intent,type,NAME,flags));
+        }
         return result;
     }
 
     public static ProviderInfo providerInfo(ComponentName component,int flags){
-        if(component==null||!NAME.equals(component.getPackageName()))return null;
+        if(component==null)return null;
+        if(!NAME.equals(component.getPackageName()))return SdIntentRegistry.resolveProviderInfo(component,NAME);
         parsed();
         PackageParser.Provider source=providerIndex.get(component.getClassName());
         if(source!=null){
@@ -384,6 +400,9 @@ public final class SdApkPackage {
         ApplicationInfo app=applicationInfo();
         PackageInfo result=new PackageInfo();
         result.packageName=NAME;result.versionCode=source.mVersionCode;result.versionName=source.mVersionName;result.applicationInfo=app;result.installLocation=source.installLocation;
+        long installTs=SdGmsPolicy.installTimestamp(APK);
+        result.firstInstallTime=installTs;
+        result.lastUpdateTime=installTs;
         if(app.splitNames!=null&&app.splitNames.length>0){
             result.splitNames=app.splitNames.clone();
             if(source.splitRevisionCodes!=null&&source.splitRevisionCodes.length==app.splitNames.length){
@@ -435,16 +454,26 @@ public final class SdApkPackage {
         }
         if((flags&(PackageManager.GET_SIGNATURES|PackageManager.GET_SIGNING_CERTIFICATES))!=0){
             synchronized(SdApkPackage.class){
-                try{if(source.mSigningDetails==PackageParser.SigningDetails.UNKNOWN)PackageParser.collectCertificates(source,false);}
-                catch(Exception failure){throw new IllegalStateException("Cannot verify application signing certificates",failure);}
-                if((flags&PackageManager.GET_SIGNATURES)!=0){
-                    if(source.mSigningDetails.hasPastSigningCertificates()&&source.mSigningDetails.pastSigningCertificates!=null&&source.mSigningDetails.pastSigningCertificates.length>0){
-                        result.signatures=new android.content.pm.Signature[]{source.mSigningDetails.pastSigningCertificates[0]};
-                    }else if(source.mSigningDetails.signatures!=null){
-                        result.signatures=source.mSigningDetails.signatures.clone();
+                android.content.pm.Signature[] spoofed=SdGmsPolicy.isFakeSignatureAllowed(NAME)
+                        ?SdGmsPolicy.resolveSpoofedSignatures(NAME,source.mAppMetaData,APK):null;
+                if(spoofed!=null&&spoofed.length>0){
+                    if((flags&PackageManager.GET_SIGNATURES)!=0)result.signatures=spoofed.clone();
+                    if((flags&PackageManager.GET_SIGNING_CERTIFICATES)!=0){
+                        try{result.signingInfo=new android.content.pm.SigningInfo(new PackageParser.SigningDetails(spoofed,2));}
+                        catch(Throwable ignored){result.signingInfo=new android.content.pm.SigningInfo(new PackageParser.SigningDetails(spoofed,2,new android.util.ArraySet<java.security.PublicKey>(),null,null));}
                     }
+                }else{
+                    try{if(source.mSigningDetails==PackageParser.SigningDetails.UNKNOWN)PackageParser.collectCertificates(source,false);}
+                    catch(Exception failure){throw new IllegalStateException("Cannot verify application signing certificates",failure);}
+                    if((flags&PackageManager.GET_SIGNATURES)!=0){
+                        if(source.mSigningDetails.hasPastSigningCertificates()&&source.mSigningDetails.pastSigningCertificates!=null&&source.mSigningDetails.pastSigningCertificates.length>0){
+                            result.signatures=new android.content.pm.Signature[]{source.mSigningDetails.pastSigningCertificates[0]};
+                        }else if(source.mSigningDetails.signatures!=null){
+                            result.signatures=source.mSigningDetails.signatures.clone();
+                        }
+                    }
+                    if((flags&PackageManager.GET_SIGNING_CERTIFICATES)!=0)result.signingInfo=new android.content.pm.SigningInfo(source.mSigningDetails);
                 }
-                if((flags&PackageManager.GET_SIGNING_CERTIFICATES)!=0)result.signingInfo=new android.content.pm.SigningInfo(source.mSigningDetails);
             }
         }
         return result;

@@ -15,6 +15,17 @@ public final class SdRuntime {
     private static volatile boolean uiBackendsInstalled;
 
     /** Preload strictly app-agnostic Android framework classes in Zygote before fork() for CoW sharing. */
+    public static void flushPendingPersistenceBeforeExit() {
+        try {
+            android.app.QueuedWork.waitToFinish();
+        } catch (Throwable ignored) {
+        }
+        try {
+            SdWebCookies.flushAllSync();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void preloadZygote() {
         long t0 = System.nanoTime();
         String[] classes = {
@@ -188,6 +199,7 @@ public final class SdRuntime {
     }
 
     private static volatile boolean javaPathSandboxInstalled;
+    private static volatile boolean nativePathView;
 
     private static void checkPathSandbox(String op, String path, boolean write)
             throws android.system.ErrnoException {
@@ -319,7 +331,9 @@ public final class SdRuntime {
 
         @Override
         public android.system.StructStatVfs statvfs(String path) throws android.system.ErrnoException {
-            checkPathSandbox("statvfs", path, false);
+            // The native handler checks the backing path. Checking the virtual
+            // directory first would reject capacity queries on private roots.
+            if (!nativePathView) checkPathSandbox("statvfs", path, false);
             return super.statvfs(path);
         }
 
@@ -359,8 +373,12 @@ public final class SdRuntime {
             if (!(delegate instanceof PathSandboxOs)) {
                 libcore.io.Libcore.os = new PathSandboxOs(delegate);
             }
+            // Keep framework bootstrap on host I/O. Activate the native view
+            // only here, under the same role and opt-out checks as the guard.
+            nativePathView = SdBridge.enableJavaPathView();
             javaPathSandboxInstalled = true;
-            System.err.println("SDRUNTIME=java_path_sandbox|package=" + SdApkPackage.NAME + "|status=active");
+            System.err.println("SDRUNTIME=java_path_sandbox|package=" + SdApkPackage.NAME
+                    + "|status=active|native_view=" + nativePathView);
         } catch (Throwable failure) {
             System.err.println("SDRUNTIME=java_path_sandbox_error|type=" + failure.getClass().getName());
         }
@@ -400,7 +418,8 @@ public final class SdRuntime {
     public static void main(String[] args){
         try{
             boolean serviceProcess=System.getProperty("saidroid.service")!=null||System.getProperty("saidroid.activity")!=null||System.getProperty("saidroid.provider")!=null||System.getProperty("saidroid.receiver")!=null;
-            boolean headlessBackground=serviceProcess&&System.getProperty("saidroid.activity")==null&&!SdInstrumentation.requested();
+            boolean headlessMain=!serviceProcess&&Boolean.getBoolean("saidroid.headless");
+            boolean headlessBackground=(serviceProcess||headlessMain)&&System.getProperty("saidroid.activity")==null&&!SdInstrumentation.requested();
             SdStartup.phase("framework_start");initializeFramework(true,headlessBackground,true);SdStartup.phase("framework_ready");
             if(!headlessBackground)SdAudio.install();
             else SdAudio.installCore();
@@ -433,8 +452,8 @@ public final class SdRuntime {
             // The registry boots in parallel with this VM; wait only before
             // the first private Binder use.
             if(SdKernelServices.enabled()){org.saildroid.host.HostApi.awaitBroker();SdStartup.phase("broker_ready");SdBridge.startBinderPool();}
-            if(!serviceProcess&&!SdInstrumentation.requested()){SdWindowHost.install(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));String desktopId=System.getenv("SAILDROID_DESKTOP_ID");SdWindowHost.start(SdApkPackage.NAME,desktopId!=null?desktopId:"saildroid-"+SdApkPackage.NAME);}
-            else if(serviceProcess&&!SdInstrumentation.requested()){SdWindowHost.installHeadless(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));}
+            if(!serviceProcess&&!headlessMain&&!SdInstrumentation.requested()){SdWindowHost.install(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));String desktopId=System.getenv("SAILDROID_DESKTOP_ID");SdWindowHost.start(SdApkPackage.NAME,desktopId!=null?desktopId:"saildroid-"+SdApkPackage.NAME);}
+            else if((serviceProcess||headlessMain)&&!SdInstrumentation.requested()){SdWindowHost.installHeadless(System.getProperty("saidroid.window.library",System.getenv("ANDROID_ROOT")+"/lib/libsdwindow.so"));}
             try{org.saildroid.host.HostApi.releaseHeavy();}catch(LinkageError | RuntimeException ignored){}
             // This is an application process. systemMain() initializes Android's
             // system-process renderer and is not its application attach path.
@@ -457,6 +476,7 @@ public final class SdRuntime {
             metrics.widthPixels=SdDisplayShim.WIDTH;metrics.heightPixels=SdDisplayShim.HEIGHT;metrics.densityDpi=SdDisplayShim.DENSITY;metrics.density=metrics.scaledDensity=SdDisplayShim.DENSITY/160f;metrics.xdpi=metrics.ydpi=SdDisplayShim.DENSITY;
             android.content.res.Resources.getSystem().updateConfiguration(hostConfiguration,metrics);
             ApplicationInfo app=SdApkPackage.applicationInfo();SdServices.bindApplication(app);
+            SdPackageCommand.publish();
             registerJitProfileIfAvailable(app);
             android.app.LoadedApk loaded=thread.getPackageInfoNoCheck(app,CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO);
             SdBridge.addBionicLibraryPath(app.nativeLibraryDir);
@@ -484,13 +504,13 @@ public final class SdRuntime {
             set(data,"providers",providers);
             if(SdInstrumentation.requested())SdInstrumentation.bind(data);
             if(SdInstrumentation.requested())SdRuntimeControl.start();
-            if(serviceProcess){if(!SdKernelServices.enabled())throw new IllegalStateException("Secondary service process requires private Binder");SdRuntimeControl.start();}
+            if(serviceProcess||headlessMain){if(!SdKernelServices.enabled())throw new IllegalStateException("Secondary service process requires private Binder");SdRuntimeControl.start();}
             if(SdKernelServices.enabled())SdServiceEndpoint.publish();
             Field core=ActivityThread.class.getDeclaredField("mCoreSettings");core.setAccessible(true);core.set(thread,new Bundle());
             Method bind=ActivityThread.class.getDeclaredMethod("handleBindApplication",binding);bind.setAccessible(true);SdStartup.phase("application_bind_start");bind.invoke(thread,data);SdStartup.phase("application_bind_ready");
             SdWebViewProvider.installAfterApplicationBind();
             System.err.println("SDRUNTIME=application_ready|package="+app.packageName);
-            if(serviceProcess){org.saildroid.host.HostApi.ready();System.err.println("SDRUNTIME=service_process_ready|process="+SdApkPackage.processName()+"|pid="+android.os.Process.myPid());Looper.loop();return;}
+            if(serviceProcess||headlessMain){org.saildroid.host.HostApi.ready();System.err.println("SDRUNTIME=service_process_ready|process="+SdApkPackage.processName()+"|pid="+android.os.Process.myPid()+"|headless_main="+headlessMain);Looper.loop();return;}
             if(SdInstrumentation.requested()){org.saildroid.host.HostApi.ready();System.err.println("SDINSTRUMENTATION=running|target="+app.packageName);Looper.loop();return;}
             SdIntentRegistry.refreshIfStaleAsync();
             if(!SdExternalIntents.consumeEarlyCrossAppIntents()){

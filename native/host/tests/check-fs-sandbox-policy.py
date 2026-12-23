@@ -185,6 +185,14 @@ int main(int argc, char **argv) {
     auto readlink_fn = (ssize_t (*)(const char *, char *, size_t))dlsym(compat, "bionic_readlink");
     auto bsyscall_fn = (long (*)(long, ...))dlsym(compat, "bionic_syscall");
     auto opendir_fn = (DIR *(*)(const char *))dlsym(compat, "bionic_opendir");
+    auto closedir_fn = (int (*)(DIR *))dlsym(compat, "bionic_closedir");
+    auto readdir_fn = (struct dirent *(*)(DIR *))dlsym(compat, "bionic_readdir");
+    auto readdir64_fn = (struct dirent *(*)(DIR *))dlsym(compat, "bionic_readdir64");
+    auto readdir_r_fn = (int (*)(DIR *, struct dirent *, struct dirent **))dlsym(compat, "bionic_readdir_r");
+    auto readdir64_r_fn = (int (*)(DIR *, struct dirent *, struct dirent **))dlsym(compat, "bionic_readdir64_r");
+    auto scandir_fn = (int (*)(const char *, struct dirent ***,
+                               int (*)(const struct dirent *),
+                               int (*)(const struct dirent **, const struct dirent **)))dlsym(compat, "bionic_scandir");
     auto unlink_fn = (int (*)(const char *))dlsym(compat, "bionic_unlink");
     auto rename_fn = (int (*)(const char *, const char *))dlsym(compat, "bionic_rename");
     auto mkdir_fn = (int (*)(const char *, mode_t))dlsym(compat, "bionic_mkdir");
@@ -192,7 +200,9 @@ int main(int argc, char **argv) {
     auto symlink_fn = (int (*)(const char *, const char *))dlsym(compat, "bionic_symlink");
     require(allowed_fn && check_fn && exec_allowed_fn && configure_fn && openat_fn &&
             access_fn && stat_fn && readlink_fn && bsyscall_fn && opendir_fn &&
-            unlink_fn && rename_fn && mkdir_fn && rmdir_fn && symlink_fn, "sandbox path symbols missing");
+            closedir_fn && readdir_fn && readdir64_fn && readdir_r_fn && readdir64_r_fn &&
+            scandir_fn && unlink_fn && rename_fn && mkdir_fn && rmdir_fn && symlink_fn,
+            "sandbox path symbols missing");
 
     // Simulate Zygote pre-fork probe caching enabled=0 before configure_fn is called
     unsetenv("SAILDROID_SANDBOX_PACKAGE");
@@ -278,8 +288,39 @@ int main(int argc, char **argv) {
     require(openat_fn(AT_FDCWD, ssh_key.c_str(), O_RDONLY) == -1 && errno == EACCES,
             "Tier2: bionic_openat .ssh EACCES");
     errno = 0;
-    require(opendir_fn(ssh_dir.c_str()) == nullptr && errno == EACCES,
+    DIR *denied_dir = opendir_fn(ssh_dir.c_str());
+    require(denied_dir == nullptr && errno == EACCES,
             "Tier2: bionic_opendir .ssh EACCES");
+    errno = 0;
+    require(closedir_fn(denied_dir) == -1 && errno == EINVAL,
+            "Tier2: bionic_closedir(NULL) EINVAL without SIGSEGV");
+    errno = 0;
+    require(readdir_fn(nullptr) == nullptr && errno == EINVAL,
+            "Tier2: bionic_readdir(NULL) EINVAL");
+    errno = 0;
+    require(readdir64_fn(nullptr) == nullptr && errno == EINVAL,
+            "Tier2: bionic_readdir64(NULL) EINVAL");
+    struct dirent de_entry;
+    struct dirent *de_res = &de_entry;
+    require(readdir_r_fn(nullptr, &de_entry, &de_res) == EINVAL && de_res == nullptr,
+            "Tier2: bionic_readdir_r(NULL) EINVAL");
+    de_res = &de_entry;
+    require(readdir64_r_fn(nullptr, &de_entry, &de_res) == EINVAL && de_res == nullptr,
+            "Tier2: bionic_readdir64_r(NULL) EINVAL");
+    errno = 0;
+    require(opendir_fn(nullptr) == nullptr && errno == EFAULT,
+            "Tier2: bionic_opendir(NULL) EFAULT");
+    struct dirent **scan_list = nullptr;
+    errno = 0;
+    require(scandir_fn(nullptr, &scan_list, nullptr, nullptr) == -1 && errno == EFAULT,
+            "Tier2: bionic_scandir(NULL) EFAULT");
+    errno = 0;
+    DIR *data_user_dir = opendir_fn("/data/user/0");
+    require(data_user_dir == nullptr && errno == EACCES,
+            "Tier2: bionic_opendir /data/user/0 EACCES");
+    errno = 0;
+    require(closedir_fn(data_user_dir) == -1 && errno == EINVAL,
+            "Tier2: bionic_closedir after denied /data/user/0 EINVAL");
     int ok_fd = openat_fn(AT_FDCWD, own_file.c_str(), O_RDONLY);
     require(ok_fd >= 0, "Tier2: bionic_openat own file allowed");
     close(ok_fd);
@@ -332,6 +373,26 @@ int main(int argc, char **argv) {
     require(rename_fn(ok_link.c_str(), swap_dir.c_str()) == 0, "Tier2: rename allowed dir symlink");
     require(allowed_fn((swap_dir + "/child.txt").c_str()) == 1, "Tier2: renamed dir symlink child allowed");
     require(unlink_fn(swap_dir.c_str()) == 0, "Tier2: unlink allowed dir symlink");
+
+    // /data root: allow stat/statvfs (StatFs / SQLite), deny write and opendir
+    require(check_fn("/data", 0) == 1, "Tier2: /data read/stat/statvfs allowed");
+    require(check_fn("/data", 1) == 0, "Tier2: /data write denied");
+    errno = 0;
+    require(opendir_fn("/data") == nullptr && errno == EACCES,
+            "Tier2: opendir(/data) denied with EACCES");
+    require(check_fn("/data/data/com.example.other/files/x", 0) == 0,
+            "Tier2: foreign /data/data/<other> denied");
+
+    // Shared accounts index: readable by all apps, writable ONLY by allowlisted GMS packages
+    require(check_fn("/home/art/data/accounts/accounts.json", 0) == 1,
+            "Tier2: normal app may read shared accounts index");
+    require(check_fn("/home/art/data/accounts/accounts.json", 1) == 0,
+            "Tier2: normal app denied writing shared accounts index");
+    configure_fn("com.google.android.gms", (apps_dir + "/com.google.android.gms/data").c_str());
+    require(check_fn("/home/art/data/accounts/accounts.json", 1) == 1,
+            "Tier2: allowlisted GMS package may write shared accounts index");
+    require(check_fn("/home/art/data/settings/http-proxy", 1) == 0,
+            "Tier2: GMS still denied writing device settings");
 
     // Manager package exempt
     configure_fn("org.saildroid.manager", (apps_dir + "/org.saildroid.manager/data").c_str());

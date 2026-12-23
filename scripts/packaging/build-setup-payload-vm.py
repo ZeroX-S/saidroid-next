@@ -16,10 +16,26 @@ for name in ['RefreshLaunchers','RegistryBridge']:
 spec=importlib.util.spec_from_file_location('hiddenapi',repo/'scripts/runtime/encode-hiddenapi-vm.py');encoder=importlib.util.module_from_spec(spec);spec.loader.exec_module(encoder)
 raw=a.output/'RegistryBridge/classes.dex';members,code=encoder.dex_members(raw.read_bytes());public='Lorg/saildroid/setup/RegistryBridge;->refresh(Ljava/lang/String;)V';assert public in members
 flags=a.output/'registry-bridge-flags.csv';flags.write_text(''.join(n+(','+'whitelist'if n==public else',blacklist')+'\n'for n in sorted(members)))
-encoded=a.output/'registry-bridge-encoded.dex';tool=Path('/var/tmp/saidroid-hiddenapi-tool-20261031/hiddenapi');run([str(tool),'encode','--input-dex='+str(raw),'--output-dex='+str(encoded),'--api-flags='+str(flags)])
+# Use the same checked-in API 28 encoder as build-java-cli.py.
+tool = repo / 'scripts/api28/encode-platform-dex.py'
+spec = importlib.util.spec_from_file_location('platform_encoder', tool)
+platform_encoder = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(platform_encoder)
+bridge = a.output / 'registry-bridge.jar'
+with zipfile.ZipFile(bridge, 'x') as jar:
+    jar.write(raw, 'classes.dex')
+encoded_jar = a.output / 'registry-bridge-encoded.jar'
+platform_encoder.encode_jar(bridge, [], encoded_jar, public_members={public})
+encoded = a.output / 'registry-bridge-encoded.dex'
+with zipfile.ZipFile(encoded_jar) as jar:
+    encoded.write_bytes(jar.read('classes.dex'))
+assert platform_encoder.read_members(encoded.read_bytes())[1] == {
+    name: 0 if name == public else 2 for name in members}
 em,ec=encoder.dex_members(encoded.read_bytes());assert em==members and ec==code
 root=a.output/'root';helper=root/'bin/saildroid-setup';helper.parent.mkdir(parents=True);shutil.copyfile(Path(__file__).with_name('saildroid-setup.py'),helper);helper.chmod(0o755)
 binder_helper=root/'bin/saildroid-binder-setup.py';shutil.copyfile(Path(__file__).with_name('saildroid-binder-setup.py'),binder_helper);binder_helper.chmod(0o755)
+ctl_src=repo/'scripts/cli/saildroidctl'
+if ctl_src.is_file():ctl_dst=root/'bin/saildroidctl';shutil.copyfile(ctl_src,ctl_dst);ctl_dst.chmod(0o755)
 jar=root/'share/packaging/setup-registry.jar';jar.parent.mkdir(parents=True)
 def dex_info(name):
  info=zipfile.ZipInfo(name,(1980,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;info.external_attr=0o644<<16;return info

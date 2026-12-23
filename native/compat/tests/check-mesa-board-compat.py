@@ -28,7 +28,7 @@ MOCK_GLES_MESA_C = r'''
 const unsigned char *glGetString(unsigned name) {
     switch (name) {
         case 0x1F00: return (const unsigned char *)"Mesa";
-        case 0x1F01: return (const unsigned char *)"zink Vulkan 1.4(Turnip Adreno (TM) 725 (MESA_TURNIP))";
+        case 0x1F01: return (const unsigned char *)"zink Vulkan 1.4(Turnip Adreno (TM) Sample (MESA_TURNIP))";
         case 0x1F02: return (const unsigned char *)"OpenGL ES 3.2 Mesa 26.1.0";
         case 0x8B8C: return (const unsigned char *)"OpenGL ES GLSL ES 3.20 Mesa 26.1.0";
         case 0x1F03: return (const unsigned char *)"GL_OES_EGL_image";
@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
     const char *ev = b_eglQueryString((void *)1, 0x3053);
 
     if (!v || strcmp(v, "Qualcomm") != 0) { fprintf(stderr, "FAIL vendor=%s\n", v ? v : "NULL"); return 10; }
-    if (!r || strcmp(r, "Adreno (TM) 725") != 0) { fprintf(stderr, "FAIL renderer=%s\n", r ? r : "NULL"); return 11; }
+    if (!r || strcmp(r, "Adreno (TM) Sample") != 0) { fprintf(stderr, "FAIL renderer=%s\n", r ? r : "NULL"); return 11; }
     if (!ver || strcmp(ver, "OpenGL ES 3.2 V@0615.0") != 0) { fprintf(stderr, "FAIL version=%s\n", ver ? ver : "NULL"); return 12; }
     if (!glsl || strcmp(glsl, "OpenGL ES GLSL ES 3.20") != 0) { fprintf(stderr, "FAIL glsl=%s\n", glsl ? glsl : "NULL"); return 13; }
     if (!ext || strcmp(ext, "GL_OES_EGL_image") != 0) { fprintf(stderr, "FAIL ext=%s\n", ext ? ext : "NULL"); return 14; }
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
 PRIVATE_PROPS_C = r'''
 #include <string.h>
 struct kv { char k[64]; char v[92]; };
-static struct kv g_store[64];
+static struct kv g_store[128];
 static int g_count = 0;
 
 void reset_props(void) { g_count = 0; }
@@ -85,7 +85,7 @@ int bionic___system_property_set(const char *k, const char *v) {
             return 0;
         }
     }
-    if (g_count >= 64) return -1;
+    if (g_count >= 128) return -1;
     strncpy(g_store[g_count].k, k, 63); g_store[g_count].k[63] = '\0';
     strncpy(g_store[g_count].v, v, 91); g_store[g_count].v[91] = '\0';
     g_count++;
@@ -126,11 +126,14 @@ int main(void) {
     if (fd < 0) return 2;
     const char *sample =
         "7f1000-7f2000 r-xp 00000000 00:00 1 /opt/saildroid/releases/0.4.4/lib/libart.so\n"
-        "7f3000-7f4000 r-xp 00000000 00:00 2 /marble-gpu/lib/libgallium-26.1.0.so\n"
-        "7f5000-7f6000 r-xp 00000000 00:00 3 /marble-gpu/lib/libvulkan_freedreno.so\n"
+        "7f3000-7f4000 r-xp 00000000 00:00 2 /fixture-gpu/lib/libgallium-26.1.0.so\n"
+        "7f5000-7f6000 r-xp 00000000 00:00 3 /fixture-gpu/lib/libvulkan_freedreno.so\n"
         "7f7000-7f8000 rw-s 00000000 00:00 4 /home/defaultuser/.cache/mesa_shader_cache/index\n"
         "7f9000-7fa000 rw-s 00000000 00:00 5 /memfd:mesa-shared (deleted)\n"
-        "7fb000-7fc000 r-xp 00000000 00:00 6 /home/art/apps/com.phoenix.read/lib/libmetasec_ml.so\n";
+        "7fa000-7fa100 rw-p 00000100 00:01 7 /home/art/apps/fixture/data/files/guest (deleted)\n"
+        "7fa100-7fa200 r-xp 00000200 00:01 8 /opt/saildroid/releases/current/lib/libsdcompat.so\n"
+        "7fa200-7fa300 rw-p 00000300 00:01 9 /vendor-ro/lib64/private.so\n"
+        "7fb000-7fc000 r-xp 00000000 00:00 6 /home/art/apps/fixture/lib/libguest.so\n";
     if (write(fd, sample, strlen(sample)) != (ssize_t)strlen(sample)) return 3;
     lseek(fd, 0, SEEK_SET);
 
@@ -140,11 +143,15 @@ int main(void) {
     ssize_t n = read(filtered, buf, sizeof(buf) - 1);
     close(filtered);
     if (n <= 0) return 5;
-    if (!strstr(buf, "libart.so") || !strstr(buf, "libmetasec_ml.so")) {
+    if (!strstr(buf, "libart.so") || !strstr(buf, "libguest.so")) {
         fprintf(stderr, "FAIL android libs missing:\n%s\n", buf);
         return 6;
     }
-    if (strstr(buf, "marble-gpu") || strstr(buf, "libgallium") ||
+    if (!strstr(buf, "00000000 00:00 1 /system/lib64/libart.so\n") ||
+        !strstr(buf, "00000100 00:01 7 /data/user/0/fixture/files/guest (deleted)\n") ||
+        !strstr(buf, "7fa100-7fa200 r-xp 00000200 00:01 8\n") ||
+        strstr(buf, "7fa200-7fa300") || strstr(buf, "/opt/saildroid/")) return 8;
+    if (strstr(buf, "fixture-gpu") || strstr(buf, "libgallium") ||
         strstr(buf, "freedreno") || strstr(buf, "mesa_shader_cache") ||
         strstr(buf, "mesa-shared")) {
         fprintf(stderr, "FAIL host mesa lines leaked:\n%s\n", buf);
@@ -194,8 +201,8 @@ def test_board_properties_sync(root: Path) -> None:
 
     soc_file = bdir / 'soc_machine'
     dt_file = bdir / 'dt_compatible'
-    soc_file.write_text('UKEE\n', encoding='utf-8')
-    dt_file.write_bytes(b'qcom,ukee-mtp\x00qcom,ukee\x00qcom,mtp\x00')
+    soc_file.write_text('SAMPLE\n', encoding='utf-8')
+    dt_file.write_bytes(b'vendor,sample-mtp\x00vendor,sample\x00vendor,mtp\x00')
 
     hw_so = bdir / 'hw.so'
     subprocess.run([
@@ -215,57 +222,59 @@ def test_board_properties_sync(root: Path) -> None:
     hw.sd_import_host_board_properties.argtypes = [ctypes.c_void_p]
     hw.sd_import_host_board_properties.restype = ctypes.c_int
 
-    def seed_marble():
+    def seed_fixture():
         priv.reset_props()
         for k, v in [
-            ('ro.product.manufacturer', 'Xiaomi'),
-            ('ro.product.brand', 'Xiaomi'),
-            ('ro.product.model', 'Redmi Note 12 Turbo'),
-            ('ro.product.name', 'marble'),
-            ('ro.product.device', 'marble'),
-            ('ro.product.board', 'bonito'),
-            ('ro.board.platform', 'sdm670'),
-            ('ro.build.flavor', 'full_bonito-user'),
+            ('ro.product.manufacturer', 'Vendor'),
+            ('ro.product.brand', 'Vendor'),
+            ('ro.product.model', 'Example Model'),
+            ('ro.product.name', 'fixture'),
+            ('ro.product.device', 'fixture'),
+            ('ro.product.board', 'previous'),
+            ('ro.board.platform', 'legacy'),
+            ('ro.build.flavor', 'full_previous-user'),
             ('ro.build.version.release', '9'),
             ('ro.build.id', 'SAILDROID28'),
             ('ro.build.version.incremental', 'saidroid-api28-pr7'),
             ('ro.build.type', 'user'),
             ('ro.build.tags', 'dev-keys'),
-            ('ro.build.fingerprint', 'SailDroid/saidroid/saidroid:9/SAILDROID28/saidroid-api28-pr7:user/dev-keys'),
+            ('ro.build.fingerprint', 'generic/generic/generic:9/1/1:user/dev-keys'),
             ('ro.opengles.version', '196608'),
             ('ro.build.date.utc', '1450000000'),
         ]:
             priv.bionic___system_property_set(k.encode(), v.encode())
 
-    # Case 1: /sys/devices/soc0/machine = UKEE -> ukee
-    seed_marble()
+    # Case 1: /sys/devices/soc0/machine = SAMPLE -> sample
+    seed_fixture()
     assert hw.sd_import_host_board_properties(priv._handle) == 1
-    assert priv.lookup_prop(b'ro.product.board') == b'marble'
-    assert priv.lookup_prop(b'ro.build.product') == b'marble'
-    assert priv.lookup_prop(b'ro.board.platform') == b'ukee'
-    assert priv.lookup_prop(b'ro.boot.hardware') == b'ukee'
-    assert priv.lookup_prop(b'ro.build.flavor') == b'marble-user'
-    assert priv.lookup_prop(b'ro.product.vendor.manufacturer') == b'Xiaomi'
-    assert priv.lookup_prop(b'ro.product.vendor.model') == b'Redmi Note 12 Turbo'
-    assert priv.lookup_prop(b'ro.product.vendor.device') == b'marble'
+    assert priv.lookup_prop(b'ro.product.board') == b'fixture'
+    assert priv.lookup_prop(b'ro.build.product') == b'fixture'
+    assert priv.lookup_prop(b'ro.board.platform') == b'sample'
+    assert priv.lookup_prop(b'ro.boot.hardware') == b'sample'
+    assert priv.lookup_prop(b'ro.build.flavor') == b'fixture-user'
+    assert priv.lookup_prop(b'ro.product.vendor.manufacturer') == b'Vendor'
+    assert priv.lookup_prop(b'ro.product.vendor.model') == b'Example Model'
+    assert priv.lookup_prop(b'ro.product.vendor.device') == b'fixture'
     assert priv.lookup_prop(b'ro.build.characteristics') == b'default'
     assert priv.lookup_prop(b'ro.opengles.version') == b'196610'
     assert priv.lookup_prop(b'ro.build.date.utc') == b'1567641600'
     assert priv.lookup_prop(b'ro.adb.secure') == b'1'
     assert priv.lookup_prop(b'init.svc.adbd') == b'stopped'
-    assert priv.lookup_prop(b'ro.build.fingerprint') == b'Xiaomi/marble/marble:9/SAILDROID28/saidroid-api28-pr7:user/dev-keys'
+    assert priv.lookup_prop(b'ro.build.tags') == b'release-keys'
+    assert priv.lookup_prop(b'ro.boot.verifiedbootstate') == b'green'
+    assert priv.lookup_prop(b'ro.build.fingerprint') == b'Vendor/fixture/fixture:9/SAILDROID28/saidroid-api28-pr7:user/release-keys'
 
-    # Case 2: soc_machine missing -> fallback to device-tree compatible (qcom,ukee)
+    # Case 2: soc_machine missing -> fallback to device-tree compatible (vendor,sample)
     soc_file.unlink()
-    seed_marble()
+    seed_fixture()
     assert hw.sd_import_host_board_properties(priv._handle) == 1
-    assert priv.lookup_prop(b'ro.board.platform') == b'ukee'
+    assert priv.lookup_prop(b'ro.board.platform') == b'sample'
 
     # Case 3: both missing -> fallback to device name
     dt_file.unlink()
-    seed_marble()
+    seed_fixture()
     assert hw.sd_import_host_board_properties(priv._handle) == 1
-    assert priv.lookup_prop(b'ro.board.platform') == b'marble'
+    assert priv.lookup_prop(b'ro.board.platform') == b'fixture'
 
 
 def test_mesa_proc_maps_filter(root: Path) -> None:
@@ -287,7 +296,7 @@ def test_mesa_proc_maps_filter(root: Path) -> None:
         str(mdir / 'test.c'),
         '-o', str(bin_path), '-ldl', '-pthread',
     ], check=True)
-    env = dict(os.environ, LIBGL_DRIVERS_PATH='/marble-gpu/lib/dri', MESA_LOADER_DRIVER_OVERRIDE='zink')
+    env = dict(os.environ, LIBGL_DRIVERS_PATH='/fixture-gpu/lib/dri', MESA_LOADER_DRIVER_OVERRIDE='zink')
     r = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True)
     assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
     assert 'MESA_MAPS_FILTER=PASS' in r.stdout, r.stdout
@@ -305,9 +314,9 @@ extern const char *sd_compat_remap_android_path(const char *path, char *buf, siz
 extern int sd_maybe_open_runtime_build_prop(const char *orig_path, int flags);
 
 int bionic___system_property_get(const char *k, char *out) {
-    if (!strcmp(k, "ro.product.model")) { strcpy(out, "Redmi Note 12 Turbo"); return 19; }
-    if (!strcmp(k, "ro.product.device")) { strcpy(out, "marble"); return 6; }
-    if (!strcmp(k, "ro.board.platform")) { strcpy(out, "ukee"); return 4; }
+    if (!strcmp(k, "ro.product.model")) { return (int)strlen(strcpy(out, "Example Model")); }
+    if (!strcmp(k, "ro.product.device")) { return (int)strlen(strcpy(out, "fixture")); }
+    if (!strcmp(k, "ro.board.platform")) { return (int)strlen(strcpy(out, "sample")); }
     out[0] = '\0';
     return 0;
 }
@@ -334,10 +343,10 @@ int main(void) {
     char prop_txt[4096] = {0};
     ssize_t n = read(fd, prop_txt, sizeof(prop_txt) - 1);
     close(fd);
-    if (n <= 0 || !strstr(prop_txt, "ro.product.model=Redmi Note 12 Turbo") ||
-        !strstr(prop_txt, "ro.product.device=marble") ||
-        !strstr(prop_txt, "ro.board.platform=ukee") ||
-        strstr(prop_txt, "Pixel 3a XL")) {
+    if (n <= 0 || !strstr(prop_txt, "ro.product.model=Example Model") ||
+        !strstr(prop_txt, "ro.product.device=fixture") ||
+        !strstr(prop_txt, "ro.board.platform=sample") ||
+        strstr(prop_txt, "Stale Model")) {
         fprintf(stderr, "FAIL live build.prop:\n%s\n", prop_txt);
         return 14;
     }
@@ -355,8 +364,8 @@ def test_android_virtual_paths(root: Path) -> None:
     (aroot / 'bin').mkdir(parents=True)
     ext.mkdir(parents=True)
     (aroot / 'build.prop').write_text(
-        'ro.product.model=Pixel 3a XL\n'
-        'ro.product.device=bonito\n'
+        'ro.product.model=Stale Model\n'
+        'ro.product.device=previous\n'
         'ro.build.version.sdk=28\n',
         encoding='utf-8',
     )

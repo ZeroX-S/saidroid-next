@@ -59,6 +59,7 @@ EXTRA_EXTENSIONS = [
     "glPopDebugGroupKHR",
     "glPopGroupMarkerEXT",
     "glPrimitiveBoundingBoxEXT",
+    "glProgramBinaryOES",
     "glPushDebugGroupKHR",
     "glPushGroupMarkerEXT",
     "glRenderbufferStorageMultisampleEXT",
@@ -87,7 +88,10 @@ NO_CONTEXT_RETURN = {
 }
 
 
-# Rotation-FBO redirection hooks for default framebuffer (0) in landscape mode.
+# Hooks run inside the current-context guard, using the resolved host entry.
+CALL_HOOKS = {
+    "glShaderSource": "sd_shader_source(fn, a0, a1, a2, a3)",
+}
 PRE_CALL_HOOKS = {
     "glBindFramebuffer": (
         "    if (__builtin_expect(a1 == 0 && g_sd_rot_fbo != 0, 0)) {\n"
@@ -130,14 +134,17 @@ PRE_CALL_HOOKS = {
     ),
 }
 POST_CALL_HOOKS = {
+    "glProgramBinary": "    sd_filter_program_binary(a0);\n",
+    "glProgramBinaryOES": "    sd_filter_program_binary(a0);\n",
     "glGetIntegerv": (
+        "    if (a0 == SD_GL_NUM_EXTENSIONS && a1 && *a1 > 0) sd_filter_extension_count(a1);\n"
         "    if (__builtin_expect(g_sd_rot_fbo != 0 && a1 != NULL && (a0 == 0x8CA6 || a0 == 0x8CAA) && (GLuint)*a1 == g_sd_rot_fbo, 0)) {\n"
         "        *a1 = 0;\n"
         "    }\n"
     ),
 }
 RETURN_FILTER_HOOKS = {
-    "glGetString": "sd_normalize_mesa_gl_string(a0, ret_val, fn)",
+    "glGetString": "a0 == SD_GL_EXTENSIONS ? sd_filter_extensions(ret_val) : sd_normalize_mesa_gl_string(a0, ret_val, fn)",
 }
 
 
@@ -226,6 +233,7 @@ def main() -> None:
         pre = PRE_CALL_HOOKS.get(name, "")
         post = POST_CALL_HOOKS.get(name, "")
         if ret == "void":
+            call = CALL_HOOKS.get(name, f"fn({call_args})")
             lines.append(
                 f"void bionic_{name}({decl_params}) {{\n"
                 f"    if (__builtin_expect(!gl_has_current_context(), 0)) {{\n"
@@ -241,13 +249,15 @@ def main() -> None:
                 f"        if (!fn) {{ gl_error = 0x0502; return; }}\n"
                 f"        __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);\n"
                 f"    }}\n"
-                f"    fn({call_args});\n"
+                f"    {call};\n"
                 f"{post}"
                 f"}}"
             )
         else:
             rfilter = RETURN_FILTER_HOOKS.get(name, "")
-            if rfilter:
+            if name == "glGetStringi":
+                ret_stmt = "    return sd_get_string_i(a0, a1, fn);\n"
+            elif rfilter:
                 ret_stmt = (
                     f"    {ret} ret_val = fn({call_args});\n"
                     f"    return {rfilter};\n"

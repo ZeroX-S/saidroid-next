@@ -402,6 +402,8 @@ public final class CompatStatusProbe {
         boolean locAvail = NativeHost.locationAvailableSafe();
         String[] sensorPlugins = NativeHost.sensorsAvailableSafe();
         boolean ngfAvail = NativeHost.ngfAvailableSafe();
+        boolean fpAvail = NativeHost.fingerprintHardwareDetectedSafe();
+        int fpEnrolled = fpAvail ? NativeHost.fingerprintEnrolledCountSafe() : 0;
         String btRaw = NativeHost.bluetoothSnapshotSafe();
         boolean btAvail = false, btPowered = false;
         if (btRaw != null && !btRaw.isEmpty()) {
@@ -412,14 +414,16 @@ public final class CompatStatusProbe {
             } catch (Throwable ignored) {
             }
         }
-        int hwLiveCount = (locAvail ? 1 : 0) + (sensorPlugins.length > 0 ? 1 : 0) + (btAvail ? 1 : 0) + (ngfAvail ? 1 : 0);
+        int hwLiveCount = (locAvail ? 1 : 0) + (sensorPlugins.length > 0 ? 1 : 0)
+                + (btAvail ? 1 : 0) + (ngfAvail ? 1 : 0) + (fpAvail ? 1 : 0);
         bridgeItems.add(new StatusItem(
-                "SFOS 硬件服务桥接 (定位/传感/蓝牙/震动)",
-                hwLiveCount >= 2 ? "已连通 (" + hwLiveCount + "/4)" : "按需连接",
+                "SFOS 硬件服务桥接 (定位/传感/蓝牙/震动/指纹)",
+                hwLiveCount >= 2 ? "已连通 (" + hwLiveCount + "/5)" : "按需连接",
                 "Geoclue 定位: " + (locAvail ? "在线" : "离线")
                         + " · sensorfw 传感器: " + (sensorPlugins.length > 0 ? (sensorPlugins.length + " 项") : "未启用")
                         + " · BlueZ 蓝牙: " + (btAvail ? (btPowered ? "已开启" : "待机") : "离线")
-                        + " · NGFD 触感震动: " + (ngfAvail ? "在线" : "离线"),
+                        + " · NGFD 触感震动: " + (ngfAvail ? "在线" : "离线")
+                        + " · 指纹识别 (sailfish-fpd): " + (fpAvail ? ("在线 (" + fpEnrolled + " 枚已录入)") : "未检测到"),
                 hwLiveCount >= 1 ? LEVEL_OK : LEVEL_WARN));
         sections.add(new StatusSection("四、SFOS 系统服务桥接矩阵", bridgeItems));
 

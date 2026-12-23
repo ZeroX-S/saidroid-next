@@ -1,0 +1,44 @@
+--- a/libcore/luni/src/main/native/libcore_io_Linux.cpp
++++ b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+@@ -67,2 +67,3 @@
+ #include "Portability.h"
++#include "reverse-hosts/libcore-reverse-hosts.h"
+
+@@ -1086,3 +1087,8 @@
+
++#include "fdsan-ownership/linux-fdsan.inc"
++
+ static void Linux_close(JNIEnv* env, jobject, jobject javaFd) {
++    if (sd_fdsan_null(env, javaFd)) return;
++    jlong owner = sd_fdsan_java_owner(env, javaFd);
++    if (env->ExceptionCheck()) return;
+     // Get the FileDescriptor's 'fd' field and clear it.
+@@ -1095,3 +1101,3 @@
+     // http://lkml.indiana.edu/hypermail/linux/kernel/0509.1/0877.html
+-    throwIfMinusOne(env, "close", close(fd));
++    throwIfMinusOne(env, "close", bionic_android_fdsan_close_with_tag(fd, owner));
+ }
+@@ -1349,3 +1355,3 @@
+     errno = 0;
+-    int rc = getnameinfo(reinterpret_cast<sockaddr*>(&ss), sa_len, buf, sizeof(buf), NULL, 0, flags);
++    int rc = sd_libcore_component_getnameinfo(reinterpret_cast<sockaddr*>(&ss), sa_len, buf, sizeof(buf), flags);
+     if (rc != 0) {
+@@ -2558,2 +2564,7 @@
+ static JNINativeMethod gMethods[] = {
++    NATIVE_METHOD(Linux, android_fdsan_exchange_owner_tag, "(Ljava/io/FileDescriptor;JJ)V"),
++    NATIVE_METHOD(Linux, android_fdsan_get_owner_tag, "(Ljava/io/FileDescriptor;)J"),
++    NATIVE_METHOD(Linux, android_fdsan_get_tag_type, "(J)Ljava/lang/String;"),
++    NATIVE_METHOD(Linux, android_fdsan_get_tag_value, "(J)J"),
++
+     NATIVE_METHOD(Linux, accept, "(Ljava/io/FileDescriptor;Ljava/net/SocketAddress;)Ljava/io/FileDescriptor;"),
+--- a/libcore/luni/src/main/native/Portability.h
++++ b/libcore/luni/src/main/native/Portability.h
+@@ -27,5 +27,6 @@
+ #else
++#include "canonical-numeric-hosts/libcore-canonical-numeric-hosts.h"
+ static inline int android_getaddrinfofornet(const char* hostname, const char* servname,
+-    const struct addrinfo* hints, unsigned /*netid*/, unsigned /*mark*/, struct addrinfo** res) {
+-  return getaddrinfo(hostname, servname, hints, res);
++    const struct addrinfo* hints, unsigned netid, unsigned mark, struct addrinfo** res) {
++  return sd_libcore_canonical_getaddrinfofornet(hostname, servname, hints, netid, mark, res);
+ }

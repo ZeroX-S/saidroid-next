@@ -18,6 +18,7 @@ public final class HostApi {
     public static native String networkSnapshot();
     public static native int wifiEnabledState();
     public static native String wifiConnectionInfo(boolean includeName);
+    public static native String wifiScanResults();
     public static native int wifiSupportedFeatures();
     public static native void openApplication(String packageName);
     public static native void openExternalUrl(String url);
@@ -41,6 +42,8 @@ public final class HostApi {
     public static native void releaseWakeLock(String sessionId, boolean cancelScreenPause);
     public static native void clipboardPut(long seq, String originPackage, String text, String html);
     public static native String[] clipboardGet();
+    public static native void clipboardPutMedia(long seq, String originPackage, String mime, byte[] data);
+    public static native Object[] clipboardGetMedia();
     public static native int reclaimMemory(int targetFreeMb);
     public static native String kernelCaps();
     public static native boolean notificationsAvailable();
@@ -65,4 +68,8 @@ public final class HostApi {
     public static native void ngfStop(int eventId);
     public static native int hostColorScheme();
     public static native String telephonySnapshot();
+    public static native boolean fingerprintHardwareDetected();
+    public static native String[] fingerprintEnrolledNames();
+    public static native boolean fingerprintAuthenticate(long sessionId);
+    public static native void fingerprintCancel(long sessionId);
 }

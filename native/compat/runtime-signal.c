@@ -10,6 +10,8 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <time.h>
+#include <unistd.h>
+#include <sched.h>
 
 static _Atomic int64_t g_last_thaw_mono_ms;
 static struct sigaction g_prev_sigcont;
@@ -103,6 +105,43 @@ static uint64_t from_host_mask(const sigset_t *input) {
         if(sigismember(input,host_signal(number))==1)output|=UINT64_C(1)<<(number-1);
     return output;
 }
+/* Serialize writers only. A synchronous trap can interrupt a writer, so
+ * readers pin the published slot only for the copy, never while calling out. */
+static struct sigaction sigsys_actions[2];
+static _Atomic unsigned sigsys_slot, sigsys_readers;
+static _Atomic int sigsys_installed;
+
+void sd_chain_sigsys(int sig, siginfo_t *info, void *context) {
+    atomic_fetch_add(&sigsys_readers, 1);
+    struct sigaction action = sigsys_actions[atomic_load(&sigsys_slot)];
+    atomic_fetch_sub(&sigsys_readers, 1);
+    if (action.sa_handler == SIG_IGN) return;
+    if (action.sa_handler == SIG_DFL) {
+        sigaction(sig, &action, NULL);
+        raise(sig);
+        return;
+    }
+    sigset_t previous;
+    sigdelset(&action.sa_mask, SIGSYS);
+    sigprocmask(SIG_BLOCK, &action.sa_mask, &previous);
+    if (action.sa_flags & SA_SIGINFO) action.sa_sigaction(sig, info, context);
+    else action.sa_handler(sig);
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+}
+
+int sd_set_sigsys_dispatcher(void (*handler)(int, siginfo_t *, void *)) {
+    pthread_mutex_lock(&signal_lock);
+    struct sigaction sa = {0};
+    sa.sa_sigaction = handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    int rc = handler ? sigaction(SIGSYS, &sa, &sigsys_actions[0])
+                     : sigaction(SIGSYS, &sigsys_actions[atomic_load(&sigsys_slot)], NULL);
+    if (!rc) atomic_store(&sigsys_installed, handler != NULL);
+    pthread_mutex_unlock(&signal_lock);
+    return rc;
+}
+
 int bionic_sigaction(int number,const struct sd_bionic_sigaction *input,
         struct sd_bionic_sigaction *output) {
     resolve_signal_chain();
@@ -113,30 +152,35 @@ int bionic_sigaction(int number,const struct sd_bionic_sigaction *input,
         action.sa_restorer=input->restorer;
         to_host_mask(input->mask,&action.sa_mask);
     }
-    if(host_signal(number)==SIGCONT&&atomic_load(&g_sigcont_installed)) {
+    if (atomic_load(&sigsys_installed) && input) sigdelset(&action.sa_mask, SIGSYS);
+    if (number == SIGSYS && atomic_load(&sigsys_installed)) {
+        pthread_mutex_lock(&signal_lock);
+        unsigned slot = atomic_load(&sigsys_slot);
+        previous = sigsys_actions[slot];
+        if (input) {
+            while (atomic_load(&sigsys_readers)) sched_yield();
+            sigsys_actions[slot ^ 1] = action;
+            atomic_store(&sigsys_slot, slot ^ 1);
+        }
+        pthread_mutex_unlock(&signal_lock);
+    } else if(host_signal(number)==SIGCONT&&atomic_load(&g_sigcont_installed)) {
         pthread_mutex_lock(&signal_lock);
         previous=g_prev_sigcont;
         if(input)g_prev_sigcont=action;
         pthread_mutex_unlock(&signal_lock);
-        if(output) {
-            memset(output,0,sizeof(*output));
-            output->flags=previous.sa_flags;
-            output->callback.action=previous.sa_sigaction;
-            output->mask=from_host_mask(&previous.sa_mask);
-            output->restorer=previous.sa_restorer;
-        }
-        return 0;
+    } else {
+        action_function call=atomic_load(&chain_action);if(!call)call=sigaction;
+        int result=call(host_signal(number),input?&action:NULL,output?&previous:NULL);
+        if (result) return result;
     }
-    action_function call=atomic_load(&chain_action);if(!call)call=sigaction;
-    int result=call(host_signal(number),input?&action:NULL,output?&previous:NULL);
-    if(result==0&&output) {
+    if(output) {
         memset(output,0,sizeof(*output));
         output->flags=previous.sa_flags;
         output->callback.action=previous.sa_sigaction;
         output->mask=from_host_mask(&previous.sa_mask);
         output->restorer=previous.sa_restorer;
     }
-    return result;
+    return 0;
 }
 int bionic_sigaction64(int number,const struct sd_bionic_sigaction *input,
         struct sd_bionic_sigaction *output) {return bionic_sigaction(number,input,output);}
@@ -149,6 +193,8 @@ int bionic_sigprocmask(int how,const uint64_t *input,uint64_t *output) {
     resolve_signal_chain();
     sigset_t mask,previous;
     if(input)to_host_mask(*input,&mask);
+    if (input && how != SIG_UNBLOCK && atomic_load(&sigsys_installed))
+        sigdelset(&mask, SIGSYS);
     mask_function call=atomic_load(&chain_mask);if(!call)call=sigprocmask;
     int result=call(how,input?&mask:NULL,output?&previous:NULL);
     if(result==0&&output)*output=from_host_mask(&previous);

@@ -120,6 +120,8 @@ public final class SdLocationManager implements InvocationHandler {
     private volatile boolean foregroundServiceActive = false;
     private volatile long minPollIntervalMs = 1000L;
     private volatile Location lastFix;
+    private volatile boolean lastFixIsGps;
+    private volatile int lastFixSatellites;
     private volatile long lastFixNs;
     private volatile int lastLoggedSource = -1;
     private Thread pollThread;
@@ -178,6 +180,8 @@ public final class SdLocationManager implements InvocationHandler {
         synchronized (INSTANCE.pollLock) {
             INSTANCE.listeners.clear();
             INSTANCE.lastFix = null;
+            INSTANCE.lastFixIsGps = false;
+            INSTANCE.lastFixSatellites = 0;
             INSTANCE.lastFixNs = 0L;
             INSTANCE.backend = testBackend == null ? DEFAULT_BACKEND : testBackend;
             INSTANCE.pollLock.notifyAll();
@@ -235,15 +239,22 @@ public final class SdLocationManager implements InvocationHandler {
         if (raw == null || raw.length < 6) return null;
         int fields = (int) raw[0];
         if ((fields & 0x3) != 0x3) return null;
+        boolean isGpsFix = raw.length >= 10 ? (raw[9] >= 0.5) : fine;
+        int satCount = 0;
+        if (isGpsFix) {
+            satCount = (raw.length >= 11 && raw[10] > 0.0)
+                    ? (int) Math.min(32.0, Math.round(raw[10]))
+                    : 8;
+        }
         String provider = requestedProvider != null
                 ? requestedProvider
-                : (fine ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER);
+                : (isGpsFix ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER);
         Location loc = new Location(provider);
         loc.setLatitude(raw[2]);
         loc.setLongitude(raw[3]);
         loc.setAltitude((fields & 0x4) != 0 ? raw[4] : 0.0);
         float acc = (float) raw[5];
-        if (acc <= 0f || Float.isNaN(acc)) acc = fine ? 15.0f : 50.0f;
+        if (acc <= 0f || Float.isNaN(acc)) acc = isGpsFix ? 15.0f : 50.0f;
         loc.setAccuracy(acc);
         if (raw.length >= 9) {
             int vfields = (int) raw[6];
@@ -256,9 +267,11 @@ public final class SdLocationManager implements InvocationHandler {
                 loc.setBearing(b);
             }
         }
-        Bundle extras = new Bundle();
-        extras.putInt("satellites", 8);
-        loc.setExtras(extras);
+        if (isGpsFix && satCount > 0) {
+            Bundle extras = new Bundle();
+            extras.putInt("satellites", satCount);
+            loc.setExtras(extras);
+        }
         long nowMs = System.currentTimeMillis();
         long tsMs = raw[1] > 1_000_000_000.0 ? (long) (raw[1] * 1000.0) : nowMs;
         // Geoclue Mlsdb caches cell/Wi-Fi timestamps across minutes; navigation SDKs
@@ -272,20 +285,22 @@ public final class SdLocationManager implements InvocationHandler {
         } catch (Throwable ignored) {
             loc.setElapsedRealtimeNanos(System.nanoTime());
         }
-        int src = (raw.length >= 10 && raw[9] >= 0.5) ? 1 : 0;
+        int src = isGpsFix ? 1 : 0;
         if (lastLoggedSource != src) {
             lastLoggedSource = src;
             System.err.println("SDLOC=fix|source=" + (src == 1 ? "hybris" : "mlsdb")
                     + "|provider=" + provider + "|lat=" + String.format(java.util.Locale.US, "%.5f", raw[2])
                     + "|lon=" + String.format(java.util.Locale.US, "%.5f", raw[3])
-                    + "|acc=" + acc);
+                    + "|acc=" + acc + "|sats=" + satCount);
         }
         lastFix = loc;
+        lastFixIsGps = isGpsFix;
+        lastFixSatellites = satCount;
         lastFixNs = nowNs;
         return new Location(loc);
     }
 
-    private static String formatGpgga(Location loc) {
+    private static String formatGpgga(Location loc, int satCount) {
         java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
         cal.setTimeInMillis(loc.getTime());
         String utc = String.format(java.util.Locale.US, "%02d%02d%02d.00",
@@ -303,21 +318,22 @@ public final class SdLocationManager implements InvocationHandler {
         int lonDeg = (int) absLon;
         double lonMin = (absLon - lonDeg) * 60.0;
         double alt = loc.hasAltitude() ? loc.getAltitude() : 0.0;
+        int sats = Math.max(4, Math.min(satCount, 12));
         String body = String.format(java.util.Locale.US,
-                "GPGGA,%s,%02d%07.4f,%c,%03d%07.4f,%c,1,08,1.0,%.1f,M,0.0,M,,",
-                utc, latDeg, latMin, ns, lonDeg, lonMin, ew, alt);
+                "GPGGA,%s,%02d%07.4f,%c,%03d%07.4f,%c,1,%02d,1.0,%.1f,M,0.0,M,,",
+                utc, latDeg, latMin, ns, lonDeg, lonMin, ew, sats, alt);
         int csum = 0;
         for (int i = 0; i < body.length(); i++) csum ^= body.charAt(i);
         return String.format(java.util.Locale.US, "$%s*%02X\r\n", body, csum & 0xFF);
     }
 
-    private void notifyGnssFix(Location fix) {
+    private void notifyGnssFix(Location fix, int satCount) {
         List<GnssEntry> snapshot;
         synchronized (pollLock) {
             if (gnssListeners.isEmpty()) return;
             snapshot = new ArrayList<GnssEntry>(gnssListeners.values());
         }
-        final int count = 8;
+        final int count = Math.max(4, Math.min(satCount > 0 ? satCount : 8, 16));
         int[] svidWithFlags = new int[count];
         float[] cn0s = new float[count];
         float[] elevations = new float[count];
@@ -327,12 +343,12 @@ public final class SdLocationManager implements InvocationHandler {
             int prn = i + 1;
             // constellation=GPS(1), flags=EPHEMERIS(1)|ALMANAC(2)|USED_IN_FIX(4)=7
             svidWithFlags[i] = (prn << 8) | (1 << 4) | 7;
-            cn0s[i] = 34.0f - i;
-            elevations[i] = 30.0f + (i * 6.0f);
-            azimuths[i] = i * 45.0f;
+            cn0s[i] = 34.0f - (i % 8);
+            elevations[i] = 25.0f + ((i * 7.0f) % 55.0f);
+            azimuths[i] = (i * (360.0f / count)) % 360.0f;
             carrierFreqs[i] = 1575420000.0f;
         }
-        String gga = formatGpgga(fix);
+        String gga = formatGpgga(fix, count);
         long tsMs = fix.getTime();
         for (GnssEntry ge : snapshot) {
             try {
@@ -375,7 +391,7 @@ public final class SdLocationManager implements InvocationHandler {
                     pollThread = null;
                     break;
                 }
-                if (!hostForeground && !foregroundServiceActive) {
+                if (!hostForeground && !foregroundServiceActive && !SdGmsPolicy.isGmsPackage(SdApkPackage.NAME)) {
                     if (!releasedWhilePaused) {
                         releasedWhilePaused = true;
                         backend.release();
@@ -412,10 +428,19 @@ public final class SdLocationManager implements InvocationHandler {
                 if (entry.fine) { anyFine = true; break; }
             }
             Location fix = fetchLocation(null, anyFine, false);
-            if (fix != null) {
-                notifyGnssFix(fix);
+            boolean gpsFix = lastFixIsGps;
+            int satCount = lastFixSatellites;
+            if (fix != null && gpsFix) {
+                notifyGnssFix(fix, satCount);
             }
             synchronized (pollLock) {
+                boolean hasNetworkListener = false;
+                for (ListenerEntry e : listeners.values()) {
+                    if (LocationManager.NETWORK_PROVIDER.equals(e.provider)) {
+                        hasNetworkListener = true;
+                        break;
+                    }
+                }
                 for (ListenerEntry entry : due) {
                     IBinder key = entry.listener != null
                             ? entry.listener.asBinder()
@@ -423,6 +448,12 @@ public final class SdLocationManager implements InvocationHandler {
                     if (key == null || !listeners.containsKey(key)) continue;
                     entry.nextDueMs = deliveredAt + entry.intervalMs;
                     if (fix == null) continue;
+                    // Never contaminate GPS_PROVIDER with coarse Mlsdb cell-tower estimates
+                    // (e.g. 25 km radius) or when a NETWORK_PROVIDER listener is already active.
+                    if (!gpsFix && LocationManager.GPS_PROVIDER.equals(entry.provider)
+                            && (hasNetworkListener || fix.getAccuracy() > 2000f)) {
+                        continue;
+                    }
                     Location out = new Location(fix);
                     out.setProvider(entry.provider);
                     try {
@@ -511,7 +542,10 @@ public final class SdLocationManager implements InvocationHandler {
             boolean useFine = hasFinePermission() && !LocationManager.NETWORK_PROVIDER.equals(provider);
             return fetchLocation(provider, useFine, true);
         }
-        if ("getNetworkProviderPackage".equals(name) || "getGnssHardwareModelName".equals(name)) {
+        if ("getNetworkProviderPackage".equals(name)) {
+            return SdGmsPolicy.isGmsInstalled() ? SdGmsPolicy.GMS_PACKAGE : null;
+        }
+        if ("getGnssHardwareModelName".equals(name)) {
             return null;
         }
         if ("isProviderEnabledForUser".equals(name)) {
@@ -624,8 +658,8 @@ public final class SdLocationManager implements InvocationHandler {
             } catch (Throwable ignored) {
             }
             Location cached = lastFix;
-            if (cached != null) {
-                notifyGnssFix(cached);
+            if (cached != null && lastFixIsGps) {
+                notifyGnssFix(cached, lastFixSatellites);
             }
             System.err.println("SDLOC=gnss_status_registered|count=" + gnssListeners.size());
             return true;

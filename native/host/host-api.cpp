@@ -2,8 +2,11 @@
 #include "kernel-caps.hpp"
 #include <atomic>
 #include <dlfcn.h>
+#include <gio/gunixfdlist.h>
 #include <jni.h>
 #include <mutex>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 static std::string text(JNIEnv *e, jstring v) {
   if (!v)
     throw std::runtime_error("Missing API argument");
@@ -699,6 +702,175 @@ Java_org_saildroid_host_HostApi_clipboardGet(JNIEnv *e, jclass) {
       e->SetObjectArrayElement(arr, 2, jhtml);
       e->DeleteLocalRef(jhtml);
     }
+    return arr;
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
+static constexpr size_t kMaxHostClipMediaBytes = 16 * 1024 * 1024;
+
+static int make_clip_transfer_fd(const jbyte *bytes, size_t len) {
+  int fd = -1;
+#ifdef __NR_memfd_create
+  fd = static_cast<int>(syscall(__NR_memfd_create, "saildroid-clip-xfer",
+                                static_cast<unsigned>(MFD_CLOEXEC)));
+#endif
+  if (fd < 0) {
+    char tmpl[] = "/tmp/saildroid-clip-xfer-XXXXXX";
+    fd = mkostemp(tmpl, O_CLOEXEC);
+    if (fd >= 0) {
+      (void)fchmod(fd, 0600);
+      unlink(tmpl);
+    }
+  }
+  if (fd < 0) return -1;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, bytes + off, len - off);
+    if (n > 0) off += static_cast<size_t>(n);
+    else if (n < 0 && errno == EINTR) continue;
+    else {
+      close(fd);
+      return -1;
+    }
+  }
+  (void)lseek(fd, 0, SEEK_SET);
+  return fd;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_saildroid_host_HostApi_clipboardPutMedia(JNIEnv *e, jclass, jlong seq,
+                                                  jstring origin, jstring mime,
+                                                  jbyteArray data) {
+  try {
+    std::string pkg = utf8_from_jstring(e, origin);
+    std::string m = utf8_from_jstring(e, mime);
+    jsize len = data ? e->GetArrayLength(data) : 0;
+    if (len < 0 || static_cast<size_t>(len) > kMaxHostClipMediaBytes) {
+      if (!e->ExceptionCheck())
+        e->ThrowNew(e->FindClass("java/lang/IllegalArgumentException"),
+                    "Clipboard media payload exceeds 16 MiB");
+      return;
+    }
+    std::vector<jbyte> buf(static_cast<size_t>(len));
+    if (len > 0) {
+      e->GetByteArrayRegion(data, 0, len, buf.data());
+      if (e->ExceptionCheck()) return;
+    }
+    int fd = make_clip_transfer_fd(buf.data(), buf.size());
+    if (fd < 0) throw std::runtime_error("Cannot allocate clipboard transfer FD");
+    GUnixFDList *fd_list = g_unix_fd_list_new();
+    GError *err = nullptr;
+    gint idx = g_unix_fd_list_append(fd_list, fd, &err);
+    close(fd);
+    if (idx < 0) {
+      std::string msg = err ? err->message : "Cannot append clipboard transfer FD";
+      g_clear_error(&err);
+      g_object_unref(fd_list);
+      throw std::runtime_error(msg);
+    }
+    auto c = session();
+    GUnixFDList *out_fds = nullptr;
+    GVariant *v = g_dbus_connection_call_with_unix_fd_list_sync(
+        c, BUS, OBJECT, IFACE, "ClipboardPutMedia",
+        g_variant_new("(tssh)", static_cast<guint64>(seq < 0 ? 0 : seq),
+                      pkg.c_str(), m.c_str(), idx),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 10000, fd_list, &out_fds, nullptr, &err);
+    g_object_unref(fd_list);
+    if (out_fds) g_object_unref(out_fds);
+    g_object_unref(c);
+    if (!v) {
+      std::string msg = err ? err->message : "ClipboardPutMedia failed";
+      g_clear_error(&err);
+      throw std::runtime_error(msg);
+    }
+    g_variant_unref(v);
+  } catch (const std::exception &ex) {
+    error(e, ex);
+  }
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_org_saildroid_host_HostApi_clipboardGetMedia(JNIEnv *e, jclass) {
+  try {
+    auto c = session();
+    GUnixFDList *out_fds = nullptr;
+    GError *err = nullptr;
+    GVariant *v = g_dbus_connection_call_with_unix_fd_list_sync(
+        c, BUS, OBJECT, IFACE, "ClipboardGetMedia",
+        nullptr, G_VARIANT_TYPE("(tsh)"), G_DBUS_CALL_FLAGS_NONE, 10000,
+        nullptr, &out_fds, nullptr, &err);
+    g_object_unref(c);
+    if (!v) {
+      std::string msg = err ? err->message : "ClipboardGetMedia failed";
+      g_clear_error(&err);
+      if (out_fds) g_object_unref(out_fds);
+      throw std::runtime_error(msg);
+    }
+    guint64 seq = 0;
+    const char *mime = "";
+    gint32 fd_idx = -1;
+    g_variant_get(v, "(t&sh)", &seq, &mime, &fd_idx);
+    if (seq == 0 || !mime || !mime[0] || !out_fds ||
+        fd_idx < 0 || fd_idx >= g_unix_fd_list_get_length(out_fds)) {
+      g_variant_unref(v);
+      if (out_fds) g_object_unref(out_fds);
+      return nullptr;
+    }
+    std::string mime_copy(mime);
+    int fd = g_unix_fd_list_get(out_fds, fd_idx, &err);
+    g_variant_unref(v);
+    g_object_unref(out_fds);
+    if (fd < 0) {
+      g_clear_error(&err);
+      return nullptr;
+    }
+    (void)lseek(fd, 0, SEEK_SET);
+    std::vector<jbyte> bytes;
+    char buf[16384];
+    for (;;) {
+      ssize_t n = read(fd, buf, sizeof(buf));
+      if (n > 0) {
+        if (bytes.size() + static_cast<size_t>(n) > kMaxHostClipMediaBytes) {
+          close(fd);
+          return nullptr;
+        }
+        bytes.insert(bytes.end(), reinterpret_cast<jbyte *>(buf),
+                     reinterpret_cast<jbyte *>(buf) + n);
+      } else if (n == 0) {
+        break;
+      } else if (errno == EINTR) {
+        continue;
+      } else {
+        close(fd);
+        return nullptr;
+      }
+    }
+    close(fd);
+    if (bytes.empty()) return nullptr;
+
+    jclass obj_cls = e->FindClass("java/lang/Object");
+    jclass long_cls = e->FindClass("java/lang/Long");
+    jmethodID long_val = long_cls ? e->GetStaticMethodID(long_cls, "valueOf", "(J)Ljava/lang/Long;") : nullptr;
+    if (!obj_cls || !long_cls || !long_val) return nullptr;
+    jobjectArray arr = e->NewObjectArray(3, obj_cls, nullptr);
+    e->DeleteLocalRef(obj_cls);
+    if (!arr) {
+      e->DeleteLocalRef(long_cls);
+      return nullptr;
+    }
+    jobject jseq = e->CallStaticObjectMethod(long_cls, long_val, static_cast<jlong>(seq));
+    e->DeleteLocalRef(long_cls);
+    jstring jmime = jstring_from_utf8(e, mime_copy.data(), mime_copy.size());
+    jbyteArray jbytes = e->NewByteArray(static_cast<jsize>(bytes.size()));
+    if (jbytes) {
+      e->SetByteArrayRegion(jbytes, 0, static_cast<jsize>(bytes.size()), bytes.data());
+    }
+    if (jseq) { e->SetObjectArrayElement(arr, 0, jseq); e->DeleteLocalRef(jseq); }
+    if (jmime) { e->SetObjectArrayElement(arr, 1, jmime); e->DeleteLocalRef(jmime); }
+    if (jbytes) { e->SetObjectArrayElement(arr, 2, jbytes); e->DeleteLocalRef(jbytes); }
     return arr;
   } catch (const std::exception &ex) {
     error(e, ex);

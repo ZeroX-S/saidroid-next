@@ -89,6 +89,8 @@ public final class SdActivityManagerService implements InvocationHandler {
     }
     private final IdentityHashMap<IBinder, ReceiverRecord> receivers =
             new IdentityHashMap<IBinder, ReceiverRecord>();
+    private final java.util.LinkedHashMap<String, Intent> stickyBroadcasts =
+            new java.util.LinkedHashMap<String, Intent>();
     private final java.util.LinkedHashMap<String,int[]> broadcastCounts=new java.util.LinkedHashMap<String,int[]>();
     private boolean watchingConnectivityBroadcast;
     private static volatile Method cachedConnBroadcastMethod;
@@ -196,6 +198,16 @@ public final class SdActivityManagerService implements InvocationHandler {
                 if (sticky != null && filter.match(sticky.getAction(), null, sticky.getScheme(),
                         sticky.getData(), sticky.getCategories(), "SailDroidStickyBattery") >= 0) {
                     stickyResult = sticky;
+                }
+            }
+            if (stickyResult == null && !stickyBroadcasts.isEmpty()) {
+                for (Intent candidate : stickyBroadcasts.values()) {
+                    if (candidate != null && filter.match(candidate.getAction(), candidate.getType(),
+                            candidate.getScheme(), candidate.getData(), candidate.getCategories(),
+                            "SailDroidSticky") >= 0) {
+                        stickyResult = new Intent(candidate);
+                        break;
+                    }
                 }
             }
         }
@@ -319,16 +331,48 @@ public final class SdActivityManagerService implements InvocationHandler {
         }
     }
 
+    void recordStickyBroadcast(Intent intent, int user) {
+        String action = intent != null ? intent.getAction() : null;
+        synchronized (this) {
+            requireLocalUser(user);
+            if (action == null || action.isEmpty()) return;
+            if (!stickyBroadcasts.containsKey(action) && stickyBroadcasts.size() >= 64) {
+                java.util.Iterator<String> it = stickyBroadcasts.keySet().iterator();
+                if (it.hasNext()) { it.next(); it.remove(); }
+            }
+            stickyBroadcasts.put(action, new Intent(intent));
+        }
+    }
+
+    void completeOrderedBroadcast(Object resultTo, Intent intent, int resultCode,
+                                  String resultData, android.os.Bundle extras,
+                                  boolean ordered, boolean sticky, int user) throws Exception {
+        synchronized (this) {
+            requireLocalUser(user);
+        }
+        if (resultTo instanceof IIntentReceiver) {
+            ((IIntentReceiver) resultTo).performReceive(
+                    new Intent(intent), resultCode, resultData,
+                    extras == null ? null : new android.os.Bundle(extras),
+                    ordered, sticky, user);
+        }
+    }
+
     private int broadcastIntent(Object[] args) throws Exception {
         Intent intent=(Intent)args[1];if(intent==null)throw new IllegalArgumentException("Intent is required");
-        if(args[3]!=null||(Boolean)args[10]||(Boolean)args[11]||(Integer)args[8]!=-1||args[9]!=null)throw new UnsupportedOperationException("Ordered/sticky/app-op/options broadcasts unavailable");
-        String[] permissions=(String[])args[7];int user=(Integer)args[12];
+        String type=(String)args[2];Object resultTo=args[3];int resultCode=(Integer)args[4];
+        String resultData=(String)args[5];android.os.Bundle extras=(android.os.Bundle)args[6];
+        String[] permissions=(String[])args[7];boolean ordered=Boolean.TRUE.equals(args[10]);
+        boolean sticky=Boolean.TRUE.equals(args[11]);int user=(Integer)args[12];
+        if(sticky)recordStickyBroadcast(intent,user);
         if (intent.getComponent() != null) {
-            SdManifestReceivers.send(intent,(Integer)args[4],(String)args[5],(android.os.Bundle)args[6],permissions,user);
+            SdManifestReceivers.send(intent,resultCode,resultData,extras,permissions,user);
+            completeOrderedBroadcast(resultTo,intent,resultCode,resultData,extras,ordered,sticky,user);
             return ActivityManager.BROADCAST_SUCCESS;
         }
-        deliverBroadcast(intent,(String)args[2],(Integer)args[4],(String)args[5],(android.os.Bundle)args[6],permissions,user,false);
-        if(SdKernelServices.enabled())SdRemoteServices.broadcast(intent,(String)args[2],(Integer)args[4],(String)args[5],(android.os.Bundle)args[6],permissions,user);
+        deliverBroadcast(intent,type,resultCode,resultData,extras,permissions,user,false);
+        if(SdKernelServices.enabled())SdRemoteServices.broadcast(intent,type,resultCode,resultData,extras,permissions,user);
+        completeOrderedBroadcast(resultTo,intent,resultCode,resultData,extras,ordered,sticky,user);
         return ActivityManager.BROADCAST_SUCCESS;
     }
     public void deliverBroadcast(Intent intent,String type,int result,String resultData,android.os.Bundle extras,String[] requiredPermissions,int user,boolean remote)throws Exception {
@@ -756,6 +800,15 @@ public final class SdActivityManagerService implements InvocationHandler {
         if ("registerReceiver".equals(name)) return registerReceiver(args);
         if ("unregisterReceiver".equals(name)) {
             unregisterReceiver((IIntentReceiver) args[0]);
+            return null;
+        }
+        if ("unbroadcastIntent".equals(name)) {
+            Intent intent = (args != null && args.length > 1 && args[1] instanceof Intent) ? (Intent) args[1] : null;
+            int user = (args != null && args.length > 2 && args[2] instanceof Integer) ? (Integer) args[2] : (uid / 100000);
+            synchronized (this) {
+                requireLocalUser(user);
+                if (intent != null && intent.getAction() != null) stickyBroadcasts.remove(intent.getAction());
+            }
             return null;
         }
         if ("broadcastIntent".equals(name)) return broadcastIntent(args);

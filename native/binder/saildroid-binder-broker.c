@@ -913,21 +913,21 @@ static void sfw_add_sensor(const char *plugin) {
     if (strcmp(plugin, "accelerometersensor") == 0) {
         s.handle = 1; s.android_type = 1;
         s.plugin = "accelerometersensor"; s.dbus_iface = "local.AccelerometerSensor";
-        s.name = "Sailfish Accelerometer"; s.string_type = "android.sensor.accelerometer";
+        s.name = "Accelerometer Sensor"; s.string_type = "android.sensor.accelerometer";
         s.max_range = 39.24f; s.resolution = 0.001f; s.power_ma = 0.25f;
         s.min_delay_us = 10000; s.max_delay_us = 1000000; s.flags = 0U;
         s.fmt = SFW_FMT_ACCEL; s.rec_size = 24U;
     } else if (strcmp(plugin, "magnetometersensor") == 0) {
         s.handle = 2; s.android_type = 2;
         s.plugin = "magnetometersensor"; s.dbus_iface = "local.MagnetometerSensor";
-        s.name = "Sailfish Magnetometer"; s.string_type = "android.sensor.magnetic_field";
+        s.name = "Magnetometer Sensor"; s.string_type = "android.sensor.magnetic_field";
         s.max_range = 4900.0f; s.resolution = 0.1f; s.power_ma = 0.5f;
         s.min_delay_us = 20000; s.max_delay_us = 1000000; s.flags = 0U;
         s.fmt = SFW_FMT_MAG; s.rec_size = 40U;
     } else if (!strcmp(plugin, "compasssensor") || !strcmp(plugin, "rotationsensor")) {
         s.handle = 3; s.android_type = 3;
         s.plugin = "compasssensor"; s.dbus_iface = "local.CompassSensor";
-        s.name = "Sailfish Orientation"; s.string_type = "android.sensor.orientation";
+        s.name = "Orientation Sensor"; s.string_type = "android.sensor.orientation";
         s.max_range = 360.0f; s.resolution = 0.1f; s.power_ma = 0.5f;
         s.min_delay_us = 20000; s.max_delay_us = 1000000; s.flags = 0U;
         s.fmt = SFW_FMT_COMPASS; s.rec_size = 24U;
@@ -938,28 +938,28 @@ static void sfw_add_sensor(const char *plugin) {
     } else if (strcmp(plugin, "gyroscopesensor") == 0) {
         s.handle = 4; s.android_type = 4;
         s.plugin = "gyroscopesensor"; s.dbus_iface = "local.GyroscopeSensor";
-        s.name = "Sailfish Gyroscope"; s.string_type = "android.sensor.gyroscope";
+        s.name = "Gyroscope Sensor"; s.string_type = "android.sensor.gyroscope";
         s.max_range = 34.906f; s.resolution = 0.001f; s.power_ma = 0.6f;
         s.min_delay_us = 10000; s.max_delay_us = 1000000; s.flags = 0U;
         s.fmt = SFW_FMT_GYRO; s.rec_size = 24U;
     } else if (strcmp(plugin, "alssensor") == 0) {
         s.handle = 5; s.android_type = 5;
         s.plugin = "alssensor"; s.dbus_iface = "local.ALSSensor";
-        s.name = "Sailfish Ambient Light"; s.string_type = "android.sensor.light";
+        s.name = "Light Sensor"; s.string_type = "android.sensor.light";
         s.max_range = 65535.0f; s.resolution = 1.0f; s.power_ma = 0.1f;
         s.min_delay_us = 0; s.max_delay_us = 0; s.flags = 2U; /* ON_CHANGE */
         s.fmt = SFW_FMT_ALS; s.rec_size = 16U;
     } else if (strcmp(plugin, "pressuresensor") == 0) {
         s.handle = 6; s.android_type = 6;
         s.plugin = "pressuresensor"; s.dbus_iface = "local.PressureSensor";
-        s.name = "Sailfish Pressure"; s.string_type = "android.sensor.pressure";
+        s.name = "Pressure Sensor"; s.string_type = "android.sensor.pressure";
         s.max_range = 1100.0f; s.resolution = 0.01f; s.power_ma = 0.2f;
         s.min_delay_us = 20000; s.max_delay_us = 1000000; s.flags = 0U;
         s.fmt = SFW_FMT_PRESSURE; s.rec_size = 16U;
     } else if (strcmp(plugin, "proximitysensor") == 0) {
         s.handle = 8; s.android_type = 8;
         s.plugin = "proximitysensor"; s.dbus_iface = "local.ProximitySensor";
-        s.name = "Sailfish Proximity"; s.string_type = "android.sensor.proximity";
+        s.name = "Proximity Sensor"; s.string_type = "android.sensor.proximity";
         s.max_range = 5.0f; s.resolution = 5.0f; s.power_ma = 0.2f;
         s.min_delay_us = 0; s.max_delay_us = 0; s.flags = 3U; /* WAKE_UP | ON_CHANGE */
         s.fmt = SFW_FMT_PROX; s.rec_size = 16U;
@@ -974,6 +974,28 @@ static void sfw_add_sensor(const char *plugin) {
     if (s.fmt == SFW_FMT_ACCEL) accel_slot = (int)g_host_sensor_count;
     if (s.fmt == SFW_FMT_COMPASS) compass_slot = (int)g_host_sensor_count;
     g_host_sensors[g_host_sensor_count++] = s;
+}
+
+static void sfw_add_rotation_vector(void) {
+    if (compass_slot >= 0 && accel_slot >= 0 && g_host_sensor_count < MAX_HOST_SENSORS) {
+        void *math = dlopen("libm.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (math) {
+            angle2 = dlsym(math, "atan2f");
+            rootf = dlsym(math, "sqrtf");
+            sine = dlsym(math, "sinf");
+            cosine = dlsym(math, "cosf");
+        }
+        if (angle2 && rootf && sine && cosine) {
+            vector_slot = (int)g_host_sensor_count++;
+            g_host_sensors[vector_slot] = (struct host_sensor){
+                .handle = 11, .android_type = 11, .name = "Rotation Vector Sensor",
+                .string_type = "android.sensor.rotation_vector", .fmt = SFW_FMT_VECTOR,
+                .max_range = 1.f, .resolution = 0.0001f, .power_ma = 0.75f,
+                .min_delay_us = 20000, .max_delay_us = 1000000,
+                .sock_fd = -1, .session_id = -1
+            };
+        }
+    }
 }
 
 static void sensorfw_discover_once(void) {
@@ -998,31 +1020,13 @@ static void sensorfw_discover_once(void) {
             const char *name = NULL;
             g_dbus.iter_get_basic(&sub, &name);
             if (name && !strcmp(name, "rotationsensor")) has_rotation = true;
-            sfw_add_sensor(name);
+            else sfw_add_sensor(name);
             g_dbus.iter_next(&sub);
         }
     }
     g_dbus.msg_unref(rep);
     if (compass_slot < 0 && has_rotation) sfw_add_sensor("rotationsensor");
-    if (compass_slot >= 0 && accel_slot >= 0 && g_host_sensor_count < MAX_HOST_SENSORS) {
-        void *math = dlopen("libm.so.6", RTLD_LAZY | RTLD_LOCAL);
-        if (math) {
-            angle2 = dlsym(math, "atan2f");
-            rootf = dlsym(math, "sqrtf");
-            sine = dlsym(math, "sinf");
-            cosine = dlsym(math, "cosf");
-        }
-        if (angle2 && rootf && sine && cosine) {
-            vector_slot = (int)g_host_sensor_count++;
-            g_host_sensors[vector_slot] = (struct host_sensor){
-                .handle = 11, .android_type = 11, .name = "Sailfish Rotation Vector",
-                .string_type = "android.sensor.rotation_vector", .fmt = SFW_FMT_VECTOR,
-                .max_range = 1.f, .resolution = 0.0001f, .power_ma = 0.75f,
-                .min_delay_us = 20000, .max_delay_us = 1000000,
-                .sock_fd = -1, .session_id = -1
-            };
-        }
-    }
+    sfw_add_rotation_vector();
     if (g_host_sensor_count > 0U) {
         fprintf(stderr, "SDSENSOR=discovered|backend=sensorfw|count=%zu\n",
                 g_host_sensor_count);
@@ -1118,17 +1122,17 @@ static void sfw_push_initial_onchange(size_t slot, const struct sensor_conn *con
     }
 }
 
-static void sfw_stop_stream(size_t slot) {
+static void sfw_end_stream(size_t slot, bool peer_lost) {
     if ((int)slot == accel_slot) gravity.timestamp = 0;
     struct host_sensor *s = &g_host_sensors[slot];
     if (s->sock_fd >= 0) {
         if (g_epoll_fd >= 0) {
             (void)epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, s->sock_fd, NULL);
         }
-        close(s->sock_fd);
-        s->sock_fd = -1;
     }
-    if (s->session_id >= 0) {
+    /* sensorfwd drops the session on peer close. Keep our end connected
+     * until it has processed both calls, unless it already disconnected. */
+    if (!peer_lost && s->session_id >= 0) {
         char obj_path[96];
         snprintf(obj_path, sizeof(obj_path), "/SensorManager/%s", s->plugin);
         int32_t sid = s->session_id;
@@ -1141,11 +1145,16 @@ static void sfw_stop_stream(size_t slot) {
         void *r2 = sfw_dbus_call("/SensorManager", "local.SensorManager",
                                  "releaseSensor", "six", rel_args);
         if (r2) g_dbus.msg_unref(r2);
-        s->session_id = -1;
     }
+    if (s->sock_fd >= 0) close(s->sock_fd);
+    s->sock_fd = s->session_id = -1;
     s->rx_used = 0U;
     s->rx_remaining = 0U;
     s->rx_in_batch = false;
+}
+
+static void sfw_stop_stream(size_t slot) {
+    sfw_end_stream(slot, false);
 }
 
 static bool sfw_start_stream(size_t slot, int32_t interval_ms) {
@@ -1196,22 +1205,21 @@ static bool sfw_start_stream(size_t slot, int32_t interval_ms) {
     tv.tv_usec = 500000;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    s->sock_fd = fd;
     if (send(fd, &sid, sizeof(sid), MSG_NOSIGNAL) != (ssize_t)sizeof(sid)) {
-        close(fd);
         sfw_stop_stream(slot);
         return false;
     }
     uint8_t ack = 0;
-    if (recv(fd, &ack, 1, 0) != 1) {
-        close(fd);
-        sfw_stop_stream(slot);
+    ssize_t received = recv(fd, &ack, 1, 0);
+    if (received != 1) {
+        sfw_end_stream(slot, !received || errno == ECONNRESET);
         return false;
     }
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) {
         (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     }
-    s->sock_fd = fd;
     s->rx_used = 0U;
     s->rx_remaining = 0U;
     s->rx_in_batch = false;
@@ -1304,7 +1312,7 @@ static void sfw_heading(struct sd_asensor_event *ev, const uint8_t *rec) {
         sfw_broadcast_event(compass_slot, ev);
         return;
     }
-    if (!gravity.timestamp || ev->timestamp - gravity.timestamp > 2000000000LL) return;
+    if (!gravity.timestamp) return;
     float x = gravity.u.vec.x, y = gravity.u.vec.y, z = gravity.u.vec.z;
     if (!(x*x + y*y + z*z > 1.f)) return;
     float pitch = angle2(-y, rootf(x*x + z*z));
@@ -1416,11 +1424,11 @@ static void handle_sensor_socket_event(size_t slot) {
             if (errno == EINTR) {
                 continue;
             }
-            sfw_stop_stream(slot);
+            sfw_end_stream(slot, errno == ECONNRESET || errno == ENOTCONN);
             return;
         }
         if (n == 0) {
-            sfw_stop_stream(slot);
+            sfw_end_stream(slot, true);
             return;
         }
         s->rx_used += (size_t)n;
@@ -1502,7 +1510,7 @@ static bool pout_write_flattened_sensor(struct parcel_out *reply,
     uint8_t buf[384];
     size_t pos = 0U;
     if (!flat_put_str8(buf, sizeof(buf), &pos, s->name) ||
-        !flat_put_str8(buf, sizeof(buf), &pos, "Sailfish OS sensorfw") ||
+        !flat_put_str8(buf, sizeof(buf), &pos, "Android") ||
         !flat_put_i32(buf, sizeof(buf), &pos, 1) ||          /* mVersion */
         !flat_put_i32(buf, sizeof(buf), &pos, s->handle) ||  /* mHandle */
         !flat_put_i32(buf, sizeof(buf), &pos, s->android_type) ||

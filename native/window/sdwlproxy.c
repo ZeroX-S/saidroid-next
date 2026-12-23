@@ -42,6 +42,8 @@
 #define SDWL_MAGIC_3 'L'
 #define SDWL_PROTO_VER 1
 #define SDWL_HANDSHAKE_LEN 8
+#define SDWL_WEBVIEW_HANDSHAKE_LEN 12
+#define SDWL_MAX_WEBVIEWS 16
 
 #define SDWL_SYNTH_QT_EXT_NAME 0x7ffff001u
 #define SDWL_MAX_CLIENTS 32
@@ -686,16 +688,33 @@ static int tx_enqueue_u32(struct tx_queue *q, const uint32_t *words, size_t nwor
 static int tx_flush(struct tx_queue *q, int fd) {
     while (q->head) {
         struct tx_chunk *c = q->head;
-        struct iovec iov = { c->data + c->sent, c->len - c->sent };
+        struct iovec iov[64];
+        size_t niov = 0;
+        int has_unsent_fds = (c->nfds > 0 && !c->fds_sent);
+        if (has_unsent_fds) {
+            iov[0].iov_base = c->data + c->sent;
+            iov[0].iov_len = c->len - c->sent;
+            niov = 1;
+        } else {
+            /* Coalesce consecutive non-FD chunks into a single atomic sendmsg
+             * so batched compositor bursts (e.g. wl_registry.global + sync.done)
+             * arrive together just like direct libwayland-server flushes. */
+            for (struct tx_chunk *cur = c; cur && niov < 64; cur = cur->next) {
+                if (cur->nfds > 0 && !cur->fds_sent) break;
+                iov[niov].iov_base = cur->data + cur->sent;
+                iov[niov].iov_len = cur->len - cur->sent;
+                niov++;
+            }
+        }
         struct msghdr msg;
         memset(&msg, 0, sizeof(msg));
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
+        msg.msg_iov = iov;
+        msg.msg_iovlen = niov;
         union {
             char buf[CMSG_SPACE(sizeof(int) * SDWL_MAX_FDS_PER_MSG)];
             struct cmsghdr align;
         } ctrl;
-        if (c->nfds > 0 && !c->fds_sent) {
+        if (has_unsent_fds) {
             size_t fbytes = (size_t)c->nfds * sizeof(int);
             memset(ctrl.buf, 0, CMSG_SPACE(fbytes));
             msg.msg_control = ctrl.buf;
@@ -713,18 +732,25 @@ static int tx_flush(struct tx_queue *q, int fd) {
             return -1;
         }
         if (n == 0) return 0;
-        if (c->nfds > 0 && !c->fds_sent) {
+        if (has_unsent_fds) {
             for (int i = 0; i < c->nfds; i++) close(c->fds[i]);
             c->fds_sent = 1;
         }
-        c->sent += (size_t)n;
-        q->queued_bytes -= (size_t)n;
-        if (c->sent == c->len) {
-            q->head = c->next;
-            if (!q->head) q->tail = NULL;
-            free(c->fds);
-            free(c->data);
-            free(c);
+        size_t rem = (size_t)n;
+        while (rem > 0 && q->head) {
+            struct tx_chunk *h = q->head;
+            size_t avail = h->len - h->sent;
+            size_t take = rem < avail ? rem : avail;
+            h->sent += take;
+            q->queued_bytes -= take;
+            rem -= take;
+            if (h->sent == h->len) {
+                q->head = h->next;
+                if (!q->head) q->tail = NULL;
+                free(h->fds);
+                free(h->data);
+                free(h);
+            }
         }
     }
     return 0;
@@ -786,6 +812,8 @@ struct proxy_client {
     int fd;
     int alive;
     int embedded;
+    int webview;
+    uint32_t webview_id;
     int handshake_done;
     int mapped;
     int32_t orientation_mask;
@@ -821,6 +849,21 @@ struct proxy_client {
     uint8_t pending_root_frame;
     uint8_t pending_sub_change;
     uint8_t sent_synth_configure;
+
+    /* MODE_WEBVIEW host-positioned subsurface */
+    uint32_t wv_surf_cid;
+    uint32_t wv_surf_up;
+    uint32_t wv_up_sub;
+    int32_t wv_applied_x, wv_applied_y;
+    uint8_t wv_applied_pos_valid;
+    uint8_t wv_need_parent_commit;
+};
+
+struct webview_layout {
+    int used;
+    uint32_t view_id;
+    int32_t x, y, w, h;
+    int visible;
 };
 
 struct touch_route {
@@ -903,6 +946,9 @@ struct sd_wl_proxy {
     int cfg_above;
     int cfg_host_closing;
     int cfg_stop;
+    int cfg_wv_dirty;
+    struct webview_layout cfg_wv_layouts[SDWL_MAX_WEBVIEWS];
+    struct webview_layout wv_layouts[SDWL_MAX_WEBVIEWS];
 
     pthread_t thread;
     int thread_started;
@@ -1103,6 +1149,16 @@ static void send_child_configure(struct sd_wl_proxy *p, struct proxy_client *c) 
     if (!c || !c->alive || c->sent_synth_configure) return;
     int32_t w = p->host_w > 0 ? p->host_w : 1080;
     int32_t h = p->host_h > 0 ? p->host_h : 2160;
+    if (c->webview) {
+        for (int i = 0; i < SDWL_MAX_WEBVIEWS; i++) {
+            if (p->wv_layouts[i].used && p->wv_layouts[i].view_id == c->webview_id &&
+                p->wv_layouts[i].w > 0 && p->wv_layouts[i].h > 0) {
+                w = p->wv_layouts[i].w;
+                h = p->wv_layouts[i].h;
+                break;
+            }
+        }
+    }
     if (c->shell_surf_cid) {
         uint32_t msg[5] = { c->shell_surf_cid, (20u << 16) | 1u, 0u, (uint32_t)w, (uint32_t)h };
         tx_enqueue_u32(&c->tx, msg, 5);
@@ -1393,6 +1449,13 @@ static void disconnect_client(struct sd_wl_proxy *p, struct proxy_client *c) {
             send_up_sub_destroy(p, c->sw_up_sub);
             c->sw_up_sub = 0;
         }
+        if (c->wv_up_sub) {
+            send_up_sub_destroy(p, c->wv_up_sub);
+            c->wv_up_sub = 0;
+            c->wv_surf_up = 0;
+            c->wv_surf_cid = 0;
+            if (p->host_surf_up_id) send_up_surf_commit(p, p->host_surf_up_id);
+        }
         /* Drop embed_sub records for this client */
         struct embed_sub **pp = &p->embed_subs;
         while (*pp) {
@@ -1600,6 +1663,7 @@ static void close_fds(const int *fds, int n) {
 /* ---------------- Virtual child object handling ---------------- */
 
 static void bind_child_root(struct proxy_client *c, struct proxy_obj *surf) {
+    if (c->webview) return; /* MODE_WEBVIEW mounts directly via ensure_webview_subsurface */
     if (!c->root_obj && surf && iface_is(surf->iface, &wl_surface_interface)) {
         surf->is_child_root = 1;
         c->root_obj = surf;
@@ -1754,6 +1818,67 @@ static int handle_virtual_request(struct sd_wl_proxy *p, struct proxy_client *c,
     }
 }
 
+static const struct webview_layout *find_webview_layout(const struct sd_wl_proxy *p, uint32_t view_id) {
+    for (int i = 0; i < SDWL_MAX_WEBVIEWS; i++) {
+        if (p->wv_layouts[i].used && p->wv_layouts[i].view_id == view_id) {
+            return &p->wv_layouts[i];
+        }
+    }
+    return NULL;
+}
+
+static int apply_webview_positions_nocommit(struct sd_wl_proxy *p) {
+    int changed = 0;
+    int off_x = -4 * (p->host_w > 0 ? p->host_w : 1080);
+    int off_y = -4 * (p->host_h > 0 ? p->host_h : 2160);
+    for (int i = 0; i < SDWL_MAX_CLIENTS; i++) {
+        struct proxy_client *c = p->clients[i];
+        if (!c || !c->alive || !c->webview || !c->wv_up_sub) continue;
+        const struct webview_layout *wl = find_webview_layout(p, c->webview_id);
+        int show = (wl && wl->visible && wl->w > 0 && wl->h > 0 && !p->host_closing);
+        int32_t tx = show ? wl->x : off_x;
+        int32_t ty = show ? wl->y : off_y;
+        if (!c->wv_applied_pos_valid || c->wv_applied_x != tx || c->wv_applied_y != ty) {
+            send_up_sub_pos(p, c->wv_up_sub, tx, ty);
+            c->wv_applied_x = tx;
+            c->wv_applied_y = ty;
+            c->wv_applied_pos_valid = 1;
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
+static void ensure_webview_subsurface(struct sd_wl_proxy *p, struct proxy_client *c,
+                                      uint32_t surf_cid, uint32_t surf_up) {
+    if (c->wv_up_sub || !surf_up || !p->host_subcomp_up_id || !p->host_surf_up_id) return;
+    uint32_t sub = alloc_up_id(p);
+    if (!sub) return;
+    if (!obj_create_zombie(p, sub, &wl_subsurface_interface)) {
+        free_up_id(p, sub);
+        return;
+    }
+    c->wv_surf_cid = surf_cid;
+    c->wv_surf_up = surf_up;
+    c->wv_up_sub = sub;
+    send_up_empty_input_region(p, surf_up);
+    send_up_get_subsurface(p, sub, surf_up, p->host_surf_up_id);
+    send_up_sub_desync(p, sub);
+    const struct webview_layout *wl = find_webview_layout(p, c->webview_id);
+    int off_x = -4 * (p->host_w > 0 ? p->host_w : 1080);
+    int off_y = -4 * (p->host_h > 0 ? p->host_h : 2160);
+    int show = (wl && wl->visible && wl->w > 0 && wl->h > 0 && !p->host_closing);
+    int32_t sx = show ? wl->x : off_x;
+    int32_t sy = show ? wl->y : off_y;
+    send_up_sub_pos(p, sub, sx, sy);
+    c->wv_applied_x = sx;
+    c->wv_applied_y = sy;
+    c->wv_applied_pos_valid = 1;
+    c->wv_need_parent_commit = 1;
+    fprintf(stderr, "SDWLPROXY=webview_subsurface|client=%d|view_id=%u|up_sub=%u|pos=%d,%d|visible=%d\n",
+            c->id, c->webview_id, sub, sx, sy, show);
+}
+
 static void ensure_child_sw_subsurface(struct sd_wl_proxy *p, struct proxy_client *c) {
     if (c->sw_up_sub || !c->root_up_id || !p->host_subcomp_up_id || !p->host_surf_up_id) return;
     uint32_t sub = alloc_up_id(p);
@@ -1798,15 +1923,31 @@ static int process_client_messages(struct sd_wl_proxy *p, struct proxy_client *c
         if (c->rx.len < SDWL_HANDSHAKE_LEN) return 0;
         if (c->rx.data[0] != SDWL_MAGIC_0 || c->rx.data[1] != SDWL_MAGIC_1 ||
             c->rx.data[2] != SDWL_MAGIC_2 || c->rx.data[3] != SDWL_MAGIC_3 ||
-            c->rx.data[4] != SDWL_PROTO_VER || c->rx.data[5] != SD_WL_PROXY_MODE_EMBEDDED) {
+            c->rx.data[4] != SDWL_PROTO_VER) {
             return -1;
         }
-        c->embedded = 1;
-        c->handshake_done = 1;
-        c->orientation_mask = 0;
-        c->rx.len -= SDWL_HANDSHAKE_LEN;
-        if (c->rx.len > 0) memmove(c->rx.data, c->rx.data + SDWL_HANDSHAKE_LEN, c->rx.len);
-        fprintf(stderr, "SDWLPROXY=child_connected|id=%d|mode=embedded\n", c->id);
+        uint8_t mode = c->rx.data[5];
+        if (mode == SD_WL_PROXY_MODE_EMBEDDED) {
+            c->embedded = 1;
+            c->webview = 0;
+            c->handshake_done = 1;
+            c->orientation_mask = 0;
+            c->rx.len -= SDWL_HANDSHAKE_LEN;
+            if (c->rx.len > 0) memmove(c->rx.data, c->rx.data + SDWL_HANDSHAKE_LEN, c->rx.len);
+            fprintf(stderr, "SDWLPROXY=child_connected|id=%d|mode=embedded\n", c->id);
+        } else if (mode == SD_WL_PROXY_MODE_WEBVIEW) {
+            if (c->rx.len < SDWL_WEBVIEW_HANDSHAKE_LEN) return 0;
+            c->embedded = 1;
+            c->webview = 1;
+            c->webview_id = rd_u32(c->rx.data + 8);
+            c->handshake_done = 1;
+            c->orientation_mask = 0;
+            c->rx.len -= SDWL_WEBVIEW_HANDSHAKE_LEN;
+            if (c->rx.len > 0) memmove(c->rx.data, c->rx.data + SDWL_WEBVIEW_HANDSHAKE_LEN, c->rx.len);
+            fprintf(stderr, "SDWLPROXY=child_connected|id=%d|mode=webview|view_id=%u\n", c->id, c->webview_id);
+        } else {
+            return -1;
+        }
     }
 
     size_t consumed = 0;
@@ -1890,7 +2031,7 @@ static int process_client_messages(struct sd_wl_proxy *p, struct proxy_client *c
                                 rc = -1;
                             } else if (vk == VIRT_SEAT) {
                                 c->seat_cid = ncid;
-                                uint32_t caps = p->host_seat_caps ? p->host_seat_caps : 7u;
+                                uint32_t caps = c->webview ? 0u : (p->host_seat_caps ? p->host_seat_caps : 7u);
                                 uint32_t cm[3] = { ncid, (12u << 16) | 0u, caps };
                                 tx_enqueue_u32(&c->tx, cm, 3);
                             }
@@ -2127,6 +2268,29 @@ static int process_client_messages(struct sd_wl_proxy *p, struct proxy_client *c
                             if (tx_enqueue(&p->up_tx, out, mlen, out_fds, out_nfds) < 0) rc = -1;
                             out_nfds = 0;
                             forward = 0;
+                        }
+                    } else if (c->webview) {
+                        if (iface_is(obj->iface, &wl_surface_interface)) {
+                            if (op == 1 && mlen >= 12) { /* attach(?oii) */
+                                uint32_t buf_up = rd_u32(out + 8);
+                                if (buf_up != 0 && !c->wv_up_sub) {
+                                    ensure_webview_subsurface(p, c, obj->cid, obj->up_id);
+                                }
+                            } else if (op == 6 && obj->up_id == c->wv_surf_up) { /* commit */
+                                if (tx_enqueue(&p->up_tx, out, mlen, out_fds, out_nfds) < 0) rc = -1;
+                                out_nfds = 0;
+                                forward = 0;
+                                if (rc == 0 && c->wv_need_parent_commit && p->host_surf_up_id) {
+                                    c->wv_need_parent_commit = 0;
+                                    send_up_surf_commit(p, p->host_surf_up_id);
+                                }
+                            } else if (op == 0 && obj->up_id == c->wv_surf_up && c->wv_up_sub) { /* destroy */
+                                send_up_sub_destroy(p, c->wv_up_sub);
+                                c->wv_up_sub = 0;
+                                c->wv_surf_up = 0;
+                                c->wv_surf_cid = 0;
+                                if (p->host_surf_up_id) send_up_surf_commit(p, p->host_surf_up_id);
+                            }
                         }
                     } else if (c->embedded) {
                         if (iface_is(obj->iface, &wl_subsurface_interface) && op == 0 && obj->es) {
@@ -2517,10 +2681,17 @@ static void apply_control(struct sd_wl_proxy *p) {
         p->host_closing = 1;
         closing_changed = 1;
     }
+    int wv_changed = 0;
+    if (p->cfg_wv_dirty) {
+        p->cfg_wv_dirty = 0;
+        memcpy(p->wv_layouts, p->cfg_wv_layouts, sizeof(p->wv_layouts));
+        wv_changed = 1;
+    }
     p->ctrl_ack_seq = p->ctrl_req_seq;
     pthread_cond_broadcast(&p->ctrl_cv);
     pthread_mutex_unlock(&p->ctrl_mu);
 
+    int host_commit_needed = 0;
     if (above_changed) {
         p->embed_above = new_above;
         int changed = 0;
@@ -2528,10 +2699,16 @@ static void apply_control(struct sd_wl_proxy *p) {
             changed |= restack_embedded_subs_nocommit(p);
         }
         changed |= apply_embed_positions_nocommit(p);
-        if (changed) send_up_surf_commit(p, p->host_surf_up_id);
+        host_commit_needed |= changed;
         sync_focus_and_orientation(p);
     } else if (closing_changed) {
         sync_focus_and_orientation(p);
+    }
+    if (wv_changed || closing_changed) {
+        host_commit_needed |= apply_webview_positions_nocommit(p);
+    }
+    if (host_commit_needed && p->host_surf_up_id) {
+        send_up_surf_commit(p, p->host_surf_up_id);
     }
 }
 
@@ -2981,6 +3158,56 @@ void sd_wl_proxy_destroy(struct sd_wl_proxy *p) {
     free(p);
 }
 
+void sd_wl_proxy_set_webview_layout(struct sd_wl_proxy *p,
+                                    uint32_t view_id,
+                                    int32_t x,
+                                    int32_t y,
+                                    int32_t width,
+                                    int32_t height,
+                                    int visible) {
+    if (!p) return;
+    pthread_mutex_lock(&p->ctrl_mu);
+    int slot = -1;
+    for (int i = 0; i < SDWL_MAX_WEBVIEWS; i++) {
+        if (p->cfg_wv_layouts[i].used && p->cfg_wv_layouts[i].view_id == view_id) {
+            slot = i;
+            break;
+        }
+        if (!p->cfg_wv_layouts[i].used && slot < 0) slot = i;
+    }
+    if (slot >= 0) {
+        p->cfg_wv_layouts[slot].used = 1;
+        p->cfg_wv_layouts[slot].view_id = view_id;
+        p->cfg_wv_layouts[slot].x = x;
+        p->cfg_wv_layouts[slot].y = y;
+        p->cfg_wv_layouts[slot].w = width;
+        p->cfg_wv_layouts[slot].h = height;
+        p->cfg_wv_layouts[slot].visible = visible ? 1 : 0;
+        p->cfg_wv_dirty = 1;
+        ++p->ctrl_req_seq;
+        uint64_t one = 1;
+        if (write(p->wake_fd, &one, sizeof(one)) < 0) {}
+    }
+    pthread_mutex_unlock(&p->ctrl_mu);
+}
+
+void sd_wl_proxy_remove_webview(struct sd_wl_proxy *p, uint32_t view_id) {
+    if (!p) return;
+    pthread_mutex_lock(&p->ctrl_mu);
+    for (int i = 0; i < SDWL_MAX_WEBVIEWS; i++) {
+        if (p->cfg_wv_layouts[i].used && p->cfg_wv_layouts[i].view_id == view_id) {
+            p->cfg_wv_layouts[i].used = 0;
+            p->cfg_wv_layouts[i].visible = 0;
+            p->cfg_wv_dirty = 1;
+            ++p->ctrl_req_seq;
+            uint64_t one = 1;
+            if (write(p->wake_fd, &one, sizeof(one)) < 0) {}
+            break;
+        }
+    }
+    pthread_mutex_unlock(&p->ctrl_mu);
+}
+
 int sd_wl_proxy_connect_child(const char *sock_path, uint8_t mode) {
     int fd = connect_unix_path(sock_path, 0);
     if (fd < 0) return -1;
@@ -2988,6 +3215,37 @@ int sd_wl_proxy_connect_child(const char *sock_path, uint8_t mode) {
         SDWL_MAGIC_0, SDWL_MAGIC_1, SDWL_MAGIC_2, SDWL_MAGIC_3,
         SDWL_PROTO_VER, mode, 0, 0
     };
+    size_t sent = 0;
+    while (sent < sizeof(hs)) {
+        ssize_t n = send(fd, hs + sent, sizeof(hs) - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            errno = EPIPE;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return fd;
+}
+
+int sd_wl_proxy_connect_webview(const char *sock_path, uint32_t view_id) {
+    int fd = connect_unix_path(sock_path, 0);
+    if (fd < 0) return -1;
+    uint8_t hs[SDWL_WEBVIEW_HANDSHAKE_LEN];
+    hs[0] = SDWL_MAGIC_0;
+    hs[1] = SDWL_MAGIC_1;
+    hs[2] = SDWL_MAGIC_2;
+    hs[3] = SDWL_MAGIC_3;
+    hs[4] = SDWL_PROTO_VER;
+    hs[5] = SD_WL_PROXY_MODE_WEBVIEW;
+    hs[6] = 0;
+    hs[7] = 0;
+    wr_u32(hs + 8, view_id);
     size_t sent = 0;
     while (sent < sizeof(hs)) {
         ssize_t n = send(fd, hs + sent, sizeof(hs) - sent, MSG_NOSIGNAL);

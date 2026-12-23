@@ -89,25 +89,25 @@ public final class SdSensorService extends Binder {
         for (String raw : plugins) {
             String p = raw.toLowerCase(Locale.US);
             if (p.contains("accelerometer")) {
-                list.add(new HostSensorDescriptor(1, 1, "Sailfish Accelerometer", "android.sensor.accelerometer",
+                list.add(new HostSensorDescriptor(1, 1, "Accelerometer Sensor", "android.sensor.accelerometer",
                         39.24f, 0.001f, 0.25f, 10000, 1000000, 0));
             } else if (p.contains("magnetometer")) {
-                list.add(new HostSensorDescriptor(2, 2, "Sailfish Magnetometer", "android.sensor.magnetic_field",
+                list.add(new HostSensorDescriptor(2, 2, "Magnetometer Sensor", "android.sensor.magnetic_field",
                         4900.0f, 0.1f, 0.5f, 20000, 1000000, 0));
             } else if (p.contains("gyroscope")) {
-                list.add(new HostSensorDescriptor(4, 4, "Sailfish Gyroscope", "android.sensor.gyroscope",
+                list.add(new HostSensorDescriptor(4, 4, "Gyroscope Sensor", "android.sensor.gyroscope",
                         34.906f, 0.001f, 0.6f, 10000, 1000000, 0));
             } else if (p.contains("als") || p.contains("light")) {
-                list.add(new HostSensorDescriptor(5, 5, "Sailfish Ambient Light", "android.sensor.light",
+                list.add(new HostSensorDescriptor(5, 5, "Light Sensor", "android.sensor.light",
                         65535.0f, 1.0f, 0.1f, 0, 0, 2 /* REPORTING_MODE_ON_CHANGE */));
             } else if (p.contains("proximity")) {
-                list.add(new HostSensorDescriptor(8, 8, "Sailfish Proximity", "android.sensor.proximity",
+                list.add(new HostSensorDescriptor(8, 8, "Proximity Sensor", "android.sensor.proximity",
                         5.0f, 5.0f, 0.2f, 0, 0, 3 /* WAKE_UP | ON_CHANGE */));
             } else if (p.contains("orientation")) {
-                list.add(new HostSensorDescriptor(3, 3, "Sailfish Orientation", "android.sensor.orientation",
+                list.add(new HostSensorDescriptor(3, 3, "Orientation Sensor", "android.sensor.orientation",
                         360.0f, 0.1f, 0.5f, 20000, 1000000, 0));
             } else if (p.contains("stepcounter")) {
-                list.add(new HostSensorDescriptor(19, 19, "Sailfish Step Counter", "android.sensor.step_counter",
+                list.add(new HostSensorDescriptor(19, 19, "Step Counter Sensor", "android.sensor.step_counter",
                         1000000.0f, 1.0f, 0.1f, 0, 0, 2 /* ON_CHANGE */));
             }
         }
@@ -133,10 +133,10 @@ public final class SdSensorService extends Binder {
         for (int i = 0; i < pad; i++) out.write(0);
     }
 
-    private static void writeFlattenedSensor(Parcel reply, HostSensorDescriptor s) {
+    private static byte[] flattenedSensor(HostSensorDescriptor s) {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(192);
         flattenString8(buf, s.name);
-        flattenString8(buf, "Sailfish OS sensorfw");
+        flattenString8(buf, "Android");
         putIntLE(buf, 1); // mVersion
         putIntLE(buf, s.handle);
         putIntLE(buf, s.type);
@@ -156,9 +156,12 @@ public final class SdSensorService extends Binder {
         putIntLE(buf, s.maxDelayUs);
         putIntLE(buf, s.flags);
         for (int i = 0; i < 16; i++) buf.write(0);
-        byte[] raw = buf.toByteArray();
+        return buf.toByteArray();
+    }
+
+    private static void writeFlattenedSensor(Parcel reply, HostSensorDescriptor s) {
         // Parcel::write(LightFlattenable) writes byte size followed by 4-byte-aligned payload.
-        reply.writeByteArray(raw);
+        reply.writeByteArray(flattenedSensor(s));
     }
 
     private static boolean hasAdvertisedHandle(int handle) {

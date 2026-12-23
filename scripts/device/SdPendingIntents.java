@@ -86,12 +86,16 @@ final class SdPendingIntents {
     private void ownPackage(String name) {
         if(!SdApkPackage.NAME.equals(name))throw new SecurityException("PendingIntent creator differs");
     }
+    private static boolean allowedTargetPackage(String target) {
+        if (target == null || SdApkPackage.NAME.equals(target)) return true;
+        return SdGmsPolicy.isGmsPackage(target) || SdIntentRegistry.packageSnapshot(target) != null;
+    }
     private void ownIntent(Intent intent) {
         if(intent==null)throw new IllegalArgumentException("PendingIntent Intent required");
         if(intent.hasFileDescriptors())throw new IllegalArgumentException("Intent contains file descriptors");
-        if(intent.getPackage()!=null&&!SdApkPackage.NAME.equals(intent.getPackage()))
+        if(intent.getPackage()!=null&&!allowedTargetPackage(intent.getPackage()))
             throw new SecurityException("Cross-application PendingIntent unavailable");
-        if(intent.getComponent()!=null&&!SdApkPackage.NAME.equals(intent.getComponent().getPackageName()))
+        if(intent.getComponent()!=null&&!allowedTargetPackage(intent.getComponent().getPackageName()))
             throw new SecurityException("Cross-application PendingIntent component unavailable");
         if(intent.getSelector()!=null)ownIntent(intent.getSelector());
     }

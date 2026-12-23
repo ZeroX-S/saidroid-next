@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
 #include "sdclipboard.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -12,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -19,9 +22,154 @@ extern void sd_window_wake(void);
 extern int sd_window_display_available(void);
 
 #define MAX_CLIP_BYTES (1024u * 1024u)
-#define SEND_TIMEOUT_NS (5000000000LL)
-#define RECV_TIMEOUT_NS (3000000000LL)
+#define MAX_CLIP_MEDIA_BYTES_DEFAULT (16u * 1024u * 1024u)
+#define MAX_CLIP_MEDIA_FILES 4u
+#define SEND_TIMEOUT_NS (10000000000LL)
+#define RECV_TIMEOUT_NS (5000000000LL)
 #define MARKER_PREFIX "application/x-saildroid-clip;"
+
+static size_t max_clip_media_bytes(void) {
+    const char *env = getenv("SAILDROID_MAX_CLIP_MEDIA_BYTES");
+    if (env && *env) {
+        char *end = NULL;
+        unsigned long long v = strtoull(env, &end, 10);
+        if (end && *end == '\0' && v >= 65536ULL && v <= 64ULL * 1024ULL * 1024ULL) {
+            return (size_t)v;
+        }
+    }
+    return MAX_CLIP_MEDIA_BYTES_DEFAULT;
+}
+
+static int normalize_image_mime(const char *mime, char *out, size_t cap) {
+    if (!mime || !out || cap < 16) return 0;
+    size_t n = strcspn(mime, ";");
+    while (n > 0 && (mime[n - 1] == ' ' || mime[n - 1] == '\t')) n--;
+    if (n == 9 && !strncasecmp(mime, "image/png", 9)) {
+        snprintf(out, cap, "image/png");
+        return 3;
+    }
+    if ((n == 10 && !strncasecmp(mime, "image/jpeg", 10)) ||
+        (n == 9 && !strncasecmp(mime, "image/jpg", 9))) {
+        snprintf(out, cap, "image/jpeg");
+        return 2;
+    }
+    if (n == 10 && !strncasecmp(mime, "image/webp", 10)) {
+        snprintf(out, cap, "image/webp");
+        return 1;
+    }
+    return 0;
+}
+
+static const char *ext_for_image_mime(const char *mime) {
+    if (!mime) return NULL;
+    if (!strcasecmp(mime, "image/png")) return ".png";
+    if (!strcasecmp(mime, "image/jpeg") || !strcasecmp(mime, "image/jpg")) return ".jpg";
+    if (!strcasecmp(mime, "image/webp")) return ".webp";
+    return NULL;
+}
+
+struct clip_file_entry {
+    char name[256];
+    time_t mtime;
+    long mtime_ns;
+};
+
+static int cmp_clip_file_desc(const void *a, const void *b) {
+    const struct clip_file_entry *fa = a, *fb = b;
+    if (fa->mtime != fb->mtime) return fa->mtime > fb->mtime ? -1 : 1;
+    if (fa->mtime_ns != fb->mtime_ns) return fa->mtime_ns > fb->mtime_ns ? -1 : 1;
+    return strcmp(fb->name, fa->name);
+}
+
+static void prune_clip_media_dir(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct clip_file_entry entries[64];
+    size_t count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && count < 64) {
+        if (ent->d_name[0] == '.') continue;
+        char full[PATH_MAX];
+        if (snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name) >= (int)sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        snprintf(entries[count].name, sizeof(entries[count].name), "%s", ent->d_name);
+        entries[count].mtime = st.st_mtim.tv_sec;
+        entries[count].mtime_ns = st.st_mtim.tv_nsec;
+        count++;
+    }
+    closedir(d);
+    if (count <= MAX_CLIP_MEDIA_FILES) return;
+    qsort(entries, count, sizeof(entries[0]), cmp_clip_file_desc);
+    for (size_t i = MAX_CLIP_MEDIA_FILES; i < count; ++i) {
+        char full[PATH_MAX];
+        if (snprintf(full, sizeof(full), "%s/%s", dir, entries[i].name) < (int)sizeof(full)) {
+            unlink(full);
+        }
+    }
+}
+
+static int persist_host_clip_media(const char *data, size_t len, const char *mime,
+                                   char *path_out, size_t path_cap) {
+    const char *ext = ext_for_image_mime(mime);
+    if (!data || len == 0 || !ext || !path_out || path_cap == 0) return -1;
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    char dir[PATH_MAX - 128];
+    if (xdg && xdg[0] == '/') {
+        char parent[PATH_MAX - 160];
+        int pn = snprintf(parent, sizeof(parent), "%s/saildroid", xdg);
+        if (pn <= 0 || (size_t)pn >= sizeof(parent)) return -1;
+        (void)mkdir(parent, 0700);
+        int dn = snprintf(dir, sizeof(dir), "%s/clip", parent);
+        if (dn <= 0 || (size_t)dn >= sizeof(dir)) return -1;
+    } else {
+        int dn = snprintf(dir, sizeof(dir), "/tmp/saildroid-clip-%u", (unsigned)getuid());
+        if (dn <= 0 || (size_t)dn >= sizeof(dir)) return -1;
+    }
+    (void)mkdir(dir, 0700);
+    (void)chmod(dir, 0700);
+
+    unsigned char rnd[16];
+    int rfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    ssize_t got = (rfd >= 0) ? read(rfd, rnd, sizeof(rnd)) : -1;
+    if (rfd >= 0) close(rfd);
+    if (got != (ssize_t)sizeof(rnd)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t a = (uint64_t)ts.tv_sec ^ ((uint64_t)getpid() << 32);
+        uint64_t b = (uint64_t)ts.tv_nsec ^ ((uint64_t)(uintptr_t)data);
+        memcpy(rnd, &a, 8);
+        memcpy(rnd + 8, &b, 8);
+    }
+    static const char hex[] = "0123456789abcdef";
+    char token[33];
+    for (int i = 0; i < 16; ++i) {
+        token[i * 2] = hex[(rnd[i] >> 4) & 0xF];
+        token[i * 2 + 1] = hex[rnd[i] & 0xF];
+    }
+    token[32] = '\0';
+
+    int fn = snprintf(path_out, path_cap, "%s/%s%s", dir, token, ext);
+    if (fn <= 0 || (size_t)fn >= path_cap) return -1;
+    int fd = open(path_out, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    (void)fchmod(fd, 0600);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n > 0) off += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else {
+            close(fd);
+            unlink(path_out);
+            path_out[0] = '\0';
+            return -1;
+        }
+    }
+    close(fd);
+    prune_clip_media_dir(dir);
+    return 0;
+}
 
 struct clip_blob {
     _Atomic int refs;
@@ -54,6 +202,8 @@ struct source_payload {
     _Atomic int refs;
     struct clip_blob *plain;
     struct clip_blob *html;
+    struct clip_blob *media;
+    char media_mime[64];
     char marker[128];
 };
 
@@ -61,6 +211,7 @@ static void payload_release(struct source_payload *p) {
     if (p && atomic_fetch_sub_explicit(&p->refs, 1, memory_order_acq_rel) == 1) {
         blob_release(p->plain);
         blob_release(p->html);
+        blob_release(p->media);
         free(p);
     }
 }
@@ -72,6 +223,11 @@ struct clip_offer {
     int has_plain;
     int has_html;
     int has_uri_list;
+    int has_image_png;
+    int has_image_jpeg;
+    int has_image_webp;
+    int image_prio;
+    char image_mime[64];
     int has_self_marker;
     int64_t marker_seq;
     int32_t marker_pid;
@@ -98,8 +254,12 @@ struct read_job {
     uint64_t gen;
     struct read_stream plain;
     struct read_stream html;
+    struct read_stream media;
     int has_plain;
     int has_html;
+    int has_media;
+    char media_mime[64];
+    size_t media_limit;
     int is_uri_list;
     int too_large;
     int failed;
@@ -123,10 +283,15 @@ struct host_clip_delivery {
     char *html;
     size_t html_len;
     int has_html;
+    int has_media;
+    char *media_mime;
+    char *media_path;
+    int is_uri_list;
 };
 
 static jclass clipboard_class;
 static jmethodID clip_host_method;
+static jmethodID clip_host_rich_method;
 
 static pthread_mutex_t clip_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint32_t input_serial;
@@ -150,10 +315,14 @@ static enum pending_op queued_op;
 static int64_t queued_seq;
 static struct clip_blob *queued_plain;
 static struct clip_blob *queued_html;
+static struct clip_blob *queued_media;
+static char queued_media_mime[64];
 
 static int64_t current_local_seq;
 static struct clip_blob *active_plain;
 static struct clip_blob *active_html;
+static struct clip_blob *active_media;
+static char active_media_mime[64];
 static int pending_reassert;
 
 static uint64_t selection_gen;
@@ -186,6 +355,8 @@ static void wake_io_thread(void) {
 static void free_host_delivery_locked(void) {
     free(host_delivery.plain);
     free(host_delivery.html);
+    free(host_delivery.media_mime);
+    free(host_delivery.media_path);
     memset(&host_delivery, 0, sizeof(host_delivery));
 }
 
@@ -211,14 +382,14 @@ static size_t normalize_uri_list(char *buf, size_t len) {
     return w;
 }
 
-static int stream_read_available(struct read_stream *st, size_t *total_bytes, int *too_large, int *failed) {
+static int stream_read_available(struct read_stream *st, size_t *total_bytes, size_t limit, int *too_large, int *failed) {
     if (st->fd < 0) return 0;
     char tmp[16384];
     for (;;) {
         ssize_t n = read(st->fd, tmp, sizeof(tmp));
         if (n > 0) {
             *total_bytes += (size_t)n;
-            if (*total_bytes > MAX_CLIP_BYTES) {
+            if (*total_bytes > limit) {
                 *too_large = 1;
                 close(st->fd);
                 st->fd = -1;
@@ -227,7 +398,7 @@ static int stream_read_available(struct read_stream *st, size_t *total_bytes, in
             if (st->len + (size_t)n + 1 > st->cap) {
                 size_t next_cap = st->cap ? st->cap * 2 : 4096;
                 while (next_cap < st->len + (size_t)n + 1) next_cap *= 2;
-                if (next_cap > MAX_CLIP_BYTES + 16) next_cap = MAX_CLIP_BYTES + 16;
+                if (next_cap > limit + 16) next_cap = limit + 16;
                 char *nb = realloc(st->buf, next_cap);
                 if (!nb) {
                     *failed = 1;
@@ -262,8 +433,10 @@ static void free_read_job(struct read_job *rj) {
     if (!rj) return;
     if (rj->plain.fd >= 0) close(rj->plain.fd);
     if (rj->html.fd >= 0) close(rj->html.fd);
+    if (rj->media.fd >= 0) close(rj->media.fd);
     free(rj->plain.buf);
     free(rj->html.buf);
+    free(rj->media.buf);
     free(rj);
 }
 
@@ -317,7 +490,7 @@ static void *run_clip_io(void *unused) {
 
         size_t nfds_cap = 1;
         for (struct write_job *w = active_writes; w; w = w->next) nfds_cap++;
-        for (struct read_job *r = active_reads; r; r = r->next) nfds_cap += 2;
+        for (struct read_job *r = active_reads; r; r = r->next) nfds_cap += 3;
 
         struct pollfd *pfds = calloc(nfds_cap, sizeof(*pfds));
         if (!pfds) {
@@ -345,6 +518,9 @@ static void *run_clip_io(void *unused) {
             }
             if (r->html.fd >= 0) {
                 pfds[nfds++] = (struct pollfd){ .fd = r->html.fd, .events = POLLIN, .revents = 0 };
+            }
+            if (r->media.fd >= 0) {
+                pfds[nfds++] = (struct pollfd){ .fd = r->media.fd, .events = POLLIN, .revents = 0 };
             }
         }
 
@@ -404,30 +580,37 @@ static void *run_clip_io(void *unused) {
             struct read_job *r = *rp;
             short plain_rev = r->plain.fd >= 0 ? pfds[idx++].revents : 0;
             short html_rev = r->html.fd >= 0 ? pfds[idx++].revents : 0;
-            size_t total = r->plain.len + r->html.len;
+            short media_rev = r->media.fd >= 0 ? pfds[idx++].revents : 0;
+            size_t text_total = r->plain.len + r->html.len;
+            size_t media_total = r->media.len;
 
             if (r->plain.fd >= 0 && (plain_rev & (POLLIN | POLLHUP | POLLERR))) {
-                stream_read_available(&r->plain, &total, &r->too_large, &r->failed);
+                stream_read_available(&r->plain, &text_total, MAX_CLIP_BYTES, &r->too_large, &r->failed);
             }
             if (!r->too_large && !r->failed && r->html.fd >= 0 && (html_rev & (POLLIN | POLLHUP | POLLERR))) {
-                stream_read_available(&r->html, &total, &r->too_large, &r->failed);
+                stream_read_available(&r->html, &text_total, MAX_CLIP_BYTES, &r->too_large, &r->failed);
+            }
+            if (!r->too_large && !r->failed && r->media.fd >= 0 && (media_rev & (POLLIN | POLLHUP | POLLERR))) {
+                stream_read_available(&r->media, &media_total, r->media_limit, &r->too_large, &r->failed);
             }
             if (r->too_large || r->failed) {
                 if (r->plain.fd >= 0) { close(r->plain.fd); r->plain.fd = -1; }
                 if (r->html.fd >= 0) { close(r->html.fd); r->html.fd = -1; }
+                if (r->media.fd >= 0) { close(r->media.fd); r->media.fd = -1; }
             }
             int timed_out = 0;
-            if (r->plain.fd >= 0 || r->html.fd >= 0) {
+            if (r->plain.fd >= 0 || r->html.fd >= 0 || r->media.fd >= 0) {
                 if (now >= r->deadline_ns) {
                     timed_out = 1;
                     if (r->plain.fd >= 0) { close(r->plain.fd); r->plain.fd = -1; }
                     if (r->html.fd >= 0) { close(r->html.fd); r->html.fd = -1; }
+                    if (r->media.fd >= 0) { close(r->media.fd); r->media.fd = -1; }
                 }
             }
-            if (r->plain.fd < 0 && r->html.fd < 0) {
+            if (r->plain.fd < 0 && r->html.fd < 0 && r->media.fd < 0) {
                 *rp = r->next;
                 if (r->too_large) {
-                    fprintf(stderr, "SDCLIPBOARD=too_large|bytes=%zu\n", total);
+                    fprintf(stderr, "SDCLIPBOARD=too_large|bytes=%zu\n", text_total + media_total);
                     fflush(stderr);
                     free_read_job(r);
                 } else if (r->failed || timed_out) {
@@ -444,9 +627,17 @@ static void *run_clip_io(void *unused) {
                     if (r->has_plain && r->is_uri_list && r->plain.buf) {
                         r->plain.len = normalize_uri_list(r->plain.buf, r->plain.len);
                     }
+                    char saved_media_path[PATH_MAX] = "";
+                    int have_saved_media = 0;
+                    if (r->has_media && r->media.buf && r->media.len > 0 && r->media_mime[0]) {
+                        if (persist_host_clip_media(r->media.buf, r->media.len, r->media_mime,
+                                                    saved_media_path, sizeof(saved_media_path)) == 0) {
+                            have_saved_media = 1;
+                        }
+                    }
                     int should_wake = 0;
                     pthread_mutex_lock(&clip_lock);
-                    if (r->gen == selection_gen) {
+                    if (r->gen == selection_gen && (r->has_plain || r->has_html || have_saved_media)) {
                         free_host_delivery_locked();
                         host_delivery.pending = 1;
                         host_delivery.is_clear = 0;
@@ -457,6 +648,12 @@ static void *run_clip_io(void *unused) {
                         host_delivery.has_html = r->has_html;
                         host_delivery.html = r->html.buf;
                         host_delivery.html_len = r->html.len;
+                        host_delivery.is_uri_list = r->is_uri_list;
+                        if (have_saved_media) {
+                            host_delivery.has_media = 1;
+                            host_delivery.media_mime = strdup(r->media_mime);
+                            host_delivery.media_path = strdup(saved_media_path);
+                        }
                         r->plain.buf = NULL;
                         r->html.buf = NULL;
                         should_wake = 1;
@@ -546,6 +743,8 @@ static void data_source_send(void *data, struct wl_data_source *src, const char 
         chosen = p->plain;
     } else if (!strcmp(mime, "text/html") || !strncasecmp(mime, "text/html;", 10)) {
         chosen = p->html;
+    } else if (p->media && p->media_mime[0] && !strcasecmp(mime, p->media_mime)) {
+        chosen = p->media;
     } else if (!strcmp(mime, p->marker)) {
         close(fd);
         return;
@@ -653,6 +852,18 @@ static void data_offer_offer(void *data, struct wl_data_offer *offer, const char
         }
     } else if (!strcasecmp(mime, "text/uri-list")) {
         co->has_uri_list = 1;
+    } else {
+        char norm[64];
+        int prio = normalize_image_mime(mime, norm, sizeof(norm));
+        if (prio > 0) {
+            if (prio == 3) co->has_image_png = 1;
+            else if (prio == 2) co->has_image_jpeg = 1;
+            else if (prio == 1) co->has_image_webp = 1;
+            if (prio > co->image_prio) {
+                co->image_prio = prio;
+                snprintf(co->image_mime, sizeof(co->image_mime), "%s", norm);
+            }
+        }
     }
 }
 
@@ -790,16 +1001,18 @@ static void data_device_selection(void *data, struct wl_data_device *dev, struct
     }
 
     const char *html_mime = co->has_html ? co->html_mime : NULL;
-    if (!plain_mime && !html_mime) {
+    const char *media_mime = co->image_prio > 0 ? co->image_mime : NULL;
+    if (!plain_mime && !html_mime && !media_mime) {
         fprintf(stderr, "SDCLIPBOARD=host_offer_ignored|reason=unsupported-mime\n");
         return;
     }
 
     int plain_rfd = plain_mime ? open_offer_pipe(co->offer, plain_mime) : -1;
     int html_rfd = html_mime ? open_offer_pipe(co->offer, html_mime) : -1;
+    int media_rfd = media_mime ? open_offer_pipe(co->offer, media_mime) : -1;
     if (clip_display) wl_display_flush(clip_display);
 
-    if (plain_rfd < 0 && html_rfd < 0) {
+    if (plain_rfd < 0 && html_rfd < 0 && media_rfd < 0) {
         fprintf(stderr, "SDCLIPBOARD=read_pipe_failed\n");
         return;
     }
@@ -808,12 +1021,19 @@ static void data_device_selection(void *data, struct wl_data_device *dev, struct
     if (!rj) {
         if (plain_rfd >= 0) close(plain_rfd);
         if (html_rfd >= 0) close(html_rfd);
+        if (media_rfd >= 0) close(media_rfd);
         return;
     }
     rj->plain.fd = plain_rfd;
     rj->html.fd = html_rfd;
+    rj->media.fd = media_rfd;
     rj->has_plain = plain_rfd >= 0;
     rj->has_html = html_rfd >= 0;
+    rj->has_media = media_rfd >= 0;
+    if (media_rfd >= 0 && media_mime) {
+        snprintf(rj->media_mime, sizeof(rj->media_mime), "%s", media_mime);
+    }
+    rj->media_limit = max_clip_media_bytes();
     rj->is_uri_list = is_uri_list;
     rj->deadline_ns = clip_mono_ns() + RECV_TIMEOUT_NS;
 
@@ -849,8 +1069,10 @@ static int can_assert_selection_locked(void) {
     return window_focused;
 }
 
-static void assert_wayland_selection(int64_t seq, struct clip_blob *plain, struct clip_blob *html) {
-    if (!data_device_manager || !data_device || !plain) return;
+static void assert_wayland_selection(int64_t seq, struct clip_blob *plain,
+                                     struct clip_blob *html, struct clip_blob *media,
+                                     const char *media_mime) {
+    if (!data_device_manager || !data_device || (!plain && !media)) return;
     if (own_source) {
         struct wl_data_source *old = own_source;
         struct source_payload *old_p = own_source_payload;
@@ -865,6 +1087,10 @@ static void assert_wayland_selection(int64_t seq, struct clip_blob *plain, struc
     atomic_init(&payload->refs, 1);
     payload->plain = blob_retain(plain);
     payload->html = blob_retain(html);
+    payload->media = blob_retain(media);
+    if (media_mime && media_mime[0]) {
+        snprintf(payload->media_mime, sizeof(payload->media_mime), "%s", media_mime);
+    }
     snprintf(payload->marker, sizeof(payload->marker),
              MARKER_PREFIX "seq=%lld;pid=%d", (long long)seq, (int)getpid());
 
@@ -874,11 +1100,16 @@ static void assert_wayland_selection(int64_t seq, struct clip_blob *plain, struc
         return;
     }
     wl_data_source_add_listener(src, &data_source_listener, payload);
-    wl_data_source_offer(src, "text/plain;charset=utf-8");
-    wl_data_source_offer(src, "text/plain");
-    wl_data_source_offer(src, "UTF8_STRING");
+    if (plain && (plain->len > 0 || !media)) {
+        wl_data_source_offer(src, "text/plain;charset=utf-8");
+        wl_data_source_offer(src, "text/plain");
+        wl_data_source_offer(src, "UTF8_STRING");
+    }
     if (html && html->len > 0) {
         wl_data_source_offer(src, "text/html");
+    }
+    if (media && media->len > 0 && payload->media_mime[0]) {
+        wl_data_source_offer(src, payload->media_mime);
     }
     wl_data_source_offer(src, payload->marker);
 
@@ -887,8 +1118,9 @@ static void assert_wayland_selection(int64_t seq, struct clip_blob *plain, struc
     own_source_payload = payload;
     wl_data_device_set_selection(data_device, src, serial);
     if (clip_display) wl_display_flush(clip_display);
-    fprintf(stderr, "SDCLIPBOARD=wayland_set|seq=%lld|serial=%u|plain_bytes=%zu|html_bytes=%zu\n",
-            (long long)seq, serial, plain->len, html ? html->len : 0u);
+    fprintf(stderr, "SDCLIPBOARD=wayland_set|seq=%lld|serial=%u|plain_bytes=%zu|html_bytes=%zu|media_bytes=%zu|media_mime=%s\n",
+            (long long)seq, serial, plain ? plain->len : 0u, html ? html->len : 0u,
+            media ? media->len : 0u, payload->media_mime[0] ? payload->media_mime : "none");
     fflush(stderr);
 }
 
@@ -1039,6 +1271,13 @@ void sd_clipboard_install(JNIEnv *e) {
     if (!clipboard_class || (*e)->ExceptionCheck(e)) return;
     clip_host_method=(*e)->GetStaticMethodID(e,clipboard_class,"onHostClip","(JLjava/lang/String;Ljava/lang/String;)V");
     if ((*e)->ExceptionCheck(e)) return;
+    clip_host_rich_method=(*e)->GetStaticMethodID(
+        e, clipboard_class, "onHostClipRich",
+        "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V");
+    if ((*e)->ExceptionCheck(e)) {
+        (*e)->ExceptionClear(e);
+        clip_host_rich_method = NULL;
+    }
 }
 
 void sd_clipboard_bind_global(struct wl_registry *r, uint32_t name, const char *iface, uint32_t version) {
@@ -1110,10 +1349,14 @@ void sd_clipboard_pump(JNIEnv *env) {
     int64_t seq = 0;
     struct clip_blob *plain = NULL;
     struct clip_blob *html = NULL;
+    struct clip_blob *media = NULL;
+    char media_mime[64] = "";
     int do_reassert = 0;
     int64_t reassert_seq = 0;
     struct clip_blob *reassert_plain = NULL;
     struct clip_blob *reassert_html = NULL;
+    struct clip_blob *reassert_media = NULL;
+    char reassert_media_mime[64] = "";
 
     struct host_clip_delivery deliver;
     memset(&deliver, 0, sizeof(deliver));
@@ -1124,14 +1367,21 @@ void sd_clipboard_pump(JNIEnv *env) {
         seq = queued_seq;
         plain = queued_plain;
         html = queued_html;
+        media = queued_media;
+        snprintf(media_mime, sizeof(media_mime), "%s", queued_media_mime);
         queued_op = CLIP_OP_NONE;
         queued_plain = NULL;
         queued_html = NULL;
+        queued_media = NULL;
+        queued_media_mime[0] = '\0';
 
         blob_release(active_plain);
         blob_release(active_html);
+        blob_release(active_media);
         active_plain = blob_retain(plain);
         active_html = blob_retain(html);
+        active_media = blob_retain(media);
+        snprintf(active_media_mime, sizeof(active_media_mime), "%s", media_mime);
 
         if (op == CLIP_OP_SET) {
             if (can_assert_selection_locked()) {
@@ -1142,15 +1392,17 @@ void sd_clipboard_pump(JNIEnv *env) {
         } else if (op == CLIP_OP_CLEAR) {
             pending_reassert = 0;
         }
-    } else if (pending_reassert && active_plain && can_assert_selection_locked()) {
+    } else if (pending_reassert && (active_plain || active_media) && can_assert_selection_locked()) {
         do_reassert = 1;
         pending_reassert = 0;
         reassert_seq = current_local_seq;
         reassert_plain = blob_retain(active_plain);
         reassert_html = blob_retain(active_html);
+        reassert_media = blob_retain(active_media);
+        snprintf(reassert_media_mime, sizeof(reassert_media_mime), "%s", active_media_mime);
     }
 
-    if (env && clipboard_class && clip_host_method && host_delivery.pending) {
+    if (env && clipboard_class && (clip_host_rich_method || clip_host_method) && host_delivery.pending) {
         deliver = host_delivery;
         memset(&host_delivery, 0, sizeof(host_delivery));
     }
@@ -1177,24 +1429,32 @@ void sd_clipboard_pump(JNIEnv *env) {
         assert_now = !pending_reassert && data_device && data_device_manager;
         pthread_mutex_unlock(&clip_lock);
         if (assert_now) {
-            assert_wayland_selection(seq, plain, html);
+            assert_wayland_selection(seq, plain, html, media, media_mime);
         } else {
             fprintf(stderr, "SDCLIPBOARD=wayland_pending|seq=%lld|device=%d\n",
                     (long long)seq, data_device != NULL);
             fflush(stderr);
         }
     } else if (do_reassert) {
-        assert_wayland_selection(reassert_seq, reassert_plain, reassert_html);
+        assert_wayland_selection(reassert_seq, reassert_plain, reassert_html,
+                                 reassert_media, reassert_media_mime);
     }
 
     blob_release(plain);
     blob_release(html);
+    blob_release(media);
     blob_release(reassert_plain);
     blob_release(reassert_html);
+    blob_release(reassert_media);
 
-    if (deliver.pending && env && clipboard_class && clip_host_method) {
+    if (deliver.pending && env && clipboard_class && (clip_host_rich_method || clip_host_method)) {
         if (deliver.is_clear) {
-            (*env)->CallStaticVoidMethod(env, clipboard_class, clip_host_method, (jlong)0, NULL, NULL);
+            if (clip_host_rich_method) {
+                (*env)->CallStaticVoidMethod(env, clipboard_class, clip_host_rich_method,
+                                             (jlong)0, NULL, NULL, NULL, NULL, JNI_FALSE);
+            } else {
+                (*env)->CallStaticVoidMethod(env, clipboard_class, clip_host_method, (jlong)0, NULL, NULL);
+            }
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionDescribe(env);
                 (*env)->ExceptionClear(env);
@@ -1206,18 +1466,35 @@ void sd_clipboard_pump(JNIEnv *env) {
             jstring jhtml = (deliver.has_html && deliver.html && deliver.html_len > 0)
                     ? jstring_from_utf8_bytes(env, deliver.html, deliver.html_len)
                     : NULL;
+            jstring jmmime = (deliver.has_media && deliver.media_mime && deliver.media_mime[0])
+                    ? jstring_from_utf8_bytes(env, deliver.media_mime, strlen(deliver.media_mime))
+                    : NULL;
+            jstring jmpath = (deliver.has_media && deliver.media_path && deliver.media_path[0])
+                    ? jstring_from_utf8_bytes(env, deliver.media_path, strlen(deliver.media_path))
+                    : NULL;
             int64_t hseq = ++host_delivery_seq;
-            (*env)->CallStaticVoidMethod(env, clipboard_class, clip_host_method, (jlong)hseq, jplain, jhtml);
+            if (clip_host_rich_method) {
+                (*env)->CallStaticVoidMethod(env, clipboard_class, clip_host_rich_method,
+                                             (jlong)hseq, jplain, jhtml, jmmime, jmpath,
+                                             deliver.is_uri_list ? JNI_TRUE : JNI_FALSE);
+            } else if (jplain || jhtml) {
+                (*env)->CallStaticVoidMethod(env, clipboard_class, clip_host_method,
+                                             (jlong)hseq, jplain, jhtml);
+            }
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionDescribe(env);
                 (*env)->ExceptionClear(env);
             }
             if (jplain) (*env)->DeleteLocalRef(env, jplain);
             if (jhtml) (*env)->DeleteLocalRef(env, jhtml);
+            if (jmmime) (*env)->DeleteLocalRef(env, jmmime);
+            if (jmpath) (*env)->DeleteLocalRef(env, jmpath);
         }
     }
     free(deliver.plain);
     free(deliver.html);
+    free(deliver.media_mime);
+    free(deliver.media_path);
 }
 
 void sd_clipboard_shutdown(void) {
@@ -1256,13 +1533,19 @@ void sd_clipboard_shutdown(void) {
     free_host_delivery_locked();
     blob_release(queued_plain);
     blob_release(queued_html);
+    blob_release(queued_media);
     queued_plain = NULL;
     queued_html = NULL;
+    queued_media = NULL;
+    queued_media_mime[0] = '\0';
     queued_op = CLIP_OP_NONE;
     blob_release(active_plain);
     blob_release(active_html);
+    blob_release(active_media);
     active_plain = NULL;
     active_html = NULL;
+    active_media = NULL;
+    active_media_mime[0] = '\0';
     pending_reassert = 0;
     seat_has_keyboard = 0;
     kb_focused = 0;
@@ -1299,8 +1582,8 @@ void sd_clipboard_shutdown(void) {
     }
 }
 
-JNIEXPORT jboolean JNICALL Java_SdClipboard_nativeClipSet(JNIEnv *e, jclass c, jlong seq, jstring text, jstring html) {
-    (void)c;
+static jboolean queue_clip_set_internal(JNIEnv *e, jlong seq, jstring text, jstring html,
+                                        jstring mediaMime, jbyteArray mediaBytes) {
     if (!sd_window_display_available()) return JNI_FALSE;
     int err = 0;
     struct clip_blob *plain_blob = text ? utf8_blob_from_jstring(e, text, &err) : blob_create("", 0);
@@ -1329,20 +1612,72 @@ JNIEXPORT jboolean JNICALL Java_SdClipboard_nativeClipSet(JNIEnv *e, jclass c, j
         }
     }
 
+    struct clip_blob *media_blob = NULL;
+    char norm_mime[64] = "";
+    if (mediaMime && mediaBytes) {
+        const char *raw_mime = (*e)->GetStringUTFChars(e, mediaMime, NULL);
+        int prio = raw_mime ? normalize_image_mime(raw_mime, norm_mime, sizeof(norm_mime)) : 0;
+        if (raw_mime) (*e)->ReleaseStringUTFChars(e, mediaMime, raw_mime);
+        jsize mlen = (*e)->GetArrayLength(e, mediaBytes);
+        size_t mlimit = max_clip_media_bytes();
+        if (prio <= 0) {
+            blob_release(plain_blob);
+            blob_release(html_blob);
+            (*e)->ThrowNew(e, (*e)->FindClass(e, "java/lang/IllegalArgumentException"), "Unsupported clipboard image MIME");
+            return JNI_FALSE;
+        }
+        if (mlen < 0 || (size_t)mlen > mlimit) {
+            blob_release(plain_blob);
+            blob_release(html_blob);
+            (*e)->ThrowNew(e, (*e)->FindClass(e, "java/lang/IllegalArgumentException"), "Clipboard media payload exceeds limit");
+            return JNI_FALSE;
+        }
+        if (mlen > 0) {
+            media_blob = blob_create(NULL, (size_t)mlen);
+            if (!media_blob) {
+                blob_release(plain_blob);
+                blob_release(html_blob);
+                return JNI_FALSE;
+            }
+            (*e)->GetByteArrayRegion(e, mediaBytes, 0, mlen, (jbyte *)media_blob->data);
+            if ((*e)->ExceptionCheck(e)) {
+                blob_release(plain_blob);
+                blob_release(html_blob);
+                blob_release(media_blob);
+                return JNI_FALSE;
+            }
+        }
+    }
+
     pthread_mutex_lock(&clip_lock);
     current_local_seq = (int64_t)seq;
     queued_op = CLIP_OP_SET;
     queued_seq = (int64_t)seq;
     blob_release(queued_plain);
     blob_release(queued_html);
+    blob_release(queued_media);
     queued_plain = plain_blob;
     queued_html = html_blob;
+    queued_media = media_blob;
+    snprintf(queued_media_mime, sizeof(queued_media_mime), "%s", norm_mime);
     ++selection_gen;
     free_host_delivery_locked();
     pthread_mutex_unlock(&clip_lock);
 
     sd_window_wake();
     return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL Java_SdClipboard_nativeClipSet(JNIEnv *e, jclass c, jlong seq, jstring text, jstring html) {
+    (void)c;
+    return queue_clip_set_internal(e, seq, text, html, NULL, NULL);
+}
+
+JNIEXPORT jboolean JNICALL Java_SdClipboard_nativeClipSetMedia(
+        JNIEnv *e, jclass c, jlong seq, jstring text, jstring html,
+        jstring mediaMime, jbyteArray mediaBytes) {
+    (void)c;
+    return queue_clip_set_internal(e, seq, text, html, mediaMime, mediaBytes);
 }
 
 JNIEXPORT jboolean JNICALL Java_SdClipboard_nativeClipClear(JNIEnv *e, jclass c) {
@@ -1355,8 +1690,11 @@ JNIEXPORT jboolean JNICALL Java_SdClipboard_nativeClipClear(JNIEnv *e, jclass c)
     queued_seq = 0;
     blob_release(queued_plain);
     blob_release(queued_html);
+    blob_release(queued_media);
     queued_plain = NULL;
     queued_html = NULL;
+    queued_media = NULL;
+    queued_media_mime[0] = '\0';
     ++selection_gen;
     free_host_delivery_locked();
     pthread_mutex_unlock(&clip_lock);

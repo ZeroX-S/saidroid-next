@@ -35,8 +35,17 @@ import android.content.Intent;
 import android.app.ActivityManager;
 public class SdActivityManagerService {
     static int local;
+    static int stickyRecorded;
+    static int orderedCompleted;
+    static Object lastResultReceiver;
     static Object[] received;
     METHOD
+    void recordStickyBroadcast(Intent intent,int user) { stickyRecorded++; }
+    void completeOrderedBroadcast(Object resultTo,Intent intent,int resultCode,String resultData,
+                                  android.os.Bundle extras,boolean ordered,boolean sticky,int user) {
+        if(ordered||resultTo!=null)orderedCompleted++;
+        lastResultReceiver=resultTo;
+    }
     void deliverBroadcast(Intent intent,String type,int result,String data,android.os.Bundle extras,
                           String[] permissions,int user,boolean remote) {
         if(intent.getComponent()!=null)throw new UnsupportedOperationException("Manifest receivers unavailable");
@@ -50,12 +59,13 @@ public class SdActivityManagerService {
         values[1]=intent;values[2]="fixture/type";values[4]=7;values[5]="result-data";
         values[6]=new android.os.Bundle();values[7]=new String[]{"perm.a"};
         values[8]=-1;values[10]=false;values[11]=false;values[12]=0;
+        Object sentinelReceiver=new Object();
         if("explicit".equals(scenario))intent.component=new Object();
         if("no-kernel".equals(scenario))SdKernelServices.active=false;
         if("null-intent".equals(scenario))values[1]=null;
         if("ordered".equals(scenario))values[10]=true;
         if("sticky".equals(scenario))values[11]=true;
-        if("result-receiver".equals(scenario))values[3]=new Object();
+        if("result-receiver".equals(scenario))values[3]=sentinelReceiver;
         if("app-op".equals(scenario))values[8]=5;
         if("options".equals(scenario))values[9]=new Object();
         if("permission".equals(scenario)){intent.component=new Object();SdManifestReceivers.deny=true;}
@@ -68,8 +78,14 @@ public class SdActivityManagerService {
                 require(received!=null&&received[0]==intent&&(Integer)received[1]==7
                         &&"result-data".equals(received[2])&&received[3]==values[6]
                         &&received[4]==values[7]&&(Integer)received[5]==0,"Payload changed");
-            } else if("implicit".equals(scenario)){
+            } else if("implicit".equals(scenario)||"app-op".equals(scenario)||"options".equals(scenario)){
                 require(received==null&&local==1&&SdRemoteServices.calls==1,"Implicit broadcast mismatch");
+            } else if("ordered".equals(scenario)){
+                require(local==1&&SdRemoteServices.calls==1&&orderedCompleted==1,"Ordered broadcast completion missing");
+            } else if("sticky".equals(scenario)){
+                require(local==1&&SdRemoteServices.calls==1&&stickyRecorded==1,"Sticky broadcast recording missing");
+            } else if("result-receiver".equals(scenario)){
+                require(local==1&&SdRemoteServices.calls==1&&orderedCompleted==1&&lastResultReceiver==sentinelReceiver,"Result receiver completion missing");
             } else if("no-kernel".equals(scenario)){
                 require(received==null&&local==1&&SdRemoteServices.calls==0,"No-kernel broadcast mismatch");
             } else {
@@ -77,9 +93,6 @@ public class SdActivityManagerService {
             }
         } catch (IllegalArgumentException expected) {
             require("null-intent".equals(scenario),"Unexpected IllegalArgumentException");
-        } catch (UnsupportedOperationException expected) {
-            require("ordered".equals(scenario)||"sticky".equals(scenario)||"result-receiver".equals(scenario)
-                    ||"app-op".equals(scenario)||"options".equals(scenario),"Unexpected UnsupportedOperationException");
         } catch (SecurityException expected) {
             require("permission".equals(scenario),"Unexpected SecurityException");
         }

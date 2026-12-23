@@ -29,6 +29,7 @@ public final class SdDisplayFrames {
         boolean pending;
         int frame;
         volatile long timestamp;
+        volatile long timingFrameId;
         Receiver(long id, WeakReference<?> target) {
             this.id=id;this.target=target;this.handler=new Handler(Looper.myLooper());
         }
@@ -37,6 +38,11 @@ public final class SdDisplayFrames {
             Object targetRef=target.get();
             if(targetRef==null){dispose(id);return;}
             long ts=timestamp;
+            long tfid=timingFrameId;
+            boolean recordTiming=(tfid!=0L)||SdWindowHost.timingEnabled();
+            if(recordTiming){
+                SdWindowHost.recordTimingStage(SdWindowHost.TIMING_T2_UI_DISPATCH,tfid,frame+1,0L);
+            }
             /* Run LayoutParams repair on the UI thread right before Choreographer
                dispatches VSync/layout traversal (never from the Wayland thread). */
             if(SdViewRepair.enabled()&&Looper.myLooper()==Looper.getMainLooper()&&lastRepairedTimestamp!=ts){
@@ -45,6 +51,11 @@ public final class SdDisplayFrames {
             }
             try{dispatch.invoke(targetRef,ts,SdDisplayShim.DISPLAY_ID,++frame);}
             catch(Exception failure){throw new IllegalStateException("Wayland frame callback failed",failure);}
+            finally{
+                if(recordTiming){
+                    SdWindowHost.recordTimingStage(SdWindowHost.TIMING_T3_DRAW_END,tfid,frame,0L);
+                }
+            }
         }
     }
     public static synchronized long initialize(WeakReference<?> target, MessageQueue queue) {
@@ -80,6 +91,7 @@ public final class SdDisplayFrames {
     public static void onFrame(final long timestamp) {
         Receiver[] batch = null;
         int count = 0;
+        long timingFid = SdWindowHost.timingEnabled() ? SdWindowHost.currentTimingFrameId() : 0L;
         synchronized(SdDisplayFrames.class) {
             callbacks++;
             int size = receivers.size();
@@ -93,6 +105,7 @@ public final class SdDisplayFrames {
                     if (receiver.pending) {
                         receiver.pending = false;
                         receiver.timestamp = timestamp;
+                        receiver.timingFrameId = timingFid;
                         if (count == batch.length) {
                             Receiver[] grown = new Receiver[batch.length * 2];
                             System.arraycopy(batch, 0, grown, 0, count);

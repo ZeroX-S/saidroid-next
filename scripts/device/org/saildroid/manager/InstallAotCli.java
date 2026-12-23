@@ -46,6 +46,22 @@ public final class InstallAotCli {
                 System.err.println("INSTALLER_AOT_PROGRESS=[" + pct + "] " + info.detail + meta);
             }
         };
+        if (args != null && args.length >= 2 && "--install".equals(args[0])) {
+            int failed = 0;
+            for (int i = 1; i < args.length; i++) {
+                java.io.File apkFile = new java.io.File(args[i]);
+                try {
+                    JSONObject rec = SdAppRegistry.install(apkFile, progress);
+                    System.out.println(rec.toString(2));
+                } catch (Throwable err) {
+                    System.err.println("INSTALLER_CLI_FAILED=" + args[i] + "|error=" + err);
+                    err.printStackTrace(System.err);
+                    failed++;
+                }
+            }
+            if (failed > 0) System.exit(1);
+            return;
+        }
         if (args == null || args.length == 0 || "--all".equals(args[0])) {
             boolean onlyMissing = args != null && args.length > 1 && "--only-missing".equals(args[1]);
             JSONObject summary = SdAppRegistry.compileAllInstalledAot(onlyMissing, progress);

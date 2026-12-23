@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <spawn.h>
 #include <stddef.h>
 #include <malloc.h>
 #include <math.h>
@@ -21,6 +22,11 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include "runtime-proc-view.h"
+#include "runtime-child-policy.h"
+#include "runtime-loader-env.h"
+#include "runtime-virtual-files.h"
+
 #include <jni.h>
 #include <pthread.h>
 
@@ -343,12 +349,9 @@ char *bionic___gnu_strerror_r(int errnum, char *buf, size_t buflen) {
     return strerror_r(errnum, buf, buflen);
 }
 
-/* Transparent ashmem -> memfd_create fallback for modern Linux/Sailfish hosts
- * where /dev/ashmem is mode 0600 root:root (e.g. Redmi Note 12 Turbo Linux 5.10
- * GKI) or absent entirely (Linux 5.15+/6.x). When /dev/ashmem is accessible
- * (e.g. libhybris Sailfish), real kernel ashmem is used untouched with zero
- * overhead. When /dev/ashmem open fails, memfd_create("sd_ashmem") backs the
- * fd; libcutils's S_ISCHR/st_rdev validation and ASHMEM_* ioctls are satisfied
+/* Use real ashmem when accessible. If the node is missing or restricted,
+ * memfd_create("sd_ashmem") backs the fd. The libcutils S_ISCHR/st_rdev
+ * validation and ASHMEM_* ioctls are satisfied
  * transparently across dup(), fork(), and cross-process Binder SCM_RIGHTS. */
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
@@ -436,7 +439,7 @@ static void sd_ashmem_probe_dev_ids(void) {
     int saved = errno;
     struct stat dev_st;
     uint64_t st_dev = 0;
-    uint64_t st_rdev = (uint64_t)makedev(10, 250);
+    uint64_t st_rdev = (uint64_t)makedev(10, 59);
     if (stat("/dev/ashmem", &dev_st) == 0 && S_ISCHR(dev_st.st_mode)) {
         st_dev = (uint64_t)dev_st.st_dev;
         if (dev_st.st_rdev != 0) {
@@ -522,10 +525,11 @@ static int sd_is_ashmem_memfd_stat(int fd, const struct stat *known_st) {
     }
     char proc_path[64];
     char link_target[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    sd_proc_fd_path(proc_path, fd);
     ssize_t n = readlink(proc_path, link_target, sizeof(link_target) - 1);
     if (n >= 0) {
-        int match = (n >= 16 && memcmp(link_target, "/memfd:sd_ashmem", 16) == 0);
+        static const char name[] = "/memfd:sd_ashmem (deleted)";
+        int match = n == sizeof(name) - 1 && !memcmp(link_target, name, sizeof(name) - 1);
         if (match) {
             if (st->st_dev != 0) {
                 __atomic_store_n(&g_ashmem_memfd_st_dev, (uint64_t)st->st_dev, __ATOMIC_RELEASE);
@@ -556,6 +560,7 @@ static int sd_is_ashmem_memfd_stat(int fd, const struct stat *known_st) {
 }
 
 int sd_ashmem_open_fallback(int flags) {
+    if (flags & O_DIRECTORY) { errno = ENOTDIR; return -1; }
     static _Atomic int logged = 0;
     unsigned int mfd_flags = MFD_ALLOW_SEALING | ((flags & O_CLOEXEC) ? MFD_CLOEXEC : 0U);
     int fd = (int)syscall(SYS_memfd_create, "sd_ashmem", mfd_flags);
@@ -571,6 +576,15 @@ int sd_ashmem_open_fallback(int flags) {
             }
             sd_ashmem_track_ino((uint64_t)st.st_ino);
         }
+        if ((flags & O_ACCMODE) == O_RDONLY) {
+            char path[64];
+            sd_proc_fd_path(path, fd);
+            int ro = open(path, O_RDONLY | (flags & O_CLOEXEC));
+            int err = errno;
+            close(fd);
+            if (ro < 0) { errno = err; return -1; }
+            fd = ro;
+        }
         sd_ashmem_probe_dev_ids();
         __atomic_store_n(&g_ashmem_memfd_mode, 2, __ATOMIC_RELEASE);
         errno = saved;
@@ -585,23 +599,28 @@ void sd_ashmem_fixup_stat(int fd, struct stat *buf) {
     if (buf && S_ISREG(buf->st_mode) && buf->st_nlink == 0 && sd_is_ashmem_memfd_stat(fd, buf)) {
         uint64_t dev = __atomic_load_n(&g_ashmem_dev_st_dev, __ATOMIC_ACQUIRE);
         uint64_t rdev = __atomic_load_n(&g_ashmem_dev_st_rdev, __ATOMIC_ACQUIRE);
-        buf->st_mode = (buf->st_mode & ~(mode_t)S_IFMT) | S_IFCHR;
+        buf->st_mode = S_IFCHR | 0666;
+        buf->st_nlink = 1;
         if (dev != 0) buf->st_dev = (dev_t)dev;
-        buf->st_rdev = (dev_t)(rdev ? rdev : (uint64_t)makedev(10, 250));
+        buf->st_rdev = (dev_t)(rdev ? rdev : (uint64_t)makedev(10, 59));
         buf->st_size = 0;
     }
 }
 
+/* Standalone command/ashmem builds do not include the virtual path layer. */
+extern void sd_fixup_prop_stat(struct stat *) __attribute__((weak));
+
 int bionic_fstat(int fd, struct stat *buf) {
     int rc = fstat(fd, buf);
-    if (rc == 0) sd_ashmem_fixup_stat(fd, buf);
+    if (rc == 0) {
+        sd_ashmem_fixup_stat(fd, buf);
+        if (sd_fixup_prop_stat) sd_fixup_prop_stat(buf);
+    }
     return rc;
 }
 
 int bionic_fstat64(int fd, struct stat *buf) {
-    int rc = fstat(fd, buf);
-    if (rc == 0) sd_ashmem_fixup_stat(fd, buf);
-    return rc;
+    return bionic_fstat(fd, buf);
 }
 
 /* Bionic declares ioctl(int, int, ...); zero-extend 32-bit request codes so
@@ -675,12 +694,15 @@ static const char *sd_resolve_exec_path(const char *pathname, char *buf, size_t 
     if (strncmp(pathname, "/system/bin/", 12) == 0) base = pathname + 12;
     else if (strncmp(pathname, "/system/xbin/", 13) == 0) base = pathname + 13;
     if (base && *base && strchr(base, '/') == NULL) {
+        if (!strcmp(base, "sh")) {
+            if (access("/bin/sh", X_OK) == 0) return "/bin/sh";
+            if (access("/usr/bin/sh", X_OK) == 0) return "/usr/bin/sh";
+        }
         const char *root = getenv("ANDROID_ROOT");
         if (root && *root == '/') {
             int n = snprintf(buf, cap, "%s/bin/%s", root, base);
             if (n > 0 && (size_t)n < cap && access(buf, X_OK) == 0) return buf;
         }
-        if (strcmp(base, "sh") == 0 && access("/bin/sh", X_OK) == 0) return "/bin/sh";
     }
     return pathname;
 }
@@ -689,11 +711,6 @@ static int sd_str_ends_with(const char *str, const char *suffix) {
     if (!str || !suffix) return 0;
     size_t slen = strlen(str), xlen = strlen(suffix);
     return slen >= xlen && memcmp(str + slen - xlen, suffix, xlen) == 0;
-}
-
-static int sd_seg_ends_with(const char *seg, size_t len, const char *suffix) {
-    size_t xlen = strlen(suffix);
-    return len >= xlen && memcmp(seg + len - xlen, suffix, xlen) == 0;
 }
 
 static int sd_is_internal_art_binary(const char *target) {
@@ -706,30 +723,12 @@ static int sd_is_internal_art_binary(const char *target) {
            sd_str_ends_with(target, "/libexec/dalvikvm-real");
 }
 
-static int sd_should_strip_ld_segment(const char *seg, size_t len,
-                                      const char *android_root, size_t root_len) {
-    if (len == 0) return 0;
-    if (len == 13 && memcmp(seg, "/home/art/lib", 13) == 0) return 1;
-    if (len == 21 && memcmp(seg, "/home/art/current/lib", 21) == 0) return 1;
-    if (len == 30 && memcmp(seg, "/home/art/current/android-libs", 30) == 0) return 1;
-    if (root_len > 1 && len > root_len &&
-        memcmp(seg, android_root, root_len) == 0 && seg[root_len] == '/') {
-        const char *sub = seg + root_len;
-        size_t sub_len = len - root_len;
-        if ((sub_len == 4 && memcmp(sub, "/lib", 4) == 0) ||
-            (sub_len == 13 && memcmp(sub, "/android-libs", 13) == 0)) {
-            return 1;
-        }
-    }
-    if (len > 15 && memcmp(seg, "/opt/saildroid/", 15) == 0) {
-        if ((sd_seg_ends_with(seg, len, "/lib") ||
-             sd_seg_ends_with(seg, len, "/android-libs")) &&
-            !sd_seg_ends_with(seg, len, "/rs/lib") &&
-            !sd_seg_ends_with(seg, len, "/compiler/lib")) {
-            return 1;
-        }
-    }
-    return 0;
+/* The private Java command can enter dalvikvm directly, without host-entry.
+ * The dynamic linker has already consumed its startup environment here. */
+__attribute__((constructor)) static void sd_clean_art_environment(void) {
+    const char *root = getenv("ANDROID_ROOT");
+    if (root && *root && getenv("BIONIC_TRANSLATION_CONFIG_DIR") && getenv("LD_PRELOAD"))
+        sd_clear_loader_environment(root);
 }
 
 static const char *sd_find_env_value(char *const *envp, const char *key, size_t key_len) {
@@ -744,11 +743,17 @@ static const char *sd_find_env_value(char *const *envp, const char *key, size_t 
 
 extern int sd_path_sandbox_exec_allowed(const char *path) __attribute__((weak));
 
-/* Async-signal-safe and vfork-safe execve helper: uses stack buffers and direct
- * SYS_execve syscall so multi-threaded ART/OpenJDK forkAndExec never touches
- * heap locks while preventing LD_PRELOAD / SailDroid LD_LIBRARY_PATH from
- * poisoning host binaries such as /usr/sbin/ip or /bin/sh. */
-static int sd_execve_sanitized(const char *pathname, char *const argv[], char *const envp[]) {
+struct sd_spawn_request {
+    pid_t *pid;
+    const posix_spawn_file_actions_t *actions;
+    const posix_spawnattr_t *attr;
+};
+
+/* glibc spawn uses a private exec syscall. Apply the same command, sandbox
+ * and environment decisions before either launch. Keep the execve path on
+ * the stack: ART can call it from a vfork child. */
+static int sd_launch(const char *pathname, char *const argv[], char *const envp[],
+                     const struct sd_spawn_request *spawn) {
     if (!pathname) { errno = EFAULT; return -1; }
     char rewritten[PATH_MAX];
     char *const *source_env = envp ? envp : environ;
@@ -768,18 +773,33 @@ static int sd_execve_sanitized(const char *pathname, char *const argv[], char *c
             return -1;
         }
     }
-    if (sd_is_internal_art_binary(target)) {
-        return (int)syscall(SYS_execve, target, argv, source_env);
-    }
-
     char *clean_env[512];
     char ld_buf[4096];
-    size_t out = 0;
-    if (source_env) {
-        for (size_t i = 0; source_env[i] && out + 1 < 512; i++) {
+    int shell_child = 0;
+    if (target && argv && argv[0] && (!strcmp(target, "sh") || !strcmp(target, "bash") ||
+            sd_str_ends_with(target, "/sh") || sd_str_ends_with(target, "/bash"))) {
+        for (size_t i = 1; argv[i]; ++i)
+            if (!strcmp(argv[i], "-c")) { shell_child = 1; break; }
+    }
+    if (source_env && !sd_is_internal_art_binary(target)) {
+        /* Android system binaries must use their own linker namespaces.
+         * Even aliases of the runtime library tree can mix incompatible
+         * DSOs. Private commands and POSIX tools keep unrelated host paths. */
+        int android_tool = sd_is_android_host_binary(target);
+        size_t out = 0;
+        int have_ld_path = 0;
+        for (size_t i = 0; source_env[i]; i++) {
             char *entry = source_env[i];
-            if (strncmp(entry, "LD_PRELOAD=", 11) == 0) continue;
+            if (shell_child && sd_shell_startup_entry(entry)) continue;
+            if (!strncmp(entry, "LD_PRELOAD=", 11) ||
+                !strncmp(entry, "BIONIC_LD_LIBRARY_PATH=", 23)) continue;
+            if (out + 1 >= sizeof(clean_env) / sizeof(clean_env[0])) {
+                errno = E2BIG;
+                return -1;
+            }
             if (strncmp(entry, "LD_LIBRARY_PATH=", 16) == 0) {
+                if (android_tool || have_ld_path) continue;
+                have_ld_path = 1;
                 const char *val = entry + 16;
                 memcpy(ld_buf, "LD_LIBRARY_PATH=", 16);
                 size_t pos = 16;
@@ -807,14 +827,24 @@ static int sd_execve_sanitized(const char *pathname, char *const argv[], char *c
             }
             clean_env[out++] = entry;
         }
+        clean_env[out] = NULL;
+        source_env = clean_env;
     }
-    clean_env[out] = NULL;
-    return (int)syscall(SYS_execve, target, argv, clean_env);
+    if (!spawn) return (int)syscall(SYS_execve, target, argv, source_env);
+    int rc = posix_spawn(spawn->pid, target, spawn->actions, spawn->attr, argv, source_env);
+    if (rc) { errno = rc; return -1; }
+    return 0;
 }
 
-static int sd_execvp_sanitized(const char *file, char *const argv[]) {
+int sd_execve_sanitized(const char *pathname, char *const argv[], char *const envp[]) {
+    return sd_launch(pathname, argv, envp, NULL);
+}
+
+static int sd_launch_search(const char *file, char *const argv[], char *const envp[],
+                            const struct sd_spawn_request *spawn) {
     if (!file) { errno = EFAULT; return -1; }
-    if (strchr(file, '/') != NULL) return sd_execve_sanitized(file, argv, environ);
+    if (!*file) { errno = ENOENT; return -1; }
+    if (strchr(file, '/') != NULL) return sd_launch(file, argv, envp, spawn);
     const char *path_env = getenv("PATH");
     if (!path_env || !*path_env) path_env = "/usr/bin:/bin";
     const char *p = path_env;
@@ -827,7 +857,7 @@ static int sd_execvp_sanitized(const char *file, char *const argv[]) {
                     ? snprintf(candidate, sizeof(candidate), "./%s", file)
                     : snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)dir_len, p, file);
         if (n > 0 && (size_t)n < sizeof(candidate)) {
-            sd_execve_sanitized(candidate, argv, environ);
+            if (sd_launch(candidate, argv, envp, spawn) == 0) return 0;
             if (errno == EACCES) got_eacces = 1;
             else if (errno != ENOENT && errno != ENOTDIR) return -1;
         }
@@ -847,7 +877,7 @@ int execv(const char *pathname, char *const argv[]) {
 }
 
 int execvp(const char *file, char *const argv[]) {
-    return sd_execvp_sanitized(file, argv);
+    return sd_launch_search(file, argv, environ, NULL);
 }
 
 int bionic_execve(const char *pathname, char *const argv[], char *const envp[]) {
@@ -859,7 +889,33 @@ int bionic_execv(const char *pathname, char *const argv[]) {
 }
 
 int bionic_execvp(const char *file, char *const argv[]) {
-    return sd_execvp_sanitized(file, argv);
+    return sd_launch_search(file, argv, environ, NULL);
+}
+
+/* Only interpose the translated guest calls. Host helpers (including the
+ * seccomp supervisor) use glibc directly with their own environments. */
+int bionic_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
+                       const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    const struct sd_spawn_request req = {pid, actions, attr};
+    return sd_launch(path, argv, envp, &req) == 0 ? 0 : errno;
+}
+
+int bionic_posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions,
+                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    const struct sd_spawn_request req = {pid, actions, attr};
+    return sd_launch_search(file, argv, envp, &req) == 0 ? 0 : errno;
+}
+
+void sd_sanitize_utsname(struct utsname *u) {
+    (void)sd_clean_kernel_identity(u);
+}
+
+int bionic_uname(struct utsname *buf) {
+    int rc = uname(buf);
+    if (rc == 0 && buf) {
+        sd_sanitize_utsname(buf);
+    }
+    return rc;
 }
 
 /* Android NDK libc++_shared.so (WeChat :appbrand, XWeb, Skia, V8) implements

@@ -15,6 +15,7 @@ typedef void (*sd_wl_proxy_child_active_fn)(int active);
 /* Handshake modes for sd_wl_proxy_connect_child(). */
 enum {
     SD_WL_PROXY_MODE_EMBEDDED = 1,
+    SD_WL_PROXY_MODE_WEBVIEW  = 2,
 };
 
 /* Connect to the upstream Wayland compositor, create an internal socketpair
@@ -63,9 +64,24 @@ int sd_wl_proxy_has_active_child(struct sd_wl_proxy *proxy);
  * wl_display_disconnect() on the host display. */
 void sd_wl_proxy_destroy(struct sd_wl_proxy *proxy);
 
+/* Host-controlled geometry/visibility for a MODE_WEBVIEW child subsurface. */
+void sd_wl_proxy_set_webview_layout(struct sd_wl_proxy *proxy,
+                                    uint32_t view_id,
+                                    int32_t x,
+                                    int32_t y,
+                                    int32_t width,
+                                    int32_t height,
+                                    int visible);
+
+/* Remove stored WebView layout and park any matching WebView child offscreen. */
+void sd_wl_proxy_remove_webview(struct sd_wl_proxy *proxy, uint32_t view_id);
+
 /* Child-side helper: connect to sock_path, perform the private handshake, and
  * return the connected fd for wl_display_connect_to_fd(), or -1 on error. */
 int sd_wl_proxy_connect_child(const char *sock_path, uint8_t mode);
+
+/* Child-side helper for MODE_WEBVIEW: sends the 12-byte handshake with view_id. */
+int sd_wl_proxy_connect_webview(const char *sock_path, uint32_t view_id);
 
 #ifdef __cplusplus
 }

@@ -85,16 +85,21 @@ import android.security.KeyStore;
 import android.security.keymaster.ExportResult;
 import android.security.keymaster.KeyCharacteristics;
 import android.security.keymaster.KeymasterArguments;
+import android.security.keymaster.KeymasterCertificateChain;
 import android.security.keymaster.KeymasterDefs;
 import android.security.keymaster.OperationResult;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.security.KeyFactory;
 import java.security.PublicKey;
 import java.security.Signature;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 
 public final class KeystoreContractDriver {
     private static void check(boolean cond, String msg) {
@@ -257,6 +262,32 @@ public final class KeystoreContractDriver {
             ecVer.update(plain);
             check(ecVer.verify(efr.output), "JCA verified ECDSA signature");
 
+            // 4b. Key Attestation v3 certificate chain for EC-256 key
+            byte[] challenge = "saildroid-attest-challenge-2026".getBytes("UTF-8");
+            KeymasterArguments attParams = new KeymasterArguments();
+            attParams.addBytes(KeymasterDefs.KM_TAG_ATTESTATION_CHALLENGE, challenge);
+            KeymasterCertificateChain chain = new KeymasterCertificateChain();
+            int attRc = ks.attestKey("USRPKEY_ec256", attParams, chain);
+            check(attRc == KeyStore.NO_ERROR, "attestKey rc=" + attRc);
+            List<byte[]> rawCerts = chain.getCertificates();
+            check(rawCerts != null && rawCerts.size() >= 2,
+                    "attestKey returned >=2 certs: " + (rawCerts == null ? 0 : rawCerts.size()));
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            X509Certificate leafCert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(rawCerts.get(0)));
+            X509Certificate caCert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(rawCerts.get(1)));
+            leafCert.verify(caCert.getPublicKey());
+            byte[] attExt = leafCert.getExtensionValue("1.3.6.1.4.1.11129.2.1.17");
+            check(attExt != null && attExt.length > challenge.length, "Key Attestation v3 OID present on leaf cert");
+            boolean foundChallenge = false;
+            for (int i = 0; i <= attExt.length - challenge.length; i++) {
+                boolean match = true;
+                for (int j = 0; j < challenge.length; j++) {
+                    if (attExt[i + j] != challenge[j]) { match = false; break; }
+                }
+                if (match) { foundChallenge = true; break; }
+            }
+            check(foundChallenge, "Attestation extension embeds exact KM_TAG_ATTESTATION_CHALLENGE");
+
             // 5. RSA-2048 sign + export pubkey + JCA verify
             KeymasterArguments rsaArgs = new KeymasterArguments();
             rsaArgs.addEnum(KeymasterDefs.KM_TAG_ALGORITHM, KeymasterDefs.KM_ALGORITHM_RSA);
@@ -393,7 +424,7 @@ def main() -> None:
                 'KeystoreContractDriver', mode,
             ], check=True)
 
-    print('KEYSTORE_CONTRACTS=PASS|aes_gcm=ok|hmac_sha256=ok|ec256=ok|rsa2048=ok|persist=ok')
+    print('KEYSTORE_CONTRACTS=PASS|aes_gcm=ok|hmac_sha256=ok|ec256=ok|attest_v3=ok|rsa2048=ok|persist=ok')
 
 
 if __name__ == '__main__':

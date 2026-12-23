@@ -7,9 +7,12 @@
 #include <fstream>
 #include <iostream>
 #include <signal.h>
+#include <cstring>
 #include <string>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vector>
 using Json = nlohmann::json;
@@ -150,6 +153,48 @@ static std::string strip_preload_entry(const std::string &preload,
   }
   return out;
 }
+static int connect_webview_wlproxy(const char *sock_path, uint32_t view_id) {
+  if (!sock_path || sock_path[0] != '/') return -1;
+  if (std::strlen(sock_path) >= sizeof(sockaddr_un::sun_path)) return -1;
+  int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  struct timeval tv { 0, 500000 };
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, sock_path, std::strlen(sock_path) + 1);
+  if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+    ::close(fd);
+    return -1;
+  }
+  uint8_t hs[12] = {
+      'S', 'D', 'W', 'L', 1, 2, 0, 0,
+      static_cast<uint8_t>(view_id & 0xffu),
+      static_cast<uint8_t>((view_id >> 8) & 0xffu),
+      static_cast<uint8_t>((view_id >> 16) & 0xffu),
+      static_cast<uint8_t>((view_id >> 24) & 0xffu),
+  };
+  size_t sent = 0;
+  while (sent < sizeof(hs)) {
+    ssize_t n = ::send(fd, hs + sent, sizeof(hs) - sent, MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return -1;
+    }
+    if (n == 0) {
+      ::close(fd);
+      return -1;
+    }
+    sent += static_cast<size_t>(n);
+  }
+  /* Clear timeouts before passing socket to libwayland-client via WAYLAND_SOCKET. */
+  struct timeval zero_tv { 0, 0 };
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &zero_tv, sizeof(zero_tv));
+  return fd;
+}
 int main(int argc, char **argv) {
   try {
     if (!getuid() || geteuid() != getuid())
@@ -201,11 +246,32 @@ int main(int argc, char **argv) {
     // The owning ART host's private data paths come from ProcessBuilder, never
     // from the external browser's user profile or its environment script.
     setenv("HOME", home.c_str(), 1);
+    const char *wv_mode = getenv("SAILDROID_WEBVIEW_MODE");
+    const char *wlproxy_sock = getenv("SAILDROID_WEBVIEW_WLPROXY_SOCK");
+    // Subsurface QWindow presentation on Sailfish Qt 5.6 / libhybris wayland-egl
+    // requires explicit opt-in; "auto" uses Mesa DMA-BUF when available else shm3.
+    bool allow_subsurface = (wv_mode && std::strcmp(wv_mode, "subsurface") == 0);
+    int wlproxy_fd = -1;
+    if (allow_subsurface && wlproxy_sock && wlproxy_sock[0] == '/') {
+      const char *vid_env = getenv("SAILDROID_WEBVIEW_VIEW_ID");
+      uint32_t vid = vid_env ? static_cast<uint32_t>(std::strtoul(vid_env, nullptr, 10)) : 0u;
+      wlproxy_fd = connect_webview_wlproxy(wlproxy_sock, vid);
+      if (wlproxy_fd >= 0) {
+        std::string fd_str = std::to_string(wlproxy_fd);
+        setenv("WAYLAND_SOCKET", fd_str.c_str(), 1);
+        setenv("SAILDROID_WEBVIEW_WLPROXY_CONNECTED", "1", 1);
+      } else {
+        unsetenv("SAILDROID_WEBVIEW_WLPROXY_CONNECTED");
+      }
+    } else {
+      unsetenv("SAILDROID_WEBVIEW_WLPROXY_CONNECTED");
+    }
     pid_t parent = getppid();
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != parent)
       return 69;
     std::cerr << "SDWEBHOST=runtime_env|native=true|native_egl15="
               << (native_egl15 ? "true" : "false")
+              << "|wlproxy=" << (wlproxy_fd >= 0 ? "true" : "false")
               << "|host_overlays=" << (host_overlays.empty() ? "none" : host_overlays)
               << "|source_sha256="
               << input.at("source_sha256").get<std::string>() << '\n';

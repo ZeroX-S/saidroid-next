@@ -94,10 +94,39 @@ public class ConnectivitySnapshotProbe {
         require(rmnet2 != null && "rmnet_data0".equals(rmnet2.name), "rmnet_data0 netId was not preserved across snapshots");
         require(rmnet2.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED), "type=519 IFF_RUNNING should be NOT_SUSPENDED");
         for (SdConnectivitySnapshot.Link l : snap2.links.values()) {
+            boolean mirrored = false;
+            for (RouteInfo r : l.properties.getRoutes()) {
+                if (l.name.equals(r.getInterface()) && r.getType() == 1
+                        && r.getDestination().getPrefixLength() == 0) mirrored = true;
+            }
+            require(mirrored, "Published network lacks a usable default in LinkProperties");
+            require(l.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    == (l == snap2.activeLink()), "Only the selected default can advertise INTERNET");
             require(!"rndis0".equals(l.name), "rndis0 must never be exposed");
             require(l.id >= 100 && l.id <= 65535, "netId out of [100,65535]: " + l.id);
             require(Network.fromNetworkHandle(l.network.getNetworkHandle()).equals(l.network), "Network handle failed for " + l.id);
         }
+
+        org.json.JSONObject routes = new org.json.JSONObject(dualDefaultJson);
+        org.json.JSONArray entries = routes.getJSONArray("routes");
+        entries.getJSONObject(1).put("table", 101);
+        entries.getJSONObject(2).put("oif", 5); // A main-table subnet does not supply a default.
+        SdConnectivitySnapshot filtered = SdConnectivitySnapshot.parse(routes, ids);
+        require(filtered.links.size() == 1 && filtered.activeLink().id == snap2.activeLink().id,
+                "Auxiliary-only default must not create a secondary Network");
+        entries.getJSONObject(0).put("table", 102);
+        SdConnectivitySnapshot none = SdConnectivitySnapshot.parse(routes, ids);
+        require(none.links.isEmpty() && none.activeLink() == null, "Auxiliary routes cannot create INTERNET");
+        entries.getJSONObject(1).put("table", 253);
+        require(SdConnectivitySnapshot.parse(routes, ids).activeLink().index == 5, "Supported fallback lost");
+        entries.getJSONObject(1).put("multipath", true);
+        try {
+            SdConnectivitySnapshot.parse(routes, ids);
+            throw new AssertionError("Unsupported multipath accepted");
+        } catch (java.io.IOException expected) {
+            require(expected.getMessage().contains("Unsupported host route selection"), "Unexpected rejection");
+        }
+        System.out.println("ROUTE_COHERENCE=PASS|secondary=mirrored|auxiliary=hidden|multipath=rejected");
 
         // 3. Same-interface Wi-Fi switch (e.g. while frozen) with identical IP/gateway must rotate netId
         //    when ConnMan's opaque serviceId changes, and preserve netId when serviceId stays unchanged.

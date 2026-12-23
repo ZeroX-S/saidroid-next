@@ -368,6 +368,68 @@ Json collect_connman_services() {
             g_variant_unref(doms);
         }
 
+        std::string proxy_host;
+        int proxy_port = 0;
+        std::string proxy_excludes;
+        GVariant *proxy_dict = g_variant_lookup_value(props, "Proxy", G_VARIANT_TYPE("a{sv}"));
+        if (proxy_dict) {
+            const char *method = nullptr;
+            if (g_variant_lookup(proxy_dict, "Method", "&s", &method) && method &&
+                strcmp(method, "manual") == 0) {
+                GVariant *servers = g_variant_lookup_value(proxy_dict, "Servers", G_VARIANT_TYPE("as"));
+                if (servers) {
+                    GVariantIter si;
+                    g_variant_iter_init(&si, servers);
+                    const char *srv = nullptr;
+                    while (g_variant_iter_next(&si, "&s", &srv)) {
+                        if (!srv || !*srv) continue;
+                        std::string raw(srv);
+                        auto scheme = raw.find("://");
+                        if (scheme != std::string::npos) raw = raw.substr(scheme + 3);
+                        auto slash = raw.find('/');
+                        if (slash != std::string::npos) raw.resize(slash);
+                        std::string h;
+                        int p = 0;
+                        if (!raw.empty() && raw.front() == '[') {
+                            auto rb = raw.find(']');
+                            if (rb != std::string::npos && rb + 2 < raw.size() && raw[rb + 1] == ':') {
+                                h = raw.substr(1, rb - 1);
+                                p = std::atoi(raw.c_str() + rb + 2);
+                            }
+                        } else {
+                            auto colon = raw.rfind(':');
+                            if (colon != std::string::npos && colon > 0 && colon + 1 < raw.size()) {
+                                h = raw.substr(0, colon);
+                                p = std::atoi(raw.c_str() + colon + 1);
+                            }
+                        }
+                        if (!h.empty() && p > 0 && p <= 65535 &&
+                            (valid_numeric_ip(h.c_str()) || valid_dns_domain(h.c_str()))) {
+                            proxy_host = std::move(h);
+                            proxy_port = p;
+                            break;
+                        }
+                    }
+                    g_variant_unref(servers);
+                }
+                GVariant *excl = g_variant_lookup_value(proxy_dict, "Excludes", G_VARIANT_TYPE("as"));
+                if (excl) {
+                    GVariantIter ei;
+                    g_variant_iter_init(&ei, excl);
+                    const char *ex_item = nullptr;
+                    size_t ex_count = 0;
+                    while (ex_count < 32 && g_variant_iter_next(&ei, "&s", &ex_item)) {
+                        if (!ex_item || !*ex_item) continue;
+                        if (!proxy_excludes.empty()) proxy_excludes.push_back(',');
+                        proxy_excludes.append(ex_item);
+                        ++ex_count;
+                    }
+                    g_variant_unref(excl);
+                }
+            }
+            g_variant_unref(proxy_dict);
+        }
+
         // Opaque per-service digest so switching between distinct networks on the
         // same interface (e.g. Wi-Fi A -> Wi-Fi B while frozen) rotates Android netId
         // without exposing raw SSID/MAC/IMSI tokens in the connectivity snapshot.
@@ -382,6 +444,9 @@ Json collect_connman_services() {
             {"strength", strength},
             {"nameservers", std::move(ns_arr)},
             {"domains", std::move(dom_arr)},
+            {"proxyHost", std::move(proxy_host)},
+            {"proxyPort", proxy_port},
+            {"proxyExcludes", std::move(proxy_excludes)},
         });
         g_variant_unref(props);
     }
@@ -742,6 +807,18 @@ Java_org_saildroid_host_HostApi_wifiConnectionInfo(JNIEnv *env,jclass,jboolean i
             snapshot["connected"]=true;
             const char *value=nullptr;
             if(include_name&&g_variant_lookup(properties,"Name","&s",&value))snapshot["name"]=value;
+            if(include_name&&g_variant_lookup(properties,"BSSID","&s",&value)&&value&&*value)snapshot["bssid"]=value;
+            guint16 freq16=0;
+            guint32 freq32=0;
+            if(g_variant_lookup(properties,"Frequency","q",&freq16)&&freq16>0)snapshot["frequency"]=static_cast<int>(freq16);
+            else if(g_variant_lookup(properties,"Frequency","u",&freq32)&&freq32>0)snapshot["frequency"]=static_cast<int>(freq32);
+            guchar strength=0;
+            if(g_variant_lookup(properties,"Strength","y",&strength)){
+                int rssi=-100+(static_cast<int>(strength)/2);
+                if(rssi<-95)rssi=-95;
+                if(rssi>-35)rssi=-35;
+                snapshot["rssi"]=rssi;
+            }
             auto ipv4=g_variant_lookup_value(properties,"IPv4",G_VARIANT_TYPE("a{sv}"));
             if(ipv4){
                 for(const char *key:{"Address","Netmask","Gateway"}){
@@ -777,5 +854,72 @@ Java_org_saildroid_host_HostApi_wifiConnectionInfo(JNIEnv *env,jclass,jboolean i
     // Serialize only selected connection fields. ConnMan's other properties
     // can contain saved credentials and must never cross this boundary.
     auto text=snapshot.dump(-1,' ',true);
+    return env->NewStringUTF(text.c_str());
+}
+
+// Read-only Wi-Fi scan results from ConnMan GetServices (public RF beacon
+// metadata only: SSID, BSSID, frequency, signal strength, security type).
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_wifiScanResults(JNIEnv *env,jclass) {
+    GError *error=nullptr;
+    auto bus=g_bus_get_sync(G_BUS_TYPE_SYSTEM,nullptr,&error);
+    if(!bus){
+        g_clear_error(&error);
+        return env->NewStringUTF("[]");
+    }
+    auto reply=g_dbus_connection_call_sync(bus,"net.connman","/","net.connman.Manager",
+            "GetServices",nullptr,G_VARIANT_TYPE("(a(oa{sv}))"),
+            G_DBUS_CALL_FLAGS_NONE,1500,nullptr,&error);
+    g_object_unref(bus);
+    if(!reply){
+        g_clear_error(&error);
+        return env->NewStringUTF("[]");
+    }
+    Json results=Json::array();
+    auto services=g_variant_get_child_value(reply,0);
+    GVariantIter iterator;g_variant_iter_init(&iterator,services);
+    const char *path=nullptr;GVariant *properties=nullptr;
+    while(g_variant_iter_next(&iterator,"(&o@a{sv})",&path,&properties)){
+        const char *type=nullptr;
+        if(results.size()<64&&g_variant_lookup(properties,"Type","&s",&type)&&!strcmp(type,"wifi")){
+            const char *ssid=nullptr,*bssid=nullptr;
+            g_variant_lookup(properties,"Name","&s",&ssid);
+            g_variant_lookup(properties,"BSSID","&s",&bssid);
+            if(bssid&&*bssid){
+                guchar strength=50;
+                g_variant_lookup(properties,"Strength","y",&strength);
+                int rssi=-100+(static_cast<int>(strength)/2);
+                if(rssi<-95)rssi=-95;
+                if(rssi>-35)rssi=-35;
+                int freq=2412;
+                guint16 freq16=0;guint32 freq32=0;
+                if(g_variant_lookup(properties,"Frequency","q",&freq16)&&freq16>0)freq=static_cast<int>(freq16);
+                else if(g_variant_lookup(properties,"Frequency","u",&freq32)&&freq32>0)freq=static_cast<int>(freq32);
+                std::string caps="[ESS]";
+                auto sec=g_variant_lookup_value(properties,"Security",G_VARIANT_TYPE("as"));
+                if(sec){
+                    GVariantIter sit;g_variant_iter_init(&sit,sec);
+                    const char *sval=nullptr;
+                    while(g_variant_iter_next(&sit,"&s",&sval)){
+                        if(!sval)continue;
+                        if(!strcmp(sval,"psk")){caps="[WPA2-PSK-CCMP][ESS]";break;}
+                        if(!strcmp(sval,"ieee8021x")){caps="[WPA2-EAP-CCMP][ESS]";break;}
+                        if(!strcmp(sval,"wep")){caps="[WEP][ESS]";break;}
+                    }
+                    g_variant_unref(sec);
+                }
+                results.push_back({
+                    {"ssid",ssid?ssid:""},
+                    {"bssid",bssid},
+                    {"rssi",rssi},
+                    {"frequency",freq},
+                    {"capabilities",caps},
+                });
+            }
+        }
+        g_variant_unref(properties);
+    }
+    g_variant_unref(services);g_variant_unref(reply);
+    auto text=results.dump(-1,' ',true);
     return env->NewStringUTF(text.c_str());
 }

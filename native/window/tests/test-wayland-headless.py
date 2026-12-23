@@ -1177,6 +1177,10 @@ def build_window_so(out_dir: Path, jni_include: Path) -> Path:
         'gcc', '-shared', '-fPIC', '-O2', '-Wall',
         '-o', str(target),
         str(REPO / 'native/window/sdwindow.c'),
+        str(REPO / 'native/window/sdframegrant.c'),
+        str(REPO / 'native/window/sdsyncobj.c'),
+        str(REPO / 'native/window/sdtiming.c'),
+        str(REPO / 'native/window/sdwebview-dmabuf.c'),
         str(REPO / 'native/window/sdclipboard.c'),
         str(REPO / 'native/window/sdgpu-graveyard.c'),
         str(REPO / 'native/window/native-display-events.c'),
@@ -1428,11 +1432,12 @@ def run_wayland_graveyard_protocol_suite(work: Path, runtime_dir: Path, weston: 
         '#include <dlfcn.h>\n'
         '#include <stdio.h>\n'
         'int main(int argc, char **argv) {\n'
-        '  if (argc != 2) return 2;\n'
+        '  if (argc < 2 || argc > 3) return 2;\n'
+        '  const char *sym = (argc == 3) ? argv[2] : "sd_window_test_run_graveyard_shm_cycle";\n'
         '  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);\n'
         '  if (!h) { fprintf(stderr, "dlopen: %s\\n", dlerror()); return 3; }\n'
-        '  int (*fn)(void) = dlsym(h, "sd_window_test_run_graveyard_shm_cycle");\n'
-        '  if (!fn) { fprintf(stderr, "dlsym missing\\n"); return 4; }\n'
+        '  int (*fn)(void) = dlsym(h, sym);\n'
+        '  if (!fn) { fprintf(stderr, "dlsym missing %s\\n", sym); return 4; }\n'
         '  int rc = fn();\n'
         '  printf("GRAVEYARD_WIRE_RC=%d\\n", rc);\n'
         '  return rc == 0 ? 0 : 5;\n'
@@ -1457,8 +1462,8 @@ def run_wayland_graveyard_protocol_suite(work: Path, runtime_dir: Path, weston: 
             f'--socket={socket_name}',
             '--idle-time=0',
             '--no-config',
-            '--width=160',
-            '--height=240',
+            '--width=240',
+            '--height=320',
         ],
         env={k: v for k, v in env.items() if k != 'WAYLAND_DEBUG'},
         stdout=subprocess.DEVNULL,
@@ -1586,6 +1591,23 @@ def run_wayland_graveyard_protocol_suite(work: Path, runtime_dir: Path, weston: 
         if not any((m:=re_attach.search(line)) and int(m.group(1))==parent_surf
                    and m.group(3)==str(backdrop) for line in lines[held:restored]):
             raise AssertionError(res.stderr)
+
+        restack_res = subprocess.run(
+            [str(runner_bin), str(window_so), 'sd_window_test_run_legacy_restack_policy'],
+            env={k: v for k, v in env.items() if k != 'WAYLAND_DEBUG'},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if restack_res.returncode != 0:
+            raise RuntimeError(
+                f'legacy_restack_policy failed ({restack_res.returncode}):\n'
+                f'STDOUT:\n{restack_res.stdout}\nSTDERR:\n{restack_res.stderr}'
+            )
+        assert 'SDTEST=legacy-restack-policy|rc=0|' in restack_res.stderr, restack_res.stderr
+        assert restack_res.stderr.count('SDHWUI=layer_restack|id=1|') == 1, (
+            f'Expected exactly 1 onscreen restack for id=1:\n{restack_res.stderr}'
+        )
     finally:
         if compositor.poll() is None:
             compositor.terminate()

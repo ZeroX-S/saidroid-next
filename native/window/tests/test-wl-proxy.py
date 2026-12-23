@@ -275,6 +275,8 @@ struct cli_state {
     int touch_downs, touch_motions, touch_ups;
     int32_t last_tx, last_ty;
     int frame_done;
+    uint32_t seat_caps_seen;
+    int seat_caps_events;
 };
 
 static void c_td(void *d, struct wl_touch *t, uint32_t s, uint32_t tm, struct wl_surface *su, int32_t id, wl_fixed_t x, wl_fixed_t y) {
@@ -297,6 +299,8 @@ static const struct wl_keyboard_listener c_klis = { c_km, c_ke, c_kl, c_kk, c_km
 
 static void c_caps(void *d, struct wl_seat *s, uint32_t caps) {
     struct cli_state *C = d;
+    C->seat_caps_seen = caps;
+    C->seat_caps_events++;
     if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !C->touch) { C->touch = wl_seat_get_touch(s); wl_touch_add_listener(C->touch, &c_tl, C); }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !C->kbd) { C->kbd = wl_seat_get_keyboard(s); wl_keyboard_add_listener(C->kbd, &c_klis, C); }
 }
@@ -594,12 +598,61 @@ int main(int argc, char **argv) {
     assert(H.touch_downs == 2);
     assert(S.shell_surface_count == 1);
 
+    /* W4b Path B: MODE_WEBVIEW child connects, gets seat caps=0, creates subsurface
+     * under host without shell role, tracks host-driven layout/hide, never steals focus. */
+    sd_wl_proxy_set_webview_layout(proxy, 7u, 100, 220, 480, 640, 1);
+    pump_all(&H, NULL);
+    int wfd = sd_wl_proxy_connect_webview(psock, 7u);
+    assert(wfd >= 0);
+    struct cli_state W = {0};
+    W.dpy = wl_display_connect_to_fd(wfd);
+    assert(W.dpy != NULL);
+    struct wl_registry *wr = wl_display_get_registry(W.dpy);
+    wl_registry_add_listener(wr, &c_rl, &W);
+    pump_all(&H, &W);
+    assert(W.comp != NULL && W.shm != NULL && W.seat != NULL);
+    assert(W.seat_caps_events >= 1 && W.seat_caps_seen == 0u);
+
+    struct wl_surface *wsurf = wl_compositor_create_surface(W.comp);
+    int wmem = memfd_create("sdwl-wv", MFD_CLOEXEC);
+    assert(wmem >= 0 && ftruncate(wmem, 16 * 16 * 4) == 0);
+    struct wl_shm_pool *wpool = wl_shm_create_pool(W.shm, wmem, 16 * 16 * 4);
+    struct wl_buffer *wbuf = wl_shm_pool_create_buffer(wpool, 0, 16, 16, 64, WL_SHM_FORMAT_ARGB8888);
+    close(wmem);
+    wl_surface_attach(wsurf, wbuf, 0, 0);
+    wl_surface_commit(wsurf);
+    pump_all(&H, &W);
+    assert(S.last_child_sub != NULL);
+    assert(S.last_child_sub->x == 100 && S.last_child_sub->y == 220);
+    assert(S.shell_surface_count == 1);
+    assert(sd_wl_proxy_has_active_child(proxy) == 0);
+    assert(H.focused == 1);
+
+    /* Host hides WebView (overlay fallback) -> subsurface parks offscreen */
+    sd_wl_proxy_set_webview_layout(proxy, 7u, 100, 220, 480, 640, 0);
+    pump_all(&H, &W);
+    assert(S.last_child_sub->x < 0 && S.last_child_sub->y < 0);
+
+    /* Host restores WebView at moved coordinates */
+    sd_wl_proxy_set_webview_layout(proxy, 7u, 40, 80, 480, 640, 1);
+    pump_all(&H, &W);
+    assert(S.last_child_sub->x == 40 && S.last_child_sub->y == 80);
+
+    /* WebView disconnects -> subsurface reaped cleanly */
+    int wv_dest_sub_before = S.sub_destroyed;
+    wl_display_disconnect(W.dpy);
+    W.dpy = NULL;
+    pump_all(&H, NULL);
+    assert(S.sub_destroyed > wv_dest_sub_before);
+    assert(H.focused == 1 && wl_display_get_error(H.dpy) == 0);
+    sd_wl_proxy_remove_webview(proxy, 7u);
+
     wl_array_release(&empty_keys);
     wl_display_flush(H.dpy);
     wl_display_disconnect(H.dpy);
     sd_wl_proxy_destroy(proxy);
     wl_display_destroy(S.dpy);
-    printf("WL_PROXY_TEST=PASS|shell_surfaces=%d|shm_bufs=%d|frame_cb=%d|reaped_subs=%d|reaped_surfs=%d\n",
+    printf("WL_PROXY_TEST=PASS|shell_surfaces=%d|shm_bufs=%d|frame_cb=%d|reaped_subs=%d|reaped_surfs=%d|webview_mode=ok\n",
            S.shell_surface_count, S.shm_buf_seen, g_frame_cb, S.sub_destroyed, S.surf_destroyed);
     return 0;
 }

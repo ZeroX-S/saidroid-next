@@ -243,6 +243,52 @@ public final class SdWindowHost {
                     pendingSbLightIcons, pendingSbBgColor, root, pendingSbDim);
         }
     }
+    public static final int TIMING_T2_UI_DISPATCH = 2;
+    public static final int TIMING_T3_DRAW_END = 3;
+    public static boolean timingEnabled(){
+        if(!started)return false;
+        try{return nativeTimingEnabled();}catch(UnsatisfiedLinkError ignored){return false;}
+    }
+    public static long currentTimingFrameId(){
+        if(!started)return 0L;
+        try{return nativeTimingFrameId();}catch(UnsatisfiedLinkError ignored){return 0L;}
+    }
+    public static void recordTimingStage(int stage, long frameId, long aux0, long aux1){
+        if(!started)return;
+        try{nativeRecordTimingStage(stage, frameId, aux0, aux1);}catch(UnsatisfiedLinkError ignored){}
+    }
+    private static native boolean nativeTimingEnabled();
+    private static native long nativeTimingFrameId();
+    private static native void nativeRecordTimingStage(int stage, long frameId, long aux0, long aux1);
+    public static final int WEBVIEW_CAP_DMABUF     = 1 << 0;
+    public static final int WEBVIEW_CAP_WLPROXY    = 1 << 1;
+    public static final int WEBVIEW_CAP_SYNCOBJ    = 1 << 2;
+    public static final int WEBVIEW_CAP_VIEWPORTER = 1 << 3;
+    public static String webViewTransportSocket(){
+        if(!started)return null;
+        try{return nativeWebViewTransportSocket();}catch(UnsatisfiedLinkError ignored){return null;}
+    }
+    public static String webViewProxySocket(){
+        if(!started)return null;
+        try{return nativeWebViewProxySocket();}catch(UnsatisfiedLinkError ignored){return null;}
+    }
+    public static int webViewCapabilities(){
+        if(!started)return 0;
+        try{return nativeWebViewCapabilities();}catch(UnsatisfiedLinkError ignored){return 0;}
+    }
+    public static void setWebViewLayout(int viewId, int x, int y, int width, int height, boolean visible){
+        if(!started)return;
+        try{nativeWebViewSetLayout(viewId, x, y, width, height, visible);}catch(UnsatisfiedLinkError ignored){}
+    }
+    public static void removeWebView(int viewId){
+        if(!started)return;
+        try{nativeWebViewRemove(viewId);}catch(UnsatisfiedLinkError ignored){}
+    }
+    private static native String nativeWebViewTransportSocket();
+    private static native String nativeWebViewProxySocket();
+    private static native int nativeWebViewCapabilities();
+    private static native void nativeWebViewSetLayout(int viewId, int x, int y, int width, int height, boolean visible);
+    private static native void nativeWebViewRemove(int viewId);
     public static void requestFrame(){if(!started)throw new IllegalStateException("Wayland host is not running");nativeRequestFrame();}
     public static boolean isStarted(){return started;}
     public static int clientHeight(){return started?nativeClientHeight():SdDisplayShim.HEIGHT;}

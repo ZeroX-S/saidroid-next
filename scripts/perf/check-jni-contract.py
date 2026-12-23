@@ -45,20 +45,29 @@ PRODUCT_CLASSES = ('SdBridge SdStartup SdClassLoaderNamespaces SdGraphicsEnviron
                    'SdApkPackage SdAppPermissions SdActivityManagerService '
                    'SdActivityTaskManager SdTaskPolicy SdActivityHost SdServiceHost SdServiceManagerStub '
                    'SdServices SdPackageManagerService SdStorageManager SdUsers SdDisplayShim '
-                   'SdWindowHost SdCoverSnapshot SdClipboard SdWindowManager SdWindowSession SdDisplayFrames '
-                   'SdSurfaceStore SdSurfaceControls SdMaliit SdInputMethods SdConnectivity '
+                   'SdWindowHost SdCoverSnapshot SdStatusBar SdClipboard SdClipboardProvider SdFingerprintService '
+                   'SdWindowManager SdWindowSession SdDisplayFrames '
+                   'SdSurfaceStore SdSurfaceControls SdMaliit SdInputManager SdInputMethods SdConnectivity '
                    'SdHostState SdPower SdKeyguard SdNotificationPolicy SdContentService '
-                   'SdContentProviders SdSettingsProvider SdWebEngine SdWebInterfaces SdWebCookies SdWebViewProvider').split()
+                   'SdContentProviders SdSettingsProvider SdWebEngine SdWebInterfaces SdWebCookies '
+                   'SdWebViewProvider SdCryptoProvider SdRemoteActivities SdProcessStartup SdBattery SdAudio '
+                   'SdInstrumentation SdNetworkStats SdThermal SdDeviceIdle SdDocumentPicker SdCameraCapture '
+                   'SdDocumentsProvider SdExternalIntents SdPackageInstaller SdIntentRegistry SdTimeZone '
+                   'SdPendingIntents SdManifestReceivers SdComponentState SdAlarmManager SdJobScheduler '
+                   'SdLocationManager SdVibratorService SdBluetoothService SdAccounts SdTelephonyRegistry '
+                   'SdTelephonyService SdUiModeManager SdCameraService SdShortcuts SdDeviceIdentifiers '
+                   'SdKeystoreService SdSharedLibraries SdInstrumentationFiles SdWifi SdTls '
+                   'SdDownloadsProvider SdMediaCodec SdCallerIdentity SdGmsPolicy').split()
 
-BINDING = re.compile(r'(\w+)\s*=\s*\(\*e\)->NewGlobalRef\(e,\(\*e\)->FindClass\(e,"([^"]+)"\)\)')
-JCLASS_BINDING = re.compile(r'jclass\s+(\w+)\s*=\s*\(\*e\)->FindClass\(e,"([^"]+)"\)')
-GLOBAL_BINDING = re.compile(r'(\w+)\s*=\s*\(\*e\)->NewGlobalRef\(e,c\)')
-FIELD_CALL = re.compile(r'GetStaticFieldID\(e,(\w+),"([^"]+)","([^"]+)"\)')
-METHOD_CALL = re.compile(r'GetStaticMethodID\(e,(\w+),"([^"]+)","([^"]+)"\)')
-FINDCLASS = re.compile(r'FindClass\(e,"([^"]+)"\)')
+BINDING = re.compile(r'(\w+)\s*=\s*\(\*e\)->NewGlobalRef\(\s*e\s*,\s*\(\*e\)->FindClass\(\s*e\s*,\s*"([^"]+)"\s*\)\s*\)')
+JCLASS_BINDING = re.compile(r'jclass\s+(\w+)\s*=\s*\(\*e\)->FindClass\(\s*e\s*,\s*"([^"]+)"\s*\)')
+GLOBAL_BINDING = re.compile(r'(\w+)\s*=\s*\(\*e\)->NewGlobalRef\(\s*e\s*,\s*c\s*\)')
+FIELD_CALL = re.compile(r'GetStaticFieldID\(\s*e\s*,\s*(\w+)\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)')
+METHOD_CALL = re.compile(r'GetStaticMethodID\(\s*e\s*,\s*(\w+)\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)')
+FINDCLASS = re.compile(r'FindClass\(\s*e\s*,\s*"([^"]+)"\s*\)')
 TABLE_DECL = re.compile(r'JNINativeMethod\s+(\w+)\s*\[\]\s*=\s*\{(.*?)\};', re.S)
-TABLE_ENTRY = re.compile(r'\{"(\w+)","([^"]+)",(\w+)\}')
-REGISTER = re.compile(r'RegisterNatives\(e,\(\*e\)->FindClass\(e,"([^"]+)"\),(\w+),')
+TABLE_ENTRY = re.compile(r'\{\s*"(\w+)"\s*,\s*"([^"]+)"\s*,\s*(?:\([^)]+\)\s*)?(\w+)\s*\}')
+REGISTER = re.compile(r'RegisterNatives\(\s*e\s*,\s*\(\*e\)->FindClass\(\s*e\s*,\s*"([^"]+)"\s*\)\s*,\s*(\w+)\s*,')
 JNI_EXPORT = re.compile(r'JNIEXPORT\s+\w+(?:\s+\w+)*\s+JNICALL\s+(Java_\w+)')
 HOST_FN = re.compile(r'Java_(\w+)_nativeInstall')
 
@@ -122,8 +131,32 @@ def java_sources():
 def compile_java(workdir):
     classes = workdir / 'classes'
     classes.mkdir()
-    cmd = [java_tool('javac'), '--release', '8', '-nowarn',
-           '-cp', str(FRAMEWORK_JAR), '-d', str(classes)] + [str(p) for p in java_sources()]
+    classpath = [str(FRAMEWORK_JAR)]
+    sip_script = REPO / 'scripts/api28/build-sip-service.py'
+    if sip_script.is_file() and FRAMEWORK_JAR.is_file():
+        voip_references = workdir / 'sip-references'
+        subprocess.run([sys.executable, str(sip_script), '--references-only',
+                        '--framework', str(FRAMEWORK_JAR), '--output', str(voip_references)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        classpath.insert(0, str(voip_references / 'references.jar'))
+    sourcepath = [str(JAVA_DIR)]
+    compat_dir = REPO / 'scripts/compat'
+    if compat_dir.is_dir():
+        sys.path.insert(0, str(compat_dir))
+        try:
+            from product_sources import JAVA_DIRECTORIES
+            for rel in JAVA_DIRECTORIES:
+                if rel == 'scripts/device':
+                    continue
+                candidate = REPO / rel
+                if candidate.is_dir():
+                    sourcepath.append(str(candidate))
+        except ImportError:
+            pass
+    cmd = [java_tool('javac'), '--release', '8', '-encoding', 'UTF-8', '-nowarn',
+           '-cp', os.pathsep.join(classpath),
+           '-sourcepath', os.pathsep.join(sourcepath),
+           '-d', str(classes)] + [str(p) for p in java_sources()]
     done = subprocess.run(cmd, capture_output=True, text=True)
     if done.returncode != 0:
         print(done.stdout[-3000:])
@@ -239,7 +272,9 @@ def main():
                                    else 'GetStaticMethodID', item['var']))
                 continue
             if cls not in cache:
-                cache[cls] = members(classes, cls)
+                cache[cls] = (framework_members(FRAMEWORK_JAR, cls)
+                              if cls.startswith(('android/', 'java/'))
+                              else members(classes, cls))
             table = cache[cls]
             if table is None:
                 problems.append('%s: class %s not found in the compiled product'

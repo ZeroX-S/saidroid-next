@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "ndk-media-format.hpp"
+#include "codec-backend.h"
 
 // Exported by ndk-extractor.cpp in the same shared library (libsdmediaplayer-host.so)
 extern "C" {
@@ -53,6 +54,7 @@ void sd_AMediaDataSource_setReadAt(void *src, SdDataSourceReadAt cb);
 void sd_AMediaDataSource_setGetSize(void *src, SdDataSourceGetSize cb);
 void sd_AMediaDataSource_setClose(void *src, SdDataSourceClose cb);
 int32_t sd_AMediaFormat_delete(void *fmt);
+void sd_install_mediadrm_jni(JNIEnv *e, JavaVM *jvm);
 } // extern "C"
 
 namespace {
@@ -60,15 +62,6 @@ namespace {
 static JavaVM *g_jvm = nullptr;
 static jclass g_http_source_cls = nullptr;
 static jmethodID g_http_source_ctor = nullptr;
-
-static std::once_flag g_gst_once;
-static void ensure_gst() {
-  std::call_once(g_gst_once, []() {
-    if (!gst_is_initialized()) {
-      gst_init(nullptr, nullptr);
-    }
-  });
-}
 
 static void throw_exc(JNIEnv *e, const char *cls_name, const char *msg) {
   if (!e || e->ExceptionCheck()) return;
@@ -604,7 +597,7 @@ struct SdMediaMuxer {
 };
 
 static jlong jni_mux_setup(JNIEnv *e, jclass, jobject fd_obj, jint format) {
-  ensure_gst();
+  if (!sd_host_gst_ready()) return 0;
   int raw_fd = extract_fd(e, fd_obj);
   if (raw_fd < 0) {
     throw_exc(e, "java/lang/IllegalArgumentException", "Invalid muxer FileDescriptor");
@@ -936,7 +929,7 @@ static SdSoundPool *get_sp(JNIEnv *e, jobject self) {
 
 static bool decode_fd_to_pcm(int fd, int64_t offset, int64_t length,
                              std::vector<uint8_t> &pcm_out) {
-  ensure_gst();
+  if (!sd_host_gst_ready()) return false;
   if (offset > 0) lseek(fd, offset, SEEK_SET);
   std::vector<uint8_t> raw;
   const int64_t max_bytes = 32 * 1024 * 1024;
@@ -1077,7 +1070,7 @@ static jint jni_sp_play(JNIEnv *e, jobject self, jint sound_id, jfloat lvol,
     if (it == sp->samples.end() || !it->second->ready || it->second->pcm.empty()) return 0;
     sample = it->second;
   }
-  ensure_gst();
+  if (!sd_host_gst_ready()) return 0;
   int stid = sp->next_stream_id.fetch_add(1);
   auto stream = std::make_shared<SoundStream>();
   stream->stream_id = stid;
@@ -1402,5 +1395,8 @@ extern "C" void sd_install_media_extras_jni(JNIEnv *e, JavaVM *jvm,
   } else {
     e->ExceptionClear();
   }
-  fprintf(stderr, "SDMEDIA=extras_installed|extractor=24|muxer=8|soundpool=15\n");
+  // 4. MediaDrm + MediaCrypto (Widevine L3 + W3C ClearKey without HIDL wait)
+  sd_install_mediadrm_jni(e, jvm);
+
+  fprintf(stderr, "SDMEDIA=extras_installed|extractor=24|muxer=8|soundpool=15|mediadrm=36|mediacrypto=7\n");
 }

@@ -47,6 +47,7 @@ public final class HardwareBridgesProbe {
         testBluetooth();
         testSensors();
         testTelephony();
+        testWifi();
         System.out.println("HARDWARE_BRIDGES=PASS|geoclue=true|ngfd=true|bluez=true|sensorfw=true|telephony=true");
     }
 
@@ -253,11 +254,36 @@ public final class HardwareBridgesProbe {
         }
     }
 
+    private static void testWifi() throws Exception {
+        org.json.JSONObject s = new org.json.JSONObject().put("connected", true).put("name", "fixture");
+        String unknown = "02:00:00:00:00:00";
+        require(unknown.equals(SdWifi.connectionBssid(s, true)), "SSID alone cannot identify an AP");
+        for (String invalid : new String[]{"", "12:34:56:78:9a:zz", "12:34-56:78:9a:bc",
+                "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", "01:23:45:67:89:ab"}) {
+            require(unknown.equals(SdWifi.connectionBssid(s.put("bssid", invalid), true)), "Invalid BSSID");
+        }
+        s.put("bssid", "12:34:56:78:9A:BC");
+        require("12:34:56:78:9a:bc".equals(SdWifi.connectionBssid(s, true)), "Real BSSID lost");
+        require(unknown.equals(SdWifi.connectionBssid(s, false)), "BSSID exposed without location");
+        require(unknown.equals(SdWifi.connectionBssid(s.put("connected", false), true)), "Stale AP");
+        System.out.println("WIFI_BSSID=PASS|real=true|unknown=true|permission=true");
+    }
+
     private static void testTelephony() throws Exception {
         ITelephony phone = ITelephony.Stub.asInterface(SdTelephonyService.phoneBinder());
+        com.android.internal.telephony.ISub sub = com.android.internal.telephony.ISub.Stub.asInterface(
+                SdTelephonyService.subBinder());
+        SdTelephonyService.setBackendForTesting(() -> "{\"available\":true,\"online\":true}");
+        require(sub.getSimStateForSlotIndex(0) == TelephonyManager.SIM_STATE_UNKNOWN, "Unknown SIM");
+        require(sub.getActiveSubIdList().length == 0 && sub.getDefaultDataSubId() == -1, "Synthetic SIM");
+        require(!phone.isUserDataEnabled(1) && !phone.getDataEnabled(1) && !phone.isDataEnabled(1),
+                "missing dataEnabled must default to false");
+        require(phone.getDataState() == TelephonyManager.DATA_DISCONNECTED,
+                "missing dataConnected must default to false");
         SdTelephonyService.setBackendForTesting(new SdTelephonyService.TelephonyBackend() {
             @Override public String snapshotJson() {
                 return "{\"available\":true,\"online\":true,\"simPresent\":true,\"simReady\":true,"
+                        + "\"dataEnabled\":true,\"dataConnected\":true,"
                         + "\"status\":\"registered\",\"technology\":\"nr\",\"mcc\":\"460\",\"mnc\":\"01\","
                         + "\"operatorName\":\"China Unicom\",\"roaming\":false,\"callState\":0}";
             }
@@ -271,6 +297,17 @@ public final class HardwareBridgesProbe {
             require(phone.getDataActivationState(1, "com.test") == TelephonyManager.SIM_ACTIVATION_STATE_ACTIVATED,
                     "getDataActivationState should be ACTIVATED");
             require(phone.getDefaultSim() == 0, "getDefaultSim should be 0 when SIM present");
+            require(sub.getActiveSubInfoCount("") == 1 && sub.getDefaultDataSubId() == 1
+                    && sub.getSimStateForSlotIndex(0) == TelephonyManager.SIM_STATE_READY, "Active SIM");
+            require(sub.getSimStateForSlotIndex(1) == TelephonyManager.SIM_STATE_UNKNOWN
+                    && !phone.hasIccCardUsingSlotIndex(1) && sub.getSubId(1).length == 0
+                    && sub.getSlotIndex(2) == -1, "Unrelated slot inherited primary state");
+            SdTelephonyService.setBackendForTesting(() ->
+                    "{\"online\":true,\"available\":true,\"simPresent\":false,\"modemCount\":2}");
+            require(sub.getSimStateForSlotIndex(0) == TelephonyManager.SIM_STATE_ABSENT
+                    && sub.getActiveSubInfoCount("") == 0 && sub.getDefaultSubId() == -1
+                    && phone.getDataActivationState(1, "") == TelephonyManager.SIM_ACTIVATION_STATE_UNKNOWN,
+                    "Online radios alone cannot supply a subscription");
             SdTelephonyService.setBackendForTesting(new SdTelephonyService.TelephonyBackend() {
                 @Override public String snapshotJson() {
                     return "{\"available\":false,\"online\":false,\"simPresent\":false}";

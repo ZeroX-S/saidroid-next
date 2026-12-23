@@ -1,0 +1,1265 @@
+#!/usr/bin/env python3
+"""saildroidctl — Unified operations, launch, and diagnostics CLI for SailDroid (W6).
+
+Stdlib-only Python 3 CLI installed at /home/art/bin/saildroidctl while preserving
+backward compatibility with saildroid-open and sdtool.py.
+
+Subcommands:
+    saildroidctl status [--json]
+    saildroidctl launch <pkg> [--resolution WxH] [--dpi D] [--timing]
+                        [--webview-mode MODE] [--opt-in-ns-sandbox] [--wait S]
+    saildroidctl gpu [--json]
+    saildroidctl aot (<pkg> | --all) [--check-stale] [--only-missing] [--json]
+    saildroidctl timing <pkg> [on|off|dump|analyze] [--analyze] [--file PATH] [--json]
+    saildroidctl freeze <pkg>
+    saildroidctl thaw <pkg>
+    saildroidctl trim <pkg|--all> [--level N]
+    saildroidctl proxy (status | set <url> [--excludes CSV] | clear) [--json]
+    saildroidctl microg (status | install [--proxy URL] [--gms-apk PATH] [--vending-apk PATH]) [--json]
+    saildroidctl diag-bundle [-o PATH.tar.gz] [--pkg PKG] [--max-log-lines N]
+"""
+import argparse
+import glob
+import io
+import json
+import math
+import os
+import pwd
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HOST_BUS = 'org.saildroid.HostManager'
+HOST_OBJ = '/org/saildroid/HostManager'
+HOST_IFACE = 'org.saildroid.HostManager1'
+
+DEFAULT_PROXY_EXCLUDES = 'localhost,127.0.0.1,::1'
+MICROG_PACKAGES = ('com.google.android.gms', 'com.google.android.gsf', 'com.android.vending')
+MICROG_OFFICIAL_APKS = (
+    (
+        'com.google.android.gms',
+        'https://github.com/microg/GmsCore/releases/download/v0.3.18.252432/com.google.android.gms-252432036.apk',
+    ),
+    (
+        'com.android.vending',
+        'https://github.com/microg/GmsCore/releases/download/v0.3.18.252432/com.android.vending-84022636.apk',
+    ),
+)
+MICROG_DEFAULT_GRANTS = (
+    'android.permission.ACCESS_FINE_LOCATION',
+    'android.permission.ACCESS_COARSE_LOCATION',
+    'android.permission.GET_ACCOUNTS',
+    'android.permission.FAKE_PACKAGE_SIGNATURE',
+)
+
+STAGES = {
+    0: 'T0_INPUT_RECV',
+    1: 'T1_VSYNC_GRANT',
+    2: 'T2_UI_DISPATCH',
+    3: 'T3_DRAW_END',
+    4: 'T4_SWAP_BEGIN',
+    5: 'T5_SWAP_END',
+    6: 'T6_WL_COMMIT',
+}
+
+REDACT_PATTERNS = [
+    (re.compile(r'(?i)\b(https?|wss?|intent|mqq|jsbridge)://[^\s"\'<>|]+'), r'\1://[redacted]'),
+    (re.compile(r'(?i)(authorization|cookie|set-cookie|x-auth-token)\s*:\s*[^\r\n]+'), r'\1: [redacted]'),
+    (re.compile(r'(?i)\b(password|passwd|pwd|secret|token|access_token|refresh_token|ticket|sid|session_id|api_key|apikey)\s*([=:])\s*[^\s;,&"\']+'), r'\1\2[redacted]'),
+    (re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b'), '[jwt-redacted]'),
+    (re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'), '[email-redacted]'),
+]
+
+
+def runtime_root() -> Path:
+    return Path(os.environ.get('SAILDROID_RUNTIME_ROOT', '/home/art/current'))
+
+
+def open_bin() -> str:
+    return os.environ.get('SAILDROID_OPEN_BIN', '/home/art/bin/saildroid-open')
+
+
+def apps_dir() -> Path:
+    return Path(os.environ.get('SAILDROID_APPS_DIR', '/home/art/apps'))
+
+
+def settings_dir() -> Path:
+    return Path(os.environ.get('SAILDROID_SETTINGS_DIR', '/home/art/data/settings'))
+
+
+def accounts_dir() -> Path:
+    return Path(os.environ.get('SAILDROID_ACCOUNTS_DIR', '/home/art/data/accounts'))
+
+
+def detect_target_user():
+    if os.geteuid() != 0:
+        u = pwd.getpwuid(os.geteuid())
+        xdg = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{u.pw_uid}')
+        env = dict(os.environ)
+        env.setdefault('HOME', u.pw_dir)
+        env.setdefault('USER', u.pw_name)
+        env.setdefault('XDG_RUNTIME_DIR', xdg)
+        env.setdefault('DBUS_SESSION_BUS_ADDRESS', f'unix:path={xdg}/dbus/user_bus_socket')
+        return None, env
+    try:
+        u = pwd.getpwnam(os.environ.get('SAILDROID_USER', 'defaultuser'))
+    except KeyError:
+        u = pwd.getpwuid(0)
+    xdg = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{u.pw_uid}')
+    env = dict(os.environ)
+    env.update(
+        HOME=u.pw_dir,
+        USER=u.pw_name,
+        LOGNAME=u.pw_name,
+        XDG_RUNTIME_DIR=xdg,
+        DBUS_SESSION_BUS_ADDRESS=os.environ.get(
+            'DBUS_SESSION_BUS_ADDRESS', f'unix:path={xdg}/dbus/user_bus_socket'
+        ),
+    )
+    return u, env
+
+
+def user_popen_kwargs(u):
+    if u is None or u.pw_uid == os.geteuid():
+        return {}
+    return dict(user=u.pw_uid, group=u.pw_gid, extra_groups=os.getgrouplist(u.pw_name, u.pw_gid))
+
+
+def state_dir(env: dict) -> Path:
+    ov = os.environ.get('SAILDROID_STATE_DIR')
+    if ov:
+        return Path(ov)
+    return Path(env.get('XDG_RUNTIME_DIR', '/run/user/100000')) / 'saildroid'
+
+
+def run_gdbus(bus_flag: str, dest: str, obj: str, method: str, args=None, env=None, user=None, timeout=3):
+    cmd = ['gdbus', 'call', bus_flag, '--dest', dest, '--object-path', obj, '--method', method]
+    if args:
+        cmd.extend(args)
+    try:
+        res = subprocess.run(
+            cmd, env=env, capture_output=True, text=True, timeout=timeout,
+            **user_popen_kwargs(user),
+        )
+        return res.returncode == 0, (res.stdout or '').strip(), (res.stderr or '').strip()
+    except Exception as exc:
+        return False, '', str(exc)
+
+
+def parse_gdbus_single_string(raw: str) -> str:
+    # gdbus returns e.g. "('{\"schema\":...}',)"
+    s = raw.strip()
+    if s.startswith('(') and s.endswith(',)'):
+        s = s[1:-2].strip()
+    elif s.startswith('(') and s.endswith(')'):
+        s = s[1:-1].strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1]
+    return s.replace("\\'", "'").replace('\\"', '"').replace('\\\\', '\\')
+
+
+def proc_mem_kb(pid: int) -> dict:
+    info = {}
+    if not pid or pid <= 1:
+        return info
+    smaps = Path(f'/proc/{pid}/smaps_rollup')
+    if smaps.is_file():
+        try:
+            for line in smaps.read_text(errors='replace').splitlines():
+                if line.startswith(('Pss:', 'Rss:', 'Private_Dirty:')):
+                    k, v = line.split(':', 1)
+                    num = int(v.strip().split()[0])
+                    info[k.lower() + '_kb'] = num
+            return info
+        except Exception:
+            pass
+    status = Path(f'/proc/{pid}/status')
+    if status.is_file():
+        try:
+            for line in status.read_text(errors='replace').splitlines():
+                if line.startswith('VmRSS:'):
+                    info['rss_kb'] = int(line.split(':')[1].strip().split()[0])
+        except Exception:
+            pass
+    return info
+
+
+def pid_alive(pid: int) -> bool:
+    return bool(pid and pid > 1 and Path(f'/proc/{pid}').is_dir())
+
+
+def read_session_records(sdir: Path) -> list:
+    records = []
+    if not sdir.is_dir():
+        return records
+    seen = set()
+    scan_dirs = [sdir / 'sessions', sdir]
+    for base in scan_dirs:
+        if not base.is_dir():
+            continue
+        for p in sorted(base.glob('*.json')):
+            if p.name.startswith('.') or p.name == 'cpu-topology.json':
+                continue
+            if p.stem in seen:
+                continue
+            try:
+                rec = json.loads(p.read_text(encoding='utf-8'))
+                if not isinstance(rec, dict):
+                    continue
+            except Exception:
+                continue
+            if 'pid' not in rec and 'package' not in rec and 'launch_id' not in rec:
+                continue
+            seen.add(p.stem)
+            pid = int(rec.get('pid') or 0)
+            alive = pid_alive(pid)
+            rec_out = {
+                'instance': p.stem,
+                'package': rec.get('package', p.stem),
+                'app_id': rec.get('app_id', ''),
+                'role': rec.get('role', 'app'),
+                'state': rec.get('state', 'unknown'),
+                'pid': pid,
+                'alive': alive,
+                'frozen': bool(rec.get('frozen', False)),
+                'freeze_backend': rec.get('freeze_backend', ''),
+                'control': rec.get('control', ''),
+                'log': rec.get('log', ''),
+            }
+            if alive:
+                rec_out.update(proc_mem_kb(pid))
+            records.append(rec_out)
+    return records
+
+
+def send_control_command(sock_path: str, cmd_line: str, timeout: float = 2.0) -> str:
+    if not sock_path or not os.path.exists(sock_path):
+        raise FileNotFoundError(f'Control socket unavailable: {sock_path}')
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(sock_path)
+        payload = cmd_line if cmd_line.endswith('\n') else (cmd_line + '\n')
+        s.sendall(payload.encode('utf-8'))
+        chunks = []
+        while True:
+            data = s.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+            if b'\n' in data:
+                break
+        return b''.join(chunks).decode('utf-8', 'replace').strip()
+    finally:
+        s.close()
+
+
+def resolve_control_socket(sdir: Path, pkg: str) -> str:
+    for rec_path in (sdir / 'sessions' / f'{pkg}.json', sdir / f'{pkg}.json'):
+        if rec_path.is_file():
+            try:
+                rec = json.loads(rec_path.read_text(encoding='utf-8'))
+                ctrl = rec.get('control')
+                if ctrl and os.path.exists(ctrl):
+                    return ctrl
+            except Exception:
+                pass
+    app_dir = sdir / 'apps' / pkg
+    if app_dir.is_dir():
+        wsocks = sorted(app_dir.glob('window-*.sock'), key=lambda x: x.stat().st_mtime, reverse=True)
+        if wsocks:
+            return str(wsocks[0])
+    for cand in (sdir / f'window-{pkg}.sock', app_dir / 'window.sock'):
+        if cand.exists():
+            return str(cand)
+    return ''
+
+
+def resolve_timing_file(sdir: Path, pkg: str) -> Path:
+    direct = sdir / f'timing-{pkg}.jsonl'
+    if direct.is_file():
+        return direct
+    for rec_path in (sdir / 'sessions' / f'{pkg}.json', sdir / f'{pkg}.json'):
+        if rec_path.is_file():
+            try:
+                rec = json.loads(rec_path.read_text(encoding='utf-8'))
+                app_id = rec.get('app_id') or ''
+                if app_id:
+                    cand = sdir / f'timing-{app_id}.jsonl'
+                    if cand.is_file():
+                        return cand
+            except Exception:
+                pass
+    return direct
+
+
+def probe_kernel_caps_fallback() -> dict:
+    uname = os.uname()
+    page_kb = os.sysconf('SC_PAGESIZE') // 1024
+    userns = False
+    try:
+        clone_ok = True
+        p_clone = Path('/proc/sys/kernel/unprivileged_userns_clone')
+        if p_clone.is_file() and p_clone.read_text().strip() == '0':
+            clone_ok = False
+        p_max = Path('/proc/sys/user/max_user_namespaces')
+        if clone_ok and p_max.is_file() and int(p_max.read_text().strip()) > 0:
+            userns = True
+    except Exception:
+        pass
+    binderfs = False
+    try:
+        fs_txt = Path('/proc/filesystems').read_text(errors='replace')
+        binderfs = ('\tbinder' in fs_txt or ' binder' in fs_txt)
+    except Exception:
+        pass
+    return {
+        'schema': 'saildroid-kernel-caps-v1',
+        'kernel_release': uname.release,
+        'page_kb': page_kb,
+        'unpriv_userns': userns,
+        'binderfs': binderfs,
+        'ns_sandbox_eligible': userns and binderfs,
+        'source': 'proc-fallback',
+    }
+
+
+def collect_status(u, env: dict) -> dict:
+    root = runtime_root()
+    resolved = str(root.resolve()) if root.exists() else str(root)
+    rt_meta = {}
+    rt_json = root / 'runtime.json'
+    if rt_json.is_file():
+        try:
+            rt_meta = json.loads(rt_json.read_text(encoding='utf-8'))
+        except Exception:
+            pass
+
+    hm_ok, hm_raw, _ = run_gdbus('--session', HOST_BUS, HOST_OBJ, f'{HOST_IFACE}.KernelCaps', env=env, user=u)
+    if hm_ok and hm_raw:
+        try:
+            kcaps = json.loads(parse_gdbus_single_string(hm_raw))
+            kcaps['source'] = 'host-manager'
+        except Exception:
+            kcaps = probe_kernel_caps_fallback()
+    else:
+        kcaps = probe_kernel_caps_fallback()
+
+    fp_ok, fp_raw, _ = run_gdbus(
+        '--system', 'org.sailfishos.fingerprint1', '/org/sailfishos/fingerprint1',
+        'org.sailfishos.fingerprint1.GetAll', env=env, user=u, timeout=1,
+    )
+    perm_broker = 'unknown'
+    try:
+        r = subprocess.run(['systemctl', 'is-active', 'saildroid-permissions.service'],
+                           capture_output=True, text=True, timeout=2)
+        perm_broker = (r.stdout or r.stderr).strip() or 'inactive'
+    except Exception:
+        perm_broker = 'unavailable'
+
+    sdir = state_dir(env)
+    records = read_session_records(sdir)
+    live_apps = [r for r in records if r['alive']]
+
+    return {
+        'runtime_root': resolved,
+        'release_id': rt_meta.get('release_id', Path(resolved).name),
+        'api': rt_meta.get('api', 28),
+        'host_manager_online': hm_ok,
+        'permission_broker': perm_broker,
+        'fingerprint_service': 'available' if fp_ok else 'unavailable',
+        'fingerprint_raw': fp_raw if fp_ok else '',
+        'kernel_caps': kcaps,
+        'state_dir': str(sdir),
+        'live_count': len(live_apps),
+        'instances': records,
+    }
+
+
+def collect_gpu(u, env: dict) -> dict:
+    has_hybris = any(Path(p).exists() for p in (
+        '/usr/lib64/libhybris-common.so.1', '/usr/lib/libhybris-common.so.1', '/vendor/lib64/egl'
+    ))
+    render_nodes = sorted(glob.glob('/dev/dri/renderD*'))
+    vk_icds = sorted(
+        glob.glob('/usr/share/vulkan/icd.d/*.json') + glob.glob('/etc/vulkan/icd.d/*.json')
+    )
+    has_mesa = any('mesa' in p.lower() or 'freedreno' in p.lower() or 'zink' in p.lower() for p in vk_icds) or bool(
+        glob.glob('/usr/lib64/dri/*_dri.so') + glob.glob('/usr/lib/aarch64-linux-gnu/dri/*_dri.so')
+    )
+    gst_droid = bool(
+        glob.glob('/usr/lib64/gstreamer-1.0/*droid*.so') + glob.glob('/usr/lib/gstreamer-1.0/*droid*.so')
+    )
+    stack = 'mesa-zink' if (has_mesa and not has_hybris) else ('hybris+mesa' if (has_hybris and has_mesa) else ('libhybris' if has_hybris else 'software-or-headless'))
+
+    # Scan recent logs for live WebView transport & syncobj probe markers.
+    sdir = state_dir(env)
+    markers = {'webview_transport': 'unknown', 'syncobj': 'unknown', 'webview_dmabuf': 'unknown'}
+    for rec in read_session_records(sdir):
+        lp = rec.get('log')
+        if not lp or not Path(lp).is_file():
+            continue
+        try:
+            for line in Path(lp).read_text(errors='replace').splitlines()[-400:]:
+                if 'SDWEBHOST=transport|' in line:
+                    markers['webview_transport'] = line.split('SDWEBHOST=transport|', 1)[1].strip()
+                elif 'SDWEBHOST=session_transport|' in line:
+                    markers['webview_transport'] = line.split('SDWEBHOST=session_transport|', 1)[1].strip()
+                elif 'SDSYNCOBJ=probe|' in line:
+                    markers['syncobj'] = line.split('SDSYNCOBJ=probe|', 1)[1].strip()
+                elif 'SDWV_DMABUF=ready|' in line:
+                    markers['webview_dmabuf'] = line.split('SDWV_DMABUF=ready|', 1)[1].strip()
+        except Exception:
+            pass
+
+    return {
+        'graphics_stack': stack,
+        'libhybris': has_hybris,
+        'mesa': has_mesa,
+        'drm_render_nodes': render_nodes,
+        'vulkan_icds': [Path(p).name for p in vk_icds],
+        'gst_droid': gst_droid,
+        'env_webview_mode': env.get('SAILDROID_WEBVIEW_MODE', 'auto'),
+        'env_hwui': env.get('SAILDROID_HWUI', '1'),
+        'env_explicit_sync': env.get('SAILDROID_EXPLICIT_SYNC', 'auto'),
+        'observed_markers': markers,
+    }
+
+
+def analyze_timing_file(path: Path) -> dict:
+    if not path.is_file():
+        raise FileNotFoundError(f'Timing JSONL file not found: {path}')
+    frames = {}
+    meta = {}
+    records = 0
+    for raw in path.read_text(encoding='utf-8', errors='replace').splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        obj = json.loads(raw)
+        if obj.get('type') == 'meta' or 'meta' in obj:
+            meta = obj
+            continue
+        fid = int(obj.get('frame', obj.get('f', 0)) or 0)
+        st = int(obj.get('stage', obj.get('sid', -1)))
+        ts = int(obj.get('ts_ns', obj.get('t', 0)) or 0)
+        if fid <= 0 or st not in STAGES:
+            continue
+        records += 1
+        frames.setdefault(fid, {})[st] = ts
+
+    def pct(vals, q):
+        if not vals:
+            return None
+        s = sorted(vals)
+        idx = min(len(s) - 1, max(0, int(math.ceil(q * len(s))) - 1))
+        return round(s[idx] / 1e6, 3)
+
+    spans = {
+        'T1_to_T2_ui_queue_ms': [],
+        'T2_to_T3_draw_ms': [],
+        'T4_to_T5_swap_ms': [],
+        'T1_to_T6_total_ms': [],
+    }
+    slow_frames = []
+    for fid, m in sorted(frames.items()):
+        if 1 in m and 2 in m and m[2] >= m[1]:
+            spans['T1_to_T2_ui_queue_ms'].append(m[2] - m[1])
+        if 2 in m and 3 in m and m[3] >= m[2]:
+            spans['T2_to_T3_draw_ms'].append(m[3] - m[2])
+        if 4 in m and 5 in m and m[5] >= m[4]:
+            spans['T4_to_T5_swap_ms'].append(m[5] - m[4])
+        if 1 in m and 6 in m and m[6] >= m[1]:
+            tot = m[6] - m[1]
+            spans['T1_to_T6_total_ms'].append(tot)
+            if tot > 16666667:
+                slow_frames.append({'frame': fid, 'total_ms': round(tot / 1e6, 3)})
+
+    summary = {}
+    for k, vals in spans.items():
+        summary[k] = {
+            'count': len(vals),
+            'p50': pct(vals, 0.50),
+            'p95': pct(vals, 0.95),
+            'p99': pct(vals, 0.99),
+            'max': round(max(vals) / 1e6, 3) if vals else None,
+        }
+    tot_n = len(spans['T1_to_T6_total_ms'])
+    jank_pct = round(100.0 * len(slow_frames) / tot_n, 2) if tot_n else 0.0
+    slow_frames.sort(key=lambda x: x['total_ms'], reverse=True)
+    return {
+        'file': str(path),
+        'meta': meta,
+        'records': records,
+        'frames': len(frames),
+        'jank_over_16_7ms_pct': jank_pct,
+        'stages': summary,
+        'top_slow_frames': slow_frames[:10],
+    }
+
+
+def sanitize_text(text: str) -> str:
+    out = text
+    for pat, repl in REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+# ---------------- Subcommands ----------------
+
+def cmd_status(args, u, env):
+    st = collect_status(u, env)
+    if args.json:
+        print(json.dumps(st, indent=2, ensure_ascii=False))
+        return 0
+    kc = st['kernel_caps']
+    print(f"SailDroid Runtime : {st['release_id']} ({st['runtime_root']}) API {st['api']}")
+    print(f"HostManager1      : {'online' if st['host_manager_online'] else 'offline'}")
+    print(f"Permission Broker : {st['permission_broker']}")
+    print(f"Fingerprint (fpd) : {st['fingerprint_service']}")
+    print(f"Kernel Caps       : {kc.get('kernel_release')} | page={kc.get('page_kb')}KB | "
+          f"sandbox={kc.get('sandbox_tier', 'unknown')} | freeze={kc.get('freeze_backend', 'unknown')} | "
+          f"userns={kc.get('unpriv_userns')} | binderfs={kc.get('binderfs')}")
+    print(f"Active Instances  : {st['live_count']} live / {len(st['instances'])} recorded")
+    for inst in st['instances']:
+        mem = f"{inst.get('pss_kb', inst.get('rss_kb', 0)) // 1024}MB" if inst['alive'] else '-'
+        fz = ' [FROZEN]' if inst['frozen'] else ''
+        print(f"  - {inst['instance']:<32} role={inst['role']:<8} state={inst['state']:<12} "
+              f"pid={inst['pid']:<7} mem={mem}{fz}")
+    return 0
+
+
+def cmd_gpu(args, u, env):
+    g = collect_gpu(u, env)
+    if args.json:
+        print(json.dumps(g, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Graphics Stack    : {g['graphics_stack']} (libhybris={g['libhybris']}, mesa={g['mesa']})")
+    print(f"DRM Render Nodes  : {', '.join(g['drm_render_nodes']) or 'none'}")
+    print(f"Vulkan ICDs       : {', '.join(g['vulkan_icds']) or 'none'}")
+    print(f"GStreamer Droid   : {'yes' if g['gst_droid'] else 'no'}")
+    print(f"WebView Policy    : mode={g['env_webview_mode']} | hwui={g['env_hwui']} | explicit_sync={g['env_explicit_sync']}")
+    print(f"Observed WebView  : {g['observed_markers']['webview_transport']}")
+    print(f"Observed DMA-BUF  : {g['observed_markers']['webview_dmabuf']}")
+    print(f"Observed SyncObj  : {g['observed_markers']['syncobj']}")
+    return 0
+
+
+def cmd_launch(args, u, env):
+    pkg = args.package
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', pkg):
+        print(f'Invalid package name: {pkg}', file=sys.stderr)
+        return 2
+    launch_env = dict(env)
+    if 'WAYLAND_DISPLAY' not in launch_env and os.path.exists('/run/display/wayland-0'):
+        launch_env['WAYLAND_DISPLAY'] = '../../display/wayland-0'
+    if pkg == 'org.saildroid.manager':
+        cmd = [open_bin(), '--manager']
+    else:
+        cmd = [open_bin(), '--package', pkg]
+    if args.resolution:
+        m = re.fullmatch(r'(\d+)[xX](\d+)', args.resolution.strip())
+        if not m:
+            print(f'Invalid --resolution (expected WxH): {args.resolution}', file=sys.stderr)
+            return 2
+        w, h = int(m.group(1)), int(m.group(2))
+        if not (240 <= w <= 4096 and 240 <= h <= 4096):
+            print(f'Resolution out of range [240..4096]: {w}x{h}', file=sys.stderr)
+            return 2
+        launch_env['SAILDROID_DISPLAY_WIDTH'] = str(w)
+        launch_env['SAILDROID_DISPLAY_HEIGHT'] = str(h)
+        cmd.extend(['--resolution', f'{w}x{h}'])
+    if args.dpi is not None:
+        if not (120 <= args.dpi <= 640):
+            print(f'DPI out of range [120..640]: {args.dpi}', file=sys.stderr)
+            return 2
+        launch_env['SAILDROID_DISPLAY_DENSITY'] = str(args.dpi)
+        cmd.extend(['--dpi', str(args.dpi)])
+    if args.timing:
+        launch_env['SAILDROID_FRAME_TIMING'] = '1'
+        cmd.append('--timing')
+    if args.webview_mode:
+        launch_env['SAILDROID_WEBVIEW_MODE'] = args.webview_mode
+    if args.opt_in_ns_sandbox:
+        launch_env['SAILDROID_OPT_IN_NS_SANDBOX'] = '1'
+        cmd.append('--opt-in-ns-sandbox')
+    for item in args.env or []:
+        k, sep, v = item.partition('=')
+        if not sep or not k:
+            print(f'Invalid --env entry: {item}', file=sys.stderr)
+            return 2
+        launch_env[k] = v
+
+    if args.dry_run:
+        out = {'cmd': cmd, 'env_overrides': {k: launch_env[k] for k in sorted(launch_env) if k.startswith('SAILDROID_')}}
+        print(json.dumps(out, indent=2))
+        return 0
+
+    proc = subprocess.Popen(cmd, env=launch_env, start_new_session=True, **user_popen_kwargs(u))
+    print(f'LAUNCHED package={pkg} pid={proc.pid} resolution={args.resolution or "default"} '
+          f'dpi={args.dpi or "default"} timing={bool(args.timing)}')
+    if args.wait > 0:
+        sdir = state_dir(env)
+        deadline = time.monotonic() + args.wait
+        while time.monotonic() < deadline:
+            for rec_file in (sdir / 'sessions' / f'{pkg}.json', sdir / f'{pkg}.json'):
+                if rec_file.is_file():
+                    try:
+                        rec = json.loads(rec_file.read_text(encoding='utf-8'))
+                        st_val = str(rec.get('state', ''))
+                        if (st_val in ('art-running', 'running', 'ready', 'active', 'foreground', 'background')
+                                and pid_alive(int(rec.get('pid') or 0))):
+                            print(f"READY package={pkg} pid={rec.get('pid')} state={st_val}")
+                            return 0
+                    except Exception:
+                        pass
+            time.sleep(0.2)
+        print(f'TIMEOUT waiting for {pkg}', file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_aot(args, u, env):
+    adir = apps_dir()
+    root = runtime_root()
+    boot_art = root / 'framework/arm64/boot.art'
+    boot_mtime = boot_art.stat().st_mtime if boot_art.is_file() else 0.0
+
+    targets = []
+    if args.all:
+        if adir.is_dir():
+            targets = sorted(p.name for p in adir.iterdir() if p.is_dir() and (p / 'base.apk').is_file())
+    else:
+        if not args.package:
+            print('Specify <package> or --all', file=sys.stderr)
+            return 2
+        targets = [args.package]
+
+    if args.check_stale:
+        results = []
+        stale_count = 0
+        for pkg in targets:
+            pdir = adir / pkg
+            apk = pdir / 'base.apk'
+            odex = pdir / 'oat/arm64/base.odex'
+            if not apk.is_file():
+                status = 'not_installed'
+            elif not odex.is_file():
+                status = 'missing_aot'
+                stale_count += 1
+            else:
+                om = odex.stat().st_mtime
+                if om < apk.stat().st_mtime or (boot_mtime > 0 and om < boot_mtime):
+                    status = 'stale'
+                    stale_count += 1
+                else:
+                    status = 'fresh'
+            results.append({'package': pkg, 'status': status, 'odex': str(odex) if odex.is_file() else ''})
+        payload = {'checked': len(results), 'stale_or_missing': stale_count, 'apps': results}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            for item in results:
+                print(f"  {item['package']:<36} {item['status']}")
+            print(f"AOT check: {len(results)} inspected, {stale_count} stale/missing")
+        return 0 if stale_count == 0 else 1
+
+    # Invoke InstallAotCli via dalvikvm (matching saildroid-setup offline ART CLI).
+    dvm = root / 'bin/dalvikvm'
+    classpath = str(root / 'share/manager.apk')
+    cli_args = ['--all'] if args.all else targets
+    if args.all and args.only_missing:
+        cli_args.append('--only-missing')
+    aot_env = dict(env)
+    aot_env['ANDROID_ROOT'] = str(root.resolve()) if root.exists() else str(root)
+    aot_env.setdefault('ANDROID_DATA', '/home/art/data')
+    cmd = [
+        str(dvm), '-cp', classpath, 'org.saildroid.manager.InstallAotCli', *cli_args
+    ]
+    res = subprocess.run(cmd, env=aot_env, **user_popen_kwargs(u))
+    return res.returncode
+
+
+def cmd_timing(args, u, env):
+    sdir = state_dir(env)
+    pkg = args.package
+    action = args.action or ('analyze' if args.analyze else 'dump')
+    reply = None
+    if action in ('on', 'off', 'dump'):
+        sock = resolve_control_socket(sdir, pkg)
+        if not sock:
+            print(f'No live control socket found for {pkg} in {sdir}', file=sys.stderr)
+            return 1
+        reply = send_control_command(sock, f'timing {action}')
+        if not args.json:
+            print(f'TIMING {pkg} {action} -> {reply}')
+    if args.analyze or action == 'analyze':
+        tfile = Path(args.file) if args.file else resolve_timing_file(sdir, pkg)
+        if action == 'dump':
+            time.sleep(0.1)
+        report = analyze_timing_file(tfile)
+        if reply is not None:
+            report['control_reply'] = reply
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"Timing Report: {report['file']} ({report['frames']} frames, jank>16.7ms={report['jank_over_16_7ms_pct']}%)")
+            for k, s in report['stages'].items():
+                if s['count'] > 0:
+                    print(f"  {k:<22} n={s['count']:<5} p50={s['p50']}ms p95={s['p95']}ms p99={s['p99']}ms max={s['max']}ms")
+    elif args.json:
+        print(json.dumps({'package': pkg, 'action': action, 'reply': reply}))
+    return 0
+
+
+def cmd_freeze(args, u, env):
+    ok, out, err = run_gdbus('--session', HOST_BUS, HOST_OBJ, f'{HOST_IFACE}.Freeze', [args.package], env=env, user=u)
+    if not ok:
+        print(f'FREEZE_FAILED {args.package}: {err or out}', file=sys.stderr)
+        return 1
+    print(f'FROZEN {args.package}')
+    return 0
+
+
+def cmd_thaw(args, u, env):
+    ok, out, err = run_gdbus('--session', HOST_BUS, HOST_OBJ, f'{HOST_IFACE}.Thaw', [args.package], env=env, user=u)
+    if not ok:
+        print(f'THAW_FAILED {args.package}: {err or out}', file=sys.stderr)
+        return 1
+    print(f'THAWED {args.package}')
+    return 0
+
+
+def cmd_trim(args, u, env):
+    level = args.level
+    if not (0 <= level <= 100):
+        print(f'Invalid trim level [0..100]: {level}', file=sys.stderr)
+        return 2
+    if args.all or args.package == '--all':
+        ok, out, err = run_gdbus(
+            '--session', HOST_BUS, HOST_OBJ, f'{HOST_IFACE}.ReclaimMemory', [str(level)], env=env, user=u
+        )
+        if not ok:
+            print(f'TRIM_FAILED: {err or out}', file=sys.stderr)
+            return 1
+        print(f'TRIMMED_ALL level={level} reply={out}')
+        return 0
+    if not args.package:
+        print('Specify <package> or --all', file=sys.stderr)
+        return 2
+    sdir = state_dir(env)
+    sock = resolve_control_socket(sdir, args.package)
+    if not sock:
+        print(f'No control socket found for {args.package}', file=sys.stderr)
+        return 1
+    reply = send_control_command(sock, f'trim {level}')
+    print(f'TRIM {args.package} level={level} -> {reply}')
+    return 0
+
+
+def parse_proxy_spec(raw: str):
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text or text.lower() in ('none', 'direct'):
+        return None
+    excludes = DEFAULT_PROXY_EXCLUDES
+    if '\n' in text:
+        first, rest = text.split('\n', 1)
+        text = first.strip()
+        second = rest.strip().splitlines()[0].strip() if rest.strip() else ''
+        if second:
+            excludes = second
+    if '|' in text:
+        first, rest = text.split('|', 1)
+        text = first.strip()
+        rest = rest.strip()
+        if rest.startswith('excludes='):
+            rest = rest[len('excludes='):].strip()
+        if rest:
+            excludes = rest
+    scheme = 'http'
+    if '://' in text:
+        proto, text = text.split('://', 1)
+        proto = proto.lower()
+        if proto not in ('http', 'https'):
+            return None
+        scheme = proto
+    if '/' in text:
+        text = text.split('/', 1)[0]
+    host = ''
+    port_text = ''
+    if text.startswith('['):
+        rb = text.find(']')
+        if rb > 1 and rb + 2 < len(text) and text[rb + 1] == ':':
+            host = text[1:rb].strip()
+            port_text = text[rb + 2:].strip()
+    else:
+        colon = text.rfind(':')
+        if colon > 0 and colon + 1 < len(text):
+            host = text[:colon].strip()
+            port_text = text[colon + 1:].strip()
+    if not host or not port_text:
+        return None
+    if any(ord(c) <= 0x20 or ord(c) >= 0x7F or c in '/\\@' for c in host):
+        return None
+    try:
+        port = int(port_text)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    host_port = f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+    return {
+        'scheme': scheme,
+        'host': host,
+        'port': port,
+        'host_port': host_port,
+        'url': f'{scheme}://{host_port}',
+        'excludes': excludes,
+    }
+
+
+def read_proxy_config() -> dict:
+    pfile = settings_dir() / 'http-proxy'
+    parsed = None
+    if pfile.is_file():
+        try:
+            parsed = parse_proxy_spec(pfile.read_text(encoding='utf-8', errors='replace'))
+        except Exception:
+            parsed = None
+    if parsed:
+        return {
+            'configured': True,
+            'url': parsed['url'],
+            'host': parsed['host'],
+            'port': parsed['port'],
+            'excludes': parsed['excludes'],
+            'file': str(pfile),
+        }
+    return {
+        'configured': False,
+        'url': '',
+        'host': '',
+        'port': 0,
+        'excludes': DEFAULT_PROXY_EXCLUDES,
+        'file': str(pfile),
+    }
+
+
+def cmd_proxy(args, u, env):
+    pfile = settings_dir() / 'http-proxy'
+    action = args.proxy_action
+    if action == 'status':
+        cfg = read_proxy_config()
+        if args.json:
+            print(json.dumps(cfg, indent=2))
+        else:
+            if cfg['configured']:
+                print(f"HTTP Proxy        : {cfg['url']}")
+                print(f"Excludes          : {cfg['excludes']}")
+                print(f"Config File       : {cfg['file']}")
+            else:
+                print(f"HTTP Proxy        : disabled (direct)")
+                print(f"Config File       : {cfg['file']} (absent)")
+        return 0
+
+    if action == 'clear':
+        existed = pfile.exists() or pfile.is_symlink()
+        if existed:
+            pfile.unlink()
+        payload = {'cleared': True, 'existed': existed, 'file': str(pfile)}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"PROXY_CLEARED=true|existed={'true' if existed else 'false'}|file={pfile}")
+        return 0
+
+    if action == 'set':
+        parsed = parse_proxy_spec(args.url)
+        if not parsed:
+            print(f'Invalid proxy URL (expected http://host:port): {args.url}', file=sys.stderr)
+            return 2
+        excludes = (args.excludes or '').strip() or parsed['excludes'] or DEFAULT_PROXY_EXCLUDES
+        if any(c in excludes for c in ('\n', '\r')):
+            print('Invalid --excludes value', file=sys.stderr)
+            return 2
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(pfile.parent, 0o755)
+        except OSError:
+            pass
+        tmp = pfile.parent / f'.http-proxy.{os.getpid()}.tmp'
+        content = f"{parsed['url']}\n{excludes}\n"
+        tmp.write_text(content, encoding='utf-8')
+        os.chmod(tmp, 0o644)
+        if u is not None and os.geteuid() == 0:
+            try:
+                os.chown(tmp, u.pw_uid, u.pw_gid)
+            except OSError:
+                pass
+        os.replace(tmp, pfile)
+        payload = {
+            'configured': True,
+            'url': parsed['url'],
+            'host': parsed['host'],
+            'port': parsed['port'],
+            'excludes': excludes,
+            'file': str(pfile),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"PROXY_SET={parsed['url']}|excludes={excludes}|file={pfile}")
+        return 0
+
+    return 2
+
+
+def collect_microg_status(u, env: dict) -> dict:
+    adir = apps_dir()
+    sdir = state_dir(env)
+    live_by_pkg = {}
+    for rec in read_session_records(sdir):
+        if rec['alive']:
+            live_by_pkg[rec['package']] = rec
+
+    pkgs = {}
+    for pkg in MICROG_PACKAGES:
+        pdir = adir / pkg
+        rec_file = pdir / 'record.json'
+        meta = {}
+        if rec_file.is_file():
+            try:
+                meta = json.loads(rec_file.read_text(encoding='utf-8'))
+            except Exception:
+                meta = {}
+        apk_str = str(meta.get('apk', '') or '')
+        apk = Path(apk_str) if apk_str else (pdir / 'base.apk')
+        if not apk.is_file() and (pdir / 'base.apk').is_file():
+            apk = pdir / 'base.apk'
+        odex_candidates = [apk.parent / 'oat/arm64/base.odex', pdir / 'oat/arm64/base.odex']
+        aot_ready = any(c.is_file() for c in odex_candidates) or (
+            isinstance(meta.get('installAot'), dict) and meta['installAot'].get('status') == 'ready'
+        )
+        live = live_by_pkg.get(pkg)
+        pkgs[pkg] = {
+            'installed': apk.is_file(),
+            'version_name': str(meta.get('versionName', '')),
+            'version_code': meta.get('versionCode', 0),
+            'label': str(meta.get('label', '')),
+            'aot_ready': aot_ready,
+            'running': live is not None,
+            'pid': live['pid'] if live else 0,
+            'state': live['state'] if live else 'stopped',
+        }
+    acct_file = accounts_dir() / 'accounts.json'
+    return {
+        'packages': pkgs,
+        'gms_installed': pkgs['com.google.android.gms']['installed'],
+        'vending_installed': pkgs['com.android.vending']['installed'],
+        'proxy': read_proxy_config(),
+        'accounts_file': str(acct_file),
+        'accounts_present': acct_file.is_file(),
+    }
+
+
+def _download_with_proxy(url: str, dest: Path, proxy_url: str, timeout: int = 90) -> None:
+    handlers = []
+    if proxy_url:
+        handlers.append(urllib.request.ProxyHandler({'http': proxy_url, 'https': proxy_url}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, headers={'User-Agent': 'saildroidctl/1.0'})
+    with opener.open(req, timeout=timeout) as resp, open(dest, 'wb') as out:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+
+
+def _ensure_gms_default_permissions(adir: Path, u) -> None:
+    gms_data = adir / 'com.google.android.gms' / 'data'
+    if not gms_data.is_dir():
+        return
+    pfile = gms_data / 'saildroid-runtime-permissions.properties'
+    existing = {}
+    if pfile.is_file():
+        try:
+            for line in pfile.read_text(encoding='utf-8', errors='replace').splitlines():
+                line = line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                k, v = line.split('=', 1)
+                existing[k.strip()] = v.strip()
+        except Exception:
+            pass
+    changed = False
+    for perm in MICROG_DEFAULT_GRANTS:
+        if perm not in existing:
+            existing[perm] = 'granted'
+            changed = True
+    if not changed and pfile.is_file():
+        return
+    lines = [f'{k}={existing[k]}' for k in sorted(existing)]
+    tmp = gms_data / f'.sd-perms.{os.getpid()}.tmp'
+    tmp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    os.chmod(tmp, 0o600)
+    if u is not None and os.geteuid() == 0:
+        try:
+            os.chown(tmp, u.pw_uid, u.pw_gid)
+        except OSError:
+            pass
+    os.replace(tmp, pfile)
+
+
+def cmd_microg(args, u, env):
+    action = args.microg_action
+    if action == 'status':
+        st = collect_microg_status(u, env)
+        if args.json:
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+        else:
+            print('microG Status:')
+            for pkg, info in st['packages'].items():
+                inst = f"v{info['version_name']} ({info['version_code']})" if info['installed'] else 'not installed'
+                run_s = f"running pid={info['pid']} ({info['state']})" if info['running'] else 'stopped'
+                aot_s = 'aot=ready' if info['aot_ready'] else 'aot=none'
+                print(f'  - {pkg:<26} {inst:<24} {aot_s:<10} {run_s}')
+            pcfg = st['proxy']
+            print(f"HTTP Proxy        : {pcfg['url'] if pcfg['configured'] else 'disabled'}")
+            print(f"Accounts Store    : {st['accounts_file']} ({'present' if st['accounts_present'] else 'absent'})")
+        return 0
+
+    if action == 'install':
+        proxy_url = ''
+        if args.proxy:
+            parsed = parse_proxy_spec(args.proxy)
+            if not parsed:
+                print(f'Invalid --proxy URL: {args.proxy}', file=sys.stderr)
+                return 2
+            proxy_url = parsed['url']
+        else:
+            pcfg = read_proxy_config()
+            if pcfg['configured']:
+                proxy_url = pcfg['url']
+            else:
+                for k in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'):
+                    if env.get(k):
+                        proxy_url = env[k]
+                        break
+
+        with tempfile.TemporaryDirectory(prefix='sd-microg-') as td:
+            td_path = Path(td)
+            os.chmod(td_path, 0o755)
+            apk_paths = []
+            if args.gms_apk or args.vending_apk:
+                for local in (args.gms_apk, args.vending_apk):
+                    if not local:
+                        continue
+                    lp = Path(local).resolve()
+                    if not lp.is_file():
+                        print(f'APK not found: {lp}', file=sys.stderr)
+                        return 2
+                    apk_paths.append(str(lp))
+            else:
+                for pkg, url in MICROG_OFFICIAL_APKS:
+                    dest = td_path / f'{pkg}.apk'
+                    if not args.json:
+                        via = f' via {proxy_url}' if proxy_url else ''
+                        print(f'Downloading {pkg}{via}...', flush=True)
+                    try:
+                        _download_with_proxy(url, dest, proxy_url)
+                    except Exception as exc:
+                        print(f'MICROG_DOWNLOAD_FAILED pkg={pkg}: {exc}', file=sys.stderr)
+                        return 1
+                    os.chmod(dest, 0o644)
+                    apk_paths.append(str(dest))
+
+            root = runtime_root()
+            dvm = root / 'bin/dalvikvm'
+            classpath = str(root / 'share/manager.apk')
+            inst_env = dict(env)
+            inst_env['ANDROID_ROOT'] = str(root.resolve()) if root.exists() else str(root)
+            inst_env.setdefault('ANDROID_DATA', '/home/art/data')
+            cmd = [
+                str(dvm), '-cp', classpath, 'org.saildroid.manager.InstallAotCli',
+                '--install', *apk_paths,
+            ]
+            res = subprocess.run(cmd, env=inst_env, capture_output=args.json, text=True, **user_popen_kwargs(u))
+            if res.returncode != 0:
+                if args.json:
+                    print(json.dumps({'installed': False, 'returncode': res.returncode,
+                                      'stdout': res.stdout, 'stderr': res.stderr}, indent=2))
+                return res.returncode
+
+            if not args.no_grant_permissions:
+                _ensure_gms_default_permissions(apps_dir(), u)
+
+            st = collect_microg_status(u, env)
+            if args.json:
+                print(json.dumps({'installed': True, 'status': st}, indent=2, ensure_ascii=False))
+            else:
+                print(f"MICROG_INSTALLED=true|gms={st['gms_installed']}|vending={st['vending_installed']}")
+            return 0
+
+    return 2
+
+
+def cmd_diag_bundle(args, u, env):
+    out_path = Path(args.output) if args.output else Path(f'saildroid-diag-{int(time.time())}.tar.gz')
+    sdir = state_dir(env)
+    st = collect_status(u, env)
+    gpu = collect_gpu(u, env)
+
+    entries = {
+        'status.json': sanitize_text(json.dumps(st, indent=2, ensure_ascii=False)) + '\n',
+        'gpu.json': sanitize_text(json.dumps(gpu, indent=2, ensure_ascii=False)) + '\n',
+    }
+
+    max_lines = max(10, min(5000, args.max_log_lines))
+    for log_name in ('host-manager.log', 'zygote.log'):
+        lp = sdir / log_name
+        if lp.is_file():
+            tail = '\n'.join(lp.read_text(errors='replace').splitlines()[-max_lines:])
+            entries[f'logs/{log_name}'] = sanitize_text(tail) + '\n'
+
+    for inst in st['instances']:
+        pkg = inst['package']
+        if args.pkg and pkg != args.pkg:
+            continue
+        lp = inst.get('log')
+        if lp and Path(lp).is_file():
+            tail = '\n'.join(Path(lp).read_text(errors='replace').splitlines()[-max_lines:])
+            entries[f'logs/{inst["instance"]}.log'] = sanitize_text(tail) + '\n'
+        tf = resolve_timing_file(sdir, pkg)
+        if tf.is_file():
+            try:
+                entries[f'timing/{pkg}-summary.json'] = json.dumps(analyze_timing_file(tf), indent=2) + '\n'
+            except Exception as exc:
+                entries[f'timing/{pkg}-error.txt'] = str(exc) + '\n'
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(out_path, 'w:gz') as tar:
+        now = time.time()
+        for name, content in sorted(entries.items()):
+            data = content.encode('utf-8')
+            info = tarfile.TarInfo(name=f'saildroid-diag/{name}')
+            info.size = len(data)
+            info.mtime = now
+            info.mode = 0o600
+            tar.addfile(info, io.BytesIO(data))
+    try:
+        os.chmod(out_path, 0o600)
+    except OSError:
+        pass
+    print(f'DIAG_BUNDLE={out_path}|files={len(entries)}|redacted=true')
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog='saildroidctl', description='SailDroid unified operations & diagnostics CLI')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    p = sub.add_parser('status', help='Show runtime, HostManager1, kernel caps, and active apps')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser('gpu', help='Inspect graphics stack, Vulkan ICDs, gst-droid, and WebView transport')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_gpu)
+
+    p = sub.add_parser('launch', help='Launch an Android app with optional geometry/DPI/timing flags')
+    p.add_argument('package')
+    p.add_argument('--resolution', metavar='WxH', help='Preset display resolution (e.g. 1280x720)')
+    p.add_argument('--dpi', type=int, help='Preset display density [120..640]')
+    p.add_argument('--timing', action='store_true', help='Enable W3 lock-free frame stage timing from frame 0')
+    p.add_argument('--webview-mode', choices=('auto', 'dmabuf', 'subsurface', 'shm3'))
+    p.add_argument('--opt-in-ns-sandbox', action='store_true', help='Enable experimental Linux>=5.15 ns+binderfs probe')
+    p.add_argument('--wait', type=int, default=0, help='Wait up to N seconds for art-running')
+    p.add_argument('--env', action='append', default=[], metavar='K=V')
+    p.add_argument('--dry-run', action='store_true')
+    p.set_defaults(func=cmd_launch)
+
+    p = sub.add_parser('aot', help='Compile or check staleness of AOT caches')
+    p.add_argument('package', nargs='?')
+    p.add_argument('--all', action='store_true')
+    p.add_argument('--check-stale', action='store_true')
+    p.add_argument('--only-missing', action='store_true')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_aot)
+
+    p = sub.add_parser('timing', help='Toggle/dump/analyze W3 lock-free frame stage timing')
+    p.add_argument('package')
+    p.add_argument('action', nargs='?', choices=('on', 'off', 'dump', 'analyze'))
+    p.add_argument('--analyze', action='store_true')
+    p.add_argument('--file', default=None)
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_timing)
+
+    p = sub.add_parser('freeze', help='Freeze an application family via HostManager1')
+    p.add_argument('package')
+    p.set_defaults(func=cmd_freeze)
+
+    p = sub.add_parser('thaw', help='Thaw a frozen application family via HostManager1')
+    p.add_argument('package')
+    p.set_defaults(func=cmd_thaw)
+
+    p = sub.add_parser('trim', help='Trim memory of a running app (or --all via HostManager1)')
+    p.add_argument('package', nargs='?')
+    p.add_argument('--all', action='store_true')
+    p.add_argument('--level', type=int, default=80)
+    p.set_defaults(func=cmd_trim)
+
+    p = sub.add_parser('proxy', help='Inspect or configure shared HTTP proxy for Android apps and WebView')
+    psub = p.add_subparsers(dest='proxy_action', required=True)
+    ps = psub.add_parser('status', help='Show current HTTP proxy configuration')
+    ps.add_argument('--json', action='store_true')
+    ps.set_defaults(func=cmd_proxy)
+    pset = psub.add_parser('set', help='Configure HTTP proxy URL (e.g. http://192.168.3.114:7890)')
+    pset.add_argument('url')
+    pset.add_argument('--excludes', default='', help='Comma-separated non-proxy hosts')
+    pset.add_argument('--json', action='store_true')
+    pset.set_defaults(func=cmd_proxy)
+    pclr = psub.add_parser('clear', help='Clear HTTP proxy override')
+    pclr.add_argument('--json', action='store_true')
+    pclr.set_defaults(func=cmd_proxy)
+
+    p = sub.add_parser('microg', help='Inspect or install official microG GmsCore and Companion APKs')
+    msub = p.add_subparsers(dest='microg_action', required=True)
+    ms = msub.add_parser('status', help='Show installed microG package and runtime status')
+    ms.add_argument('--json', action='store_true')
+    ms.set_defaults(func=cmd_microg)
+    mi = msub.add_parser('install', help='Download and install official microG APKs')
+    mi.add_argument('--proxy', default='', help='HTTP proxy URL for downloading APKs')
+    mi.add_argument('--gms-apk', default='', help='Local GmsCore APK path (skip download)')
+    mi.add_argument('--vending-apk', default='', help='Local FakeStore/Companion APK path (skip download)')
+    mi.add_argument('--no-grant-permissions', action='store_true', help='Skip default GMS runtime permission grants')
+    mi.add_argument('--json', action='store_true')
+    mi.set_defaults(func=cmd_microg)
+
+    p = sub.add_parser('diag-bundle', help='Create a privacy-redacted diagnostics tarball')
+    p.add_argument('-o', '--output', default=None)
+    p.add_argument('--pkg', default=None)
+    p.add_argument('--max-log-lines', type=int, default=400)
+    p.set_defaults(func=cmd_diag_bundle)
+
+    return ap
+
+
+def main() -> int:
+    ap = build_parser()
+    args = ap.parse_args()
+    u, env = detect_target_user()
+    return int(args.func(args, u, env))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

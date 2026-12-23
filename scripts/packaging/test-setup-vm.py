@@ -321,27 +321,102 @@ with fixture() as host:
  record('one-time-legacy-root-migration')
 with fixture() as host:
  root = release(host, 'api28-devprops', api=28)
- (root / 'build.prop').write_text('ro.build.version.release=9\nro.build.id=SAILDROID28\nro.build.version.incremental=saidroid-api28-pr7\nro.build.type=user\nro.build.tags=dev-keys\nro.product.model=Pixel 3a XL\n')
+ (root / 'build.prop').write_text('ro.build.version.release=12\nro.build.version.sdk=31\nro.build.type=userdebug\nro.build.tags=dev-keys\n')
  (root / 'build.prop').chmod(0o644); os.chown(root / 'build.prop', 0, 0)
  owned(host.path('/etc')); hw = host.path('/etc/hw-release')
- hw.write_text('NAME="Xiaomi Redmi Note 12 Turbo"\nID=marble\nPRETTY_NAME="Redmi Note 12 Turbo"\nMER_HA_DEVICE=marble\n')
+ hw.write_text('NAME="Example Fixture"\nID=fixture\nPRETTY_NAME="Fixture"\n')
  hw.chmod(0o644); os.chown(hw, 0, 0)
  owned(host.path('/sys/devices/soc0')); soc = host.path('/sys/devices/soc0/machine')
- soc.write_text('KALAMA\n'); soc.chmod(0o644); os.chown(soc, 0, 0)
- assert host.prepare_device_props(root) is True
- sp = host.path('/opt/saildroid/device-props/system-build.prop')
- vp = host.path('/opt/saildroid/device-props/vendor-build.prop')
- cp = host.path('/opt/saildroid/device-props/cmdline.restricted')
- assert sp.is_file() and vp.is_file() and cp.is_file()
- assert cp.stat().st_uid == 0 and stat.S_IMODE(cp.stat().st_mode) == 0o400 and cp.read_bytes() == b''
- st = sp.read_text(); vt = vp.read_text()
- assert 'ro.product.model=Redmi Note 12 Turbo' in st and 'ro.board.platform=kalama' in st
- assert 'ro.product.vendor.model=Redmi Note 12 Turbo' in vt and 'ro.product.vendor.device=marble' in vt
- assert int(sp.stat().st_mtime) == 1567641600
- # Halium host with existing /system stays untouched
- owned(host.path('/system'))
- assert host.prepare_device_props(root) is False
- record('non-halium-device-props-generated-and-halium-skipped')
+ soc.write_text('SAMPLE\n'); soc.chmod(0o644); os.chown(soc, 0, 0)
+ for existing in (False, True):
+  if existing:
+   owned(host.path('/system'))
+   host.path('/system/build.prop').write_text('original')
+  assert host.prepare_device_props(root) is True
+  sp = host.path('/opt/saildroid/device-props/system-build.prop')
+  vp = host.path('/opt/saildroid/device-props/vendor-build.prop')
+  cp = host.path('/opt/saildroid/device-props/cmdline.restricted')
+  assert sp.is_file() and vp.is_file() and cp.is_file()
+  assert cp.stat().st_uid == 0 and stat.S_IMODE(cp.stat().st_mode) == 0o400 and cp.read_bytes() == b''
+  for file, prefix in ((sp, 'ro.build.'), (vp, 'ro.vendor.build.')):
+   values = dict(line.split('=', 1) for line in file.read_text().splitlines())
+   assert values['ro.product.first_api_level'] == '28'
+   for key, value in [('version.sdk','28'), ('version.release','9'), ('type','user'),
+                      ('tags','release-keys'), ('user','android-build'), ('host','abfarm-0001')]:
+    assert values[prefix + key] == value
+   assert stat.S_IMODE(file.stat().st_mode) == 0o644 and file.stat().st_uid == file.stat().st_gid == 0
+  assert 'ro.product.model=Fixture' in sp.read_text() and 'ro.board.platform=sample' in sp.read_text()
+  assert 'ro.product.vendor.model=Fixture' in vp.read_text() and 'ro.product.vendor.device=fixture' in vp.read_text()
+  assert int(sp.stat().st_mtime) == 1567641600
+  if existing: assert host.path('/system/build.prop').read_text() == 'original'
+ record('guest-device-props-with-and-without-host-partitions')
+ # Give every field a distinct generated value, including a different product
+ # name and device. The port description must never appear in a confirmed group.
+ fields = ('manufacturer', 'brand', 'model', 'name', 'device')
+ def token(): return os.urandom(4).hex()
+ device = token()
+ vendor = (token(), token() + ' ' + token(), token(), token(), device)
+ odm = (token(), token(), token(), token(), device)
+ product = (token(), token(), token(), token(), device)
+ fallback = ('Example', 'Example', 'Fixture', device, device)
+ hw.write_text(f'ID={token()}\nMER_HA_DEVICE="{device}"\nNAME="Example Fixture"\nPRETTY_NAME="Fixture (port)"\n')
+ cli = host.path('/usr/bin/getprop')
+ owned(cli.parent)
+ def reader(groups):
+  props = {'ro.product.' + group + field: value for group, values in groups.items()
+           for field, value in zip(fields, values)}
+  cli.write_text('#!/usr/bin/python3\nimport sys\nprint(' + repr(props) + '.get(sys.argv[1], ""))\n')
+  cli.chmod(0o755)
+ def check_identity(expected):
+  assert host.prepare_device_props(root)
+  for path, group, build in ((sp, 'ro.product.', 'ro.build.'), (vp, 'ro.product.vendor.', 'ro.vendor.build.')):
+   data = path.read_text()
+   assert '(port)' not in data
+   values = dict(line.split('=', 1) for line in data.splitlines())
+   assert tuple(values[group + field] for field in fields) == expected
+   _, brand, _, name, dev = expected
+   assert values[build + 'fingerprint'] == (
+       f'{brand.replace(" ", "-")}/{name}/{dev}:9/PQ3A.190801.002/5670241:user/release-keys')
+ reader({'vendor.': vendor, 'odm.': odm, '': product})
+ check_identity(vendor)
+ reader({'vendor.': (*vendor[:-1], token()), 'odm.': odm, '': product})
+ check_identity(odm)
+ reader({'vendor.': vendor[:-1], 'odm.': odm[:-2], '': product})
+ check_identity(product)
+ record('guest-device-props-confirmed-android-group-priority')
+ for index, invalid in ((4, token()), (4, device + ' '), (3, 'a b'), (3, 'a,b'), (3, 'a/b'),
+                        (2, ''), (2, 'x' * 92), (2, 'x\nother=value'), (2, 'x\n'),
+                        (2, 'x\r'), (2, '\x7f'), (2, '\u00e9'), (1, ' x'), (0, 'x ')):
+  values = list(vendor)
+  values[index] = invalid
+  reader({'vendor.': values})
+  check_identity(fallback)
+ reader({'vendor.': vendor})
+ for mode in (0o777, 0o644):
+  cli.chmod(mode)
+  check_identity(fallback)
+ cli.chmod(0o755)
+ os.chown(cli, 65534, 65534)
+ check_identity(fallback)
+ cli.unlink()
+ with tempfile.TemporaryDirectory() as outside:
+  sentinel = Path(outside) / 'ran'
+  other = Path(outside) / 'getprop'
+  other.write_text('#!/bin/sh\n: > "' + str(sentinel) + '"\n')
+  other.chmod(0o755)
+  cli.symlink_to(other)
+  check_identity(fallback)
+  assert not sentinel.exists()
+  cli.unlink()
+ cli.write_text('#!/bin/sh\nexit 1\n')
+ cli.chmod(0o755)
+ check_identity(fallback)
+ cli.write_text('#!/bin/sh\nexec sleep 5\n')
+ check_identity(fallback)
+ cli.unlink()
+ hw.write_text(f'ID={device}\nNAME="Example Fixture (port)"\nPRETTY_NAME="Fixture"\n')
+ check_identity(fallback)
+ record('guest-device-props-unconfirmed-invalid-untrusted-and-failed-readers')
 if args.legacy_bootstrap_root:
  # Exercise actual getcap output from real, never-executed native bootstrap
  # copies. The VM's local temporary filesystem preserves security.capability.

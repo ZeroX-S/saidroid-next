@@ -1,4 +1,5 @@
 #include "ndk-media-format.hpp"
+#include "codec-backend.h"
 
 #include <fcntl.h>
 #include <gst/app/gstappsink.h>
@@ -57,21 +58,6 @@ struct SdNdkMediaDataSource {
     if (close_cb) close_cb(userdata);
   }
 };
-
-static bool ensure_gst_init() {
-  static std::once_flag once;
-  static bool ok = false;
-  std::call_once(once, []() {
-    if (gst_is_initialized()) {
-      ok = true;
-      return;
-    }
-    GError *err = nullptr;
-    ok = (gst_init_check(nullptr, nullptr, &err) != FALSE);
-    if (err) g_clear_error(&err);
-  });
-  return ok;
-}
 
 static std::string gst_caps_to_android_mime(const GstStructure *st) {
   if (!st) return "";
@@ -607,7 +593,7 @@ struct SdNdkMediaExtractor {
   }
 
   int32_t start_preroll() {
-    if (!ensure_gst_init()) return kMediaErrorUnsupported;
+    if (!sd_host_gst_ready()) return kMediaErrorUnsupported;
     {
       std::lock_guard<std::mutex> g(lock);
       pads_done = false;

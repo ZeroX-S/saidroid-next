@@ -11,8 +11,11 @@
 #include <unistd.h>
 #include <vector>
 namespace fs=std::filesystem;
+extern "C" void sd_preload_host_properties(void);
+extern "C" int sd_import_host_hardware_properties(void *private_libc);
 extern "C" int sd_import_host_product_properties(void *private_libc);
 extern "C" int sd_import_host_board_properties(void *private_libc);
+extern "C" int sd_import_host_memory_properties(void *private_libc);
 extern "C" int sd_import_host_timezone_properties(void *private_libc, char timezone[92]);
 struct prop_info;
 static void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
@@ -45,6 +48,9 @@ int main(int argc,char**argv){try{
  std::ifstream input(properties);require(input.is_open()&&input.good(),"Component build properties are unreadable");
  struct stat property_stat{};require(stat(properties.c_str(),&property_stat)==0&&property_stat.st_size>0&&property_stat.st_size<=1024*1024,"Component build property size invalid");
  input.close();ancestors(library.parent_path());trusted(library,false);
+ // Finish host linker work before changing ANDROID_ROOT or loading any
+ // private Bionic dependency, including libpthread_bio.
+ sd_preload_host_properties();
  require(setenv("ANDROID_ROOT",root.c_str(),1)==0&&setenv("SD_BUILD_PROP",properties.c_str(),1)==0,
          "Cannot select component property store");
  // Resolve the copied backend's private dependencies through the component
@@ -60,8 +66,11 @@ int main(int argc,char**argv){try{
   }
  }
  void* handle=dlopen(library.c_str(),RTLD_NOW|RTLD_LOCAL);require(handle!=nullptr,dlerror());
+ setenv("SAILDROID_QUIET_PROPERTY_LOG","1",1);
+ (void)sd_import_host_hardware_properties(handle);
  require(sd_import_host_product_properties(handle)>=0,"Host product property import failed");
  sd_import_host_board_properties(handle);
+ sd_import_host_memory_properties(handle);
  char timezone[92]{};
  require(sd_import_host_timezone_properties(handle,timezone)>=0,"Host timezone import failed");
  auto get=reinterpret_cast<int(*)(const char*,char*)>(dlsym(handle,"bionic___system_property_get"));

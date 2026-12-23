@@ -154,7 +154,7 @@ public final class SipContracts {
         String driver = System.getProperty("saidroid.binder.driver");
         check(SdBridge.configurePrivateBinder(driver == null ? "/home/art/runtime/binder/binder" : driver),
                 "Private Binder configuration failed");
-        check(SdBridge.registerFrameworkNatives() == 101, "Private Binder JNI registration differs");
+        check(SdBridge.registerFrameworkNatives() == 106, "Private Binder JNI registration differs");
         Looper.prepareMainLooper();
         SdAudio.install();
         SdServices.installAll();

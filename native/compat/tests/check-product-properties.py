@@ -31,8 +31,10 @@ PRIVATE = r'''
 #include <string.h>
 static const char *keys[] = {"ro.product.manufacturer", "ro.product.brand", "ro.product.model",
                             "ro.product.name", "ro.product.device", "ro.build.version.sdk",
-                            "ro.build.version.release", "ro.build.tags"};
-static char values[8][92];
+                            "ro.build.version.release", "ro.build.tags",
+                            "dalvik.vm.heapsize", "dalvik.vm.heapgrowthlimit",
+                            "dalvik.vm.heapstartsize", "ro.config.low_ram"};
+static char values[12][92];
 static int calls;
 void reset(void) {
     for (int index = 0; index < 8; ++index) strcpy(values[index], "baseline");
@@ -43,7 +45,7 @@ int bionic___system_property_set(const char *key, const char *value) {
     ++calls;
     const char *fail = getenv("SD_PRODUCT_FAIL_AT");
     if (fail && calls == atoi(fail)) return -1;
-    for (int index = 0; index < 5; ++index) {
+    for (int index = 0; index < 12; ++index) {
         if (!strcmp(key, keys[index])) {
             strcpy(values[index], value);
             return 0;
@@ -64,9 +66,9 @@ def main():
     source = arguments.source or repository / 'native/compat/runtime-hardware-properties.c'
     fields = ('manufacturer', 'brand', 'model', 'name', 'device')
     vendor = dict(zip(('ro.product.vendor.' + name for name in fields),
-                      ('Xiaomi', 'Xiaomi', '21051182G', 'nabu_global', 'nabu')))
+                      ('Vendor', 'Vendor', 'Example Model', 'fixture_global', 'fixture')))
     system = dict(zip(('ro.product.' + name for name in fields),
-                      ('Google', 'google', 'Pixel 3a', 'sargo', 'sargo')))
+                      ('Other', 'other', 'Other Model', 'sibling', 'sibling')))
     with tempfile.TemporaryDirectory(prefix='sd-product-properties-') as temporary:
         root = Path(temporary)
         host_source = root / 'host.c'
@@ -75,7 +77,7 @@ def main():
         private_source.write_text(PRIVATE, encoding='utf-8', newline='\n')
         host, private, helper = (root / name for name in ('host.so', 'private.so', 'helper.so'))
         hardware = root / 'hw-release'
-        hardware.write_text('ID=nabu\nMER_HA_DEVICE=nabu\nNAME="Xiaomi Xiaomi Pad 5"\n')
+        hardware.write_text('ID=fixture\nMER_HA_DEVICE=fixture\nNAME="Vendor Vendor Tablet"\n')
         subprocess.run(['gcc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
                         str(host_source), '-o', str(host)], check=True)
         subprocess.run(['gcc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror',
@@ -96,7 +98,7 @@ def main():
         read.restype = ctypes.c_int
         completed = []
 
-        def exercise(label, properties, expected=None, contents='ID=nabu\nMER_HA_DEVICE=nabu\n'):
+        def exercise(label, properties, expected=None, contents='ID=fixture\nMER_HA_DEVICE=fixture\n'):
             for name in list(os.environ):
                 if name.startswith('ro.product.') or name == 'SD_PRODUCT_FAIL_AT':
                     del os.environ[name]
@@ -120,8 +122,12 @@ def main():
         exercise('complete-system-fallback', current_system, values)
         sibling_vendor = {key.replace('ro.product.', 'ro.product.vendor.'): value for key, value in system.items()}
         exercise('mismatched-vendor-system-fallback', {**sibling_vendor, **current_system}, values)
-        exercise('id-anchor-fallback', vendor, values, 'ID=nabu\n')
-        exercise('quoted-hardware-device', vendor, values, 'ID="nabu"\nMER_HA_DEVICE=\'nabu\'\n')
+        odm = {key.replace('.vendor.', '.odm.'): value for key, value in vendor.items()}
+        odm['ro.product.odm.model'] = os.urandom(6).hex()
+        exercise('odm-before-system', {**sibling_vendor, **odm, **current_system}, list(odm.values()))
+        exercise('vendor-before-odm', {**vendor, **odm, **current_system}, values)
+        exercise('id-anchor-fallback', vendor, values, 'ID=fixture\n')
+        exercise('quoted-hardware-device', vendor, values, 'ID="fixture"\nMER_HA_DEVICE=\'fixture\'\n')
         exercise('missing-all-product-fields', {})
         exercise('unconfirmed-sibling-group', system)
         for field in fields:
@@ -132,14 +138,16 @@ def main():
                  [values[0], values[1], 'x' * 91, values[3], values[4]])
         for label, field, value in (('padded-model', 'model', ' invalid'),
                                     ('control-model', 'model', 'invalid\nname'),
+                                    ('non-ascii-model', 'model', '\u00e9'),
+                                    ('invalid-comma-token', 'name', 'a,b'),
                                     ('oversize-model', 'model', 'x' * 91 + 'y'),
-                                    ('invalid-device-token', 'device', '../nabu'),
-                                    ('invalid-product-token', 'name', 'nabu global')):
+                                    ('invalid-device-token', 'device', '../fixture'),
+                                    ('invalid-product-token', 'name', 'fixture global')):
             properties = dict(vendor)
             properties['ro.product.vendor.' + field] = value
             exercise(label, properties)
-        exercise('invalid-adaptation-anchor', vendor, contents='MER_HA_DEVICE=../nabu\n')
-        exercise('missing-adaptation-anchor', vendor, contents='NAME="Xiaomi Pad 5"\n')
+        exercise('invalid-adaptation-anchor', vendor, contents='MER_HA_DEVICE=../fixture\n')
+        exercise('missing-adaptation-anchor', vendor, contents='NAME="Vendor Tablet"\n')
         exercise('unavailable-reader-setup', {})
         os.environ.update(vendor)
         host.chmod(0o666)
@@ -147,7 +155,7 @@ def main():
         assert read(state._handle) == 0 and state.writes() == 0
         completed.append('untrusted-reader')
         host.chmod(0o755)
-        hardware.write_text('ID=nabu\n')
+        hardware.write_text('ID=fixture\n')
         hardware.chmod(0o666)
         state.reset()
         assert read(state._handle) == 0 and state.writes() == 0
@@ -156,6 +164,15 @@ def main():
         state.reset()
         os.environ['SD_PRODUCT_FAIL_AT'] = '3'
         assert read(state._handle) == -1 and state.writes() == 3
+        del os.environ['SD_PRODUCT_FAIL_AT']
+        os.environ.update(SAILDROID_EFFECTIVE_HEAP_MAX_MB='640',
+                          SAILDROID_EFFECTIVE_HEAP_GROWTH_MB='448',
+                          SAILDROID_EFFECTIVE_HEAP_START_MB='48', SAILDROID_EFFECTIVE_LOW_RAM='true')
+        memory = adapter.sd_import_host_memory_properties
+        memory.argtypes = [ctypes.c_void_p]
+        assert memory(state._handle) == 1
+        assert [state.get(i) for i in range(8, 12)] == [b'640m', b'448m', b'48m', b'true']
+        completed.append('host-effective-heap-overrides')
         bridge = (repository / 'scripts/device/sdbridge.c').read_text(encoding='utf-8')
         command = (repository / 'native/commands/private-getprop.cpp').read_text(encoding='utf-8')
         assert 'if (sd_import_host_product_properties(gh) < 0)' in bridge

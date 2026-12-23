@@ -171,6 +171,7 @@ def main():
             'SdCamera.java': 'public final class SdCamera { public static boolean available() { return Boolean.getBoolean("test.camera"); } }',
             'SdAudio.java': 'public final class SdAudio { public static boolean recordingAvailable() { return Boolean.getBoolean("test.microphone"); } }',
             'SdSipService.java': 'public final class SdSipService { public static boolean available() { return Boolean.getBoolean("test.sip"); } public static void permissionChanged() {} }',
+            'SdGmsPolicy.java': 'public final class SdGmsPolicy { public static final String FAKE_SIGNATURE_PERMISSION = "android.permission.FAKE_PACKAGE_SIGNATURE"; public static boolean isFakeSignatureAllowed(String pkg) { return "com.google.android.gms".equals(pkg) || "com.google.android.gsf".equals(pkg) || "com.android.vending".equals(pkg); } }',
             'RuntimePermissionsProbe.java': PROBE,
         }
         sources = []

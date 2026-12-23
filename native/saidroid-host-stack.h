@@ -154,6 +154,14 @@ static inline int sd_host_has_hybris_egl(void) {
             access("/usr/lib/libhybris-common.so.1", F_OK) == 0) ? 1 : 0;
 }
 
+static inline int sd_host_v4l2_is_raw_ubwc_fourcc(uint32_t pixfmt) {
+    /* Qualcomm MSM VIDC / Iris V4L2 drivers set V4L2_FMT_FLAG_COMPRESSED on
+     * raw tiled UBWC YUV capture formats (Q08C = NV12_UBWC, Q10C = TP10_UBWC),
+     * even though they are decoded raw surfaces rather than bitstream codecs. */
+    return pixfmt == v4l2_fourcc('Q', '0', '8', 'C') ||
+           pixfmt == v4l2_fourcc('Q', '1', '0', 'C');
+}
+
 static inline int sd_host_v4l2_has_compressed_fmt(int fd, uint32_t buf_type) {
     struct v4l2_fmtdesc fmt;
     for (uint32_t idx = 0; idx < 64; ++idx) {
@@ -161,7 +169,10 @@ static inline int sd_host_v4l2_has_compressed_fmt(int fd, uint32_t buf_type) {
         fmt.index = idx;
         fmt.type = buf_type;
         if (ioctl(fd, VIDIOC_ENUM_FMT, &fmt) < 0) break;
-        if ((fmt.flags & V4L2_FMT_FLAG_COMPRESSED) != 0) return 1;
+        if ((fmt.flags & V4L2_FMT_FLAG_COMPRESSED) != 0 &&
+            !sd_host_v4l2_is_raw_ubwc_fourcc(fmt.pixelformat)) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -240,7 +251,7 @@ static inline int sd_host_has_v4l2_m2m_codec(int is_encoder, int require_rw) {
     }
     closedir(d);
     if (!found && !require_rw) {
-        /* Fallback for udev-created /dev/video/* symlinks when sysfs name is empty
+        /* Fallback for udev-created /dev/video/ symlinks when sysfs name is empty
          * and the calling user lacks direct RW permission on the video node. */
         DIR *vd = opendir("/dev/video");
         if (vd) {

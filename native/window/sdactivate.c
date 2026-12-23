@@ -50,8 +50,9 @@ static void *serve(void *unused){
         if(!strcmp(command,"activate\n"))reply=activate_window()?"requested\n":"unsupported\n";
         else if(!strcmp(command,"close\n"))reply=close_window()?"closing\n":"unsupported\n";
         else if(!strcmp(command,"dump\n"))reply=dump_threads&&dump_threads()?"requested\n":"unsupported\n";
-        else if(!strcmp(command,"frame-timing on\n")){if(gpu_timing_cb){gpu_timing_cb(1);reply="enabled\n";}else reply="unsupported\n";}
-        else if(!strcmp(command,"frame-timing off\n")){if(gpu_timing_cb){gpu_timing_cb(0);reply="disabled\n";}else reply="unsupported\n";}
+        else if(!strcmp(command,"frame-timing on\n")||!strcmp(command,"timing on\n")){if(gpu_timing_cb){gpu_timing_cb(1);reply="enabled\n";}else reply="unsupported\n";}
+        else if(!strcmp(command,"frame-timing off\n")||!strcmp(command,"timing off\n")){if(gpu_timing_cb){gpu_timing_cb(0);reply="disabled\n";}else reply="unsupported\n";}
+        else if(!strcmp(command,"frame-timing dump\n")||!strcmp(command,"timing dump\n")){if(gpu_timing_cb){gpu_timing_cb(2);reply="dumped\n";}else reply="unsupported\n";}
         else if(used>6&&!strncmp(command,"trim ",5)&&command[used-1]=='\n'&&!memchr(command,'\n',used-1)){
             command[used-1]=0;
             char *endp=NULL;

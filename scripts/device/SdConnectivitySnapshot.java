@@ -16,7 +16,9 @@ final class SdConnectivitySnapshot {
         }
         NetworkInfo info(){
             String label=type==ConnectivityManager.TYPE_WIFI?"WIFI":type==ConnectivityManager.TYPE_MOBILE?"MOBILE":type==ConnectivityManager.TYPE_ETHERNET?"ETHERNET":"UNKNOWN";
-            NetworkInfo v=new NetworkInfo(type,0,label,"");v.setIsAvailable(true);v.setDetailedState(capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)?NetworkInfo.DetailedState.CONNECTED:NetworkInfo.DetailedState.SUSPENDED,null,name);return v;
+            int subtype=type==ConnectivityManager.TYPE_MOBILE?13:0;
+            String subtypeLabel=type==ConnectivityManager.TYPE_MOBILE?"LTE":"";
+            NetworkInfo v=new NetworkInfo(type,subtype,label,subtypeLabel);v.setIsAvailable(true);v.setDetailedState(capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)?NetworkInfo.DetailedState.CONNECTED:NetworkInfo.DetailedState.SUSPENDED,null,name);return v;
         }
     }
     static final class Identities {
@@ -77,7 +79,7 @@ final class SdConnectivitySnapshot {
         return true;
     }
     private static final class Draft {
-        int index,type,id;String key,name;boolean known,metered;LinkProperties lp=new LinkProperties();NetworkCapabilities caps=new NetworkCapabilities();
+        int index,type,id;String key,name;boolean known,metered,hasDefault;LinkProperties lp=new LinkProperties();NetworkCapabilities caps=new NetworkCapabilities();
     }
     private static final class ParsedRoute implements Comparable<ParsedRoute> {
         final int family,table,type,oif,prefix,metric,sourcePrefix,tos;
@@ -188,23 +190,28 @@ final class SdConnectivitySnapshot {
                     JSONArray domains=bounded(service,"domains",64);List<String>names=new ArrayList<String>();
                     for(int j=0;j<domains.length();j++){String domain=domains.getString(j);if(!isValidDomain(domain))throw new IOException("Unsupported DNS search domain");names.add(domain);}
                     if(!names.isEmpty())d.lp.setDomains(String.join(" ",names));
+                    String proxyHost=service.optString("proxyHost","");
+                    int proxyPort=service.optInt("proxyPort",0);
+                    String proxyExcludes=service.optString("proxyExcludes","");
+                    if(!proxyHost.isEmpty()&&proxyPort>0&&proxyPort<=65535){
+                        d.lp.setHttpProxy(new ProxyInfo(proxyHost,proxyPort,proxyExcludes.isEmpty()?"localhost,127.0.0.1,::1":proxyExcludes));
+                    }
                 }
                 drafts.put(index,d);
             }
             Map<Integer,Integer>defaultIndex=new HashMap<Integer,Integer>(),bestMetric=new HashMap<Integer,Integer>(),bestTable=new HashMap<Integer,Integer>();
-            Set<Integer>anyDefaultInterfaces=new HashSet<Integer>();
             ParsedRoute[] orderedRoutes=new ParsedRoute[ra.length()];
             for(int i=0;i<ra.length();i++)orderedRoutes[i]=new ParsedRoute(ra.getJSONObject(i));
             Arrays.sort(orderedRoutes);
             for(ParsedRoute r:orderedRoutes){
                 int family=r.family,table=r.table;if(family!=2&&family!=10)continue;
-                if(table!=255&&r.prefix==0&&r.type==1)anyDefaultInterfaces.add(r.oif);
                 if(table!=254&&table!=253)continue;
                 if(r.multipath||r.sourcePrefix!=0||r.tos!=0)throw new IOException("Unsupported host route selection");
                 int kind=r.type,index=r.oif,prefix=r.prefix;Draft d=drafts.get(index);
                 if(d!=null&&(kind==1||kind==7||kind==9)){
                     String destination=r.destination.length()==0?(family==2?"0.0.0.0":"::"):r.destination;
                     String gateway=r.gateway;d.lp.addRoute(new RouteInfo(new IpPrefix(numeric(destination,index),prefix),gateway.length()==0?null:numeric(gateway,index),d.name,kind));
+                    if(kind==1&&prefix==0)d.hasDefault=true;
                 }
                 if(prefix!=0)continue;
                 // Unsupported blocking/default forms prevent a guessed usable default.
@@ -224,8 +231,8 @@ final class SdConnectivitySnapshot {
             if(selected!=null){Draft d=drafts.get(selected);if(d.type==ConnectivityManager.TYPE_NONE)throw new IOException("Unsupported default link transport");d.caps.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);}
             Map<Integer,Draft>exposedDrafts=new LinkedHashMap<Integer,Draft>();
             for(Draft d:drafts.values()){
-                boolean isSelected=selected!=null&&selected==d.index;
-                if(isSelected||(anyDefaultInterfaces.contains(d.index)&&d.type!=ConnectivityManager.TYPE_NONE))exposedDrafts.put(d.index,d);
+                // A listener must see the same default route that admitted the link.
+                if(d.hasDefault&&d.type!=ConnectivityManager.TYPE_NONE)exposedDrafts.put(d.index,d);
             }
             Map<String,Integer>wanted=new HashMap<String,Integer>();for(Draft d:exposedDrafts.values())wanted.put(d.key,d.index);
             Map<String,Integer>ids=identities.assign(wanted);Map<Integer,Link>result=new LinkedHashMap<Integer,Link>();Integer active=null;

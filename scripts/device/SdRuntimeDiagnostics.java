@@ -436,7 +436,10 @@ public final class SdRuntimeDiagnostics {
         Runnable task = new Runnable() {
             @Override public void run() {
                 try {
-                    if (payload.startsWith("notif_click:")) {
+                    if ("open_main".equals(payload)) {
+                        Class<?> cls = Class.forName("SdActivityHost");
+                        cls.getMethod("promoteHeadlessToUi").invoke(null);
+                    } else if (payload.startsWith("notif_click:")) {
                         String key = payload.substring("notif_click:".length());
                         Class<?> cls = Class.forName("SdNotificationPolicy");
                         cls.getMethod("onHostNotificationClicked", String.class).invoke(null, key);

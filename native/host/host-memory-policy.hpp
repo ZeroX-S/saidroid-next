@@ -2,6 +2,7 @@
 /* Dynamic device RAM + Swap adaptive memory policy shared across SailDroid host
  * entry (ART heap sizing) and host manager (Zygote admission & background reclaim). */
 
+#include "../heap-policy.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -17,7 +18,7 @@ struct SdMemInfo {
   bool valid = false;
 
   int64_t swap_credit_total_mb() const {
-    return std::min(swap_total_mb / 2, ram_total_mb / 2);
+    return sd_swap_credit_mb(ram_total_mb, swap_total_mb);
   }
   int64_t effective_total_mb() const {
     return ram_total_mb + swap_credit_total_mb();
@@ -83,100 +84,22 @@ static inline SdMemInfo sd_read_meminfo() {
   return sd_read_meminfo_from("/proc/meminfo");
 }
 
-struct SdArtHeapPolicy {
-  int initial_mb = 96;
-  int min_free_mb = 12;
-  int max_free_mb = 64;
-  int max_mb = 512;
-  int growth_limit_mb = 384;
-  double target_utilization = 0.75;
-  bool low_ram = false;
+struct SdArtHeapPolicy : SdHeapSettings {
+  SdArtHeapPolicy() : SdHeapSettings(sd_default_heap()) {}
   int64_t ram_total_mb = 0;
   int64_t swap_total_mb = 0;
   int64_t effective_total_mb = 0;
-  const char *source = "default";
 };
-
-static inline int sd_parse_env_int(const char *name, int fallback) {
-  const char *raw = getenv(name);
-  if (!raw || !*raw)
-    return fallback;
-  char *end = nullptr;
-  long v = strtol(raw, &end, 10);
-  if (!end || *end != '\0')
-    return fallback;
-  return static_cast<int>(v);
-}
 
 static inline SdArtHeapPolicy sd_compute_art_heap_policy(
     const SdMemInfo &mem, const SdArtHeapPolicy &baseline,
     bool allow_dynamic = true) {
-  SdArtHeapPolicy out = baseline;
+  SdArtHeapPolicy out;
+  static_cast<SdHeapSettings &>(out) = sd_heap_policy(
+      baseline, mem.ram_total_mb, mem.swap_total_mb, allow_dynamic && mem.valid);
   out.ram_total_mb = mem.ram_total_mb;
   out.swap_total_mb = mem.swap_total_mb;
   out.effective_total_mb = mem.effective_total_mb();
-
-  const char *mode_env = getenv("SAILDROID_HEAP_POLICY");
-  bool static_requested = (mode_env && !strcmp(mode_env, "static"));
-
-  if (allow_dynamic && !static_requested && mem.valid) {
-    int64_t eff = mem.effective_total_mb();
-    if (eff < 2500) {
-      out.initial_mb = 32;
-      out.min_free_mb = 4;
-      out.max_free_mb = 16;
-      out.max_mb = 256;
-      out.target_utilization = 0.80;
-    } else if (eff < 3400) {
-      out.initial_mb = 48;
-      out.min_free_mb = 6;
-      out.max_free_mb = 24;
-      out.max_mb = 384;
-      out.target_utilization = 0.78;
-    } else if (eff < 5200) {
-      out.initial_mb = 64;
-      out.min_free_mb = 8;
-      out.max_free_mb = 32;
-      out.max_mb = 512;
-      out.target_utilization = 0.75;
-    } else {
-      // ART 9 (API 28) requires contiguous low_4gb mappings for its main and
-      // secondary heap spaces; capping max_mb at 512MB matches standard Android
-      // largeHeap limits and avoids low_4gb exhaustion on 8GB/12GB devices.
-      out.initial_mb = 96;
-      out.min_free_mb = 12;
-      out.max_free_mb = 48;
-      out.max_mb = 512;
-      out.target_utilization = 0.75;
-    }
-    if (!mem.has_swap()) {
-      // Without swap/zram cushion, keep ART free-heap margins tighter so unused
-      // Java heap returns to Linux promptly instead of triggering OOM kills.
-      out.max_free_mb = std::max(out.min_free_mb, (out.max_free_mb * 3) / 4);
-      out.target_utilization = std::min(0.85, out.target_utilization + 0.03);
-    }
-    out.low_ram = (eff <= 2200);
-    out.source = "dynamic-meminfo";
-  }
-
-  int env_max = sd_parse_env_int("SAILDROID_HEAP_MAX_MB", 0);
-  if (env_max >= 128 && env_max <= 2048) {
-    out.max_mb = env_max;
-    out.source = "env-override";
-  }
-  int env_init = sd_parse_env_int("SAILDROID_HEAP_INITIAL_MB", 0);
-  if (env_init >= 8 && env_init <= 256) {
-    out.initial_mb = env_init;
-  }
-
-  out.max_mb = std::clamp(out.max_mb, 128, 2048);
-  out.initial_mb = std::clamp(out.initial_mb, 2, std::min(256, out.max_mb));
-  out.min_free_mb = std::clamp(out.min_free_mb, 1, 64);
-  out.max_free_mb = std::clamp(out.max_free_mb, out.min_free_mb, 128);
-  out.target_utilization = std::clamp(out.target_utilization, 0.10, 0.95);
-  out.growth_limit_mb = (out.max_mb <= 512)
-                            ? out.max_mb
-                            : std::max(512, (out.max_mb * 3) / 4);
   return out;
 }
 

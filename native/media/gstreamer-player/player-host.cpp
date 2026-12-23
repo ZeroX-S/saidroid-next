@@ -222,8 +222,7 @@ static std::once_flag gstreamer_once;
 static bool gstreamer_ready=false;
 static bool ensure_gstreamer(JNIEnv*e){
  std::call_once(gstreamer_once,[]{
-  GError*error=nullptr;
-  if(!gst_init_check(nullptr,nullptr,&error)){fprintf(stderr,"SDMEDIA=init_error|message=%s\n",error?error->message:"");g_clear_error(&error);return;}
+  if (!sd_host_gst_ready()) return;
   auto rank_decoder=[](const char *name, guint rank) {
    GstPluginFeature *feature=gst_registry_find_feature(gst_registry_get(),name,GST_TYPE_ELEMENT_FACTORY);
    if(!feature)return;
@@ -249,6 +248,11 @@ static bool ensure_gstreamer(JNIEnv*e){
   bool hw_droid_vdec = broker_hw_vdec || hybris_hw_vdec ||
                        (allow_hw && enable_droid && !strcmp(enable_droid, "1"));
   rank_decoder("droidvdec", hw_droid_vdec ? (GST_RANK_PRIMARY + 200) : GST_RANK_NONE);
+  if (allow_hw) {
+   const char *v4l2_decs[]={"v4l2h264dec","v4l2h265dec","v4l2vp8dec","v4l2vp9dec",
+                            "v4l2slh264dec","v4l2slh265dec","v4l2slvp8dec","v4l2slvp9dec"};
+   for(const auto *name:v4l2_decs)rank_decoder(name,GST_RANK_PRIMARY+150);
+  }
   const char *decoders[]={"avdec_h264","avdec_h265","de265dec","avdec_mpeg4","avdec_aac",
                           "avdec_vp8","avdec_vp9","vp8dec","vp9dec"};
   for(const auto *name:decoders)rank_decoder(name,GST_RANK_PRIMARY+100);

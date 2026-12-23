@@ -57,6 +57,8 @@ public final class SdKeystoreService extends IKeystoreService.Stub {
     private static native byte[] nativeFinish(
             long handle, int[] tags, long[] nums, byte[][] blobs, byte[] input, byte[] signature);
     private static native int nativeAbort(long handle);
+    private static native byte[][] nativeAttestKey(
+            String alias, int[] tags, long[] nums, byte[][] blobs, int[] rcOut);
 
     private SdKeystoreService() {}
 
@@ -255,7 +257,7 @@ public final class SdKeystoreService extends IKeystoreService.Stub {
     }
 
     @Override public int getState(int userId) {
-        return ensureInitialized() ? KeyStore.NO_ERROR : KeyStore.SYSTEM_ERROR;
+        return ensureInitialized() ? KeyStore.NO_ERROR : KeyStore.UNINITIALIZED;
     }
 
     @Override public byte[] get(String name, int uid) {
@@ -446,8 +448,89 @@ public final class SdKeystoreService extends IKeystoreService.Stub {
     @Override public int addAuthToken(byte[] authToken) { return KeyStore.NO_ERROR; }
     @Override public int onUserAdded(int userId, int parentId) { return KeyStore.NO_ERROR; }
     @Override public int onUserRemoved(int userId) { return KeyStore.NO_ERROR; }
+    private static byte[] derTlv(int tag, byte[] body) {
+        int len = body != null ? body.length : 0;
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(len + 6);
+        bos.write(tag);
+        if (len < 128) {
+            bos.write(len);
+        } else if (len < 256) {
+            bos.write(0x81);
+            bos.write(len);
+        } else {
+            bos.write(0x82);
+            bos.write((len >> 8) & 0xff);
+            bos.write(len & 0xff);
+        }
+        if (len > 0) bos.write(body, 0, len);
+        return bos.toByteArray();
+    }
+
+    private static byte[] buildDefaultAttestationAppId() {
+        try {
+            String pkg = System.getProperty("saidroid.package", "");
+            if (pkg == null || pkg.isEmpty()) pkg = "android";
+            byte[] pkgBytes = pkg.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            long versionCode = 1L;
+            try {
+                String vc = System.getProperty("saidroid.version.code", "1");
+                if (vc != null && !vc.isEmpty()) versionCode = Math.max(1L, Long.parseLong(vc));
+            } catch (Throwable ignored) {
+            }
+            byte[] verInt = new BigInteger(Long.toString(versionCode)).toByteArray();
+            byte[] pkgInfo = new byte[derTlv(0x04, pkgBytes).length + derTlv(0x02, verInt).length];
+            byte[] p1 = derTlv(0x04, pkgBytes);
+            byte[] p2 = derTlv(0x02, verInt);
+            System.arraycopy(p1, 0, pkgInfo, 0, p1.length);
+            System.arraycopy(p2, 0, pkgInfo, p1.length, p2.length);
+            byte[] pkgSet = derTlv(0x31, derTlv(0x30, pkgInfo));
+            java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] sigDigest = sha.digest(pkgBytes);
+            byte[] sigSet = derTlv(0x31, derTlv(0x04, sigDigest));
+            byte[] seqBody = new byte[pkgSet.length + sigSet.length];
+            System.arraycopy(pkgSet, 0, seqBody, 0, pkgSet.length);
+            System.arraycopy(sigSet, 0, seqBody, pkgSet.length, sigSet.length);
+            return derTlv(0x30, seqBody);
+        } catch (Throwable ignored) {
+            return new byte[0];
+        }
+    }
+
+    private static final int KM_TAG_ATTESTATION_APPLICATION_ID = KeymasterDefs.KM_BYTES | 709;
+
     @Override public int attestKey(String alias, KeymasterArguments params, KeymasterCertificateChain outChain) {
-        return KeymasterDefs.KM_ERROR_UNIMPLEMENTED;
+        if (!ensureInitialized() || alias == null || outChain == null) return KeyStore.SYSTEM_ERROR;
+        KeymasterArguments effective = params != null ? params : new KeymasterArguments();
+        if (effective.getBytes(KM_TAG_ATTESTATION_APPLICATION_ID, null) == null) {
+            byte[] appId = buildDefaultAttestationAppId();
+            if (appId.length > 0) {
+                effective.addBytes(KM_TAG_ATTESTATION_APPLICATION_ID, appId);
+            }
+        }
+        FlatTags ft = flatten(effective);
+        int[] rcOut = new int[]{KeyStore.SYSTEM_ERROR};
+        byte[][] certs = nativeAttestKey(alias, ft.tags, ft.nums, ft.blobs, rcOut);
+        if (rcOut[0] == KeyStore.NO_ERROR && certs != null && certs.length > 0) {
+            List<byte[]> list = new ArrayList<byte[]>(certs.length);
+            for (byte[] c : certs) {
+                if (c != null) list.add(c);
+            }
+            try {
+                Field f = KeymasterCertificateChain.class.getDeclaredField("mCertificates");
+                f.setAccessible(true);
+                f.set(outChain, list);
+            } catch (Throwable failure) {
+                Parcel p = Parcel.obtain();
+                try {
+                    new KeymasterCertificateChain(list).writeToParcel(p, 0);
+                    p.setDataPosition(0);
+                    outChain.readFromParcel(p);
+                } finally {
+                    p.recycle();
+                }
+            }
+        }
+        return rcOut[0];
     }
     @Override public int attestDeviceIds(KeymasterArguments params, KeymasterCertificateChain outChain) {
         return KeyStore.CANNOT_ATTEST_IDS;

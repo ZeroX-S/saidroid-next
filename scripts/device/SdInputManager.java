@@ -31,15 +31,26 @@ public final class SdInputManager implements InvocationHandler {
             String normal=",.`-=[]\\;'/",upper="<>~_+{}|:\"?";
             for(int i=0;i<codes.length;i++)key(codes[i],normal.charAt(i),upper.charAt(i));
             for(int code:new int[]{KeyEvent.KEYCODE_DEL,KeyEvent.KEYCODE_FORWARD_DEL,KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_SHIFT_LEFT,KeyEvent.KEYCODE_SHIFT_RIGHT,KeyEvent.KEYCODE_CTRL_LEFT,KeyEvent.KEYCODE_CTRL_RIGHT,KeyEvent.KEYCODE_ALT_LEFT,KeyEvent.KEYCODE_ALT_RIGHT})key(code,0,0);
-            KeyCharacterMap map=characterMap();
-            Constructor<InputDevice> constructor=InputDevice.class.getDeclaredConstructor(int.class,int.class,int.class,String.class,int.class,int.class,String.class,boolean.class,int.class,int.class,KeyCharacterMap.class,boolean.class,boolean.class,boolean.class);
-            constructor.setAccessible(true);
-            keyboard=constructor.newInstance(-1,1,0,"Sailfish virtual keyboard",0,0,"saildroid:maliit",false,InputDevice.SOURCE_KEYBOARD,InputDevice.KEYBOARD_TYPE_ALPHABETIC,map,false,false,false);
-            touch=constructor.newInstance(0,1,0,"Sailfish touch bridge",0,0,"saildroid:wayland-touch",false,InputDevice.SOURCE_TOUCHSCREEN,InputDevice.KEYBOARD_TYPE_NONE,map,false,false,false);
+            Devices devices = new Devices(characterMap());
+            keyboard = devices.keyboard;
+            touch = devices.touch;
         }catch(Exception error){throw new ExceptionInInitializerError(error);}
         service=(IInputManager)Proxy.newProxyInstance(IInputManager.class.getClassLoader(),new Class<?>[]{IInputManager.class},this);
         binder.attachInterface(service,"android.hardware.input.IInputManager");
     }
+    /** Construct the public descriptors independently of Binder registration. */
+    static final class Devices {
+        static final String DESCRIPTION = "Android input devices";
+        final InputDevice keyboard, touch;
+
+        Devices(KeyCharacterMap map) throws ReflectiveOperationException {
+            Constructor<InputDevice> constructor=InputDevice.class.getDeclaredConstructor(int.class,int.class,int.class,String.class,int.class,int.class,String.class,boolean.class,int.class,int.class,KeyCharacterMap.class,boolean.class,boolean.class,boolean.class);
+            constructor.setAccessible(true);
+            keyboard=constructor.newInstance(-1,1,0,"Virtual",0,0,"virtual-keyboard",false,InputDevice.SOURCE_KEYBOARD,InputDevice.KEYBOARD_TYPE_ALPHABETIC,map,false,false,false);
+            touch=constructor.newInstance(0,1,0,"touchscreen",0,0,"touchscreen-0",false,InputDevice.SOURCE_TOUCHSCREEN,InputDevice.KEYBOARD_TYPE_NONE,map,false,false,false);
+        }
+    }
+
     private void key(int code,int normal,int shift){keys.put(code,new int[]{normal,shift});}
     private static void behavior(Parcel p,int meta,int value){p.writeInt(1);p.writeInt(meta);p.writeInt(value);p.writeInt(0);p.writeInt(0);}
     private KeyCharacterMap characterMap(){
@@ -62,7 +73,7 @@ public final class SdInputManager implements InvocationHandler {
     @Override public synchronized Object invoke(Object proxy,Method method,Object[] args)throws Throwable{
         String name=method.getName();
         if(name.equals("asBinder"))return binder;
-        if(name.equals("toString"))return "Sailfish bridged input devices";
+        if(name.equals("toString"))return Devices.DESCRIPTION;
         if(name.equals("hashCode"))return System.identityHashCode(proxy);
         if(name.equals("equals"))return proxy==args[0];
         if(name.equals("getInputDeviceIds"))return new int[]{-1,0};

@@ -128,7 +128,7 @@ def run(root, framework, r8, output, repository):
         if before[relative] != expected:
             raise ValueError('Public API native input differs: ' + relative)
     result = dict(passed=False, api=runtime['api'], uid=pwd.getpwnam('nobody').pw_uid,
-                  framework_registrations_expected=101 if runtime['api'] == 28 else 104,
+                  framework_registrations_expected=106 if runtime['api'] == 28 else 104,
                   runtime_inputs=before, aosp_sources=manifest,
                   aosp_source_checks=source_checks, groups=[])
     work = Path(tempfile.mkdtemp(prefix='saildroid-compat-', dir='/var/tmp'))

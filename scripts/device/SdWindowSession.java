@@ -48,6 +48,7 @@ public final class SdWindowSession implements InvocationHandler {
     private boolean focused,everFocused;
     private boolean everVisible,hostSurfaceVisible=true;
     private boolean hostInteractive=true,hostLocked;
+    private boolean keepScreenOnActive;
     private boolean hasShowWhenLockedLocked(){
         for(Window w:windows.values()){
             if(w.visibility==View.VISIBLE&&(w.attributes.flags&WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)!=0)return true;
@@ -56,6 +57,33 @@ public final class SdWindowSession implements InvocationHandler {
     }
     private boolean isScreenAwakeLocked(){return hostInteractive&&(!hostLocked||hasShowWhenLockedLocked());}
     private boolean isEffectiveVisibleLocked(){return hostSurfaceVisible&&isScreenAwakeLocked();}
+    private boolean computeKeepScreenOnLocked(){
+        if(!isEffectiveVisibleLocked()||windows.isEmpty())return false;
+        ArrayList<Window> ordered=orderedWindows();
+        int minW=Math.max(1,SdDisplayShim.WIDTH-FULLSCREEN_TOLERANCE_PX);
+        int minH=Math.max(1,SdDisplayShim.HEIGHT-FULLSCREEN_TOLERANCE_PX);
+        int opaqueRank=Integer.MIN_VALUE;
+        for(int i=ordered.size()-1;i>=0;i--){
+            Window w=ordered.get(i);
+            if(w.visibility!=View.VISIBLE)continue;
+            IBinder tok=globalWindowBand(w)>0?null:owningActivityToken(w);
+            if(tok!=null&&exitingActivities.contains(tok))continue;
+            int rank=globalWindowBand(w)>0?Integer.MAX_VALUE:activityStackRank(w);
+            if(opaqueRank!=Integer.MIN_VALUE&&rank<opaqueRank)break;
+            if((w.attributes.flags&WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)!=0)return true;
+            if(globalWindowBand(w)==0&&opaqueRank==Integer.MIN_VALUE&&isOpaqueFullscreen(w,minW,minH)){
+                opaqueRank=rank;
+            }
+        }
+        return false;
+    }
+    private void syncKeepScreenOnLocked(){
+        boolean want=computeKeepScreenOnLocked();
+        if(want==keepScreenOnActive)return;
+        keepScreenOnActive=want;
+        System.err.println("SDWINDOW=keep_screen_on|active="+want);
+        SdPower.setWindowKeepScreenOn(want);
+    }
     private Window gesture;
     private boolean deferredEdgeDown;
     private long deferredEdgeDownSeq;
@@ -331,6 +359,7 @@ public final class SdWindowSession implements InvocationHandler {
             try{instance.updateFocus();}
             catch(android.os.RemoteException failure){throw new IllegalStateException(failure);}
             instance.syncStatusBar();
+            instance.syncKeepScreenOnLocked();
         }
     }
     public static void clearActivityExiting(IBinder activityToken){
@@ -338,6 +367,7 @@ public final class SdWindowSession implements InvocationHandler {
             if(instance.exitingActivities.remove(activityToken)){
                 instance.cachedOrderedWindows=null;
                 instance.syncStatusBar();
+                instance.syncKeepScreenOnLocked();
             }
         }
     }
@@ -483,6 +513,7 @@ public final class SdWindowSession implements InvocationHandler {
         w.id=createId(w);windows.put(client.asBinder(),w);cachedOrderedWindows=null;cachedClientArray=null;updateLayers();
         updateFocus();
         syncStatusBar();
+        syncKeepScreenOnLocked();
         SdViewRepair.markDirty();
         System.err.println("SDWINDOW_SESSION=added|title="+w.attributes.getTitle());
         return 2|(touchMode?1:0); // ADD_FLAG_APP_VISIBLE and actual touch-mode state.
@@ -572,6 +603,46 @@ public final class SdWindowSession implements InvocationHandler {
             SdSurfaceViews.syncChildren(w.surface);
             z+=WINDOW_Z_STEP;
         }
+        notifyWebViewStackChanged();
+    }
+    private static void notifyWebViewStackChanged(){
+        try{
+            Class<?> cls=Class.forName("SdWebViewProvider");
+            cls.getMethod("notifyWindowStackChanged").invoke(null);
+        }catch(Throwable ignored){}
+    }
+    /** True if any other visible window (Dialog, PopupWindow, IME, Toast, sub-window)
+     *  is stacked above the window containing {@code view}, or if Maliit IME is open. */
+    static boolean hasOverlayAbove(android.view.View view){
+        if(view==null)return false;
+        if(imeVisible())return true;
+        android.view.View root=view.getRootView();
+        if(root==null)return false;
+        SdWindowSession inst=instance;
+        if(inst==null)return false;
+        synchronized(inst){
+            if(inst.windows.size()<=1)return false;
+            ArrayList<Window> ordered=inst.orderedWindows();
+            int hostIdx=-1;
+            for(int i=0;i<ordered.size();i++){
+                Window w=ordered.get(i);
+                android.view.View wRoot=SdViewDump.windowView(w.client);
+                if(wRoot==root){hostIdx=i;break;}
+            }
+            if(hostIdx<0)return false;
+            for(int i=hostIdx+1;i<ordered.size();i++){
+                Window above=ordered.get(i);
+                if(above.visibility==View.VISIBLE)return true;
+            }
+            return false;
+        }
+    }
+    private static boolean imeVisible(){
+        SdWindowSession inst=instance;
+        if(inst==null)return false;
+        synchronized(inst){
+            return inst.keyboardHeight>0;
+        }
     }
     private Window top(){Window result=null;for(Window w:orderedWindows())if(w.visibility==View.VISIBLE&&(w.attributes.flags&WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)==0)result=w;return result;}
     private Window touchTarget(float x,float y){
@@ -643,7 +714,7 @@ public final class SdWindowSession implements InvocationHandler {
         return computed;
     }
     private static int computeTopStatusInset(Window w){
-        if(SdDisplayShim.isLandscape())return 0;
+        if(SdDisplayShim.isLandscape()||SdUiModeManager.isCarMode())return 0;
         int type=w.attributes.type;
         if(type!=WindowManager.LayoutParams.TYPE_BASE_APPLICATION
                 &&type!=WindowManager.LayoutParams.TYPE_APPLICATION
@@ -677,8 +748,8 @@ public final class SdWindowSession implements InvocationHandler {
         View controllerView=null;
         Window activeController=null;
         int barW=SdDisplayShim.WIDTH;
-        int barH=SdDisplayShim.isLandscape()?0:statusBarHeightPx();
-        if(isEffectiveVisibleLocked()&&!SdDisplayShim.isLandscape()&&barW>0&&barH>0){
+        int barH=(SdDisplayShim.isLandscape()||SdUiModeManager.isCarMode())?0:statusBarHeightPx();
+        if(isEffectiveVisibleLocked()&&!SdDisplayShim.isLandscape()&&!SdUiModeManager.isCarMode()&&barW>0&&barH>0){
             ArrayList<Window> ordered=orderedWindows();
             int minW=Math.max(1,SdDisplayShim.WIDTH-FULLSCREEN_TOLERANCE_PX);
             int minH=(SdDisplayShim.HEIGHT*3)/4;
@@ -899,6 +970,7 @@ public final class SdWindowSession implements InvocationHandler {
         // during relayout. Deliver focus after that visibility transition.
         updateFocus();
         syncStatusBar();
+        syncKeepScreenOnLocked();
         if(resized)SdViewRepair.markDirty();
         return (firstDraw?WindowManagerGlobal.RELAYOUT_RES_FIRST_TIME:0)
                 | (surfaceChanged?WindowManagerGlobal.RELAYOUT_RES_SURFACE_CHANGED:0)
@@ -922,7 +994,7 @@ public final class SdWindowSession implements InvocationHandler {
                 if(gesture==w)deliver(MotionEvent.ACTION_CANCEL,0,0,0,System.nanoTime());
                 windows.remove(w.client.asBinder());cachedOrderedWindows=null;cachedClientArray=null;
                 if(w.sender!=null)w.sender.dispose();if(w.channel!=null)w.channel.dispose();
-                SdSurfaceStore.remove(w.surface);SdSurfaceViews.syncChildren(w.surface);updateLayers();updateFocus();syncStatusBar();return null;
+                SdSurfaceStore.remove(w.surface);SdSurfaceViews.syncChildren(w.surface);updateLayers();updateFocus();syncStatusBar();syncKeepScreenOnLocked();return null;
             }
             case "getInTouchMode":return touchMode;
             case "setInTouchMode":{setInTouchMode((Boolean)a[0]);return null;}
@@ -1043,6 +1115,7 @@ public final class SdWindowSession implements InvocationHandler {
             }
             SdViewRepair.markDirty();
             instance.syncStatusBar();
+            instance.syncKeepScreenOnLocked();
         }
     }
     public static void imeHeight(int height) throws android.os.RemoteException {
@@ -1087,6 +1160,7 @@ public final class SdWindowSession implements InvocationHandler {
                     SdDisplayShim.DISPLAY_ID, cutout);
             }
         }
+        notifyWebViewStackChanged();
     }
     public static void visibility(int value){
         boolean visible=!isBackgroundVisibility(value);
@@ -1102,7 +1176,10 @@ public final class SdWindowSession implements InvocationHandler {
             instance.hostSurfaceVisible=visible;
             effectiveVisible=instance.isEffectiveVisibleLocked();
             effectiveChanged=(wasEffective!=effectiveVisible);
-            if(surfaceChanged||effectiveChanged)instance.syncStatusBar();
+            if(surfaceChanged||effectiveChanged){
+                instance.syncStatusBar();
+                instance.syncKeepScreenOnLocked();
+            }
             if(effectiveChanged&&!instance.windows.isEmpty()){
                 int n=instance.windows.size();
                 snapClients=new IWindow[n];
@@ -1167,7 +1244,10 @@ public final class SdWindowSession implements InvocationHandler {
             effectiveChanged=(wasEffective!=effectiveVisible);
             focusedNow=instance.focused&&instance.isScreenAwakeLocked();
             if(!stateChanged&&!effectiveChanged)return;
-            if(effectiveChanged)instance.syncStatusBar();
+            if(effectiveChanged){
+                instance.syncStatusBar();
+                instance.syncKeepScreenOnLocked();
+            }
             if(effectiveChanged&&!instance.windows.isEmpty()){
                 int n=instance.windows.size();
                 snapClients=new IWindow[n];
@@ -1231,6 +1311,7 @@ public final class SdWindowSession implements InvocationHandler {
                 if(!instance.everVisible&&!instance.hostSurfaceVisible){
                     instance.hostSurfaceVisible=true;
                     instance.syncStatusBar();
+                    instance.syncKeepScreenOnLocked();
                 }
                 notifyVisibility=instance.isScreenAwakeLocked();
             }
@@ -1239,6 +1320,7 @@ public final class SdWindowSession implements InvocationHandler {
                 if(instance.hostSurfaceVisible){
                     instance.hostSurfaceVisible=false;
                     instance.syncStatusBar();
+                    instance.syncKeepScreenOnLocked();
                 }
             }
             imeFocus=active&&instance.isScreenAwakeLocked();

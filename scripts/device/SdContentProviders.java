@@ -16,9 +16,13 @@ public final class SdContentProviders {
     private static ContentProviderHolder downloads;
     private static ContentProviderHolder media;
     private static ContentProviderHolder documents;
+    private static ContentProviderHolder clipboard;
     private static final java.util.HashMap<String,ContentProviderHolder> providers=new java.util.HashMap<String,ContentProviderHolder>();
+    private static String registryName(String pkg,String authority){
+        return "saidroid.provider."+SdKernelServices.processName(pkg,authority).substring("saidroid.process.".length());
+    }
     private static String registryName(String authority){
-        return "saidroid.provider."+SdKernelServices.processName(SdApkPackage.NAME,authority).substring("saidroid.process.".length());
+        return registryName(SdApkPackage.NAME,authority);
     }
     public static synchronized void publish(java.util.List<ContentProviderHolder> incoming){
         for(ContentProviderHolder holder:incoming){
@@ -36,6 +40,7 @@ public final class SdContentProviders {
         if("downloads".equals(authority))return downloads();
         if("media".equals(authority))return media();
         if(SdDocumentsProvider.AUTHORITY.equals(authority))return documents();
+        if(SdClipboardProvider.AUTHORITY.equals(authority))return clipboard();
         if(!"settings".equals(authority)){
             synchronized(SdContentProviders.class){ContentProviderHolder current=providers.get(authority);if(current!=null)return current;}
             for(android.content.pm.PackageParser.Provider declared:SdApkPackage.parsed().providers){
@@ -59,6 +64,29 @@ public final class SdContentProviders {
                     catch(RemoteException failure){throw new IllegalStateException("Provider process transport failed",failure);}
                 }
             }
+            ProviderInfo remote=SdIntentRegistry.resolveProviderByAuthority(authority,SdApkPackage.NAME);
+            if(remote!=null&&remote.exported&&SdKernelServices.enabled()){
+                try{
+                    String reg=registryName(remote.packageName,authority);
+                    IBinder transport=SdKernelServices.registry().checkService(reg);
+                    if(transport==null||!transport.isBinderAlive()){
+                        String proc=remote.processName!=null&&!remote.processName.isEmpty()?remote.processName:remote.packageName;
+                        String endpoint=SdKernelServices.processName(remote.packageName,proc);
+                        IBinder process=SdKernelServices.registry().checkService(endpoint);
+                        if(process==null||!process.isBinderAlive()){
+                            org.saildroid.host.HostApi.startProviderProcess(remote.packageName,remote.name,proc);
+                        }
+                        transport=SdProcessStartup.awaitEndpoint(reg,"Cross-package provider publication deadline: "+authority);
+                    }
+                    ContentProviderHolder holder=new ContentProviderHolder(remote);
+                    holder.provider=ContentProviderNative.asInterface(transport);
+                    holder.connection=new Binder();
+                    holder.noReleaseNeeded=true;
+                    System.err.println("SDCONTENT=cross_package_transport|package="+remote.packageName+"|authority="+authority);
+                    return holder;
+                }catch(InterruptedException failure){Thread.currentThread().interrupt();throw new IllegalStateException("Cross-package provider wait interrupted",failure);}
+                catch(RemoteException failure){throw new IllegalStateException("Cross-package provider transport failed",failure);}
+            }
             return null;
         }
         return settings();
@@ -79,6 +107,15 @@ public final class SdContentProviders {
             documents=new ContentProviderHolder(info);documents.provider=provider.getIContentProvider();documents.connection=new Binder();documents.noReleaseNeeded=true;
         }
         return documents;
+    }
+    private static synchronized ContentProviderHolder clipboard(){
+        if(clipboard==null){
+            Context context=ActivityThread.currentApplication();if(context==null)throw new IllegalStateException("Clipboard provider requires a bound app");
+            ProviderInfo info=SdClipboardProvider.info();
+            SdClipboardProvider provider=new SdClipboardProvider();provider.attachInfo(context,info);
+            clipboard=new ContentProviderHolder(info);clipboard.provider=provider.getIContentProvider();clipboard.connection=new Binder();clipboard.noReleaseNeeded=true;
+        }
+        return clipboard;
     }
     private static synchronized ContentProviderHolder settings(){
         if(settings==null){

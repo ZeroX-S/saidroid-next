@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../compat/sd-shared-props.h"
+#include "../compat/sd-host-probe.h"
 #include "host-common.hpp"
 #include <cerrno>
 #include <climits>
@@ -13,10 +13,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#ifndef SD_HOST_HARDWARE_FILE
-#define SD_HOST_HARDWARE_FILE "/etc/hw-release"
-#endif
 
 #ifndef SD_HOST_LOCALTIME_FILE
 #define SD_HOST_LOCALTIME_FILE "/etc/localtime"
@@ -47,23 +43,6 @@ inline State &state() {
   return instance;
 }
 
-inline bool valid_product_value(const char *value, bool product_token) {
-  size_t length = strnlen(value, 92);
-  if (!length || length >= 92 || value[0] == ' ' || value[length - 1] == ' ')
-    return false;
-  for (size_t index = 0; index < length; ++index) {
-    unsigned char byte = static_cast<unsigned char>(value[index]);
-    if (byte < 32 || byte == 127)
-      return false;
-    if (product_token && !((byte >= 'A' && byte <= 'Z') ||
-                           (byte >= 'a' && byte <= 'z') ||
-                           (byte >= '0' && byte <= '9') ||
-                           strchr("._,-", byte)))
-      return false;
-  }
-  return true;
-}
-
 inline bool valid_timezone_id(const char *identifier) {
   if (!identifier)
     return false;
@@ -77,50 +56,6 @@ inline bool valid_timezone_id(const char *identifier) {
       return false;
   }
   return true;
-}
-
-inline bool read_hardware_device(char device[92]) {
-  device[0] = '\0';
-  struct stat info {};
-  if (stat(SD_HOST_HARDWARE_FILE, &info) || !S_ISREG(info.st_mode) ||
-      info.st_uid != 0 || (info.st_mode & 022) || info.st_size > 16384)
-    return false;
-  FILE *file = fopen(SD_HOST_HARDWARE_FILE, "r");
-  if (!file)
-    return false;
-  char line[512];
-  char identifier[92] = {0};
-  bool valid = true;
-  while (fgets(line, sizeof(line), file)) {
-    if (!strchr(line, '\n') && !feof(file)) {
-      valid = false;
-      break;
-    }
-    char *separator = strchr(line, '=');
-    if (!separator)
-      continue;
-    *separator = '\0';
-    if (strcmp(line, "ID") && strcmp(line, "MER_HA_DEVICE"))
-      continue;
-    char *value = separator + 1;
-    value[strcspn(value, "\r\n")] = '\0';
-    size_t length = strlen(value);
-    if (length >= 2 && ((value[0] == '"' && value[length - 1] == '"') ||
-                        (value[0] == '\'' && value[length - 1] == '\''))) {
-      value[length - 1] = '\0';
-      ++value;
-    }
-    if (!valid_product_value(value, true)) {
-      valid = false;
-      break;
-    }
-    strcpy(!strcmp(line, "MER_HA_DEVICE") ? device : identifier, value);
-  }
-  valid = valid && !ferror(file);
-  fclose(file);
-  if (!device[0])
-    strcpy(device, identifier);
-  return valid && device[0] != '\0';
 }
 
 inline bool resolve_host_timezone(std::string &out) {
@@ -153,193 +88,8 @@ inline bool resolve_host_timezone(std::string &out) {
   return true;
 }
 
-inline void *open_hybris_reader(int (**get_host_out)(const char *, char *,
-                                                     const char *)) {
-  *get_host_out = nullptr;
-#ifdef SD_HOST_PROPERTY_LIBRARY
-  const char *const single[] = {SD_HOST_PROPERTY_LIBRARY, nullptr};
-  const char *const *candidates = single;
-#else
-  const char *const *candidates = sd_hybris_library_candidates();
-#endif
-  for (size_t i = 0; candidates[i]; ++i) {
-    struct stat info {};
-    if (stat(candidates[i], &info) || !S_ISREG(info.st_mode) ||
-        info.st_uid != 0 || (info.st_mode & 022))
-      continue;
-    void *lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
-    if (!lib)
-      continue;
-    auto fn = reinterpret_cast<int (*)(const char *, char *, const char *)>(
-        dlsym(lib, "my_property_get"));
-    if (fn) {
-      *get_host_out = fn;
-      return lib;
-    }
-    dlclose(lib);
-  }
-  return nullptr;
-}
-
-inline bool read_hardware_release_identity(char manufacturer[92], char brand[92],
-                                           char model[92], char name[92],
-                                           char device[92]) {
-  manufacturer[0] = brand[0] = model[0] = name[0] = device[0] = '\0';
-  struct stat info {};
-  if (stat(SD_HOST_HARDWARE_FILE, &info) || !S_ISREG(info.st_mode) ||
-      info.st_uid != 0 || (info.st_mode & 022) || info.st_size > 16384)
-    return false;
-  FILE *file = fopen(SD_HOST_HARDWARE_FILE, "r");
-  if (!file)
-    return false;
-  char line[512];
-  char id_val[92] = {0}, ha_val[92] = {0}, hw_name[92] = {0}, pretty[92] = {0};
-  bool valid = true;
-  while (fgets(line, sizeof(line), file)) {
-    if (!strchr(line, '\n') && !feof(file)) {
-      valid = false;
-      break;
-    }
-    char *separator = strchr(line, '=');
-    if (!separator)
-      continue;
-    *separator = '\0';
-    char *value = separator + 1;
-    value[strcspn(value, "\r\n")] = '\0';
-    size_t length = strlen(value);
-    if (length >= 2 && ((value[0] == '"' && value[length - 1] == '"') ||
-                        (value[0] == '\'' && value[length - 1] == '\''))) {
-      value[length - 1] = '\0';
-      ++value;
-    }
-    if (!strcmp(line, "MER_HA_DEVICE")) {
-      if (!valid_product_value(value, true)) { valid = false; break; }
-      strcpy(ha_val, value);
-    } else if (!strcmp(line, "ID")) {
-      if (!valid_product_value(value, true)) { valid = false; break; }
-      strcpy(id_val, value);
-    } else if (!strcmp(line, "NAME")) {
-      if (valid_product_value(value, false)) strcpy(hw_name, value);
-    } else if (!strcmp(line, "PRETTY_NAME")) {
-      if (valid_product_value(value, false)) strcpy(pretty, value);
-    }
-  }
-  valid = valid && !ferror(file);
-  fclose(file);
-  const char *dev = ha_val[0] ? ha_val : id_val;
-  if (!valid || !dev[0] || !hw_name[0])
-    return false;
-
-  char mfg[92] = {0}, mdl[92] = {0};
-  size_t name_len = strlen(hw_name);
-  size_t pretty_len = strlen(pretty);
-  if (pretty_len > 0 && name_len > pretty_len + 1 &&
-      hw_name[name_len - pretty_len - 1] == ' ' &&
-      !strcmp(hw_name + name_len - pretty_len, pretty)) {
-    size_t prefix_len = name_len - pretty_len - 1;
-    if (prefix_len < sizeof(mfg)) {
-      memcpy(mfg, hw_name, prefix_len);
-      mfg[prefix_len] = '\0';
-      strcpy(mdl, pretty);
-    }
-  }
-  if (!mfg[0]) {
-    const char *space = strchr(hw_name, ' ');
-    if (space && space > hw_name) {
-      size_t prefix_len = static_cast<size_t>(space - hw_name);
-      if (prefix_len < sizeof(mfg)) {
-        memcpy(mfg, hw_name, prefix_len);
-        mfg[prefix_len] = '\0';
-      }
-      strcpy(mdl, pretty[0] ? pretty : hw_name);
-    } else {
-      strcpy(mfg, hw_name);
-      strcpy(mdl, pretty[0] ? pretty : hw_name);
-    }
-  }
-  if (!valid_product_value(mfg, false) || !valid_product_value(mdl, false))
-    return false;
-  strcpy(manufacturer, mfg);
-  strcpy(brand, mfg);
-  strcpy(model, mdl);
-  strcpy(name, dev);
-  strcpy(device, dev);
-  return true;
-}
-
 inline void probe_initial_snapshot(sd_shared_props_v1 &snap) {
-  memset(&snap, 0, sizeof(snap));
-  snap.magic = SD_SHARED_PROPS_MAGIC;
-  snap.version = SD_SHARED_PROPS_VERSION;
-  snap.serial = 2u;
-  snap.flags = 0u;
-
-  int (*get_host)(const char *, char *, const char *) = nullptr;
-  void *lib = open_hybris_reader(&get_host);
-  if (lib && get_host) {
-    char hw_val[92] = {0};
-    int count = get_host("hwservicemanager.ready", hw_val, "");
-    if (count > 0 && count < static_cast<int>(sizeof(hw_val)) &&
-        strnlen(hw_val, sizeof(hw_val)) == static_cast<size_t>(count) &&
-        (!strcmp(hw_val, "true") || !strcmp(hw_val, "false"))) {
-      snprintf(snap.hw_ready, sizeof(snap.hw_ready), "%s", hw_val);
-      snap.flags |= SD_SHARED_PROPS_FLAG_HW_READY;
-    }
-
-    char device[92] = {0};
-    if (read_hardware_device(device)) {
-      const char *fields[] = {"manufacturer", "brand", "model", "name",
-                              "device"};
-      const char *groups[] = {"ro.product.vendor.", "ro.product."};
-      char values[5][92] = {{0}};
-      const char *selected = nullptr;
-      for (size_t group = 0; group < sizeof(groups) / sizeof(groups[0]);
-           ++group) {
-        bool complete = true;
-        for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]);
-             ++field) {
-          char key[64];
-          snprintf(key, sizeof(key), "%s%s", groups[group], fields[field]);
-          memset(values[field], 0, sizeof(values[field]));
-          int n = get_host(key, values[field], "");
-          if (n <= 0 || n >= static_cast<int>(sizeof(values[field])) ||
-              strnlen(values[field], sizeof(values[field])) !=
-                  static_cast<size_t>(n) ||
-              !valid_product_value(values[field], field >= 3)) {
-            complete = false;
-            break;
-          }
-        }
-        if (complete && !strcmp(values[4], device)) {
-          selected = groups[group];
-          break;
-        }
-      }
-      if (selected) {
-        snprintf(snap.product_source, sizeof(snap.product_source), "%s",
-                 selected);
-        memcpy(snap.manufacturer, values[0], sizeof(snap.manufacturer));
-        memcpy(snap.brand, values[1], sizeof(snap.brand));
-        memcpy(snap.model, values[2], sizeof(snap.model));
-        memcpy(snap.name, values[3], sizeof(snap.name));
-        memcpy(snap.device, values[4], sizeof(snap.device));
-        snap.flags |= SD_SHARED_PROPS_FLAG_PRODUCT;
-      }
-    }
-    dlclose(lib);
-  } else {
-    char mfg[92] = {0}, brd[92] = {0}, mdl[92] = {0}, nm[92] = {0}, dev[92] = {0};
-    if (read_hardware_release_identity(mfg, brd, mdl, nm, dev)) {
-      snprintf(snap.product_source, sizeof(snap.product_source), "%s", "hw-release");
-      memcpy(snap.manufacturer, mfg, sizeof(snap.manufacturer));
-      memcpy(snap.brand, brd, sizeof(snap.brand));
-      memcpy(snap.model, mdl, sizeof(snap.model));
-      memcpy(snap.name, nm, sizeof(snap.name));
-      memcpy(snap.device, dev, sizeof(snap.device));
-      snap.flags |= SD_SHARED_PROPS_FLAG_PRODUCT;
-    }
-  }
-
+  sd_probe_host_properties(&snap, SD_SHARED_PROPS_FLAG_HW_READY | SD_SHARED_PROPS_FLAG_PRODUCT);
   std::string tz;
   if (resolve_host_timezone(tz)) {
     memcpy(snap.timezone, tz.c_str(), tz.size() + 1);
@@ -452,9 +202,85 @@ inline void on_timed_settings_changed(GDBusConnection *, const gchar *,
   refresh_timezone_and_notify();
 }
 
+inline void ensure_device_android_id() {
+  struct stat data_st {};
+  if (lstat("/home/art/data", &data_st) != 0 || !S_ISDIR(data_st.st_mode) ||
+      data_st.st_uid != getuid()) {
+    return;
+  }
+  const char *settings_dir = "/home/art/data/settings";
+  if (mkdir(settings_dir, 0755) != 0 && errno != EEXIST)
+    return;
+  struct stat dir_st {};
+  if (lstat(settings_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode) ||
+      dir_st.st_uid != getuid()) {
+    return;
+  }
+  const char *id_path = "/home/art/data/settings/android-id";
+  struct stat id_st {};
+  if (lstat(id_path, &id_st) == 0 && S_ISREG(id_st.st_mode)) {
+    FILE *fp = fopen(id_path, "r");
+    if (fp) {
+      char buf[32] = {0};
+      bool ok = false;
+      if (fgets(buf, sizeof(buf), fp)) {
+        buf[strcspn(buf, "\r\n \t")] = '\0';
+        size_t n = strlen(buf);
+        if (n == 16) {
+          ok = true;
+          bool nonzero = false;
+          for (size_t i = 0; i < 16; ++i) {
+            char c = buf[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+              ok = false;
+              break;
+            }
+            if (c != '0')
+              nonzero = true;
+          }
+          ok = ok && nonzero;
+        }
+      }
+      fclose(fp);
+      if (ok) {
+        (void)chmod(id_path, 0644);
+        return;
+      }
+    }
+  }
+  uint64_t rnd = 0;
+  int urnd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (urnd >= 0) {
+    ssize_t r = read(urnd, &rnd, sizeof(rnd));
+    close(urnd);
+    if (r != static_cast<ssize_t>(sizeof(rnd)) || rnd == 0)
+      rnd = (static_cast<uint64_t>(getpid()) << 32) ^ 0x9e3779b97f4a7c15ULL;
+  } else {
+    rnd = (static_cast<uint64_t>(getpid()) << 32) ^ 0x9e3779b97f4a7c15ULL;
+  }
+  char hex[20];
+  snprintf(hex, sizeof(hex), "%016llx\n", static_cast<unsigned long long>(rnd));
+  std::string tmp = std::string(id_path) + ".tmp-" + std::to_string(getpid());
+  int fd = open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
+  if (fd >= 0) {
+    fchmod(fd, 0644);
+    ssize_t w = write(fd, hex, 17);
+    fsync(fd);
+    close(fd);
+    if (w == 17) {
+      if (rename(tmp.c_str(), id_path) != 0)
+        unlink(tmp.c_str());
+    } else {
+      unlink(tmp.c_str());
+    }
+  }
+}
+
 inline void init(GDBusConnection *session_connection) {
   auto &st = state();
   st.session_bus = session_connection;
+
+  ensure_device_android_id();
 
   sd_shared_props_v1 snap{};
   probe_initial_snapshot(snap);

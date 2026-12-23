@@ -6,6 +6,10 @@
 #include <string>
 #include <vector>
 
+// All host media entry points share the same initialization and plugin checks.
+extern "C" bool sd_host_gst_ready();
+extern "C" void sd_codec_probe_child(const char *factory, const char *filename);
+
 struct SdCodecDescriptor {
   std::string android_name;
   std::string mime;

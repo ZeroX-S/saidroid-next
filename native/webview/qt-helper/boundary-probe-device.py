@@ -41,7 +41,12 @@ def reader():
   while True:
    event=json.loads(exact(struct.unpack('>I',exact(4))[0]));seen.append(event)
    if event['event']=='frame':
-    pixels=exact(event['bytes']);frames+=1;send(op='frame_ack',seq=event['seq'])
+    fmt=event.get('format','')
+    if fmt=='rgba8888' and event.get('bytes',0)>0:
+     pixels=exact(event['bytes'])
+    frames+=1
+    if fmt in ('rgba8888','shm_rgba8888'):
+     send(op='frame_ack',seq=event['seq'])
    elif event['event']=='navigation':
     send(op='navigation_reply',id=event['id'],handled=event['url'].startswith('testbridge:'),newWindow=event.get('newWindow',False),url=event['url'])
    elif event['event']=='js_interface':
@@ -63,7 +68,9 @@ def evaluate(script):
  global seq
  seq+=1;id=seq;send(op='eval',id=id,script=script);return wait(lambda e:e['event']=='eval' and e['id']==id)['result']
 try:
- wait(lambda e:e['event']=='ready')
+ ready=wait(lambda e:e['event']=='ready')
+ transport_initial=ready.get('transport','shm3')
+ assert transport_initial in ('dmabuf','subsurface','shm3'), ready
  send(op='settings',javascript=True,images=True,storage=True,deviceScale=2.625,javascriptWindows=True)
  send(op='interfaces',interfaces={'Bridge':['echo']})
  send(op='cookies_sync',version=1,entries=[dict(name='fromAndroid',value='one',domain='127.0.0.1',path='/',secure=False,httpOnly=False,expires=0,session=True)])
@@ -84,7 +91,16 @@ try:
  while time.monotonic()<deadline and not any(r['method']=='POST' for r in requests):time.sleep(.05)
  assert any(r.get('body')=='name=hello+world&number=42' for r in requests),requests
  assert frames>0
- print('NATIVE_WEB_BOUNDARY=ready|bridge_return=true|prompt=true|cookie_request_response=true|headers=true|redirect=true|custom_scheme=true|popup=true|post=true|frames='+str(frames))
+ # Verify runtime transport fallback to shm3 and on-demand snapshot op
+ send(op='transport',mode='shm3')
+ tr=wait(lambda e:e['event']=='transport' and e.get('mode')=='shm3')
+ assert tr['mode']=='shm3', tr
+ frames_before_snap=frames
+ send(op='snapshot')
+ deadline=time.monotonic()+10
+ while time.monotonic()<deadline and frames<=frames_before_snap:time.sleep(.05)
+ assert frames>frames_before_snap, 'snapshot frame did not arrive'
+ print('NATIVE_WEB_BOUNDARY=ready|bridge_return=true|prompt=true|cookie_request_response=true|headers=true|redirect=true|custom_scheme=true|popup=true|post=true|transport='+transport_initial+'|shm3_fallback=true|snapshot=true|frames='+str(frames))
 finally:
  try:send(op='quit');process.wait(timeout=5)
  except Exception:

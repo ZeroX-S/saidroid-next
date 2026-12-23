@@ -25,5 +25,15 @@ for p in sorted(root.rglob('*')):
  elif p.is_dir():assert stat.S_IMODE(p.stat().st_mode)==0o755;directories.append(relative)
  else:
   mode=stat.S_IMODE(p.stat().st_mode);assert p.is_file()and not(mode&0o7022);files[relative]=dict(sha256=sha(p),size=p.stat().st_size,mode=mode)
+receipt = root / 'share/build/product-inputs.json'
+if receipt.is_file():
+    product = json.loads(receipt.read_text())
+    repo = Path(__file__).resolve().parents[2]
+    for name, expected in product['sources'].items():
+        if sha(repo / name) != expected:
+            raise ValueError('Stale product source at seal time: ' + name)
+    for name, expected in product['files'].items():
+        if files[name]['sha256'] != expected:
+            raise ValueError('Stale product output at seal time: ' + name)
 manifest=dict(schema='saildroid-activation-manifest-v1',release_id=a.release_id,api=api,files=files,symlinks=links,directories=directories)
 target.write_text(json.dumps(manifest,indent=2)+'\n');target.chmod(0o644);print(json.dumps(dict(path=str(target),sha256=sha(target),files=len(files),symlinks=len(links))))

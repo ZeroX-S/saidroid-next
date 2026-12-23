@@ -14,7 +14,7 @@
 
 typedef void *EGLDisplay;typedef void *EGLConfig;typedef void *EGLContext;typedef void *EGLSurface;typedef void *EGLSync;typedef void *EGLImage;typedef void *EGLClientBuffer;
 typedef unsigned EGLBoolean;typedef unsigned EGLenum;typedef int EGLint;typedef intptr_t EGLAttrib;typedef uint64_t EGLTime;
-enum { EGL_BUFFER_AGE_EXT = 0x313d };
+enum { EGL_BUFFER_AGE_EXT = 0x313d, EGL_TIMESTAMPS_ANDROID = 0x3430 };
 typedef unsigned GLenum;typedef unsigned GLuint;typedef int GLint;typedef int GLsizei;typedef unsigned char GLboolean;typedef unsigned char GLubyte;typedef signed char GLbyte;typedef short GLshort;typedef unsigned short GLushort;typedef float GLfloat;typedef float GLclampf;typedef char GLchar;typedef unsigned GLbitfield;typedef intptr_t GLintptr;typedef intptr_t GLsizeiptr;typedef int64_t GLint64;typedef uint64_t GLuint64;typedef int32_t GLfixed;typedef void *GLeglImageOES;typedef struct __GLsync *GLsync;typedef void (*GLDEBUGPROC)(GLenum source,GLenum type,GLuint id,GLenum severity,GLsizei length,const GLchar *message,const void *userParam);typedef GLDEBUGPROC GLDEBUGPROCKHR;
 _Static_assert(sizeof(void*)==8&&sizeof(EGLint)==4,"API 28 ARM64 EGL ABI");
 static pthread_once_t once=PTHREAD_ONCE_INIT;
@@ -701,8 +701,9 @@ const char *bionic_eglQueryString(EGLDisplay display,EGLint name){
     while(*at){while(*at==' ')at++;const char *end=strchr(at,' ');size_t size=end?(size_t)(end-at):strlen(at);
         int is_nb=(size==strlen("EGL_ANDROID_image_native_buffer")&&!memcmp(at,"EGL_ANDROID_image_native_buffer",size));
         int is_cb=(size==strlen("EGL_ANDROID_get_native_client_buffer")&&!memcmp(at,"EGL_ANDROID_get_native_client_buffer",size));
-        int hidden=is_nb||is_cb;
-        if(hidden&&native_image)hidden=0;
+        int is_frame_timestamps=(size==strlen("EGL_ANDROID_get_frame_timestamps")&&
+                                !memcmp(at,"EGL_ANDROID_get_frame_timestamps",size));
+        int hidden=is_frame_timestamps||((is_nb||is_cb)&&!native_image);
         if(size&&!hidden){if(is_nb)has_native_buf=1;if(is_cb)has_client_buf=1;if(used)filtered[used++]=' ';memcpy(filtered+used,at,size);used+=size;}at+=size;
     }
     if(!has_hybris_egl()&&native_image){
@@ -716,6 +717,60 @@ const char *bionic_eglQueryString(EGLDisplay display,EGLint name){
     saved->text=filtered;saved->next=strings;strings=saved;pthread_mutex_unlock(&strings_lock);return filtered;
 }
 const char *bionic_eglQueryStringImplementationANDROID(EGLDisplay display,EGLint name){return bionic_eglQueryString(display,name);}
+
+/* Vendor timestamp queries can wait indefinitely for SurfaceFlinger. Even
+ * callers that ignore the extension list must see timestamps disabled. */
+static EGLBoolean timestamp_supported(EGLDisplay display, EGLSurface surface) {
+    if (!display) return unsupported(0x3008 /* EGL_BAD_DISPLAY */);
+    if (!surface) return unsupported(0x300d /* EGL_BAD_SURFACE */);
+    return 0;
+}
+
+EGLBoolean bionic_eglGetCompositorTimingSupportedANDROID(
+        EGLDisplay display, EGLSurface surface, EGLint name) {
+    (void)name;
+    return timestamp_supported(display, surface);
+}
+
+EGLBoolean bionic_eglGetFrameTimestampSupportedANDROID(
+        EGLDisplay display, EGLSurface surface, EGLint timestamp) {
+    (void)timestamp;
+    return timestamp_supported(display, surface);
+}
+
+EGLBoolean bionic_eglGetNextFrameIdANDROID(
+        EGLDisplay display, EGLSurface surface, uint64_t *frame_id) {
+    (void)display;
+    (void)surface;
+    if (frame_id) *frame_id = 0;
+    return unsupported(0x300d /* EGL_BAD_SURFACE */);
+}
+
+static EGLBoolean unavailable_timestamps(EGLint count, int64_t *values) {
+    if (values) {
+        for (EGLint i = 0; i < count; ++i) values[i] = -1; /* EGL_TIMESTAMP_INVALID_ANDROID */
+    }
+    return unsupported(0x300d /* EGL_BAD_SURFACE */);
+}
+
+EGLBoolean bionic_eglGetCompositorTimingANDROID(
+        EGLDisplay display, EGLSurface surface, EGLint count, const EGLint *names, int64_t *values) {
+    (void)display;
+    (void)surface;
+    (void)names;
+    return unavailable_timestamps(count, values);
+}
+
+EGLBoolean bionic_eglGetFrameTimestampsANDROID(
+        EGLDisplay display, EGLSurface surface, uint64_t frame_id, EGLint count,
+        const EGLint *timestamps, int64_t *values) {
+    (void)display;
+    (void)surface;
+    (void)frame_id;
+    (void)timestamps;
+    return unavailable_timestamps(count, values);
+}
+
 EGLBoolean bionic_eglGetConfigAttrib(EGLDisplay d,EGLConfig c,EGLint attr,EGLint *value){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLConfig,EGLint,EGLint*),fn,"eglGetConfigAttrib");return fn?fn(d,c,attr,value):unsupported(0x3001);}
 EGLBoolean bionic_eglGetConfigs(EGLDisplay d,EGLConfig *configs,EGLint size,EGLint *count){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLConfig*,EGLint,EGLint*),fn,"eglGetConfigs");return fn?fn(d,configs,size,count):unsupported(0x3001);}
 EGLBoolean bionic_eglChooseConfig(EGLDisplay d,const EGLint *attrs,EGLConfig *configs,EGLint size,EGLint *count){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,const EGLint*,EGLConfig*,EGLint,EGLint*),fn,"eglChooseConfig");return fn?fn(d,attrs,configs,size,count):unsupported(0x3001);}
@@ -911,6 +966,20 @@ int bionic__ZN7android18egl_get_init_countEPv(void *d){int result=0;pthread_mute
 /* This Android-only hint selects Android's disk shader cache. Host drivers
  * manage their own caches; never pass Android cache files into libhybris. */
 void bionic__ZN7android22egl_set_cache_filenameEPKc(const char *filename){(void)filename;fprintf(stderr,"SAILDROID_EGL_CACHE=host-managed|android-cache-file=unused\n");}
+/* AOSP Surface's timestamp paths ask ComposerService for SurfaceFlinger. The
+ * runtime has no such service, so keep both libgui entry points local and
+ * non-blocking even when a guest bypasses the EGL wrappers above. */
+void sd_gui_surface_query_supported_timestamps(const void *self)
+    __asm__("bionic__ZNK7android7Surface30querySupportedTimestampsLockedEv");
+void sd_gui_surface_query_supported_timestamps(const void *self) {
+    (void)self;
+}
+int sd_gui_surface_enable_frame_timestamps(void *self, int enable)
+    __asm__("bionic__ZN7android7Surface21enableFrameTimestampsEb");
+int sd_gui_surface_enable_frame_timestamps(void *self, int enable) {
+    (void)self;
+    return enable ? -38 /* -ENOSYS / android::INVALID_OPERATION */ : 0;
+}
 EGLDisplay bionic_eglGetDisplay(void *native) {
     CACHED_ENTRY(EGLDisplay(*)(void*),fn,"eglGetDisplay");
     if(!fn){unsupported(0x3001);return NULL;}
@@ -2424,6 +2493,11 @@ static int submitted(EGLSurface surface,int *id_out,uint64_t *gen_out){
     return found;
 }
 EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint *value) {
+    if (attribute == EGL_TIMESTAMPS_ANDROID) {
+        if (!value) return unsupported(0x300c /* EGL_BAD_PARAMETER */);
+        *value = 0;
+        return unsupported(0x3004 /* EGL_BAD_ATTRIBUTE */);
+    }
     struct mesa_tex_surface *m = find_mesa_tex(surface);
     if (m) {
         if (!value) return unsupported(0x300c);
@@ -2483,21 +2557,29 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
     EGLBoolean result = query(display, surface, attribute, value);
     wm_rdunlock();
     if (result && value && attribute == EGL_BUFFER_AGE_EXT && has_hybris_egl()) {
-        /* libhybris WaylandNativeWindow rotates 3 buffers while upstream reports
-         * a fixed age of 2. Report age 0 for the first 3 swaps after surface
-         * creation or resize to populate all 3 rotating slots cleanly, then
-         * report exact age 3 so HWUI renders partial dirty-rect damage. */
-        static int disable_age = -1;
-        int force_zero = __atomic_load_n(&disable_age, __ATOMIC_RELAXED);
-        if (__builtin_expect(force_zero < 0, 0)) {
-            const char *env = getenv("SAILDROID_DISABLE_BUFFER_AGE");
-            force_zero = (env && env[0] == '1') ? 1 : 0;
-            __atomic_store_n(&disable_age, force_zero, __ATOMIC_RELAXED);
+        /* libhybris WaylandNativeWindow::dequeueBuffer() scans m_bufList from
+         * the front (picking the first slot with busy == 0 && young != 1)
+         * rather than strictly rotating slots FIFO, and upstream reports a
+         * fixed age of 2. Under swap interval 0, superseded commits or
+         * out-of-order releases can let two slots ping-pong while the third
+         * ages past 3 frames (or remains uninitialized). Per EGL_EXT_buffer_age,
+         * reporting an age smaller than the true buffer age causes HWUI partial
+         * damage + eglSetDamageRegionKHR to preserve stale/black tiles outside
+         * the dirty rect (1-frame UI flicker). Default to 0 (safe full-frame
+         * redraw) on libhybris unless explicitly opted in via
+         * SAILDROID_ENABLE_HYBRIS_BUFFER_AGE=1. */
+        static int allow_age = -1;
+        int enable_age = __atomic_load_n(&allow_age, __ATOMIC_RELAXED);
+        if (__builtin_expect(enable_age < 0, 0)) {
+            const char *en = getenv("SAILDROID_ENABLE_HYBRIS_BUFFER_AGE");
+            const char *dis = getenv("SAILDROID_DISABLE_BUFFER_AGE");
+            enable_age = (en && en[0] == '1' && !(dis && dis[0] == '1')) ? 1 : 0;
+            __atomic_store_n(&allow_age, enable_age, __ATOMIC_RELAXED);
         }
         pthread_mutex_lock(&frames_lock);
         for (struct surface_queue *queue = surface_queues; queue; queue = queue->next) {
             if (queue->surface == surface) {
-                *value = (!force_zero && queue->swaps_since_reset >= 3) ? 3 : 0;
+                *value = (enable_age && queue->swaps_since_reset >= 3) ? 3 : 0;
                 break;
             }
         }
@@ -2506,6 +2588,10 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
     return result;
 }
 EGLBoolean bionic_eglSurfaceAttrib(EGLDisplay display, EGLSurface surface, EGLint attribute, EGLint value) {
+    if (attribute == EGL_TIMESTAMPS_ANDROID) {
+        if (value == 0) return 1;
+        return unsupported(0x3004 /* EGL_BAD_ATTRIBUTE */);
+    }
     struct mesa_tex_surface *m = find_mesa_tex(surface);
     if (m) {
         if (attribute == 0x3093 /* EGL_SWAP_BEHAVIOR */) {
@@ -3058,6 +3144,218 @@ static const GLubyte *sd_normalize_mesa_gl_string(GLenum name, const GLubyte *ra
     return raw;
 }
 
+/* SurfaceTexture currently exposes RGBA. Advertising raw YUV sampling
+ * here would invite a second conversion, irrespective of the EGL backend. */
+enum { SD_GL_EXTENSIONS = 0x1F03, SD_GL_NUM_EXTENSIONS = 0x821D };
+static const char sd_yuv_target[] = "GL_EXT_YUV_target";
+
+static int sd_allow_yuv_target(void) {
+    const char *allow = getenv("SAILDROID_ALLOW_GL_EXT_YUV_TARGET");
+    return allow && !strcmp(allow, "1");
+}
+
+#include "runtime-gles-yuv.h"
+
+typedef void (*sd_shader_source_fn)(GLuint, GLsizei, const GLchar *const *, const GLint *);
+static void sd_shader_source(sd_shader_source_fn fn, GLuint shader, GLsizei count,
+                             const GLchar *const *strings, const GLint *length) {
+    size_t size = 0;
+    int candidate = 0;
+    if (count > 0 && strings && !sd_allow_yuv_target())
+        candidate = sd_glsl_candidate(count, strings, length, &size);
+    if (!candidate) {
+        fn(shader, count, strings, length);
+        return;
+    }
+    char *src = candidate > 0 && size <= INT_MAX ? malloc(size) : NULL;
+    if (!src) { gl_error = 0x0505; return; } /* GL_OUT_OF_MEMORY */
+    char *at = src;
+    for (GLsizei i = 0; i < count; ++i) {
+        size_t n = sd_glsl_length(strings[i], length, i);
+        memcpy(at, strings[i], n);
+        at += n;
+    }
+    struct sd_glsl_edit edit = {0};
+    sd_glsl_filter(src, size, &edit);
+    if (edit.changed < 0) {
+        gl_error = 0x0505;
+    } else if (edit.reject || edit.changed) {
+        static unsigned logs;
+        if (__atomic_fetch_add(&logs, 1, __ATOMIC_RELAXED) < 16)
+            fprintf(stderr, "SDGLES=yuv_target_shader_filtered|action=%s\n",
+                    edit.reject ? "require_error" : "directive_stripped");
+        if (edit.reject) {
+            const char *parts[] = { edit.version, "\n", sd_yuv_error, "\n" };
+            GLint lens[] = { edit.version_len, 1, sizeof(sd_yuv_error) - 1, 1 };
+            int start = edit.version ? 0 : 2;
+            fn(shader, 4 - start, parts + start, lens + start);
+        } else {
+            const char *filtered = edit.conditional ? edit.conditional : src;
+            fn(shader, 1, &filtered, &edit.length);
+        }
+    } else {
+        fn(shader, count, strings, length);
+    }
+    free(edit.conditional);
+    free(src);
+}
+
+enum {
+    SD_GL_LINK_STATUS = 0x8B82, SD_GL_ATTACHED_SHADERS = 0x8B85,
+    SD_GL_ACTIVE_UNIFORMS = 0x8B86, SD_GL_SAMPLER_EXTERNAL_2D_Y2Y_EXT = 0x8BE7
+};
+
+/* Linking an empty GLES program fails without a GL error. Temporarily hold
+ * attached shaders on a second program so even delete-pending attachments
+ * survive the failed link and can be used for a subsequent source relink. */
+static void sd_reject_binary(GLuint program, GLint attached) {
+    CACHED_ENTRY(void (*)(GLuint), link_program, "glLinkProgram");
+    if (!link_program) return;
+    if (!attached) {
+        link_program(program);
+        return;
+    }
+    CACHED_ENTRY(GLuint (*)(void), create_program, "glCreateProgram");
+    CACHED_ENTRY(void (*)(GLuint), delete_program, "glDeleteProgram");
+    CACHED_ENTRY(void (*)(GLuint, GLsizei, GLsizei *, GLuint *), get_attached, "glGetAttachedShaders");
+    CACHED_ENTRY(void (*)(GLuint, GLuint), attach, "glAttachShader");
+    CACHED_ENTRY(void (*)(GLuint, GLuint), detach, "glDetachShader");
+    if (!create_program || !delete_program || !get_attached || !attach || !detach) return;
+    /* GLES permits at most one shader per stage. */
+    GLuint shaders[6];
+    GLsizei count = 0;
+    get_attached(program, sizeof(shaders) / sizeof(shaders[0]), &count, shaders);
+    GLuint holder = create_program();
+    if (!holder) return;
+    for (GLsizei i = 0; i < count; ++i) {
+        attach(holder, shaders[i]);
+        detach(program, shaders[i]);
+    }
+    link_program(program);
+    for (GLsizei i = 0; i < count; ++i) attach(program, shaders[i]);
+    delete_program(holder);
+}
+
+static void sd_filter_program_binary(GLuint program) {
+    if (sd_allow_yuv_target()) return;
+    CACHED_ENTRY(void (*)(GLuint, GLenum, GLint *), get_program, "glGetProgramiv");
+    CACHED_ENTRY(void (*)(GLuint, GLuint, GLsizei, GLsizei *, GLint *, GLenum *, GLchar *),
+                 get_uniform, "glGetActiveUniform");
+    if (!get_program || !get_uniform) return;
+    GLint linked = 0, count = 0;
+    get_program(program, SD_GL_LINK_STATUS, &linked);
+    if (linked != 1) return;
+    get_program(program, SD_GL_ACTIVE_UNIFORMS, &count);
+    for (GLint i = 0; i < count; ++i) {
+        GLchar name[1];
+        GLenum type = 0;
+        GLint size;
+        get_uniform(program, i, sizeof(name), NULL, &size, &type, name);
+        if (type != SD_GL_SAMPLER_EXTERNAL_2D_Y2Y_EXT) continue;
+        GLint attached = 0;
+        get_program(program, SD_GL_ATTACHED_SHADERS, &attached);
+        sd_reject_binary(program, attached);
+        static unsigned logs;
+        if (__atomic_fetch_add(&logs, 1, __ATOMIC_RELAXED) < 16) {
+            get_program(program, SD_GL_LINK_STATUS, &linked);
+            fprintf(stderr, "%s|program=%u|uniform_type=0x%x\n",
+                    linked ? "SDGLES=yuv_target_binary_reset_failed" : "SDGLES=yuv_target_binary_rejected",
+                    program, type);
+        }
+        return;
+    }
+}
+
+/* Driver strings live for the context lifetime. Intern each distinct list
+ * that needs editing so concurrent contexts never invalidate each other's
+ * pointers. No fixed cap or per-call allocation. */
+struct sd_extension_list {
+    struct sd_extension_list *next;
+    char *filtered;
+    char original[];
+};
+static struct sd_extension_list *sd_extension_lists;
+static pthread_mutex_t sd_extensions_lock = PTHREAD_MUTEX_INITIALIZER;
+
+__attribute__((destructor)) static void sd_release_extensions(void) {
+    while (sd_extension_lists) {
+        struct sd_extension_list *item = sd_extension_lists;
+        sd_extension_lists = item->next;
+        free(item);
+    }
+}
+
+static const GLubyte *sd_filter_extensions(const GLubyte *raw) {
+    const char *s = (const char *)raw;
+    if (!s || sd_allow_yuv_target() || !strstr(s, sd_yuv_target)) return raw;
+    pthread_mutex_lock(&sd_extensions_lock);
+    struct sd_extension_list *item = sd_extension_lists;
+    while (item && strcmp(item->original, s)) item = item->next;
+    if (!item) {
+        size_t size = strlen(s) + 1;
+        if (size <= (SIZE_MAX - sizeof(*item)) / 2)
+            item = malloc(sizeof(*item) + size * 2);
+        if (!item) {
+            pthread_mutex_unlock(&sd_extensions_lock);
+            gl_error = 0x0505; /* GL_OUT_OF_MEMORY */
+            return NULL;
+        }
+        memcpy(item->original, s, size);
+        char *dst = item->filtered = item->original + size;
+        const char *p = s;
+        while (*p) {
+            p += strspn(p, " \t\n\r");
+            size_t len = strcspn(p, " \t\n\r");
+            if (!len) break;
+            if (len != sizeof(sd_yuv_target) - 1 || memcmp(p, sd_yuv_target, len)) {
+                if (dst != item->filtered) *dst++ = ' ';
+                memcpy(dst, p, len);
+                dst += len;
+            }
+            p += len;
+        }
+        *dst = '\0';
+        item->next = sd_extension_lists;
+        sd_extension_lists = item;
+    }
+    pthread_mutex_unlock(&sd_extensions_lock);
+    return (const GLubyte *)item->filtered;
+}
+
+/* GLES does not promise that the flattened and indexed orders agree. Use
+ * the actual indexed order, never tokenize glGetString to infer indices. */
+typedef const GLubyte *(*sd_string_i_fn)(GLenum, GLuint);
+static int sd_hidden_extension(const GLubyte *s) {
+    return s && !strcmp((const char *)s, sd_yuv_target);
+}
+
+static void sd_filter_extension_count(GLint *count) {
+    if (sd_allow_yuv_target()) return;
+    CACHED_ENTRY(sd_string_i_fn, get_i, "glGetStringi");
+    if (!get_i) return;
+    GLint n = *count;
+    for (GLint i = 0; i < n; ++i)
+        if (sd_hidden_extension(get_i(SD_GL_EXTENSIONS, i))) --*count;
+}
+
+static const GLubyte *sd_get_string_i(GLenum name, GLuint index, sd_string_i_fn get_i) {
+    if (name != SD_GL_EXTENSIONS || sd_allow_yuv_target()) return get_i(name, index);
+    /* Bound the scan by the driver's count. Do not ask it for an invalid
+     * index and then queue a second GL_INVALID_VALUE in the wrapper. */
+    typedef void (*get_int_fn)(GLenum, GLint *);
+    CACHED_ENTRY(get_int_fn, get_int, "glGetIntegerv");
+    if (!get_int) return get_i(name, index);
+    GLint count = 0;
+    get_int(SD_GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count; ++i) {
+        const GLubyte *s = get_i(name, (GLuint)i);
+        if (!s) return NULL;
+        if (!sd_hidden_extension(s) && index-- == 0) return s;
+    }
+    gl_error = 0x0501; /* GL_INVALID_VALUE */
+    return NULL;
+}
+
 #include "runtime-gles-guard.inc"
 
 void *bionic_eglGetProcAddress(const char *name){if(!name){unsupported(0x300c);return NULL;}
@@ -3078,12 +3376,17 @@ OVERRIDE(eglDestroyImageKHR)
 OVERRIDE(eglDestroySync)
 OVERRIDE(eglDestroySyncKHR)
 OVERRIDE(eglDupNativeFenceFDANDROID)
+OVERRIDE(eglGetCompositorTimingANDROID)
+OVERRIDE(eglGetCompositorTimingSupportedANDROID)
 OVERRIDE(eglGetConfigAttrib)
 OVERRIDE(eglGetConfigs)
 OVERRIDE(eglGetCurrentSurface)
 OVERRIDE(eglGetDisplay)
 OVERRIDE(eglGetError)
+OVERRIDE(eglGetFrameTimestampSupportedANDROID)
+OVERRIDE(eglGetFrameTimestampsANDROID)
 OVERRIDE(eglGetNativeClientBufferANDROID)
+OVERRIDE(eglGetNextFrameIdANDROID)
 OVERRIDE(eglGetSyncAttrib)
 OVERRIDE(eglInitialize)
 OVERRIDE(eglMakeCurrent)

@@ -9,6 +9,8 @@ HARNESS = r'''
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <dlfcn.h>
+#include <map>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -23,12 +25,41 @@ static SdMemInfo make_mem(int64_t ram_mb, int64_t avail_mb, int64_t swap_mb, int
   return m;
 }
 
+extern "C" int sd_import_host_memory_properties(void *);
+static std::map<std::string, std::string> values;
+extern "C" int bionic___system_property_set(const char *k, const char *v) {
+  values[k] = v;
+  return 0;
+}
+
 int main() {
   unsetenv("SAILDROID_HEAP_POLICY");
   unsetenv("SAILDROID_HEAP_MAX_MB");
   unsetenv("SAILDROID_HEAP_INITIAL_MB");
 
   SdArtHeapPolicy base{};
+
+  for (const char *key : {"SAILDROID_EFFECTIVE_HEAP_MAX_MB", "SAILDROID_EFFECTIVE_HEAP_GROWTH_MB",
+                          "SAILDROID_EFFECTIVE_HEAP_START_MB", "SAILDROID_EFFECTIVE_LOW_RAM"})
+    unsetenv(key);
+  setenv("SAILDROID_QUIET_PROPERTY_LOG", "1", 1);
+  void *backend = dlopen(nullptr, RTLD_NOW);
+  for (int ram : {2048, 2200, 2201, 2499, 2500, 3399, 3400, 4096, 5199, 5200,
+                  6144, 8192, 12288, 16384}) {
+    for (int swap : {0, 2048, 8192}) {
+      std::ofstream("meminfo") << "MemTotal: " << ram * 1024 << " kB\nSwapTotal: "
+                               << swap * 1024 << " kB\n";
+      auto heap = sd_compute_art_heap_policy(sd_read_meminfo_from("meminfo"), base);
+      assert(heap.max_mb <= 512);
+      values.clear();
+      assert(sd_import_host_memory_properties(backend) == 1);
+      assert(values.at("dalvik.vm.heapsize") == std::to_string(heap.max_mb) + "m");
+      assert(values.at("dalvik.vm.heapgrowthlimit") == std::to_string(heap.growth_limit_mb) + "m");
+      assert(values.at("dalvik.vm.heapstartsize") == std::to_string(heap.initial_mb) + "m");
+      assert(values.at("ro.config.low_ram") == (heap.low_ram ? "true" : "false"));
+    }
+  }
+  dlclose(backend);
 
   // 1. Low-RAM 2 GB device, no swap -> 256 MB max, low_ram=true, tighter target.
   auto p2 = sd_compute_art_heap_policy(make_mem(1950, 600, 0, 0), base);
@@ -53,27 +84,30 @@ int main() {
   assert(p4u.max_free_mb == 24);
   assert(std::fabs(p4u.target_utilization - 0.78) < 0.001);
 
-  // 4. 4 GB RAM + 4 GB zram swap -> effective 5850 MB -> 640 MB max.
+  // 4. 4 GB RAM + 4 GB zram swap -> effective 5850 MB -> capped at 512 MB for ART low_4gb mmap.
   auto p4z = sd_compute_art_heap_policy(make_mem(3900, 1200, 4096, 3000), base);
-  assert(p4z.max_mb == 640);
+  assert(p4z.max_mb == 512);
+  assert(p4z.growth_limit_mb == 512);
+  assert(p4z.initial_mb == 96);
   assert(p4z.max_free_mb == 48);
 
-  // 5. 8 GB RAM + 4 GB zram -> effective 10000 MB -> 1024 MB max.
+  // 5. 8 GB RAM + 4 GB zram -> effective 10000 MB -> capped at 512 MB for low_4gb safety.
   auto p8z = sd_compute_art_heap_policy(make_mem(7800, 3000, 4096, 3500), base);
-  assert(p8z.max_mb == 1024);
+  assert(p8z.max_mb == 512);
+  assert(p8z.growth_limit_mb == 512);
 
-  // 6. Redmi Note 12 Turbo (12 GB RAM, 0 swap: 11165 MB RAM) -> 1024 MB max, tighter target 0.78.
+  // 6. 12 GB RAM, no swap -> capped at 512 MB, tighter target 0.78.
   auto p12 = sd_compute_art_heap_policy(make_mem(11165, 2000, 0, 0), base);
-  assert(p12.max_mb == 1024);
-  assert(p12.growth_limit_mb == 768);
-  assert(p12.initial_mb == 128);
-  assert(p12.max_free_mb == 48);
+  assert(p12.max_mb == 512);
+  assert(p12.growth_limit_mb == 512);
+  assert(p12.initial_mb == 96);
+  assert(p12.max_free_mb == 36);
   assert(std::fabs(p12.target_utilization - 0.78) < 0.001);
 
-  // 7. 16 GB RAM -> 1536 MB max.
+  // 7. 16 GB RAM -> capped at 512 MB (prevents low_4gb mmap failure on 12GB/16GB devices).
   auto p16 = sd_compute_art_heap_policy(make_mem(15800, 6000, 4096, 4096), base);
-  assert(p16.max_mb == 1536);
-  assert(p16.growth_limit_mb == 1152);
+  assert(p16.max_mb == 512);
+  assert(p16.growth_limit_mb == 512);
 
   // 8. Env override & static opt-out.
   setenv("SAILDROID_HEAP_MAX_MB", "896", 1);
@@ -207,12 +241,15 @@ def main() -> None:
         src = tmp_path / 'harness.cpp'
         src.write_text(HARNESS, encoding='utf-8')
         exe = tmp_path / 'mem_policy'
+        obj = tmp_path / 'properties.o'
+        subprocess.run(['gcc', '-O2', '-DSD_HOST_MEMINFO_FILE="meminfo"', '-c',
+                        repo / 'native/compat/runtime-hardware-properties.c', '-o', obj], check=True)
         subprocess.run([
             'g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
             '-I', str(repo / 'native/host'),
-            str(src), '-o', str(exe),
+            str(src), obj, '-rdynamic', '-ldl', '-o', str(exe),
         ], check=True)
-        out = subprocess.check_output([str(exe)], text=True).strip()
+        out = subprocess.check_output([str(exe)], text=True, cwd=tmp_path).strip()
         assert 'MEMORY_POLICY=PASS|' in out, out
         print(out)
 

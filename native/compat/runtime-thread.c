@@ -2,11 +2,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <jni.h>
 #include <limits.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -630,9 +632,102 @@ int bionic_pthread_once(pthread_once_t *once_control, void (*init_routine)(void)
     return pthread_once(once_control, init_routine);
 }
 
+typedef int (*sd_key_create_fn)(pthread_key_t *, void (*)(void *));
+static _Atomic(sd_key_create_fn) g_real_key_create;
+static _Atomic pthread_key_t g_art_thread_self_key;
+static _Thread_local int sd_art_exit_passes;
+static _Thread_local int sd_resolving_key;
+
+/* glibc exports the same implementation under this separate name. A loader
+ * callback creating a key during dlsym must never wait on its own lookup. */
+extern __typeof__(pthread_key_create) __pthread_key_create;
+
+static sd_key_create_fn sd_real_key_create(void) {
+    sd_key_create_fn fn = atomic_load_explicit(&g_real_key_create, memory_order_acquire);
+    if (fn) return fn;
+    if (sd_resolving_key) return __pthread_key_create;
+    sd_resolving_key = 1;
+    fn = (sd_key_create_fn)dlsym(RTLD_NEXT, "pthread_key_create");
+    if (!fn || fn == pthread_key_create) fn = __pthread_key_create;
+    atomic_store_explicit(&g_real_key_create, fn, memory_order_release);
+    sd_resolving_key = 0;
+    return fn;
+}
+
+static int sd_art_symbol(const void *addr, const char *name, Dl_info *info) {
+    if (!dladdr(addr, info) || info->dli_saddr != addr || !info->dli_sname ||
+        strcmp(info->dli_sname, name) || !info->dli_fname) return 0;
+    const char *slash = strrchr(info->dli_fname, '/');
+    return !strcmp(slash ? slash + 1 : info->dli_fname, "libart.so");
+}
+
+static int sd_art_detach_current(void) {
+    typedef jint (*get_vms_fn)(JavaVM **, jsize, jsize *);
+    const char *name = "JNI_GetCreatedJavaVMs";
+    get_vms_fn get_vms = (get_vms_fn)dlsym(RTLD_DEFAULT, name);
+    Dl_info info;
+    void *handle = NULL;
+    /* libnativehelper's exported trampoline aborts outside the lifetime of
+     * JniInvocation. ART itself may be RTLD_LOCAL and outlive the trampoline. */
+    if (!get_vms || !sd_art_symbol((const void *)get_vms, name, &info)) {
+        handle = dlopen("libart.so", RTLD_NOLOAD | RTLD_LAZY);
+        if (!handle) return 0;
+        get_vms = (get_vms_fn)dlsym(handle, name);
+    }
+    JavaVM *vm = NULL;
+    jsize count = 0;
+    int detached = get_vms && get_vms(&vm, 1, &count) == JNI_OK &&
+                   count == 1 && vm && (*vm)->DetachCurrentThread(vm) == JNI_OK;
+    if (handle) dlclose(handle);
+    return detached;
+}
+
+static void sd_art_thread_exit_cb(void *arg) {
+    pthread_key_t key = atomic_load_explicit(&g_art_thread_self_key, memory_order_acquire);
+    /* glibc clears the slot before invoking us. Keep Thread::Current valid
+     * for later keys and JNI itself. An explicit detach cancels the next pass. */
+    int restored = pthread_setspecific(key, arg) == 0;
+    if (restored && sd_art_exit_passes < PTHREAD_DESTRUCTOR_ITERATIONS - 1) {
+        ++sd_art_exit_passes;
+        return;
+    }
+    int detached = restored && sd_art_detach_current();
+    if (pthread_getspecific(key)) {
+        pthread_setspecific(key, NULL);
+        detached = 0;
+    }
+    int passes = sd_art_exit_passes + 1;
+    sd_art_exit_passes = 0;
+    char msg[80];
+    int n = snprintf(msg, sizeof(msg), "SDTHREAD=%s|passes=%d\n",
+                     detached ? "auto_detached" : "detach_unavailable", passes);
+    if (n > 0 && (size_t)n < sizeof(msg)) {
+        ssize_t written;
+        do {
+            written = write(STDERR_FILENO, msg, (size_t)n);
+        } while (written < 0 && errno == EINTR);
+    }
+}
+
+int pthread_key_create(pthread_key_t *key, void (*destructor)(void *)) {
+    sd_key_create_fn create = sd_real_key_create();
+    if (!destructor || sd_resolving_key) return create(key, destructor);
+    /* Match the exact two exported symbols from the same ART mapping. Never
+     * infer identity from key order, an offset, or the library name alone. */
+    Dl_info cb, slot;
+    sd_resolving_key = 1;
+    int self = sd_art_symbol((const void *)destructor, "_ZN3art6Thread18ThreadExitCallbackEPv", &cb) &&
+               sd_art_symbol(key, "_ZN3art6Thread17pthread_key_self_E", &slot) &&
+               cb.dli_fbase == slot.dli_fbase;
+    sd_resolving_key = 0;
+    int rc = create(key, self ? sd_art_thread_exit_cb : destructor);
+    if (!rc && self) atomic_store_explicit(&g_art_thread_self_key, *key, memory_order_release);
+    return rc;
+}
+
 int bionic_pthread_key_create(pthread_key_t *key, void (*destructor)(void *)) {
     if (!key) return EINVAL;
-    return pthread_key_create(key, destructor);
+    return sd_real_key_create()(key, destructor);
 }
 
 int bionic_pthread_key_delete(pthread_key_t key) {

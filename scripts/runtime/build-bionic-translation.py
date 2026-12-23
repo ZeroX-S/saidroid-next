@@ -37,8 +37,10 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
         subprocess.run([
             'meson', 'setup', '-Doptimization=2', '-Ddebug=false',
             '-Dc_args=-U_FORTIFY_SOURCE',
-            '-Dc_link_args=-Wl,--hash-style=both',
-            '-Dcpp_link_args=-Wl,--hash-style=both',
+            # Copies live in lib/ and in one-level linker/private subdirectories.
+            # The loader also opens translated libc by SONAME at runtime.
+            '-Dc_link_args=-Wl,--hash-style=both,-rpath,$ORIGIN:$ORIGIN/..',
+            '-Dcpp_link_args=-Wl,--hash-style=both,-rpath,$ORIGIN:$ORIGIN/..',
             str(build_dir), str(BT_SOURCE),
         ], check=True)
         subprocess.run([
@@ -64,8 +66,8 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
                 'exports': len(defined_exports(dst)),
             }
 
-    # Verify symbol closure via ldd -r with LD_LIBRARY_PATH including out_dir and /usr/local/lib.
-    ld_env = {'PATH': '/usr/bin:/bin', 'LD_LIBRARY_PATH': f'{out_dir}:/usr/local/lib'}
+    # A global search path would conceal broken transitive dependencies.
+    ld_env = {'PATH': '/usr/bin:/bin'}
     for name in targets:
         ldd_out = subprocess.check_output(['ldd', '-r', str(out_dir / name)], env=ld_env, stderr=subprocess.STDOUT, text=True)
         if 'undefined symbol:' in ldd_out or 'not found' in ldd_out:
@@ -127,6 +129,8 @@ def build_bionic_translation(out_dir: Path, verify_ref: Path | None = None) -> d
     manifest = {
         'schema': 'saildroid-bionic-translation-build-v1',
         'files': files_meta,
+        'sources': {name: sha256_file(BT_SOURCE / name) for name in
+                    ('libc/props.c', 'libc/libc.c', 'linker/linker.c', 'linker/dlfcn.c', 'meson.build')},
         'parity': parity,
     }
     (out_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')

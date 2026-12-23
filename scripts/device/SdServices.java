@@ -91,7 +91,11 @@ public final class SdServices {
         register("phone", SdTelephonyService.phoneBinder());
         register("media.camera", SdCameraService.binder());
         registerOptionalStub("iphonesubinfo", "com.android.internal.telephony.IPhoneSubInfo");
-        registerOptionalStub("fingerprint", "android.hardware.fingerprint.IFingerprintService");
+        registerOptionalStub("isms", "com.android.internal.telephony.ISms");
+        registerOptionalStub("lock_settings", "com.android.internal.widget.ILockSettings");
+        registerOptionalStub("gatekeeper", "android.service.gatekeeper.IGateKeeperService");
+        registerOptionalStub("android.service.gatekeeper.IGateKeeperService", "android.service.gatekeeper.IGateKeeperService");
+        register("fingerprint", SdFingerprintService.binder());
         registerOptionalStub("accessibility", "android.view.accessibility.IAccessibilityManager");
         registerOptionalStub("usb", "android.hardware.usb.IUsbManager");
         registerOptionalStub("device_policy", "android.app.admin.IDevicePolicyManager");
@@ -271,7 +275,7 @@ public final class SdServices {
     }
 
     private static int evaluateAppOp(int code, String pkg) {
-        if (pkg != null && !pkg.isEmpty() && !SdApkPackage.NAME.equals(pkg)) {
+        if (pkg != null && !pkg.isEmpty() && !SdCallerIdentity.isAuthorizedPackageForCaller(pkg)) {
             return android.app.AppOpsManager.MODE_IGNORED;
         }
         if (code == 11 /* OP_POST_NOTIFICATION */) {
@@ -317,7 +321,8 @@ public final class SdServices {
         if ("checkPackage".equals(method)) {
             int uid = (args != null && args.length > 0 && args[0] instanceof Number) ? ((Number) args[0]).intValue() : -1;
             String pkg = (args != null && args.length > 1 && args[1] instanceof String) ? (String) args[1] : null;
-            boolean ok = (uid == android.os.Process.myUid()) && (pkg == null || SdApkPackage.NAME.equals(pkg));
+            boolean ok = (uid == android.os.Process.myUid())
+                    && (pkg == null || SdCallerIdentity.isAuthorizedPackageForCaller(pkg));
             return Integer.valueOf(ok ? android.app.AppOpsManager.MODE_ALLOWED : android.app.AppOpsManager.MODE_ERRORED);
         }
         if ("checkOperation".equals(method) || "noteOperation".equals(method)
@@ -720,6 +725,17 @@ public final class SdServices {
                                 if ("isInCall".equals(n) || "isRinging".equals(n)
                                         || "isInManagedCall".equals(n)) {
                                     return Boolean.FALSE;
+                                }
+                            } else if ("lock_settings".equals(serviceName)) {
+                                if ("havePassword".equals(n) || "havePattern".equals(n)) {
+                                    return Boolean.valueOf(SdKeyguard.secure());
+                                }
+                                if ("getSeparateProfileChallengeEnabled".equals(n)) {
+                                    return Boolean.FALSE;
+                                }
+                            } else if ("isms".equals(serviceName)) {
+                                if ("getPreferredSmsSubscription".equals(n)) {
+                                    return Integer.valueOf(1);
                                 }
                             }
                             return safeStubDefault(m.getReturnType());

@@ -335,6 +335,88 @@ int main(int argc, char **argv) {
                     << std::endl;
           g_variant_unref(v);
           continue;
+        } else if (method == "ClipboardPutMedia") {
+          Json payload = Json::parse(line.substr(line.find(' ') + 1));
+          uint64_t seq = payload.at("seq").get<uint64_t>();
+          std::string origin = payload.value("origin", "");
+          std::string mime = payload.value("mime", "");
+          std::string data = payload.count("repeat_bytes")
+                                 ? std::string(payload.at("repeat_bytes").get<size_t>(), 'M')
+                                 : payload.value("data", "");
+          int pfd[2];
+          if (pipe2(pfd, O_CLOEXEC) != 0) throw std::runtime_error("pipe2 failed");
+          int tmpfd = -1;
+          char tmpl[] = "/tmp/sd-clip-test-XXXXXX";
+          tmpfd = mkostemp(tmpl, O_CLOEXEC);
+          if (tmpfd < 0) { close(pfd[0]); close(pfd[1]); throw std::runtime_error("mkostemp failed"); }
+          unlink(tmpl);
+          close(pfd[0]); close(pfd[1]);
+          size_t off = 0;
+          while (off < data.size()) {
+            ssize_t n = write(tmpfd, data.data() + off, data.size() - off);
+            if (n > 0) off += (size_t)n;
+            else if (n < 0 && errno == EINTR) continue;
+            else break;
+          }
+          (void)lseek(tmpfd, 0, SEEK_SET);
+          GUnixFDList *fd_list = g_unix_fd_list_new();
+          GError *err = nullptr;
+          gint idx = g_unix_fd_list_append(fd_list, tmpfd, &err);
+          close(tmpfd);
+          if (idx < 0) {
+            std::string em = err ? err->message : "append fd failed";
+            g_clear_error(&err);
+            g_object_unref(fd_list);
+            throw std::runtime_error(em);
+          }
+          GUnixFDList *out_fds = nullptr;
+          v = g_dbus_connection_call_with_unix_fd_list_sync(
+              bus, BUS, OBJECT, IFACE, "ClipboardPutMedia",
+              g_variant_new("(tssh)", (guint64)seq, origin.c_str(), mime.c_str(), idx),
+              nullptr, G_DBUS_CALL_FLAGS_NONE, 10000, fd_list, &out_fds, nullptr, &err);
+          g_object_unref(fd_list);
+          if (out_fds) g_object_unref(out_fds);
+          if (!v) {
+            std::string em = err ? err->message : "ClipboardPutMedia failed";
+            g_clear_error(&err);
+            throw std::runtime_error(em);
+          }
+        } else if (method == "ClipboardGetMedia") {
+          GUnixFDList *out_fds = nullptr;
+          GError *err = nullptr;
+          v = g_dbus_connection_call_with_unix_fd_list_sync(
+              bus, BUS, OBJECT, IFACE, "ClipboardGetMedia",
+              nullptr, G_VARIANT_TYPE("(tsh)"), G_DBUS_CALL_FLAGS_NONE, 10000,
+              nullptr, &out_fds, nullptr, &err);
+          if (!v) {
+            std::string em = err ? err->message : "ClipboardGetMedia failed";
+            g_clear_error(&err);
+            if (out_fds) g_object_unref(out_fds);
+            throw std::runtime_error(em);
+          }
+          guint64 seq = 0;
+          const char *mime = "";
+          gint32 idx = -1;
+          g_variant_get(v, "(t&sh)", &seq, &mime, &idx);
+          std::string mime_copy(mime ? mime : "");
+          std::string data;
+          if (out_fds && idx >= 0 && idx < g_unix_fd_list_get_length(out_fds)) {
+            int fd = g_unix_fd_list_get(out_fds, idx, &err);
+            if (fd >= 0) {
+              (void)lseek(fd, 0, SEEK_SET);
+              char buf[4096];
+              ssize_t n;
+              while ((n = read(fd, buf, sizeof(buf))) > 0) data.append(buf, (size_t)n);
+              close(fd);
+            } else {
+              g_clear_error(&err);
+            }
+          }
+          g_variant_unref(v);
+          if (out_fds) g_object_unref(out_fds);
+          std::cout << Json{{"seq", (uint64_t)seq}, {"mime", mime_copy}, {"size", data.size()}, {"data", data.size() <= 128 ? data : ""}}.dump()
+                    << std::endl;
+          continue;
         } else
           throw std::runtime_error("Unknown test method");
         gchar *printed = g_variant_print(v, true);

@@ -157,6 +157,14 @@ public final class ClipboardContractProbe {
         long sessionSeq = 0;
         String sessionText = "";
         String sessionHtml = "";
+        int clipSetMediaCalls = 0;
+        String lastNativeMediaMime = null;
+        byte[] lastNativeMediaBytes = null;
+        long sessionMediaSeq = 0;
+        String sessionMediaMime = null;
+        byte[] sessionMediaBytes = null;
+        java.util.HashMap<String, String> fakeContentMimes = new java.util.HashMap<String, String>();
+        java.util.HashMap<String, byte[]> fakeContentBytes = new java.util.HashMap<String, byte[]>();
 
         @Override public boolean clipSet(long seq, String text, String html) {
             if (!windowUp) return false;
@@ -165,6 +173,47 @@ public final class ClipboardContractProbe {
             lastNativeText = text;
             lastNativeHtml = html;
             return true;
+        }
+
+        @Override public boolean clipSetMedia(long seq, String text, String html, String mediaMime, byte[] mediaBytes) {
+            if (!windowUp) return false;
+            clipSetMediaCalls++;
+            lastNativeSeq = seq;
+            lastNativeText = text;
+            lastNativeHtml = html;
+            lastNativeMediaMime = mediaMime;
+            lastNativeMediaBytes = mediaBytes;
+            return true;
+        }
+
+        @Override public void sessionPutMedia(long seq, String originPackage, String mime, byte[] bytes) {
+            if (seq == 0L || bytes == null || bytes.length == 0) {
+                sessionMediaSeq = 0L;
+                sessionMediaMime = null;
+                sessionMediaBytes = null;
+            } else {
+                sessionMediaSeq = ++sessionSeqCounter;
+                sessionMediaMime = mime;
+                sessionMediaBytes = bytes;
+            }
+        }
+
+        @Override public SdClipboard.SessionMedia sessionGetMedia() {
+            if (sessionMediaSeq == 0L || sessionMediaBytes == null) return null;
+            return new SdClipboard.SessionMedia(sessionMediaSeq, sessionMediaMime, sessionMediaBytes);
+        }
+
+        @Override public String resolveContentMime(Uri uri) {
+            return uri != null ? fakeContentMimes.get(uri.toString()) : null;
+        }
+
+        @Override public byte[] readContentUri(Uri uri, int maxBytes) {
+            if (uri == null) return null;
+            byte[] data = fakeContentBytes.get(uri.toString());
+            if (data != null && data.length > maxBytes) {
+                throw new IllegalArgumentException("Clipboard media payload exceeds limit");
+            }
+            return data;
         }
 
         @Override public boolean clipClear() {
@@ -406,11 +455,114 @@ public final class ClipboardContractProbe {
             windowless.sessionPut(0L, "org.other.saildroid", "", "");
             require(!service.hasPrimaryClip(pkg) && service.getPrimaryClip(pkg) == null,
                     "Windowless process did not observe session clear");
+
+            // 10. W1 Multi-format host image + text delivery + SdClipboardProvider security & eviction
+            java.io.File clipDir = java.nio.file.Files.createTempDirectory("sd-clip-media-test").toFile();
+            SdClipboardProvider.setBaseDirForTesting(clipDir);
+            SdClipboardProvider provider = new SdClipboardProvider();
+            try {
+                FakeBackend rich = new FakeBackend();
+                SdClipboard.setBackendForTest(rich);
+                byte[] fakePng = new byte[] { (byte)0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4 };
+                java.io.File hostPng = new java.io.File(clipDir, "host-shot.png");
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(hostPng)) {
+                    fos.write(fakePng);
+                }
+
+                SdClipboard.onHostClipRich(20L, "Screenshot caption", "<b>Screenshot</b>",
+                        "image/png", hostPng.getAbsolutePath(), false);
+                ClipData mixed = service.getPrimaryClip(pkg);
+                require(mixed != null && mixed.getItemCount() == 2,
+                        "Mixed text+image clip must have 2 items, got " + (mixed == null ? -1 : mixed.getItemCount()));
+                require(mixed.getDescription().hasMimeType("text/plain")
+                        && mixed.getDescription().hasMimeType("text/html")
+                        && mixed.getDescription().hasMimeType("image/png"),
+                        "Mixed clip missing expected MIME types");
+                require("Screenshot caption".equals(mixed.getItemAt(0).getText().toString()), "Mixed text mismatch");
+                Uri exposedUri = mixed.getItemAt(1).getUri();
+                require(exposedUri != null && "content".equals(exposedUri.getScheme())
+                        && SdClipboardProvider.AUTHORITY.equals(exposedUri.getAuthority()),
+                        "Expected SdClipboardProvider content URI, got " + exposedUri);
+                require("image/png".equals(provider.getType(exposedUri)), "Provider MIME mismatch");
+                SdClipboardProvider.Entry looked = SdClipboardProvider.lookup(exposedUri);
+                require(looked.size == fakePng.length, "Provider size mismatch");
+
+                // Write mode must be rejected by read-only SdClipboardProvider.
+                try {
+                    provider.openFile(exposedUri, "rw");
+                    throw new AssertionError("Writable openFile must be rejected");
+                } catch (SecurityException expected) {}
+                // Malformed/traversal token rejected.
+                try {
+                    provider.openFile(Uri.parse("content://org.saildroid.clipboard/item/../../etc/passwd"), "r");
+                    throw new AssertionError("Traversal URI must be rejected");
+                } catch (SecurityException expected) {}
+
+                // Rolling eviction keeps only 4 items; oldest token expires and its file is deleted.
+                Uri[] tokens = new Uri[5];
+                for (int i = 0; i < 5; i++) {
+                    tokens[i] = SdClipboardProvider.registerBytes(new byte[] { 1, 2, 3, (byte) i }, "image/webp");
+                }
+                try {
+                    SdClipboardProvider.lookup(tokens[0]);
+                    throw new AssertionError("Evicted token 0 should not resolve");
+                } catch (java.io.FileNotFoundException expected) {}
+                require("image/webp".equals(provider.getType(tokens[4])), "Latest token must remain valid");
+
+                // 11. Host text/uri-list multi-item delivery
+                SdClipboard.onHostClipRich(21L, "https://a.example/1\nhttps://b.example/2", null, null, null, true);
+                ClipData uriList = service.getPrimaryClip(pkg);
+                require(uriList != null && uriList.getItemCount() == 2
+                        && Uri.parse("https://a.example/1").equals(uriList.getItemAt(0).getUri())
+                        && Uri.parse("https://b.example/2").equals(uriList.getItemAt(1).getUri()),
+                        "URI-list clip parsing mismatch");
+
+                // 12. Android -> Host reverse image export + >16 MiB rejection
+                Uri appImgUri = Uri.parse("content://com.example.app/media/photo.jpg");
+                byte[] jpegBytes = new byte[] { (byte)0xFF, (byte)0xD8, (byte)0xFF, (byte)0xD9 };
+                rich.fakeContentMimes.put(appImgUri.toString(), "image/jpeg");
+                rich.fakeContentBytes.put(appImgUri.toString(), jpegBytes);
+                ClipData appImgClip = new ClipData(
+                        new ClipDescription("photo", new String[]{"image/jpeg"}),
+                        new ClipData.Item(appImgUri));
+                service.setPrimaryClip(appImgClip, pkg);
+                require(rich.clipSetMediaCalls == 1 && "image/jpeg".equals(rich.lastNativeMediaMime)
+                        && Arrays.equals(jpegBytes, rich.lastNativeMediaBytes),
+                        "Reverse Android->Host image export mismatch");
+                require(rich.sessionMediaSeq > 0L && Arrays.equals(jpegBytes, rich.sessionMediaBytes),
+                        "Reverse image export must mirror to HostManager1 session media");
+
+                // Oversized (>16 MiB) media must throw without clobbering existing clip.
+                Uri bigImgUri = Uri.parse("content://com.example.app/media/huge.png");
+                rich.fakeContentMimes.put(bigImgUri.toString(), "image/png");
+                rich.fakeContentBytes.put(bigImgUri.toString(), new byte[16 * 1024 * 1024 + 1]);
+                try {
+                    service.setPrimaryClip(new ClipData(
+                            new ClipDescription("huge", new String[]{"image/png"}),
+                            new ClipData.Item(bigImgUri)), pkg);
+                    throw new AssertionError("Oversized >16 MiB media clip was not rejected");
+                } catch (IllegalArgumentException expected) {}
+                require(appImgUri.equals(service.getPrimaryClip(pkg).getItemAt(0).getUri()),
+                        "Oversized media clobbered previous clip");
+
+                // 13. Windowless session media fallback
+                FakeBackend wlMedia = new FakeBackend();
+                wlMedia.windowUp = false;
+                wlMedia.sessionPutMedia(1L, "org.other.saildroid", "image/png", fakePng);
+                SdClipboard.setBackendForTest(wlMedia);
+                ClipData recovered = service.getPrimaryClip(pkg);
+                require(recovered != null && recovered.getDescription().hasMimeType("image/png")
+                        && recovered.getItemAt(0).getUri() != null
+                        && SdClipboardProvider.AUTHORITY.equals(recovered.getItemAt(0).getUri().getAuthority()),
+                        "Windowless process failed to recover media from HostManager1 session");
+            } finally {
+                SdClipboardProvider.setBaseDirForTesting(null);
+            }
         } finally {
             SdClipboard.setBackendForTest(prev);
         }
 
-        System.out.println("CLIPBOARD_CONTRACT=PASS|api=28|methods=8|security=true|size_cap=1MiB|session_fallback=true");
+        System.out.println("CLIPBOARD_CONTRACT=PASS|api=28|methods=8|security=true|size_cap=1MiB|media_cap=16MiB|provider=true|session_fallback=true");
     }
 }
 '''

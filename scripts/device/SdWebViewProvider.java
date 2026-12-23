@@ -152,6 +152,29 @@ public final class SdWebViewProvider {
      */
     private static final class Settings extends WebSettings {
         private final Map<String, Object> values = new HashMap<String, Object>();
+        Settings() {
+            values.put("supportZoom", Boolean.TRUE);
+            values.put("mediaGesture", Boolean.TRUE);
+            values.put("file", Boolean.TRUE);
+            values.put("content", Boolean.TRUE);
+            values.put("form", Boolean.TRUE);
+            values.put("textZoom", Integer.valueOf(100));
+            values.put("standard", "sans-serif");
+            values.put("fixed", "monospace");
+            values.put("sans", "sans-serif");
+            values.put("serif", "serif");
+            values.put("cursive", "cursive");
+            values.put("fantasy", "fantasy");
+            values.put("min", Integer.valueOf(8));
+            values.put("minLogical", Integer.valueOf(8));
+            values.put("font", Integer.valueOf(16));
+            values.put("fixedFont", Integer.valueOf(13));
+            values.put("images", Boolean.TRUE);
+            values.put("encoding", "UTF-8");
+            values.put("cache", Integer.valueOf(WebSettings.LOAD_DEFAULT));
+            values.put("mixed", Integer.valueOf(WebSettings.MIXED_CONTENT_NEVER_ALLOW));
+            values.put("safeBrowsing", Boolean.TRUE);
+        }
         private boolean bool(String k) { Object v = values.get(k); return v instanceof Boolean ? (Boolean) v : false; }
         private int integer(String k) { Object v = values.get(k); return v instanceof Integer ? (Integer) v : 0; }
         private long integer64(String k) { Object v = values.get(k); return v instanceof Long ? (Long) v : 0L; }
@@ -313,6 +336,150 @@ public final class SdWebViewProvider {
 
     // -------------------------------------------------------------- one view
 
+    // Active WebView registry (plain Java only — <clinit> must stay graphics-free).
+    private static final Object ACTIVE_VIEWS_LOCK = new Object();
+    private static final java.util.WeakHashMap<SdWebView, Boolean> ACTIVE_VIEWS =
+            new java.util.WeakHashMap<SdWebView, Boolean>();
+    private static volatile boolean coverSnapshotActive;
+
+    /** Called by SdWindowSession when visible windows or IME change Z-order. */
+    public static void notifyWindowStackChanged() {
+        final ArrayList<SdWebView> snapshot;
+        synchronized (ACTIVE_VIEWS_LOCK) {
+            if (ACTIVE_VIEWS.isEmpty()) return;
+            snapshot = new ArrayList<SdWebView>(ACTIVE_VIEWS.keySet());
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            final SdWebView wv = snapshot.get(i);
+            if (wv != null && !wv.destroyed && wv.view != null) {
+                try {
+                    wv.view.post(new Runnable() {
+                        public void run() { wv.syncZeroCopySurface(); }
+                    });
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** Called by SdCoverSnapshot right before capturing the View tree so zero-copy
+     *  WebViews have a live Bitmap available for the software Cover snapshot. */
+    public static void prepareCoverSnapshots() {
+        final ArrayList<SdWebView> zeroCopyViews = new ArrayList<SdWebView>();
+        synchronized (ACTIVE_VIEWS_LOCK) {
+            for (SdWebView wv : ACTIVE_VIEWS.keySet()) {
+                if (wv != null && !wv.destroyed && wv.engine != null
+                        && wv.engine.isZeroCopyActive() && wv.windowVisible && !wv.paused) {
+                    if (wv.webFrame == null || wv.zeroCopyFrameSeq > wv.webFrameSeq) {
+                        zeroCopyViews.add(wv);
+                    }
+                }
+            }
+        }
+        if (zeroCopyViews.isEmpty()) return;
+        for (int i = 0; i < zeroCopyViews.size(); i++) {
+            SdWebView wv = zeroCopyViews.get(i);
+            wv.snapshotLatch = new java.util.concurrent.CountDownLatch(1);
+            wv.engine.requestSnapshot();
+        }
+        long deadline = System.currentTimeMillis() + 80L;
+        for (int i = 0; i < zeroCopyViews.size(); i++) {
+            SdWebView wv = zeroCopyViews.get(i);
+            java.util.concurrent.CountDownLatch latch = wv.snapshotLatch;
+            if (latch != null) {
+                long rem = deadline - System.currentTimeMillis();
+                if (rem > 0L) {
+                    try { latch.await(rem, java.util.concurrent.TimeUnit.MILLISECONDS); }
+                    catch (InterruptedException ignored) {}
+                }
+                wv.snapshotLatch = null;
+            }
+        }
+    }
+
+    private static String sanitizeProfileSuffix(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length() && sb.length() < 48; i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        return sb.toString();
+    }
+
+    private static java.io.File resolveWebViewProfileDir(Context ctx) {
+        String dirName = "saidroid-webview";
+        try {
+            Class<?> factory = Class.forName("android.webkit.WebViewFactory");
+            Field sufField = factory.getDeclaredField("sDataDirectorySuffix");
+            sufField.setAccessible(true);
+            Object rawSuf = sufField.get(null);
+            if (rawSuf instanceof String && !((String) rawSuf).isEmpty()) {
+                String clean = sanitizeProfileSuffix((String) rawSuf);
+                if (!clean.isEmpty()) dirName = "saidroid-webview-" + clean;
+            } else {
+                String proc = SdApkPackage.processName();
+                if (proc != null) {
+                    int colon = proc.indexOf(':');
+                    if (colon > 0 && colon + 1 < proc.length()) {
+                        String clean = sanitizeProfileSuffix(proc.substring(colon + 1));
+                        if (!clean.isEmpty()) dirName = "saidroid-webview-proc-" + clean;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return ctx.getDir(dirName, 0);
+    }
+
+    private static final class SdWebMessagePort extends WebMessagePort {
+        SdWebMessagePort peer;
+        private WebMessageCallback callback;
+        private android.os.Handler handler;
+        private volatile boolean closed;
+
+        @Override public void postMessage(final WebMessage message) {
+            if (closed) throw new IllegalStateException("Port is already closed");
+            final SdWebMessagePort dst = peer;
+            if (dst == null || dst.closed) return;
+            final WebMessageCallback cb;
+            android.os.Handler h;
+            synchronized (dst) {
+                cb = dst.callback;
+                h = dst.handler;
+            }
+            if (cb == null) return;
+            if (h == null) h = new android.os.Handler(android.os.Looper.getMainLooper());
+            h.post(new Runnable() {
+                @Override public void run() {
+                    if (!dst.closed) {
+                        try { cb.onMessage(dst, message); } catch (Throwable ignored) {}
+                    }
+                }
+            });
+        }
+
+        @Override public synchronized void close() {
+            closed = true;
+            callback = null;
+            handler = null;
+        }
+
+        @Override public void setWebMessageCallback(WebMessageCallback cb) {
+            setWebMessageCallback(cb, null);
+        }
+
+        @Override public synchronized void setWebMessageCallback(WebMessageCallback cb, android.os.Handler h) {
+            if (closed) throw new IllegalStateException("Port is already closed");
+            this.callback = cb;
+            this.handler = h;
+        }
+    }
+
     /** Per-WebView state: everything the old provider threw away between calls. */
     private static final class SdWebView {
         final WebView view;
@@ -332,6 +499,14 @@ public final class SdWebViewProvider {
         int frameW, frameH;
         SdWebEngine engine;
         Bitmap webFrame;
+        long webFrameSeq, zeroCopyFrameSeq;
+        volatile java.util.concurrent.CountDownLatch snapshotLatch;
+        boolean overlayFallback;
+        int lastSubX = Integer.MIN_VALUE, lastSubY = Integer.MIN_VALUE, lastSubW = -1, lastSubH = -1;
+        boolean lastSubVisible;
+        final int[] screenLoc = new int[2];
+        final Rect myScreenRect = new Rect();
+        final Rect sibScreenRect = new Rect();
         int progress, contentHeight, scrollY;
         boolean canBack, canForward, paused;
         boolean windowVisible=true;
@@ -371,21 +546,137 @@ public final class SdWebViewProvider {
             this.view=view;this.access=access;
             cookieListener=new SdWebCookies.Listener(){public void changed(JSONObject operation){command(operation);}};
             cookies().attach(cookieListener);
+            synchronized (ACTIVE_VIEWS_LOCK) { ACTIVE_VIEWS.put(this, Boolean.TRUE); }
+        }
+
+        private static boolean isVisibleDrawable(android.graphics.drawable.Drawable d) {
+            if (d == null) return false;
+            if (d instanceof android.graphics.drawable.ColorDrawable) {
+                return (((android.graphics.drawable.ColorDrawable) d).getColor() >>> 24) > 0;
+            }
+            return d.getOpacity() != android.graphics.PixelFormat.TRANSPARENT;
+        }
+
+        private static boolean hasVisibleDrawingContent(android.view.View v, Rect targetRect,
+                                                        int[] tmpLoc, Rect tmpRect, int depth) {
+            if (v == null || depth > 16 || v.getVisibility() != View.VISIBLE
+                    || v.getAlpha() <= 0.01f || v.getWidth() < 1 || v.getHeight() < 1) {
+                return false;
+            }
+            v.getLocationOnScreen(tmpLoc);
+            tmpRect.set(tmpLoc[0], tmpLoc[1], tmpLoc[0] + v.getWidth(), tmpLoc[1] + v.getHeight());
+            if (!Rect.intersects(targetRect, tmpRect)) return false;
+            if (!v.willNotDraw() || isVisibleDrawable(v.getBackground()) || isVisibleDrawable(v.getForeground())) {
+                return true;
+            }
+            if (v instanceof android.view.ViewGroup) {
+                android.view.ViewGroup vg = (android.view.ViewGroup) v;
+                int n = vg.getChildCount();
+                for (int i = 0; i < n; i++) {
+                    if (hasVisibleDrawingContent(vg.getChildAt(i), targetRect, tmpLoc, tmpRect, depth + 1)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private final int[] sibScreenLoc = new int[2];
+
+        private boolean hasInWindowOverlay() {
+            if (view == null || customFullscreenView != null) return true;
+            if (view.getAlpha() < 0.99f || view.getRotation() != 0f
+                    || view.getScaleX() != 1f || view.getScaleY() != 1f) {
+                return true;
+            }
+            int w = view.getWidth(), h = view.getHeight();
+            if (w < 1 || h < 1) return false;
+            view.getLocationOnScreen(screenLoc);
+            myScreenRect.set(screenLoc[0], screenLoc[1], screenLoc[0] + w, screenLoc[1] + h);
+            android.view.View current = view;
+            android.view.ViewParent parent = current.getParent();
+            while (parent instanceof android.view.ViewGroup) {
+                android.view.ViewGroup vg = (android.view.ViewGroup) parent;
+                if (vg.getAlpha() < 0.99f || vg.getRotation() != 0f
+                        || vg.getScaleX() != 1f || vg.getScaleY() != 1f) {
+                    return true;
+                }
+                int idx = vg.indexOfChild(current);
+                int count = vg.getChildCount();
+                for (int i = idx + 1; i < count; i++) {
+                    android.view.View sib = vg.getChildAt(i);
+                    if (hasVisibleDrawingContent(sib, myScreenRect, sibScreenLoc, sibScreenRect, 0)) {
+                        return true;
+                    }
+                }
+                current = vg;
+                parent = vg.getParent();
+            }
+            return false;
+        }
+
+        boolean isOverlaid() {
+            if (view == null) return true;
+            return SdWindowSession.hasOverlayAbove(view) || hasInWindowOverlay();
+        }
+
+        void syncZeroCopySurface() {
+            if (engine == null) return;
+            if (destroyed || view == null) {
+                if (lastSubVisible) {
+                    lastSubVisible = false;
+                    SdWindowHost.setWebViewLayout(engine.getViewId(), 0, 0, 0, 0, false);
+                }
+                return;
+            }
+            boolean overlaid = isOverlaid();
+            if (overlaid != overlayFallback) {
+                overlayFallback = overlaid;
+                engine.setTransportMode(overlaid ? "shm3" : "auto");
+                log("overlay_fallback|view=" + engine.getViewId() + "|overlaid=" + overlaid
+                        + "|transport=" + engine.getActiveTransport());
+            }
+            int w = view.getWidth(), h = view.getHeight();
+            view.getLocationOnScreen(screenLoc);
+            int x = screenLoc[0], y = screenLoc[1];
+            boolean showSub = windowVisible && !paused && !overlaid && engine.isZeroCopyActive() && w > 0 && h > 0;
+            if (showSub != lastSubVisible || (showSub && (x != lastSubX || y != lastSubY || w != lastSubW || h != lastSubH))) {
+                lastSubVisible = showSub;
+                lastSubX = x; lastSubY = y; lastSubW = w; lastSubH = h;
+                SdWindowHost.setWebViewLayout(engine.getViewId(), x, y, w, h, showSub);
+            }
         }
 
         boolean startEngine() {
             if (destroyed || view == null || !SdWebEngine.available()) return false;
             if (engine != null) return true;
-            engine = new SdWebEngine(view.getContext().getDir("saidroid-webview", 0),
+            engine = new SdWebEngine(resolveWebViewProfileDir(view.getContext()),
                     frameW > 0 ? frameW : SdDisplayShim.WIDTH,
-                    frameH > 0 ? frameH : SdDisplayShim.HEIGHT, new SdWebEngine.Listener() {
+                    frameH > 0 ? frameH : SdDisplayShim.HEIGHT, new SdWebEngine.ZeroCopyListener() {
                 public void frame(Bitmap bitmap, long seq) {
                     if (destroyed) return;
-                    webFrame = bitmap; view.postInvalidateOnAnimation();
+                    webFrame = bitmap;
+                    webFrameSeq = seq;
+                    java.util.concurrent.CountDownLatch latch = snapshotLatch;
+                    if (latch != null) latch.countDown();
+                    view.postInvalidateOnAnimation();
                     if (customFullscreenView != null) customFullscreenView.postInvalidateOnAnimation();
                     if(commitPending){commitPending=false;if(client!=null)client.onPageCommitVisible(view,committedUrl.isEmpty()?url:committedUrl);}
 
                     if (seq <= 3 || seq % 60 == 0) log("frame|seq=" + seq + "|w=" + bitmap.getWidth() + "|h=" + bitmap.getHeight());
+                }
+                public void zeroCopyFrame(String format, int w, int h, long seq) {
+                    if (destroyed) return;
+                    zeroCopyFrameSeq = seq;
+                    syncZeroCopySurface();
+                    if(commitPending){commitPending=false;if(client!=null)client.onPageCommitVisible(view,committedUrl.isEmpty()?url:committedUrl);}
+                    if (seq <= 3 || seq % 60 == 0) log("frame|transport=" + format + "|seq=" + seq + "|w=" + w + "|h=" + h);
+                }
+                public void transportChanged(String mode) {
+                    if (destroyed) return;
+                    syncZeroCopySurface();
+                    if ("shm3".equals(mode)) view.postInvalidateOnAnimation();
+                    log("transport|mode=" + mode + "|overlay_fallback=" + overlayFallback);
                 }
                 public void event(JSONObject event) {
                     if (destroyed) return;
@@ -586,7 +877,8 @@ public final class SdWebViewProvider {
         }
 
         void engineFailed(String reason) {
-            if(engine != null)engine.close();engine=null;webFrame=null;
+            if(engine != null){SdWindowHost.removeWebView(engine.getViewId());engine.close();}
+            engine=null;webFrame=null;lastSubVisible=false;overlayFallback=false;
             log("engine_failed|reason=" + reason);
             for(ValueCallback<String> callback:scripts.values())if(callback!=null)callback.onReceiveValue(null);
             scripts.clear();phase=PHASE_LOADING;failLoad(url,WebViewClient.ERROR_UNKNOWN,"SailDroid WebView engine failed: "+reason);
@@ -656,7 +948,14 @@ public final class SdWebViewProvider {
         }
 
         private static final java.util.concurrent.ExecutorService subresourcePool =
-            java.util.concurrent.Executors.newFixedThreadPool(4);
+            java.util.concurrent.Executors.newFixedThreadPool(4, new java.util.concurrent.ThreadFactory() {
+                private int idx = 0;
+                @Override public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "sd-webview-subres-" + (++idx));
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
         private static final android.os.Handler mainHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
 
@@ -794,8 +1093,9 @@ public final class SdWebViewProvider {
             }
             resourceDocumentPending = true;
             final SdWebResourceRequest request = new SdWebResourceRequest(target, headers);
-            Thread worker = new Thread(() -> {
+            subresourcePool.execute(() -> {
                 JSONObject result = fallback;
+                boolean intercepted = false;
                 try {
                     WebResourceResponse response = current.shouldInterceptRequest(view, request);
                     if (response != null) {
@@ -812,19 +1112,23 @@ public final class SdWebViewProvider {
                             .put("mime", response.getMimeType() == null ? "text/html" : response.getMimeType())
                             .put("encoding", response.getEncoding() == null ? "UTF-8" : response.getEncoding())
                             .put("status", response.getStatusCode());
+                        intercepted = true;
                         log("resource_intercepted|main_frame=true|bytes=" + bytes.length + "|status=" + response.getStatusCode());
                     }
                 } catch (Exception failure) {
                     log("resource_intercept_failed|type=" + failure.getClass().getSimpleName());
                 }
                 final JSONObject load = result;
-                view.post(() -> {
-                    if (!destroyed && generation == resourceLoadGeneration && !command(load))
+                final boolean wasIntercepted = intercepted;
+                mainHandler.post(() -> {
+                    if (destroyed || generation != resourceLoadGeneration) return;
+                    if (!command(load)) {
                         engineFailed("intercepted resource dispatch failed");
+                        return;
+                    }
+                    if (!wasIntercepted) finishResourceDocument();
                 });
-            }, "sd-webview-resource");
-            worker.setDaemon(true);
-            worker.start();
+            });
         }
 
         boolean engineLoad(String target,String html,String base){return engineLoad(target,html,base,null);}
@@ -845,12 +1149,14 @@ public final class SdWebViewProvider {
             if(engine==null)return;
             try{command(new JSONObject().put("op","visibility").put("active",windowVisible&&!paused));}
             catch(Exception failure){engineFailed("visibility");}
+            syncZeroCopySurface();
         }
         void resizeEngine() {
             if(engine == null || frameW < 1 || frameH < 1)return;
             int[] size=SdWebEngine.hostSize(frameW,frameH);
             try{command(new JSONObject().put("op","resize").put("width",size[0]).put("height",size[1]));}
             catch(Exception failure){engineFailed("resize:"+failure.getClass().getSimpleName());}
+            syncZeroCopySurface();
         }
 
         void navigation(final JSONObject event){
@@ -1406,6 +1712,14 @@ public final class SdWebViewProvider {
 
         void draw(Canvas canvas) {
             if (canvas == null) return;
+            if (engine != null && !coverSnapshotActive) {
+                syncZeroCopySurface();
+                if (lastSubVisible && !overlayFallback && engine.isZeroCopyActive() && canvas.isHardwareAccelerated()) {
+                    // Live Wayland subsurface covers this viewport directly (zero readback & zero overdraw).
+                    drawSeq++;
+                    return;
+                }
+            }
             if (webFrame != null && !webFrame.isRecycled()) {
                 canvas.drawBitmap(webFrame,null,new Rect(0,0,view.getWidth(),view.getHeight()),null);
                 drawSeq++;if(++webDrawSeq<=3)log("draw|renderer=qt-wpe|seq="+webDrawSeq+"|w="+view.getWidth()+"|h="+view.getHeight());
@@ -1589,8 +1903,31 @@ public final class SdWebViewProvider {
                 if(engine!=null)try{command(new JSONObject().put("op","interfaces").put("interfaces",interfaces.description()));}catch(Exception ignored){}
                 return null;
             }
-            if (name.equals("createWebMessageChannel")) { unsupported("createWebMessageChannel"); return null; }
-            if (name.equals("postMessageToMainFrame")) { unsupported("postMessageToMainFrame"); return null; }
+            if (name.equals("createWebMessageChannel")) {
+                SdWebMessagePort p0 = new SdWebMessagePort();
+                SdWebMessagePort p1 = new SdWebMessagePort();
+                p0.peer = p1;
+                p1.peer = p0;
+                return new WebMessagePort[]{p0, p1};
+            }
+            if (name.equals("postMessageToMainFrame")) {
+                if (args != null && args.length >= 2 && args[0] instanceof WebMessage) {
+                    WebMessage msg = (WebMessage) args[0];
+                    Uri targetOrigin = (args[1] instanceof Uri) ? (Uri) args[1] : null;
+                    String originStr = targetOrigin != null ? targetOrigin.toString() : "*";
+                    if (engine != null || startEngine()) {
+                        try {
+                            String dataJson = JSONObject.quote(msg.getData() != null ? msg.getData() : "");
+                            String originJson = JSONObject.quote(originStr);
+                            String js = "(function(d,o){try{if(o==='*'||location.origin===o){"
+                                    + "window.dispatchEvent(new MessageEvent('message',{data:d,origin:location.origin}));"
+                                    + "}}catch(e){}})(" + dataJson + "," + originJson + ");";
+                            evaluateResourceScript(new JSONObject().put("op", "eval").put("id", -1).put("script", js));
+                        } catch (Exception ignored) {}
+                    }
+                }
+                return null;
+            }
             if (name.equals("evaluateJavaScript")) {
                 if(engine!=null)try {
                     int id=++scriptSequence;
@@ -1610,7 +1947,7 @@ public final class SdWebViewProvider {
             if(name.equals("isPaused"))return Boolean.valueOf(paused);
             if(name.equals("clearView")){webFrame=null;view.invalidate();return null;}
             // ---- lifecycle / misc: state only
-            if (name.equals("destroy")) { if(pendingImeHide!=null&&view!=null){view.removeCallbacks(pendingImeHide);pendingImeHide=null;} destroyed = true; if(engine!=null)engine.close();engine=null;webFrame=null;scripts.clear();interfaces.close();cookies().detach(cookieListener);log("destroyed"); return null; }
+            if (name.equals("destroy")) { if(pendingImeHide!=null&&view!=null){view.removeCallbacks(pendingImeHide);pendingImeHide=null;} destroyed = true; synchronized(ACTIVE_VIEWS_LOCK){ACTIVE_VIEWS.remove(this);} if(engine!=null){SdWindowHost.removeWebView(engine.getViewId());engine.close();} engine=null;webFrame=null;lastSubVisible=false;scripts.clear();interfaces.close();cookies().detach(cookieListener);log("destroyed"); return null; }
             if (name.equals("getHitTestResult")) {
                 try { return new WebView.HitTestResult(); } catch (Throwable ignored) { return null; }
             }

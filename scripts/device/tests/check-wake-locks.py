@@ -89,6 +89,7 @@ public final class WakeLocksProbe {
                 return;
             }
             require(manager.isWakeLockLevelSupported(PowerManager.FULL_WAKE_LOCK), "Full lock capability missing");
+            require(manager.isWakeLockLevelSupported(PowerManager.SCREEN_DIM_WAKE_LOCK), "Screen dim lock capability missing");
             require(manager.isWakeLockLevelSupported(PowerManager.PARTIAL_WAKE_LOCK), "CPU lock capability missing");
             require(!manager.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK), "Proximity capability advertised");
             first.acquire(); first.acquire();
@@ -157,6 +158,69 @@ public final class WakeLocksProbe {
             System.clearProperty("saildroid.test.stats-granted");
             try { manager.newWakeLock(PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "wake display").acquire(); throw new AssertionError("Unsupported transition accepted"); }
             catch (UnsupportedOperationException expected) {}
+            // MediaPlayer.setWakeMode() passes ON_AFTER_RELEASE with PARTIAL/SCREEN locks.
+            PowerManager.WakeLock mediaPartial = manager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, "MediaPlayer partial");
+            mediaPartial.acquire();
+            require(HostApi.owners() == 1 && !HostApi.screenPaused, "PARTIAL|ON_AFTER_RELEASE failed");
+            mediaPartial.release();
+            require(HostApi.owners() == 0, "PARTIAL|ON_AFTER_RELEASE leaked");
+            PowerManager.WakeLock mediaDim = manager.newWakeLock(
+                    PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, "MediaPlayer dim");
+            mediaDim.acquire();
+            require(HostApi.owners() == 1 && HostApi.screenPaused, "SCREEN_DIM|ON_AFTER_RELEASE failed");
+            mediaDim.release();
+            require(HostApi.owners() == 0 && !HostApi.screenPaused, "SCREEN_DIM|ON_AFTER_RELEASE leaked");
+            // Verify MCE blanking pause renewal cap (<= 25s even when CPU keepalive period is long).
+            java.lang.reflect.Method screenInterval = SdPower.class.getDeclaredMethod("screenIntervalMs", int.class);
+            screenInterval.setAccessible(true);
+            long capped = (Long) screenInterval.invoke(null, 600);
+            require(capped == 25_000L, "Screen renewal interval not capped for MCE 60s blanking pause: " + capped);
+            long shortInterval = (Long) screenInterval.invoke(null, 1);
+            require(shortInterval == 500L, "Short screen renewal interval changed: " + shortInterval);
+            // Window FLAG_KEEP_SCREEN_ON bridge works without WAKE_LOCK permission and multiplexes with screen WakeLocks.
+            System.setProperty("saildroid.test.wake-denied", "true");
+            SdPower.setWindowKeepScreenOn(true);
+            SdPower.awaitWindowKeepScreenOnForTest();
+            require(HostApi.owners() == 1 && HostApi.screenPaused, "Window keep-screen-on failed without WAKE_LOCK perm");
+            int windowRenewalsBefore = HostApi.renewals;
+            Thread.sleep(700);
+            require(HostApi.renewals > windowRenewalsBefore, "Window keep-screen-on lease was not renewed");
+            System.clearProperty("saildroid.test.wake-denied");
+            PowerManager.WakeLock overlap = manager.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "Overlap screen");
+            int startsBeforeOverlap = HostApi.starts;
+            overlap.acquire();
+            require(HostApi.owners() == 1 && HostApi.starts == startsBeforeOverlap && HostApi.screenPaused,
+                    "Overlapping screen WakeLock created duplicate native screen lease");
+            SdPower.setWindowKeepScreenOn(false);
+            SdPower.awaitWindowKeepScreenOnForTest();
+            require(HostApi.owners() == 1 && HostApi.screenPaused,
+                    "Releasing window keep-screen-on cancelled held screen WakeLock");
+            overlap.release();
+            require(HostApi.owners() == 0 && !HostApi.screenPaused, "Final screen release leaked");
+            // Reverse release order: WakeLock acquired first, then window keep-screen-on, then WakeLock released first.
+            overlap.acquire();
+            SdPower.setWindowKeepScreenOn(true);
+            SdPower.awaitWindowKeepScreenOnForTest();
+            overlap.release();
+            require(HostApi.owners() == 1 && HostApi.screenPaused,
+                    "Releasing screen WakeLock cancelled held window keep-screen-on");
+            SdPower.setWindowKeepScreenOn(false);
+            SdPower.awaitWindowKeepScreenOnForTest();
+            require(HostApi.owners() == 0 && !HostApi.screenPaused, "Reverse window keep-screen-on release leaked");
+            // Transient MCE failure on window keep-screen-on must not throw or corrupt state.
+            HostApi.failAcquire = true;
+            SdPower.setWindowKeepScreenOn(true);
+            SdPower.awaitWindowKeepScreenOnForTest();
+            require(HostApi.owners() == 0 && !HostApi.screenPaused, "Failed window keep-screen-on leaked");
+            SdPower.setWindowKeepScreenOn(false);
+            SdPower.awaitWindowKeepScreenOnForTest();
+            SdPower.setWindowKeepScreenOn(true);
+            SdPower.awaitWindowKeepScreenOnForTest();
+            require(HostApi.owners() == 1 && HostApi.screenPaused, "Window keep-screen-on failed to recover");
+            SdPower.setWindowKeepScreenOn(false);
+            SdPower.awaitWindowKeepScreenOnForTest();
+            require(HostApi.owners() == 0 && !HostApi.screenPaused, "Recovered window keep-screen-on leaked");
             FutureTask<Void> worker = new FutureTask<Void>(() -> {
                 for (int index = 0; index < 100; index++) {
                     PowerManager.WakeLock lock = manager.newWakeLock(PowerManager.FULL_WAKE_LOCK, "Background initialization");

@@ -8,6 +8,7 @@
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <atomic>
@@ -66,6 +67,10 @@ constexpr uint32_t KM_TAG_USAGE_EXPIRE_DATETIME = KM_DATE | 402;
 constexpr uint32_t KM_TAG_NO_AUTH_REQUIRED = KM_BOOL | 503;
 constexpr uint32_t KM_TAG_CREATION_DATETIME = KM_DATE | 701;
 constexpr uint32_t KM_TAG_ORIGIN = KM_ENUM | 702;
+constexpr uint32_t KM_TAG_OS_VERSION = KM_UINT | 705;
+constexpr uint32_t KM_TAG_OS_PATCHLEVEL = KM_UINT | 706;
+constexpr uint32_t KM_TAG_ATTESTATION_CHALLENGE = KM_BYTES | 708;
+constexpr uint32_t KM_TAG_ATTESTATION_APPLICATION_ID = KM_BYTES | 709;
 constexpr uint32_t KM_TAG_ASSOCIATED_DATA = KM_BYTES | 1000;
 constexpr uint32_t KM_TAG_NONCE = KM_BYTES | 1001;
 constexpr uint32_t KM_TAG_MAC_LENGTH = KM_UINT | 1003;
@@ -645,6 +650,13 @@ JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeInit(JNIEnv *env, jclass, js
     return KS_SYSTEM_ERROR;
   }
   (void)chmod(dir.c_str(), 0700);
+  {
+    std::string uid_dir = dir + "/uid-" + std::to_string(uid);
+    struct stat ust {};
+    if (lstat(uid_dir.c_str(), &ust) == 0 && S_ISDIR(ust.st_mode) && ust.st_uid == uid) {
+      (void)chmod(uid_dir.c_str(), 0700);
+    }
+  }
   int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return KS_SYSTEM_ERROR;
   try {
@@ -1569,6 +1581,333 @@ JNIEXPORT jint JNICALL Java_SdKeystoreService_nativeAbort(JNIEnv *, jclass, jlon
   auto oit = std::find(g_op_order.begin(), g_op_order.end(), static_cast<int64_t>(jhandle));
   if (oit != g_op_order.end()) g_op_order.erase(oit);
   return KS_NO_ERROR;
+}
+
+// ---------------------------------------------------------------------------
+// Software Key Attestation v3 (OID 1.3.6.1.4.1.11129.2.1.17)
+// ---------------------------------------------------------------------------
+static void der_append_len(std::vector<uint8_t> &out, size_t len) {
+  if (len < 128) {
+    out.push_back(static_cast<uint8_t>(len));
+  } else if (len < 256) {
+    out.push_back(0x81);
+    out.push_back(static_cast<uint8_t>(len));
+  } else if (len < 65536) {
+    out.push_back(0x82);
+    out.push_back(static_cast<uint8_t>((len >> 8) & 0xff));
+    out.push_back(static_cast<uint8_t>(len & 0xff));
+  } else {
+    out.push_back(0x83);
+    out.push_back(static_cast<uint8_t>((len >> 16) & 0xff));
+    out.push_back(static_cast<uint8_t>((len >> 8) & 0xff));
+    out.push_back(static_cast<uint8_t>(len & 0xff));
+  }
+}
+
+static std::vector<uint8_t> der_tlv(uint8_t tag, const std::vector<uint8_t> &body) {
+  std::vector<uint8_t> out;
+  out.reserve(body.size() + 6);
+  out.push_back(tag);
+  der_append_len(out, body.size());
+  out.insert(out.end(), body.begin(), body.end());
+  return out;
+}
+
+static std::vector<uint8_t> der_ctx_explicit(uint32_t tag_num, const std::vector<uint8_t> &inner) {
+  std::vector<uint8_t> out;
+  if (tag_num < 31) {
+    out.push_back(static_cast<uint8_t>(0xA0U | tag_num));
+  } else {
+    out.push_back(0xBFU);
+    uint8_t tmp[6];
+    int n = 0;
+    uint32_t v = tag_num;
+    do {
+      tmp[n++] = static_cast<uint8_t>(v & 0x7FU);
+      v >>= 7;
+    } while (v > 0 && n < 6);
+    for (int i = n - 1; i >= 0; --i) {
+      out.push_back(static_cast<uint8_t>(tmp[i] | (i > 0 ? 0x80U : 0U)));
+    }
+  }
+  der_append_len(out, inner.size());
+  out.insert(out.end(), inner.begin(), inner.end());
+  return out;
+}
+
+static std::vector<uint8_t> der_int64(uint8_t tag, int64_t val) {
+  uint8_t buf[9];
+  int len = 0;
+  uint64_t u = static_cast<uint64_t>(val);
+  if (val >= 0) {
+    bool started = false;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      uint8_t b = static_cast<uint8_t>((u >> shift) & 0xff);
+      if (!started && b == 0 && shift > 0) continue;
+      if (!started && (b & 0x80U) != 0) buf[len++] = 0x00;
+      buf[len++] = b;
+      started = true;
+    }
+  } else {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      buf[len++] = static_cast<uint8_t>((u >> shift) & 0xff);
+    }
+  }
+  return der_tlv(tag, std::vector<uint8_t>(buf, buf + len));
+}
+
+static std::vector<uint8_t> build_key_description_der(
+    const KeyRecord &rec, const std::vector<uint8_t> &challenge,
+    const std::vector<uint8_t> &app_id) {
+  // AuthorizationList (softwareEnforced) in strictly ascending tag order:
+  // [1] purpose SET OF INTEGER, [2] algorithm INTEGER, [3] keySize INTEGER,
+  // [5] digest SET OF INTEGER, [6] padding SET OF INTEGER, [200] rsaPublicExponent,
+  // [503] noAuthRequired NULL, [701] creationDateTime, [702] origin,
+  // [705] osVersion (90000), [706] osPatchLevel (201909), [709] attestationApplicationId.
+  std::vector<uint8_t> sw_body;
+  auto append_field = [&](uint32_t tnum, const std::vector<uint8_t> &inner) {
+    auto wrapped = der_ctx_explicit(tnum, inner);
+    sw_body.insert(sw_body.end(), wrapped.begin(), wrapped.end());
+  };
+  auto collect_set_ints = [&](uint32_t full_tag) -> std::vector<uint8_t> {
+    std::vector<int64_t> vals;
+    for (const auto &p : rec.sw_enforced) {
+      if (p.tag == full_tag) vals.push_back(p.num);
+    }
+    std::sort(vals.begin(), vals.end());
+    vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+    if (vals.empty()) return {};
+    std::vector<uint8_t> set_body;
+    for (int64_t v : vals) {
+      auto iv = der_int64(0x02, v);
+      set_body.insert(set_body.end(), iv.begin(), iv.end());
+    }
+    return der_tlv(0x31, set_body);
+  };
+
+  if (auto s = collect_set_ints(KM_TAG_PURPOSE); !s.empty()) append_field(1, s);
+  append_field(2, der_int64(0x02, static_cast<int64_t>(rec.algorithm)));
+  int64_t ksize = 0;
+  if (get_first_num(rec.sw_enforced, KM_TAG_KEY_SIZE, &ksize) && ksize > 0) {
+    append_field(3, der_int64(0x02, ksize));
+  }
+  if (auto s = collect_set_ints(KM_TAG_DIGEST); !s.empty()) append_field(5, s);
+  if (auto s = collect_set_ints(KM_TAG_PADDING); !s.empty()) append_field(6, s);
+  int64_t rsa_exp = 0;
+  if (get_first_num(rec.sw_enforced, KM_TAG_RSA_PUBLIC_EXPONENT, &rsa_exp) && rsa_exp > 0) {
+    append_field(200, der_int64(0x02, rsa_exp));
+  }
+  if (has_tag(rec.sw_enforced, KM_TAG_NO_AUTH_REQUIRED)) {
+    append_field(503, der_tlv(0x05, {})); // NULL
+  }
+  int64_t ctime = now_epoch_ms();
+  (void)get_first_num(rec.sw_enforced, KM_TAG_CREATION_DATETIME, &ctime);
+  append_field(701, der_int64(0x02, ctime));
+  int64_t origin = KM_ORIGIN_GENERATED;
+  (void)get_first_num(rec.sw_enforced, KM_TAG_ORIGIN, &origin);
+  append_field(702, der_int64(0x02, origin));
+  append_field(705, der_int64(0x02, 90000));
+  append_field(706, der_int64(0x02, 201909));
+  if (!app_id.empty()) {
+    append_field(709, der_tlv(0x04, app_id));
+  }
+
+  std::vector<uint8_t> kd;
+  auto push = [&](const std::vector<uint8_t> &elem) {
+    kd.insert(kd.end(), elem.begin(), elem.end());
+  };
+  push(der_int64(0x02, 3));          // attestationVersion = 3 (Android 9)
+  push(der_int64(0x0A, 0));          // attestationSecurityLevel = Software (0)
+  push(der_int64(0x02, 4));          // keymasterVersion = 4
+  push(der_int64(0x0A, 0));          // keymasterSecurityLevel = Software (0)
+  push(der_tlv(0x04, challenge));    // attestationChallenge OCTET STRING
+  push(der_tlv(0x04, {}));           // uniqueId OCTET STRING (empty)
+  push(der_tlv(0x30, sw_body));      // softwareEnforced AuthorizationList
+  push(der_tlv(0x30, {}));           // teeEnforced AuthorizationList (empty for software)
+  return der_tlv(0x30, kd);
+}
+
+static bool x509_to_der(X509 *cert, std::vector<uint8_t> &out) {
+  int len = i2d_X509(cert, nullptr);
+  if (len <= 0) return false;
+  out.resize(static_cast<size_t>(len));
+  unsigned char *p = out.data();
+  return i2d_X509(cert, &p) == len;
+}
+
+static bool get_or_create_sw_attestation_ca(EVP_PKEY **ca_key_out, X509 **ca_cert_out,
+                                            std::vector<uint8_t> *ca_der_out) {
+  static std::mutex ca_mu;
+  static EVP_PKEY *s_ca_key = nullptr;
+  static X509 *s_ca_cert = nullptr;
+  static std::vector<uint8_t> s_ca_der;
+  std::lock_guard<std::mutex> g(ca_mu);
+  if (!s_ca_key || !s_ca_cert || s_ca_der.empty()) {
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+    EVP_PKEY *pkey = nullptr;
+    if (!kctx || EVP_PKEY_keygen_init(kctx) <= 0 ||
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_X9_62_prime256v1) <= 0 ||
+        EVP_PKEY_keygen(kctx, &pkey) <= 0 || !pkey) {
+      if (kctx) EVP_PKEY_CTX_free(kctx);
+      return false;
+    }
+    EVP_PKEY_CTX_free(kctx);
+
+    X509 *ca = X509_new();
+    if (!ca) {
+      EVP_PKEY_free(pkey);
+      return false;
+    }
+    X509_set_version(ca, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(ca), 1);
+    X509_gmtime_adj(X509_getm_notBefore(ca), -86400L);
+    X509_gmtime_adj(X509_getm_notAfter(ca), 315360000L); // 10 years
+    X509_set_pubkey(ca, pkey);
+
+    X509_NAME *nm = X509_get_subject_name(ca);
+    X509_NAME_add_entry_by_txt(nm, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char *>("Android Keystore Software Attestation Root"),
+                               -1, -1, 0);
+    X509_set_issuer_name(ca, nm);
+
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, ca, ca, nullptr, nullptr, 0);
+    if (X509_EXTENSION *bc = X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_basic_constraints,
+                                                 "critical,CA:TRUE")) {
+      X509_add_ext(ca, bc, -1);
+      X509_EXTENSION_free(bc);
+    }
+    if (X509_EXTENSION *ku = X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_key_usage,
+                                                 "critical,keyCertSign,cRLSign")) {
+      X509_add_ext(ca, ku, -1);
+      X509_EXTENSION_free(ku);
+    }
+    if (X509_sign(ca, pkey, EVP_sha256()) <= 0 || !x509_to_der(ca, s_ca_der)) {
+      X509_free(ca);
+      EVP_PKEY_free(pkey);
+      s_ca_der.clear();
+      return false;
+    }
+    s_ca_key = pkey;
+    s_ca_cert = ca;
+  }
+  *ca_key_out = s_ca_key;
+  *ca_cert_out = s_ca_cert;
+  *ca_der_out = s_ca_der;
+  return true;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_SdKeystoreService_nativeAttestKey(
+    JNIEnv *env, jclass, jstring jalias, jintArray jtags, jlongArray jnums, jobjectArray jblobs,
+    jintArray jrc_out) {
+  auto set_rc = [&](int32_t rc) {
+    if (jrc_out && env->GetArrayLength(jrc_out) >= 1) {
+      jint v = rc;
+      env->SetIntArrayRegion(jrc_out, 0, 1, &v);
+    }
+  };
+  std::string alias = jstr_to_std(env, jalias);
+  auto params = parse_tag_arrays(env, jtags, jnums, jblobs);
+  std::vector<uint8_t> challenge;
+  if (!get_first_bytes(params, KM_TAG_ATTESTATION_CHALLENGE, &challenge) ||
+      challenge.size() > 128) {
+    set_rc(KM_ERROR_INVALID_ARGUMENT);
+    return nullptr;
+  }
+  std::vector<uint8_t> app_id;
+  (void)get_first_bytes(params, KM_TAG_ATTESTATION_APPLICATION_ID, &app_id);
+
+  KeyRecord rec;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    int32_t rc = load_key_record_locked(alias, &rec);
+    if (rc != KS_NO_ERROR) {
+      set_rc(rc);
+      return nullptr;
+    }
+  }
+  if (rec.algorithm != KM_ALGORITHM_RSA && rec.algorithm != KM_ALGORITHM_EC) {
+    set_rc(KM_ERROR_INCOMPATIBLE_PURPOSE);
+    return nullptr;
+  }
+
+  EVP_PKEY *subject_key = pkcs8_to_pkey(rec.material);
+  if (!subject_key) {
+    set_rc(KM_ERROR_INVALID_KEY_BLOB);
+    return nullptr;
+  }
+
+  EVP_PKEY *ca_key = nullptr;
+  X509 *ca_cert = nullptr;
+  std::vector<uint8_t> ca_der;
+  if (!get_or_create_sw_attestation_ca(&ca_key, &ca_cert, &ca_der)) {
+    EVP_PKEY_free(subject_key);
+    set_rc(KS_SYSTEM_ERROR);
+    return nullptr;
+  }
+
+  X509 *leaf = X509_new();
+  if (!leaf) {
+    EVP_PKEY_free(subject_key);
+    set_rc(KS_SYSTEM_ERROR);
+    return nullptr;
+  }
+  X509_set_version(leaf, 2);
+  ASN1_INTEGER_set(X509_get_serialNumber(leaf), 1);
+  X509_gmtime_adj(X509_getm_notBefore(leaf), -86400L);
+  X509_gmtime_adj(X509_getm_notAfter(leaf), 315360000L);
+  X509_set_pubkey(leaf, subject_key);
+
+  X509_NAME *subj = X509_get_subject_name(leaf);
+  X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC,
+                             reinterpret_cast<const unsigned char *>("Android Keystore Key"),
+                             -1, -1, 0);
+  X509_set_issuer_name(leaf, X509_get_subject_name(ca_cert));
+
+  auto kd_der = build_key_description_der(rec, challenge, app_id);
+  ASN1_OBJECT *oid = OBJ_txt2obj("1.3.6.1.4.1.11129.2.1.17", 1);
+  ASN1_OCTET_STRING *oct = ASN1_OCTET_STRING_new();
+  bool ext_ok = oid && oct &&
+                ASN1_OCTET_STRING_set(oct, kd_der.data(), static_cast<int>(kd_der.size())) == 1;
+  if (ext_ok) {
+    X509_EXTENSION *ext = X509_EXTENSION_create_by_OBJ(nullptr, oid, 0, oct);
+    if (ext) {
+      X509_add_ext(leaf, ext, -1);
+      X509_EXTENSION_free(ext);
+    } else {
+      ext_ok = false;
+    }
+  }
+  if (oct) ASN1_OCTET_STRING_free(oct);
+  if (oid) ASN1_OBJECT_free(oid);
+
+  std::vector<uint8_t> leaf_der;
+  bool signed_ok = ext_ok && X509_sign(leaf, ca_key, EVP_sha256()) > 0 &&
+                   x509_to_der(leaf, leaf_der);
+  X509_free(leaf);
+  EVP_PKEY_free(subject_key);
+
+  if (!signed_ok) {
+    set_rc(KS_SYSTEM_ERROR);
+    return nullptr;
+  }
+
+  jclass ba_cls = env->FindClass("[B");
+  jobjectArray arr = ba_cls ? env->NewObjectArray(2, ba_cls, nullptr) : nullptr;
+  if (!arr) {
+    set_rc(KS_SYSTEM_ERROR);
+    return nullptr;
+  }
+  jbyteArray jleaf = vec_to_jbytes(env, leaf_der);
+  jbyteArray jca = vec_to_jbytes(env, ca_der);
+  env->SetObjectArrayElement(arr, 0, jleaf);
+  env->SetObjectArrayElement(arr, 1, jca);
+  if (jleaf) env->DeleteLocalRef(jleaf);
+  if (jca) env->DeleteLocalRef(jca);
+  env->DeleteLocalRef(ba_cls);
+  set_rc(KS_NO_ERROR);
+  return arr;
 }
 
 } // extern "C"

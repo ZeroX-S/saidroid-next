@@ -35,6 +35,10 @@ public final class SdSharedLibraries {
         for(String dependency:library.dependencies)resolve(dependency,paths,active);
         paths.add(library.path);active.remove(name);
     }
+    public static String[] names() {
+        Set<String> keys=registry().keySet();
+        return keys.toArray(new String[keys.size()]);
+    }
     public static void apply(ApplicationInfo app,PackageParser.Package pkg) {
         LinkedHashSet<String> paths=new LinkedHashSet<String>();
         // AOSP AndroidTestBaseUpdater / AndroidTestRunnerSplitUpdater rules.

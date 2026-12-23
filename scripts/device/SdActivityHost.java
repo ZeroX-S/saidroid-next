@@ -746,7 +746,15 @@ public final class SdActivityHost {
             System.err.println("SDACTIVITY=remote_stack_empty|process_retained=true|unmapped=deferred");
             return;
         }
+        if(SdGmsPolicy.isGmsPackage(SdApkPackage.NAME)&&(SdServiceHost.hasLiveServices()||Boolean.getBoolean("saidroid.headless"))){
+            hostVisible=false;
+            foregroundWindowDrawn=false;
+            SdWindowHost.unmapIdle();
+            System.err.println("SDACTIVITY=gms_stack_empty|process_retained=true|unmapped=idle");
+            return;
+        }
         try{SdServiceHost.closeAll();}catch(Exception failure){throw new IllegalStateException("Service cleanup failed",failure);}
+        SdRuntime.flushPendingPersistenceBeforeExit();
         SdWindowHost.stop();System.exit(0);
     }
     private static boolean hasUnstoppedOccludedActivity(){
@@ -908,6 +916,8 @@ public final class SdActivityHost {
             }
         }
     }
+    private static volatile Method cachedSetFingerprintForegroundMethod;
+    private static volatile boolean fingerprintForegroundResolved;
     private static void notifyLocationForeground(boolean active){
         try{
             Method locMethod=cachedSetLocationForegroundMethod;
@@ -917,6 +927,15 @@ public final class SdActivityHost {
                 cachedSetLocationForegroundMethod=locMethod;
             }
             if(locMethod!=null)locMethod.invoke(null,Boolean.valueOf(active));
+        }catch(Throwable ignored){}
+        try{
+            Method fpMethod=cachedSetFingerprintForegroundMethod;
+            if(!fingerprintForegroundResolved){
+                fingerprintForegroundResolved=true;
+                fpMethod=Class.forName("SdFingerprintService").getMethod("setHostForeground",boolean.class);
+                cachedSetFingerprintForegroundMethod=fpMethod;
+            }
+            if(fpMethod!=null)fpMethod.invoke(null,Boolean.valueOf(active));
         }catch(Throwable ignored){}
     }
     private static void prepareHostForegroundForLaunch(){
@@ -1030,6 +1049,7 @@ public final class SdActivityHost {
                 }
             }
             SdRuntimeDiagnostics.saveTombstoneSnapshot(snapIntents,snapBundles);
+            SdRuntime.flushPendingPersistenceBeforeExit();
             SdRuntimeDiagnostics.trimMemory(20);
             refreshTask();
             System.err.println("SDACTIVITY=host_visibility|foreground=false|activity="+e.info.name
@@ -1508,6 +1528,7 @@ public final class SdActivityHost {
                             if(stack.isEmpty()&&pendingStarts.get()==0&&!remoteLaunchPending()
                                     &&!hasActiveEmbeddedRemote()&&!hasLiveIndependentRemote()&&!SdInstrumentation.requested()){
                                 try{SdServiceHost.closeAll();}catch(Exception ignored){}
+                                SdRuntime.flushPendingPersistenceBeforeExit();
                                 SdWindowHost.stop();
                                 System.exit(0);
                             }
@@ -1524,6 +1545,7 @@ public final class SdActivityHost {
         }
         if(mainTaskClosed&&stack.isEmpty()&&!hasLiveIndependentRemote()&&pendingStarts.get()==0){
             try{SdServiceHost.closeAll();}catch(Exception ignored){}
+            SdRuntime.flushPendingPersistenceBeforeExit();
             SdWindowHost.stop();
             System.exit(0);
         }
@@ -1565,6 +1587,23 @@ public final class SdActivityHost {
                 for(Entry candidate:matched)requestFinish(candidate.token,Activity.RESULT_CANCELED,null);
             }
         });
+    }
+
+    public static void promoteHeadlessToUi(){
+        post(new Runnable(){public void run(){
+            try{
+                SdRuntime.ensureUiHost(false);
+                mainTaskClosed=false;
+                prepareHostForegroundForLaunch();
+                if(stack.isEmpty()){
+                    launchMainActivity(SdApkPackage.APK);
+                }else if(SdWindowHost.isStarted()){
+                    SdWindowHost.requestFrame();
+                }
+            }catch(Throwable failure){
+                System.err.println("SDACTIVITY=promote_headless_failed|type="+failure.getClass().getName());
+            }
+        }});
     }
 
     public static void launchMainActivity(String apk)throws Exception{
@@ -1952,7 +1991,16 @@ public final class SdActivityHost {
             System.err.println("SDACTIVITY=main_task_closed|retained_for_independent_tasks=true");
             return;
         }
+        if(SdGmsPolicy.isGmsPackage(SdApkPackage.NAME)&&(SdServiceHost.hasLiveServices()||Boolean.getBoolean("saidroid.headless"))){
+            mainTaskClosed=true;
+            hostVisible=false;
+            foregroundWindowDrawn=false;
+            SdWindowHost.unmapIdle();
+            System.err.println("SDACTIVITY=gms_main_closed|retained_for_services=true");
+            return;
+        }
         try{SdServiceHost.closeAll();}catch(Exception failure){throw new IllegalStateException("Service cleanup failed",failure);}
+        SdRuntime.flushPendingPersistenceBeforeExit();
         SdWindowHost.stop();
         System.exit(0);
     }

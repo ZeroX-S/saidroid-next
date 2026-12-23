@@ -91,6 +91,31 @@ if(NOT EXISTS "${SD_VIEWPORTER_XML}")
   message(FATAL_ERROR "viewporter.xml not found (checked '${SD_VIEWPORTER_XML}'). Install wayland-protocols.")
 endif()
 
+# Optional W4a/W4b Wayland protocols: linux-dmabuf-v1 and linux-drm-syncobj-v1
+set(SD_DMABUF_XML "")
+foreach(_cand
+  "${WAYLAND_PROTOCOLS_DATADIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml"
+  "${WAYLAND_PROTOCOLS_DATADIR}/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml"
+  "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"
+  "/usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml"
+)
+  if(EXISTS "${_cand}")
+    set(SD_DMABUF_XML "${_cand}")
+    break()
+  endif()
+endforeach()
+
+set(SD_SYNCOBJ_XML "")
+foreach(_cand
+  "${WAYLAND_PROTOCOLS_DATADIR}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"
+  "/usr/share/wayland-protocols/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"
+)
+  if(EXISTS "${_cand}")
+    set(SD_SYNCOBJ_XML "${_cand}")
+    break()
+  endif()
+endforeach()
+
 # ---------------------------------------------------------------------------
 # 1. sdbridge (libsdbridge.so)
 # ---------------------------------------------------------------------------
@@ -191,8 +216,55 @@ add_custom_command(
   VERBATIM
 )
 
+set(SD_WINDOW_OPT_PROTO_SRCS "")
+set(SD_WINDOW_OPT_DEFS "")
+if(SD_DMABUF_XML)
+  set(SD_DMABUF_HEADER "${SD_GENERATED_DIR}/linux-dmabuf-v1-client-protocol.h")
+  set(SD_DMABUF_CODE "${SD_GENERATED_DIR}/linux-dmabuf-v1-protocol.c")
+  add_custom_command(
+    OUTPUT "${SD_DMABUF_HEADER}"
+    COMMAND "${WAYLAND_SCANNER}" client-header "${SD_DMABUF_XML}" "${SD_DMABUF_HEADER}"
+    DEPENDS "${SD_DMABUF_XML}"
+    COMMENT "Generating linux-dmabuf-v1-client-protocol.h"
+    VERBATIM
+  )
+  add_custom_command(
+    OUTPUT "${SD_DMABUF_CODE}"
+    COMMAND "${WAYLAND_SCANNER}" private-code "${SD_DMABUF_XML}" "${SD_DMABUF_CODE}"
+    DEPENDS "${SD_DMABUF_XML}"
+    COMMENT "Generating linux-dmabuf-v1-protocol.c"
+    VERBATIM
+  )
+  list(APPEND SD_WINDOW_OPT_PROTO_SRCS "${SD_DMABUF_CODE}" "${SD_DMABUF_HEADER}")
+  list(APPEND SD_WINDOW_OPT_DEFS SD_HAVE_LINUX_DMABUF=1)
+endif()
+if(SD_SYNCOBJ_XML)
+  set(SD_SYNCOBJ_HEADER "${SD_GENERATED_DIR}/linux-drm-syncobj-v1-client-protocol.h")
+  set(SD_SYNCOBJ_CODE "${SD_GENERATED_DIR}/linux-drm-syncobj-v1-protocol.c")
+  add_custom_command(
+    OUTPUT "${SD_SYNCOBJ_HEADER}"
+    COMMAND "${WAYLAND_SCANNER}" client-header "${SD_SYNCOBJ_XML}" "${SD_SYNCOBJ_HEADER}"
+    DEPENDS "${SD_SYNCOBJ_XML}"
+    COMMENT "Generating linux-drm-syncobj-v1-client-protocol.h"
+    VERBATIM
+  )
+  add_custom_command(
+    OUTPUT "${SD_SYNCOBJ_CODE}"
+    COMMAND "${WAYLAND_SCANNER}" private-code "${SD_SYNCOBJ_XML}" "${SD_SYNCOBJ_CODE}"
+    DEPENDS "${SD_SYNCOBJ_XML}"
+    COMMENT "Generating linux-drm-syncobj-v1-protocol.c"
+    VERBATIM
+  )
+  list(APPEND SD_WINDOW_OPT_PROTO_SRCS "${SD_SYNCOBJ_CODE}" "${SD_SYNCOBJ_HEADER}")
+  list(APPEND SD_WINDOW_OPT_DEFS SD_HAVE_DRM_SYNCOBJ=1)
+endif()
+
 add_library(sdwindow SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/window/sdwindow.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/window/sdframegrant.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/window/sdsyncobj.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/window/sdtiming.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/window/sdwebview-dmabuf.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/window/sdclipboard.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/window/sdgpu-graveyard.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/window/native-display-events.c"
@@ -207,12 +279,16 @@ add_library(sdwindow SHARED
   "${SD_XDG_HEADER}"
   "${SD_VP_HEADER}"
   "${SD_SURF_HEADER}"
+  ${SD_WINDOW_OPT_PROTO_SRCS}
 )
 set_target_properties(sdwindow PROPERTIES OUTPUT_NAME "sdwindow")
 target_include_directories(sdwindow PRIVATE
   "${SD_GENERATED_DIR}"
   ${SD_JNI_INCLUDE_DIRS}
 )
+if(SD_WINDOW_OPT_DEFS)
+  target_compile_definitions(sdwindow PRIVATE ${SD_WINDOW_OPT_DEFS})
+endif()
 target_compile_options(sdwindow PRIVATE -O2 -ftree-vectorize -Wall)
 target_link_options(sdwindow PRIVATE -Wl,-z,defs)
 target_link_libraries(sdwindow PRIVATE
@@ -241,6 +317,7 @@ add_library(sdcompat SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-shared-dex.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-vulkan-host.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-sandbox-path.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-seccomp-trap.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-opensles-host.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/compat/runtime-mediandk-host.c"
 )
@@ -501,6 +578,7 @@ add_library(sdmediaplayer-host SHARED
   "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/codec-host.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/ndk-extractor.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/media-extras-jni.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/media/codec-host/mediadrm-host.cpp"
 )
 set_target_properties(sdmediaplayer-host PROPERTIES
   CXX_STANDARD 17
@@ -513,9 +591,16 @@ target_compile_options(sdmediaplayer-host PRIVATE -O2 -ftree-vectorize -Wall -We
 target_link_options(sdmediaplayer-host PRIVATE -Wl,-z,defs)
 target_link_libraries(sdmediaplayer-host PRIVATE
   PkgConfig::GSTREAMER
+  PkgConfig::LIBCRYPTO
   ${CMAKE_DL_LIBS}
   Threads::Threads
 )
+
+# RUNPATH applies to the calling object, including a late dlopen by SONAME.
+# Give the host bridges their own search path rather than exporting it to ART.
+set_target_properties(sdcompat sdtexture-host sdcamera-host sdmediaplayer-host sdbridge
+  PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN"
+             INSTALL_RPATH_USE_LINK_PATH FALSE)
 
 add_executable(sdwebview-host
   "${CMAKE_CURRENT_SOURCE_DIR}/webview/qt-helper/native-host.cpp"
@@ -543,7 +628,12 @@ target_link_libraries(sdwebview-bundle-preload PRIVATE ${CMAKE_DL_LIBS})
 if(SD_BUILD_QT_HELPERS)
   find_program(QT5_MOC NAMES moc HINTS /usr/lib/qt5/bin /usr/lib64/qt5/bin)
   pkg_check_modules(QT5_WEBVIEW IMPORTED_TARGET Qt5Quick Qt5Qml Qt5Gui Qt5Core glesv2 gobject-2.0 glib-2.0)
-  if(QT5_MOC AND QT5_WEBVIEW_FOUND)
+  set(SD_PREBUILT_WEBVIEWD "$ENV{SAILDROID_PREBUILT_SDWEBVIEWD}" CACHE FILEPATH "Preserve an existing target Qt daemon")
+  if(SD_PREBUILT_WEBVIEWD)
+    file(SHA256 "${SD_PREBUILT_WEBVIEWD}" SD_DAEMON_SHA)
+    message(STATUS "Using prebuilt sdwebviewd SHA256=${SD_DAEMON_SHA}")
+    configure_file("${SD_PREBUILT_WEBVIEWD}" "${SD_OUTPUT_DIR}/sdwebviewd" COPYONLY)
+  elseif(QT5_MOC AND QT5_WEBVIEW_FOUND)
     set(SD_WEBVIEWD_SRC "${CMAKE_CURRENT_SOURCE_DIR}/webview/qt-helper/sdwebviewd.cpp")
     set(SD_WEBVIEWD_MOC "${SD_GENERATED_DIR}/sdwebviewd.moc")
     add_custom_command(

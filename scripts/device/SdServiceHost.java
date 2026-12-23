@@ -66,10 +66,25 @@ public final class SdServiceHost {
         List<ResolveInfo> candidates=SdApkPackage.resolveServices(intent,type,0);
         return candidates.isEmpty()?null:candidates.get(0).serviceInfo;
     }
-    private static boolean available(ServiceInfo info){
+    private static boolean available(ServiceInfo info,String caller,int user){
         if(info==null)return false;
+        if(!SdApkPackage.NAME.equals(info.packageName))return false;
         if(info.processName!=null&&!info.processName.equals(SdApkPackage.processName())){
             System.err.println("SDSERVICE=unavailable|class="+info.name+"|reason=separate-process|process="+info.processName);return false;
+        }
+        if(caller!=null&&!SdApkPackage.NAME.equals(caller)){
+            if(!info.exported){
+                System.err.println("SDSERVICE=denied|class="+info.name+"|caller="+caller+"|reason=not-exported");
+                return false;
+            }
+            if(info.permission!=null&&!info.permission.isEmpty()){
+                try{
+                    if(SdPackageManagerService.service().checkPermission(info.permission,caller,user)!=PackageManager.PERMISSION_GRANTED){
+                        System.err.println("SDSERVICE=denied|class="+info.name+"|caller="+caller+"|perm="+info.permission);
+                        return false;
+                    }
+                }catch(Throwable ignored){return false;}
+            }
         }
         return true;
     }
@@ -158,8 +173,8 @@ public final class SdServiceHost {
     }
     private static boolean hasClients(Hosted current){for(Binding binding:current.bindings.values())for(Connection connection:binding.clients)if(connection.active)return true;return false;}
     public static ComponentName start(final Intent intent,String type,boolean foreground,String caller,int user){
-        ownUser(user);if(!SdApkPackage.NAME.equals(caller))throw new SecurityException("Service caller mismatch");ServiceInfo info=resolve(intent,type);
-        if(!available(info))return null;
+        ownUser(user);if(caller==null||caller.isEmpty())throw new SecurityException("Service caller missing");ServiceInfo info=resolve(intent,type);
+        if(!available(info,caller,user))return null;
         if(foreground&&!SdNotificationPolicy.isHostBackendAvailable())throw new UnsupportedOperationException("Foreground services require a host notification backend");
         final Hosted current;final int id;
         synchronized(lock){current=hosted(info);current.started=true;id=++current.startId;}
@@ -176,8 +191,8 @@ public final class SdServiceHost {
         destroyIfUnused(current);return true;
     }
     public static int bind(final Intent intent,String type,IServiceConnection callback,final int flags,String caller,int user){
-        ownUser(user);if(!SdApkPackage.NAME.equals(caller))throw new SecurityException("Service caller mismatch");if(callback==null)throw new NullPointerException("Service connection required");
-        ServiceInfo info=resolve(intent,type);if(!available(info))return 0;
+        ownUser(user);if(caller==null||caller.isEmpty())throw new SecurityException("Service caller missing");if(callback==null)throw new NullPointerException("Service connection required");
+        ServiceInfo info=resolve(intent,type);if(!available(info,caller,user))return 0;
         final boolean autoCreate=(flags&Context.BIND_AUTO_CREATE)!=0;
         final Connection connection;final Binding binding;final boolean shouldBindNow;
         synchronized(lock){

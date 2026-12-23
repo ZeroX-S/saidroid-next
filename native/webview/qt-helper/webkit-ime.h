@@ -1,6 +1,7 @@
 // Android InputConnection <-> public WPE WebKitInputMethodContext boundary.
 // No script-based DOM value assignment or synthetic success callbacks.
 #pragma once
+#include "qt56-compat.h"
 #include <glib-object.h>
 #include <QJsonObject>
 #include <QString>
@@ -29,7 +30,7 @@ struct SdImeClass {
 
 class WebIme {
     void *view=nullptr,*context=nullptr,*backend=nullptr;
-    std::function<void(QJsonObject)> send;
+    std::function<void(const QJsonObject &)> send;
     QString surrounding,preedit;
     int cursor=0,anchor=0,preeditCursor=0;
     int x=0,y=0,w=0,h=0;
@@ -63,10 +64,10 @@ class WebIme {
         if(!context)return;
         auto purpose=SdWebApi::web<int(*)(void*)>("webkit_input_method_context_get_input_purpose");
         auto hints=SdWebApi::web<int(*)(void*)>("webkit_input_method_context_get_input_hints");
-        send(QJsonObject{{"event","editor"},{"active",focused},{"epoch",int(epoch)},
+        send(sdJsonObj({{"event","editor"},{"active",focused},{"epoch",int(epoch)},
             {"purpose",purpose?purpose(context):0},{"hints",hints?hints(context):0},
             {"text",surrounding},{"cursor",cursor},{"anchor",anchor},
-            {"x",x},{"y",y},{"width",w},{"height",h}});
+            {"x",x},{"y",y},{"width",w},{"height",h}}));
     }
     void clearPreedit(){
         if(preedit.isEmpty())return;
@@ -81,7 +82,7 @@ class WebIme {
     }
     void stroke(quint32 symbol,quint32 modifiers=0){key(symbol,true,modifiers);key(symbol,false,modifiers);}
 public:
-    WebIme(void *v,std::function<void(QJsonObject)> output):view(v),send(std::move(output)){}
+    WebIme(void *v,std::function<void(const QJsonObject &)> output):view(v),send(std::move(output)){}
     bool initialize(){
         auto type=SdWebApi::web<GType(*)()>("webkit_input_method_context_get_type");
         auto set=SdWebApi::web<void(*)(void*,void*)>("webkit_web_view_set_input_method_context");
@@ -101,12 +102,12 @@ public:
         return true;
     }
     bool command(const QJsonObject &o){
-        QString op=o.value("op").toString();if(!op.startsWith("ime_"))return false;
-        if(!context||!focused||o.value("epoch").toInt()!=int(epoch)){send(QJsonObject{{"event","ime_ack"},{"accepted",false}});return true;}
+        QString op=sdJsonStr(o.value("op"));if(!op.startsWith("ime_"))return false;
+        if(!context||!focused||o.value("epoch").toInt()!=int(epoch)){send(sdJsonObj({{"event","ime_ack"},{"accepted",false}}));return true;}
         if(op=="ime_commit"){
-            QString text=o.value("text").toString();clearPreedit();QByteArray bytes=text.toUtf8();g_signal_emit_by_name(context,"committed",bytes.constData());
+            QString text=sdJsonStr(o.value("text"));clearPreedit();QByteArray bytes=text.toUtf8();g_signal_emit_by_name(context,"committed",bytes.constData());
         }else if(op=="ime_preedit"){
-            QString text=o.value("text").toString();bool started=preedit.isEmpty()&&!text.isEmpty();bool ended=!preedit.isEmpty()&&text.isEmpty();
+            QString text=sdJsonStr(o.value("text"));bool started=preedit.isEmpty()&&!text.isEmpty();bool ended=!preedit.isEmpty()&&text.isEmpty();
             preedit=text;preeditCursor=qBound(0,o.value("cursor").toInt(text.size()),text.size());
             if(started)g_signal_emit_by_name(context,"preedit-started");
             g_signal_emit_by_name(context,"preedit-changed");
@@ -120,7 +121,7 @@ public:
             g_signal_emit_by_name(context,"delete-surrounding",-beforeChars,guint(beforeChars+afterChars));
         }else if(op=="ime_select"){
             int a=o.value("start").toInt(),b=o.value("end").toInt();
-            if(a<0||b<0||a>surrounding.size()||b>surrounding.size()||surrounding.size()>8192){send(QJsonObject{{"event","ime_ack"},{"accepted",false}});return true;}
+            if(a<0||b<0||a>surrounding.size()||b>surrounding.size()||surrounding.size()>8192){send(sdJsonObj({{"event","ime_ack"},{"accepted",false}}));return true;}
             if(a!=cursor||b!=anchor){
                 stroke(0xff50,wpe_input_keyboard_modifier_control);
                 int start=surrounding.left(a).toUcs4().size(),end=surrounding.left(b).toUcs4().size();
@@ -137,8 +138,8 @@ public:
             if(android&2)mods|=wpe_input_keyboard_modifier_alt;
             if(android&0x10000)mods|=wpe_input_keyboard_modifier_meta;
             if(symbol)key(symbol,o.value("down").toBool(),mods);
-        }else{send(QJsonObject{{"event","ime_ack"},{"accepted",false}});return true;}
-        send(QJsonObject{{"event","ime_ack"},{"accepted",true}});return true;
+        }else{send(sdJsonObj({{"event","ime_ack"},{"accepted",false}}));return true;}
+        send(sdJsonObj({{"event","ime_ack"},{"accepted",true}}));return true;
     }
     ~WebIme(){
         if(context){auto set=SdWebApi::web<void(*)(void*,void*)>("webkit_web_view_set_input_method_context");if(set)set(view,nullptr);g_signal_handlers_disconnect_by_data(context,this);g_object_set_qdata(G_OBJECT(context),ownerKey(),nullptr);g_object_unref(context);}

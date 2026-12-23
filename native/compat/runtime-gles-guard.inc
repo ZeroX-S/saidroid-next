@@ -2431,6 +2431,7 @@ void bionic_glGetIntegerv(GLenum a0, GLint * a1) {
         __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
     }
     fn(a0, a1);
+    if (a0 == SD_GL_NUM_EXTENSIONS && a1 && *a1 > 0) sd_filter_extension_count(a1);
     if (__builtin_expect(g_sd_rot_fbo != 0 && a1 != NULL && (a0 == 0x8CA6 || a0 == 0x8CAA) && (GLuint)*a1 == g_sd_rot_fbo, 0)) {
         *a1 = 0;
     }
@@ -2899,7 +2900,7 @@ const GLubyte * bionic_glGetString(GLenum a0) {
         __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
     }
     const GLubyte * ret_val = fn(a0);
-    return sd_normalize_mesa_gl_string(a0, ret_val, fn);
+    return a0 == SD_GL_EXTENSIONS ? sd_filter_extensions(ret_val) : sd_normalize_mesa_gl_string(a0, ret_val, fn);
 }
 const GLubyte * bionic_glGetStringi(GLenum a0, GLuint a1) {
     if (__builtin_expect(!gl_has_current_context(), 0)) {
@@ -2914,7 +2915,7 @@ const GLubyte * bionic_glGetStringi(GLenum a0, GLuint a1) {
         if (!fn) { gl_error = 0x0502; return NULL; }
         __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
     }
-    return fn(a0, a1);
+    return sd_get_string_i(a0, a1, fn);
 }
 void bionic_glGetSynciv(GLsync a0, GLenum a1, GLsizei a2, GLsizei * a3, GLint * a4) {
     if (__builtin_expect(!gl_has_current_context(), 0)) {
@@ -3913,6 +3914,23 @@ void bionic_glProgramBinary(GLuint a0, GLenum a1, const void * a2, GLsizei a3) {
         __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
     }
     fn(a0, a1, a2, a3);
+    sd_filter_program_binary(a0);
+}
+void bionic_glProgramBinaryOES(GLuint a0, GLenum a1, const void * a2, GLint a3) {
+    if (__builtin_expect(!gl_has_current_context(), 0)) {
+        gl_log_no_context("glProgramBinaryOES");
+        return;
+    }
+    typedef void (*fn_t)(GLuint, GLenum, const void *, GLint);
+    static fn_t cached;
+    fn_t fn = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!fn, 0)) {
+        fn = (fn_t)entry("glProgramBinaryOES");
+        if (!fn) { gl_error = 0x0502; return; }
+        __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
+    }
+    fn(a0, a1, a2, a3);
+    sd_filter_program_binary(a0);
 }
 void bionic_glProgramParameteri(GLuint a0, GLenum a1, GLint a2) {
     if (__builtin_expect(!gl_has_current_context(), 0)) {
@@ -4785,7 +4803,7 @@ void bionic_glShaderSource(GLuint a0, GLsizei a1, const GLchar *const* a2, const
         if (!fn) { gl_error = 0x0502; return; }
         __atomic_store_n(&cached, fn, __ATOMIC_RELEASE);
     }
-    fn(a0, a1, a2, a3);
+    sd_shader_source(fn, a0, a1, a2, a3);
 }
 void bionic_glStencilFunc(GLenum a0, GLint a1, GLuint a2) {
     if (__builtin_expect(!gl_has_current_context(), 0)) {
@@ -6430,6 +6448,7 @@ static const struct sd_gles_override sd_gles_overrides[] = {
     {"glPrimitiveBoundingBox", (void *)bionic_glPrimitiveBoundingBox},
     {"glPrimitiveBoundingBoxEXT", (void *)bionic_glPrimitiveBoundingBoxEXT},
     {"glProgramBinary", (void *)bionic_glProgramBinary},
+    {"glProgramBinaryOES", (void *)bionic_glProgramBinaryOES},
     {"glProgramParameteri", (void *)bionic_glProgramParameteri},
     {"glProgramUniform1f", (void *)bionic_glProgramUniform1f},
     {"glProgramUniform1fv", (void *)bionic_glProgramUniform1fv},

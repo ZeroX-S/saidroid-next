@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <ucontext.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/uio.h>
 #include <fcntl.h>
 #include <dlfcn.h>
@@ -86,14 +87,17 @@ void sd_failure_diagnostics_install(void){
     add(SIGSEGV,&action);add(SIGTRAP,&action);installed=1;
     literal("SDNATIVE_DIAGNOSTICS=installed|signal=SIGABRT,SIGSEGV,SIGTRAP|policy=continue-existing-chain\n");
 }
-static void termination(int signal,int self){
+static void termination(int signal,pid_t target_pid,pid_t target_tid,int self){
     const char *enabled=getenv("SAILDROID_ANDROID_LOG_STDERR");
     int verbose=enabled&&*enabled=='1';
     if(signal!=SIGKILL&&signal!=SIGABRT&&signal!=SIGTERM)return;
     if(!verbose&&!(self&&(signal==SIGKILL||signal==SIGABRT)))return;
     uintptr_t fp=(uintptr_t)__builtin_frame_address(0);
     uintptr_t lr=(uintptr_t)__builtin_return_address(0);
-    literal("SDNATIVE_TERMINATION=signal|");number((uintptr_t)signal);
+    literal("SDNATIVE_TERMINATION=signal|kind=attempt|emitting_pid=");number((uintptr_t)getpid());
+    literal("|target_pid=");number((uintptr_t)target_pid);
+    literal("|target_tid=");number((uintptr_t)target_tid);
+    literal("|signal=");number((uintptr_t)signal);
     literal(self?"|self=1\n":"|self=0\n");
     if(verbose)frames("termination-call",lr,lr,fp,fp);
 }
@@ -160,15 +164,30 @@ int bionic_mprotect(void *addr,size_t len,int prot){
     }
     return mprotect(addr,len,prot);
 }
-int bionic_kill(pid_t pid,int signal){signal=remap_bionic_signal(signal);termination(signal,pid==getpid());return (int)syscall(SYS_kill,pid,signal);}
-int bionic_tgkill(pid_t pid,pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal,pid==getpid());return (int)syscall(SYS_tgkill,pid,tid,signal);}
-int bionic_tkill(pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal,1);return (int)syscall(SYS_tkill,tid,signal);}
-extern int sd_maybe_filter_proc_maps_openat(int dirfd, const char *path, int flags, int orig_fd) __attribute__((weak));
-extern const char *sd_compat_remap_binder_path(const char *path) __attribute__((weak));
-extern const char *sd_compat_remap_android_path(const char *path, char *buf, size_t buf_sz) __attribute__((weak));
-extern int sd_maybe_open_runtime_build_prop(const char *orig_path, int flags) __attribute__((weak));
-extern int sd_path_sandbox_check_at(int dirfd, const char *pathname, int is_write) __attribute__((weak));
+int bionic_kill(pid_t pid,int signal){signal=remap_bionic_signal(signal);termination(signal,pid,0,pid==getpid());return (int)syscall(SYS_kill,pid,signal);}
+int bionic_tgkill(pid_t pid,pid_t tid,int signal){signal=remap_bionic_signal(signal);termination(signal,pid,tid,pid==getpid());return (int)syscall(SYS_tgkill,pid,tid,signal);}
+int bionic_tkill(pid_t tid,int signal){
+    signal=remap_bionic_signal(signal);
+    int self=tid==syscall(SYS_gettid);
+    /* tkill has no process argument. Zero denotes an unspecified TGID. */
+    termination(signal,self?getpid():0,tid,self);
+    return (int)syscall(SYS_tkill,tid,signal);
+}
+/* Keep raw Bionic path syscalls on the same policy and virtual file paths
+ * as their libc equivalents. Diagnostics can also be built standalone. */
+extern int bionic_openat(int, const char *, int, ...) __attribute__((weak));
+extern int bionic_faccessat(int, const char *, int, int) __attribute__((weak));
+extern int bionic_faccessat2(int, const char *, int, int) __attribute__((weak));
+struct stat;
+extern int bionic_fstat(int, struct stat *) __attribute__((weak));
+extern int bionic_fstatat(int, const char *, void *, int) __attribute__((weak));
+extern int bionic_statx(int, const char *, int, unsigned, void *) __attribute__((weak));
+extern ssize_t bionic_readlinkat(int, const char *, char *, size_t) __attribute__((weak));
 extern int sd_path_sandbox_exec_allowed(const char *path) __attribute__((weak));
+extern int sd_execve_sanitized(const char *pathname, char *const argv[], char *const envp[]) __attribute__((weak));
+struct statfs;
+extern int bionic_statfs(const char *, struct statfs *) __attribute__((weak));
+extern int bionic_uname(struct utsname *u) __attribute__((weak));
 
 long bionic_syscall(long number,...){
     va_list ap;
@@ -180,8 +199,13 @@ long bionic_syscall(long number,...){
     long a5=va_arg(ap,long);
     long a6=va_arg(ap,long);
     va_end(ap);
-    if(number==SYS_tgkill||number==SYS_rt_tgsigqueueinfo){a3=remap_bionic_signal((int)a3);}
-    else if(number==SYS_tkill||number==SYS_kill){a2=remap_bionic_signal((int)a2);}
+    if(number==SYS_tgkill)return bionic_tgkill((pid_t)a1,(pid_t)a2,(int)a3);
+    if(number==SYS_tkill)return bionic_tkill((pid_t)a1,(int)a2);
+    if(number==SYS_kill)return bionic_kill((pid_t)a1,(int)a2);
+    if(number==SYS_rt_tgsigqueueinfo){
+        a3=remap_bionic_signal((int)a3);
+        termination((int)a3,(pid_t)a1,(pid_t)a2,(pid_t)a1==getpid());
+    }
     else if(number==SYS_rt_sigaction){a1=remap_bionic_signal((int)a1);}
     else if(number==SYS_mprotect&&
             sd_check_host_mprotect_block((const void*)(uintptr_t)a1,(size_t)a2,(int)a3)){
@@ -189,89 +213,53 @@ long bionic_syscall(long number,...){
         return -1;
     }
 #ifdef SYS_openat
-    else if(number==SYS_openat&&(sd_maybe_filter_proc_maps_openat||sd_compat_remap_android_path||sd_compat_remap_binder_path||sd_maybe_open_runtime_build_prop||sd_path_sandbox_check_at)){
-        const char *open_path=(const char*)(uintptr_t)a2;
-        char remap_buf[PATH_MAX];
-        if(open_path&&((int)a1==AT_FDCWD||open_path[0]=='/')){
-            if(sd_maybe_open_runtime_build_prop){
-                int bfd=sd_maybe_open_runtime_build_prop(open_path,(int)a3);
-                if(bfd>=0)return (long)bfd;
-            }
-            if(sd_compat_remap_android_path){
-                open_path=sd_compat_remap_android_path(open_path,remap_buf,sizeof(remap_buf));
-                a2=(long)(uintptr_t)open_path;
-            }else if(sd_compat_remap_binder_path){
-                open_path=sd_compat_remap_binder_path(open_path);
-                a2=(long)(uintptr_t)open_path;
-            }
-        }
-        if(sd_path_sandbox_check_at&&open_path){
-            int acc=(int)a3&O_ACCMODE;
-            int is_write=(acc==O_WRONLY||acc==O_RDWR||((int)a3&(O_CREAT|O_TRUNC|O_APPEND))!=0);
-            int verdict=sd_path_sandbox_check_at((int)a1,open_path,is_write);
-            if(verdict<=0){errno=(verdict==-1)?ENOENT:EACCES;return -1;}
-        }
-        long fd=syscall(number,a1,a2,a3,a4,a5,a6);
-        if(fd>=0&&sd_maybe_filter_proc_maps_openat){
-            fd=(long)sd_maybe_filter_proc_maps_openat((int)a1,open_path,(int)a3,(int)fd);
-        }
-        return fd;
-    }
+    else if (number == SYS_openat && bionic_openat)
+        return bionic_openat((int)a1, (const char *)a2, (int)a3, (mode_t)a4);
 #endif
 #ifdef SYS_faccessat
-    else if(number==SYS_faccessat&&(sd_compat_remap_android_path||sd_path_sandbox_check_at)){
-        const char *acc_path=(const char*)(uintptr_t)a2;
-        char remap_buf[PATH_MAX];
-        if(sd_compat_remap_android_path&&acc_path&&((int)a1==AT_FDCWD||acc_path[0]=='/')){
-            acc_path=sd_compat_remap_android_path(acc_path,remap_buf,sizeof(remap_buf));
-            a2=(long)(uintptr_t)acc_path;
-        }
-        if(sd_path_sandbox_check_at&&acc_path){
-            int verdict=sd_path_sandbox_check_at((int)a1,acc_path,((int)a3&W_OK)!=0);
-            if(verdict<=0){errno=(verdict==-1)?ENOENT:EACCES;return -1;}
-        }
-        return syscall(number,a1,a2,a3,a4,a5,a6);
-    }
+    else if (number == SYS_faccessat && bionic_faccessat)
+        return bionic_faccessat((int)a1, (const char *)a2, (int)a3, 0);
+#endif
+#ifdef SYS_faccessat2
+    else if (number == SYS_faccessat2 && bionic_faccessat2)
+        return bionic_faccessat2((int)a1, (const char *)a2, (int)a3, (int)a4);
+#endif
+#ifdef SYS_fstat
+    else if (number == SYS_fstat && bionic_fstat)
+        return bionic_fstat((int)a1, (struct stat *)a2);
 #endif
 #ifdef SYS_newfstatat
-    else if(number==SYS_newfstatat&&(sd_compat_remap_android_path||sd_path_sandbox_check_at)){
-        const char *st_path=(const char*)(uintptr_t)a2;
-        char remap_buf[PATH_MAX];
-        if(sd_compat_remap_android_path&&st_path&&((int)a1==AT_FDCWD||st_path[0]=='/')){
-            st_path=sd_compat_remap_android_path(st_path,remap_buf,sizeof(remap_buf));
-            a2=(long)(uintptr_t)st_path;
-        }
-        if(sd_path_sandbox_check_at&&st_path){
-            int verdict=sd_path_sandbox_check_at((int)a1,st_path,0);
-            if(verdict<=0){errno=(verdict==-1)?ENOENT:EACCES;return -1;}
-        }
-        return syscall(number,a1,a2,a3,a4,a5,a6);
-    }
+    else if (number == SYS_newfstatat && bionic_fstatat)
+        return bionic_fstatat((int)a1, (const char *)a2, (void *)a3, (int)a4);
+#endif
+#ifdef SYS_statx
+    else if (number == SYS_statx && bionic_statx)
+        return bionic_statx((int)a1, (const char *)a2, (int)a3, (unsigned)a4, (void *)a5);
 #endif
 #ifdef SYS_readlinkat
-    else if(number==SYS_readlinkat&&(sd_compat_remap_android_path||sd_path_sandbox_check_at)){
-        const char *rl_path=(const char*)(uintptr_t)a2;
-        char remap_buf[PATH_MAX];
-        if(sd_compat_remap_android_path&&rl_path&&((int)a1==AT_FDCWD||rl_path[0]=='/')){
-            rl_path=sd_compat_remap_android_path(rl_path,remap_buf,sizeof(remap_buf));
-            a2=(long)(uintptr_t)rl_path;
-        }
-        if(sd_path_sandbox_check_at&&rl_path){
-            int verdict=sd_path_sandbox_check_at((int)a1,rl_path,0);
-            if(verdict<=0){errno=(verdict==-1)?ENOENT:EACCES;return -1;}
-        }
-        return syscall(number,a1,a2,a3,a4,a5,a6);
-    }
+    else if (number == SYS_readlinkat && bionic_readlinkat)
+        return bionic_readlinkat((int)a1, (const char *)a2, (char *)a3, (size_t)a4);
 #endif
 #ifdef SYS_execve
-    else if(number==SYS_execve&&sd_path_sandbox_exec_allowed){
+    else if(number==SYS_execve&&(sd_execve_sanitized||sd_path_sandbox_exec_allowed)){
         const char *exec_path=(const char*)(uintptr_t)a1;
+        if(sd_execve_sanitized){
+            return (long)sd_execve_sanitized(exec_path,(char *const *)(uintptr_t)a2,(char *const *)(uintptr_t)a3);
+        }
         if(exec_path){
             int rc=sd_path_sandbox_exec_allowed(exec_path);
             if(rc<0){errno=-rc;return -1;}
         }
         return syscall(number,a1,a2,a3,a4,a5,a6);
     }
+#endif
+#ifdef SYS_statfs
+    else if (number == SYS_statfs && bionic_statfs)
+        return bionic_statfs((const char *)a1, (struct statfs *)a2);
+#endif
+#ifdef SYS_uname
+    else if (number == SYS_uname && bionic_uname)
+        return bionic_uname((struct utsname *)a1);
 #endif
     return syscall(number,a1,a2,a3,a4,a5,a6);
 }

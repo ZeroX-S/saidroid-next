@@ -267,6 +267,17 @@ try:
     clip2 = request(again, 'ClipboardGet')
     assert clip2['seq'] > clip1['seq'] and clip2['text'] == 'after-clear' and clip2['html'] == '', clip2
 
+    # W1: Unix-FD media clipboard round-trip, MIME allowlist, 16 MiB cap, and clear-on-text-clear.
+    assert request(c, 'ClipboardGetMedia') == {'seq': 0, 'mime': '', 'size': 0, 'data': ''}
+    assert request(c, 'ClipboardPutMedia {"seq":1,"origin":"org.example.c","mime":"image/png","data":"PNGDATA1234"}') == {'reply': '()'}
+    m1 = request(again, 'ClipboardGetMedia')
+    assert m1['seq'] > 0 and m1['mime'] == 'image/png' and m1['size'] == 11 and m1['data'] == 'PNGDATA1234', m1
+    assert 'error' in request(c, 'ClipboardPutMedia {"seq":2,"origin":"org.example.c","mime":"image/svg+xml","data":"<svg/>"}')
+    assert 'error' in request(c, 'ClipboardPutMedia {"seq":2,"origin":"org.example.c","mime":"image/png","repeat_bytes":16777217}')
+    assert request(again, 'ClipboardGetMedia') == m1, 'rejected ClipboardPutMedia clobbered session media'
+    assert request(again, 'ClipboardPut {"seq":0,"origin":"org.example.a","text":"","html":""}') == {'reply': '()'}
+    assert request(c, 'ClipboardGetMedia')['seq'] == 0, 'ClipboardPut(seq=0) must also clear session media'
+
     props_path = rt_base / 'saildroid/host-props.bin'
     props_st = props_path.lstat()
     assert (props_st.st_mode & 0o777) == 0o600 and props_st.st_size == 616, props_st

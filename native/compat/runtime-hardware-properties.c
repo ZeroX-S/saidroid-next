@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "sd-shared-props.h"
+#include "../heap-policy.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,15 +23,7 @@
 #define SD_ALLOW_SHARED_PROPS_MMAP 0
 #endif
 
-#ifdef SD_HOST_PROPERTY_LIBRARY
-#define SD_HAS_EXPLICIT_PROPERTY_LIBRARY 1
-#else
-#define SD_HAS_EXPLICIT_PROPERTY_LIBRARY 0
-#endif
-
-#ifndef SD_HOST_HARDWARE_FILE
-#define SD_HOST_HARDWARE_FILE "/etc/hw-release"
-#endif
+#include "sd-host-probe.h"
 
 #ifndef SD_HOST_LOCALTIME_FILE
 #define SD_HOST_LOCALTIME_FILE "/etc/localtime"
@@ -50,6 +42,10 @@
 #endif
 
 static pthread_mutex_t timezone_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline int sd_prop_quiet(void) {
+    const char *q = getenv("SAILDROID_QUIET_PROPERTY_LOG");
+    return q && q[0] == '1';
+}
 static pthread_mutex_t tz_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static int tz_inotify_fd = -1;
 static int tz_wd_localtime = -1;
@@ -68,23 +64,6 @@ static int valid_timezone_identifier(const char *identifier) {
         unsigned char byte = (unsigned char)identifier[index];
         if (!((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
               (byte >= '0' && byte <= '9') || strchr("/_+-", byte)))
-            return 0;
-    }
-    return 1;
-}
-
-static int valid_product_value(const char *value, int product_token) {
-    size_t length = strnlen(value, 92);
-    if (!length || length >= 92 || value[0] == ' ' || value[length - 1] == ' ')
-        return 0;
-    for (size_t index = 0; index < length; ++index) {
-        unsigned char byte = (unsigned char)value[index];
-        if (byte < 32 || byte == 127)
-            return 0;
-        if (product_token && !((byte >= 'A' && byte <= 'Z') ||
-                               (byte >= 'a' && byte <= 'z') ||
-                               (byte >= '0' && byte <= '9') ||
-                               strchr("._,-", byte)))
             return 0;
     }
     return 1;
@@ -196,37 +175,6 @@ static int read_shared_props_snapshot(struct sd_shared_props_v1 *out) {
 }
 #endif
 
-static void *open_host_property_library(
-    int (**get_host_out)(const char *, char *, const char *),
-    int *trusted_reader_found) {
-    *get_host_out = NULL;
-    *trusted_reader_found = 0;
-#if SD_HAS_EXPLICIT_PROPERTY_LIBRARY
-    const char *const single[] = {SD_HOST_PROPERTY_LIBRARY, NULL};
-    const char *const *candidates = single;
-#else
-    const char *const *candidates = sd_hybris_library_candidates();
-#endif
-    for (size_t i = 0; candidates[i]; ++i) {
-        struct stat info;
-        if (stat(candidates[i], &info) || !S_ISREG(info.st_mode) ||
-            info.st_uid != 0 || (info.st_mode & 022))
-            continue;
-        *trusted_reader_found = 1;
-        void *library = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
-        if (!library)
-            continue;
-        int (*get_host)(const char *, char *, const char *) =
-            dlsym(library, "my_property_get");
-        if (get_host) {
-            *get_host_out = get_host;
-            return library;
-        }
-        dlclose(library);
-    }
-    return NULL;
-}
-
 static int apply_host_timezone_id_with_source(void *private_libc,
                                               const char *identifier,
                                               const char *source,
@@ -255,8 +203,9 @@ static int apply_host_timezone_id_with_source(void *private_libc,
         } else if (!set_private("persist.sys.timezone", identifier)) {
             if (!setenv("TZ", identifier, 1)) {
                 tzset();
-                fprintf(stderr, "SDTIMEZONE=imported|source=%s|id=%s\n",
-                        source, identifier);
+                if (!sd_prop_quiet())
+                    fprintf(stderr, "SDTIMEZONE=imported|source=%s|id=%s\n",
+                            source, identifier);
                 result = 1;
             } else {
                 set_private("persist.sys.timezone", previous);
@@ -431,12 +380,32 @@ int sd_wait_host_timezone_change(int timeout_ms) {
     }
 }
 
-/* The component's Android properties describe its private userland. Hardware
- * service readiness belongs to the running phone, rather than build.prop.
- * Import only this non-secret, read-only host fact through host-props.bin mmap
- * or libhybris's native property reader. The setter handle is the private
- * translator's property table; no host property setter or external command is
- * used. */
+/* The standalone command freezes one snapshot before loading its private
+ * libc. Cache even a negative probe: a late retry could start the host Android
+ * linker with the guest pthread implementation already in the process.
+ * Long-lived clients that never opt in continue to see live mmap updates. */
+static struct sd_shared_props_v1 preloaded_props;
+static const char *preloaded_source;
+
+static const char *host_properties(struct sd_shared_props_v1 *snap, unsigned requested) {
+    if (preloaded_source) {
+        *snap = preloaded_props;
+        return preloaded_source;
+    }
+#if SD_ALLOW_SHARED_PROPS_MMAP
+    if (read_shared_props_snapshot(snap))
+        return "host-shared-mmap";
+#endif
+    sd_probe_host_properties(snap, requested);
+    return "host-libhybris";
+}
+
+/* Called once during single-threaded startup of private-getprop. */
+void sd_preload_host_properties(void) {
+    preloaded_source = host_properties(&preloaded_props,
+                                       SD_SHARED_PROPS_FLAG_HW_READY | SD_SHARED_PROPS_FLAG_PRODUCT);
+}
+
 int sd_import_host_hardware_properties(void *private_libc) {
     int (*set_private)(const char *, const char *) =
         dlsym(private_libc, "bionic___system_property_set");
@@ -444,183 +413,26 @@ int sd_import_host_hardware_properties(void *private_libc) {
         fputs("SDHARDWARE_PROPERTIES=unavailable|reason=trusted-reader-missing\n", stderr);
         return 0;
     }
-#if SD_ALLOW_SHARED_PROPS_MMAP
-    {
-        struct sd_shared_props_v1 snap;
-        if (read_shared_props_snapshot(&snap)) {
-            const char *key = "hwservicemanager.ready";
-            if (!(snap.flags & SD_SHARED_PROPS_FLAG_HW_READY)) {
-                fputs("SDHARDWARE_PROPERTIES=unavailable|reason=host-value-absent\n", stderr);
-                return 0;
-            }
-            snap.hw_ready[sizeof(snap.hw_ready) - 1] = '\0';
-            if (strcmp(snap.hw_ready, "true") && strcmp(snap.hw_ready, "false")) {
-                fputs("SDHARDWARE_PROPERTIES=unavailable|reason=host-value-invalid\n", stderr);
-                return 0;
-            }
-            int result = set_private(key, snap.hw_ready);
-            fprintf(stderr, "SDHARDWARE_PROPERTIES=%s|property=%s|source=host-shared-mmap|value=%s\n",
-                    result ? "error" : "imported", key, snap.hw_ready);
-            return result ? -1 : 1;
-        }
-    }
-#endif
-    int (*get_host)(const char *, char *, const char *) = NULL;
-    int trusted_reader_found = 0;
-    void *library = open_host_property_library(&get_host, &trusted_reader_found);
-    if (!library || !get_host) {
-        fprintf(stderr, "SDHARDWARE_PROPERTIES=unavailable|reason=%s\n",
-                trusted_reader_found ? "host-reader-missing" : "trusted-reader-missing");
-        if (library) dlclose(library);
+    struct sd_shared_props_v1 snap;
+    const char *source = host_properties(&snap, SD_SHARED_PROPS_FLAG_HW_READY);
+    if (!(snap.flags & SD_SHARED_PROPS_FLAG_HW_READY)) {
+        if (!sd_prop_quiet())
+            fputs("SDHARDWARE_PROPERTIES=unavailable|reason=host-value-absent\n", stderr);
         return 0;
     }
-    const char *key = "hwservicemanager.ready";
-    char value[92] = {0};
-    int count = get_host(key, value, "");
-    if (count <= 0 || count >= (int)sizeof(value) ||
-        strnlen(value, sizeof(value)) != (size_t)count) {
-        fputs("SDHARDWARE_PROPERTIES=unavailable|reason=host-value-absent\n", stderr);
-        dlclose(library);
-        return 0;
-    }
-    if (strcmp(value, "true") && strcmp(value, "false")) {
+    if (strncmp(snap.hw_ready, "true", sizeof(snap.hw_ready)) &&
+        strncmp(snap.hw_ready, "false", sizeof(snap.hw_ready))) {
         fputs("SDHARDWARE_PROPERTIES=unavailable|reason=host-value-invalid\n", stderr);
-        dlclose(library);
         return 0;
     }
-    int result = set_private(key, value);
-    fprintf(stderr, "SDHARDWARE_PROPERTIES=%s|property=%s|source=host-libhybris|value=%s\n",
-            result ? "error" : "imported", key, value);
-    dlclose(library);
+    int result = set_private("hwservicemanager.ready", snap.hw_ready);
+    if (result || !sd_prop_quiet())
+        fprintf(stderr, "SDHARDWARE_PROPERTIES=%s|property=hwservicemanager.ready|source=%s|value=%s\n",
+                result ? "error" : "imported", source, snap.hw_ready);
     return result ? -1 : 1;
 }
 
-static int read_hardware_device(char device[92]) {
-    struct stat info;
-    if (stat(SD_HOST_HARDWARE_FILE, &info) || !S_ISREG(info.st_mode) ||
-        info.st_uid != 0 || (info.st_mode & 022) || info.st_size > 16384)
-        return 0;
-    FILE *file = fopen(SD_HOST_HARDWARE_FILE, "r");
-    if (!file)
-        return 0;
-    char line[512], identifier[92] = {0};
-    int valid = 1;
-    while (fgets(line, sizeof(line), file)) {
-        if (!strchr(line, '\n') && !feof(file)) {
-            valid = 0;
-            break;
-        }
-        char *separator = strchr(line, '=');
-        if (!separator)
-            continue;
-        *separator = '\0';
-        if (strcmp(line, "ID") && strcmp(line, "MER_HA_DEVICE"))
-            continue;
-        char *value = separator + 1;
-        value[strcspn(value, "\r\n")] = '\0';
-        size_t length = strlen(value);
-        if (length >= 2 && ((value[0] == '"' && value[length - 1] == '"') ||
-                            (value[0] == '\'' && value[length - 1] == '\''))) {
-            value[length - 1] = '\0';
-            ++value;
-        }
-        if (!valid_product_value(value, 1)) {
-            valid = 0;
-            break;
-        }
-        strcpy(!strcmp(line, "MER_HA_DEVICE") ? device : identifier, value);
-    }
-    valid = valid && !ferror(file);
-    fclose(file);
-    if (!device[0])
-        strcpy(device, identifier);
-    return valid && device[0];
-}
-
-#if !SD_HAS_EXPLICIT_PROPERTY_LIBRARY
-static int read_hardware_release_fallback(char values[5][92]) {
-    struct stat info;
-    if (stat(SD_HOST_HARDWARE_FILE, &info) || !S_ISREG(info.st_mode) ||
-        info.st_uid != 0 || (info.st_mode & 022) || info.st_size > 16384)
-        return 0;
-    FILE *file = fopen(SD_HOST_HARDWARE_FILE, "r");
-    if (!file)
-        return 0;
-    char line[512];
-    char id_val[92] = {0}, ha_val[92] = {0}, hw_name[92] = {0}, pretty[92] = {0};
-    int valid = 1;
-    while (fgets(line, sizeof(line), file)) {
-        if (!strchr(line, '\n') && !feof(file)) { valid = 0; break; }
-        char *separator = strchr(line, '=');
-        if (!separator) continue;
-        *separator = '\0';
-        char *value = separator + 1;
-        value[strcspn(value, "\r\n")] = '\0';
-        size_t length = strlen(value);
-        if (length >= 2 && ((value[0] == '"' && value[length - 1] == '"') ||
-                            (value[0] == '\'' && value[length - 1] == '\''))) {
-            value[length - 1] = '\0';
-            ++value;
-        }
-        if (!strcmp(line, "MER_HA_DEVICE")) {
-            if (!valid_product_value(value, 1)) { valid = 0; break; }
-            strcpy(ha_val, value);
-        } else if (!strcmp(line, "ID")) {
-            if (!valid_product_value(value, 1)) { valid = 0; break; }
-            strcpy(id_val, value);
-        } else if (!strcmp(line, "NAME")) {
-            if (valid_product_value(value, 0)) strcpy(hw_name, value);
-        } else if (!strcmp(line, "PRETTY_NAME")) {
-            if (valid_product_value(value, 0)) strcpy(pretty, value);
-        }
-    }
-    valid = valid && !ferror(file);
-    fclose(file);
-    const char *dev = ha_val[0] ? ha_val : id_val;
-    if (!valid || !dev[0] || !hw_name[0])
-        return 0;
-
-    char mfg[92] = {0}, mdl[92] = {0};
-    size_t name_len = strlen(hw_name);
-    size_t pretty_len = strlen(pretty);
-    if (pretty_len > 0 && name_len > pretty_len + 1 &&
-        hw_name[name_len - pretty_len - 1] == ' ' &&
-        !strcmp(hw_name + name_len - pretty_len, pretty)) {
-        size_t prefix_len = name_len - pretty_len - 1;
-        if (prefix_len < sizeof(mfg)) {
-            memcpy(mfg, hw_name, prefix_len);
-            mfg[prefix_len] = '\0';
-            strcpy(mdl, pretty);
-        }
-    }
-    if (!mfg[0]) {
-        const char *space = strchr(hw_name, ' ');
-        if (space && space > hw_name) {
-            size_t prefix_len = (size_t)(space - hw_name);
-            if (prefix_len < sizeof(mfg)) {
-                memcpy(mfg, hw_name, prefix_len);
-                mfg[prefix_len] = '\0';
-            }
-            strcpy(mdl, pretty[0] ? pretty : hw_name);
-        } else {
-            strcpy(mfg, hw_name);
-            strcpy(mdl, pretty[0] ? pretty : hw_name);
-        }
-    }
-    if (!valid_product_value(mfg, 0) || !valid_product_value(mdl, 0))
-        return 0;
-    strcpy(values[0], mfg);
-    strcpy(values[1], mfg);
-    strcpy(values[2], mdl);
-    strcpy(values[3], dev);
-    strcpy(values[4], dev);
-    return 1;
-}
-#endif
-
-/* Read one complete, adaptation-confirmed group before modifying the private
- * table. The application's Build and native SystemProperties then share the
- * current device's public identity, including sibling-image adaptations. */
+/* Validate the entire group before making any changes to the private table. */
 int sd_import_host_product_properties(void *private_libc) {
     int (*set_private)(const char *, const char *) =
         dlsym(private_libc, "bionic___system_property_set");
@@ -628,122 +440,39 @@ int sd_import_host_product_properties(void *private_libc) {
         fputs("SDPRODUCT_PROPERTIES=unavailable|reason=trusted-host-input-missing\n", stderr);
         return 0;
     }
-#if SD_ALLOW_SHARED_PROPS_MMAP
-    {
-        struct sd_shared_props_v1 snap;
-        if (read_shared_props_snapshot(&snap)) {
-            if (!(snap.flags & SD_SHARED_PROPS_FLAG_PRODUCT)) {
+    struct sd_shared_props_v1 snap;
+    const char *source = host_properties(&snap, SD_SHARED_PROPS_FLAG_PRODUCT);
+    const char *values[] = {snap.manufacturer, snap.brand, snap.model, snap.name, snap.device};
+    for (size_t field = 0; field < sizeof(values) / sizeof(*values); ++field) {
+        if (!(snap.flags & SD_SHARED_PROPS_FLAG_PRODUCT) ||
+            !valid_product_value(values[field], field >= 3)) {
+            if (!sd_prop_quiet())
                 fputs("SDPRODUCT_PROPERTIES=unavailable|reason=unconfirmed-product-group\n", stderr);
-                return 0;
-            }
-            snap.product_source[sizeof(snap.product_source) - 1] = '\0';
-            snap.manufacturer[sizeof(snap.manufacturer) - 1] = '\0';
-            snap.brand[sizeof(snap.brand) - 1] = '\0';
-            snap.model[sizeof(snap.model) - 1] = '\0';
-            snap.name[sizeof(snap.name) - 1] = '\0';
-            snap.device[sizeof(snap.device) - 1] = '\0';
-            const char *fields[] = {"manufacturer", "brand", "model", "name", "device"};
-            const char *values[] = {snap.manufacturer, snap.brand, snap.model,
-                                    snap.name, snap.device};
-            for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
-                if (!valid_product_value(values[field], field >= 3)) {
-                    fputs("SDPRODUCT_PROPERTIES=unavailable|reason=unconfirmed-product-group\n", stderr);
-                    return 0;
-                }
-            }
-            for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
-                char key[64];
-                snprintf(key, sizeof(key), "ro.product.%s", fields[field]);
-                if (set_private(key, values[field])) {
-                    fprintf(stderr, "SDPRODUCT_PROPERTIES=error|property=%s\n", key);
-                    return -1;
-                }
-            }
-            fprintf(stderr, "SDPRODUCT_PROPERTIES=imported|source=%s|manufacturer=%s|model=%s|device=%s\n",
-                    snap.product_source[0] ? snap.product_source : "host-shared-mmap",
-                    values[0], values[2], values[4]);
-            return 1;
+            return 0;
         }
     }
-#endif
-    char device[92] = {0};
-    if (!read_hardware_device(device)) {
-        fputs("SDPRODUCT_PROPERTIES=unavailable|reason=trusted-host-input-missing\n", stderr);
-        return 0;
-    }
-    int (*get_host)(const char *, char *, const char *) = NULL;
-    int trusted_reader_found = 0;
-    void *library = open_host_property_library(&get_host, &trusted_reader_found);
-    if (!library || !get_host) {
-#if !SD_HAS_EXPLICIT_PROPERTY_LIBRARY
-        const char *fields[] = {"manufacturer", "brand", "model", "name", "device"};
-        char fallback_values[5][92] = {{0}};
-        if (read_hardware_release_fallback(fallback_values)) {
-            for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
-                char key[64];
-                snprintf(key, sizeof(key), "ro.product.%s", fields[field]);
-                if (set_private(key, fallback_values[field])) {
-                    fprintf(stderr, "SDPRODUCT_PROPERTIES=error|property=%s\n", key);
-                    if (library) dlclose(library);
-                    return -1;
-                }
-            }
-            fprintf(stderr, "SDPRODUCT_PROPERTIES=imported|source=hw-release|manufacturer=%s|model=%s|device=%s\n",
-                    fallback_values[0], fallback_values[2], fallback_values[4]);
-            if (library) dlclose(library);
-            return 1;
-        }
-#endif
-        fprintf(stderr, "SDPRODUCT_PROPERTIES=unavailable|reason=%s\n",
-                trusted_reader_found ? "host-reader-missing" : "trusted-host-input-missing");
-        if (library) dlclose(library);
-        return 0;
-    }
-    const char *fields[] = {"manufacturer", "brand", "model", "name", "device"};
-    const char *groups[] = {"ro.product.vendor.", "ro.product."};
-    char values[5][92] = {{0}};
-    const char *selected = NULL;
-    for (size_t group = 0; group < sizeof(groups) / sizeof(groups[0]); ++group) {
-        int complete = 1;
-        for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
-            char key[64];
-            snprintf(key, sizeof(key), "%s%s", groups[group], fields[field]);
-            memset(values[field], 0, sizeof(values[field]));
-            int count = get_host(key, values[field], "");
-            if (count <= 0 || count >= (int)sizeof(values[field]) ||
-                strnlen(values[field], sizeof(values[field])) != (size_t)count ||
-                !valid_product_value(values[field], field >= 3)) {
-                complete = 0;
-                break;
-            }
-        }
-        if (complete && !strcmp(values[4], device)) {
-            selected = groups[group];
-            break;
-        }
-    }
-    if (!selected) {
-        fputs("SDPRODUCT_PROPERTIES=unavailable|reason=unconfirmed-product-group\n", stderr);
-        dlclose(library);
-        return 0;
-    }
-    for (size_t field = 0; field < sizeof(fields) / sizeof(fields[0]); ++field) {
+    for (size_t field = 0; field < sizeof(values) / sizeof(*values); ++field) {
         char key[64];
-        snprintf(key, sizeof(key), "ro.product.%s", fields[field]);
+        snprintf(key, sizeof(key), "ro.product.%s", sd_product_fields[field]);
         if (set_private(key, values[field])) {
             fprintf(stderr, "SDPRODUCT_PROPERTIES=error|property=%s\n", key);
-            dlclose(library);
             return -1;
         }
     }
-    fprintf(stderr, "SDPRODUCT_PROPERTIES=imported|source=%s|manufacturer=%s|model=%s|device=%s\n",
-            selected, values[0], values[2], values[4]);
-    dlclose(library);
+    snap.product_source[sizeof(snap.product_source) - 1] = '\0';
+    if (!sd_prop_quiet())
+        fprintf(stderr, "SDPRODUCT_PROPERTIES=imported|source=%s|manufacturer=%s|model=%s|device=%s\n",
+                snap.product_source[0] ? snap.product_source : source,
+                snap.manufacturer, snap.model, snap.device);
     return 1;
 }
 
+#ifndef SD_HOST_MEMINFO_FILE
+#define SD_HOST_MEMINFO_FILE "/proc/meminfo"
+#endif
+
 static long sd_read_meminfo_mb_field(const char *wanted) {
-    FILE *fp = fopen("/proc/meminfo", "r");
+    FILE *fp = fopen(SD_HOST_MEMINFO_FILE, "r");
     if (!fp) return -1;
     char line[256];
     long result = -1;
@@ -770,38 +499,16 @@ int sd_import_host_memory_properties(void *private_libc) {
         private_libc ? dlsym(private_libc, "bionic___system_property_set") : NULL;
     if (!set_private) return 0;
 
-    long max_mb = 0, growth_mb = 0, start_mb = 0;
-    int low_ram = 0;
-    const char *env_max = getenv("SAILDROID_EFFECTIVE_HEAP_MAX_MB");
-    const char *env_growth = getenv("SAILDROID_EFFECTIVE_HEAP_GROWTH_MB");
-    const char *env_start = getenv("SAILDROID_EFFECTIVE_HEAP_START_MB");
+    long ram = sd_read_meminfo_mb_field("MemTotal:");
+    long swap = sd_read_meminfo_mb_field("SwapTotal:");
+    SdHeapSettings heap = sd_heap_policy(sd_default_heap(), ram, swap < 0 ? 0 : swap, 1);
+    long max_mb = sd_heap_env("SAILDROID_EFFECTIVE_HEAP_MAX_MB", 128, 2048, heap.max_mb);
+    long growth_mb = sd_heap_env("SAILDROID_EFFECTIVE_HEAP_GROWTH_MB", 128, max_mb,
+                                 sd_heap_growth_mb(max_mb));
+    long start_mb = sd_heap_env("SAILDROID_EFFECTIVE_HEAP_START_MB", 2, 256, heap.initial_mb);
+    if (start_mb > max_mb) start_mb = max_mb;
     const char *env_low = getenv("SAILDROID_EFFECTIVE_LOW_RAM");
-    if (env_max && *env_max) max_mb = strtol(env_max, NULL, 10);
-    if (env_growth && *env_growth) growth_mb = strtol(env_growth, NULL, 10);
-    if (env_start && *env_start) start_mb = strtol(env_start, NULL, 10);
-    if (env_low && !strcmp(env_low, "true")) low_ram = 1;
-
-    if (max_mb < 128 || max_mb > 2048) {
-        long ram_mb = sd_read_meminfo_mb_field("MemTotal:");
-        long swap_mb = sd_read_meminfo_mb_field("SwapTotal:");
-        if (ram_mb < 0) ram_mb = 4096;
-        if (swap_mb < 0) swap_mb = 0;
-        long credit = (swap_mb / 2 < ram_mb / 2) ? (swap_mb / 2) : (ram_mb / 2);
-        long eff = ram_mb + credit;
-        if (eff < 2500) { max_mb = 256; start_mb = 32; }
-        else if (eff < 3600) { max_mb = 384; start_mb = 48; }
-        else if (eff < 5200) { max_mb = 512; start_mb = 64; }
-        else if (eff < 7200) { max_mb = 640; start_mb = 96; }
-        else if (eff < 9600) { max_mb = 768; start_mb = 96; }
-        else if (eff < 14000) { max_mb = 1024; start_mb = 128; }
-        else { max_mb = 1536; start_mb = 128; }
-        low_ram = (eff <= 2200) ? 1 : 0;
-    }
-    if (growth_mb < 128 || growth_mb > max_mb) {
-        growth_mb = (max_mb <= 512) ? max_mb : ((max_mb * 3) / 4);
-        if (growth_mb < 512 && max_mb > 512) growth_mb = 512;
-    }
-    if (start_mb < 8 || start_mb > 256) start_mb = 64;
+    int low_ram = env_low && *env_low ? !strcmp(env_low, "true") : heap.low_ram;
 
     char val[32];
     snprintf(val, sizeof(val), "%ldm", max_mb);
@@ -811,8 +518,9 @@ int sd_import_host_memory_properties(void *private_libc) {
     snprintf(val, sizeof(val), "%ldm", start_mb);
     set_private("dalvik.vm.heapstartsize", val);
     set_private("ro.config.low_ram", low_ram ? "true" : "false");
-    fprintf(stderr, "SDMEMORY_PROPERTIES=imported|heapsize=%ldm|growth=%ldm|start=%ldm|low_ram=%s\n",
-            max_mb, growth_mb, start_mb, low_ram ? "true" : "false");
+    if (!sd_prop_quiet())
+        fprintf(stderr, "SDMEMORY_PROPERTIES=imported|heapsize=%ldm|growth=%ldm|start=%ldm|low_ram=%s\n",
+                max_mb, growth_mb, start_mb, low_ram ? "true" : "false");
     return 1;
 }
 
@@ -832,7 +540,7 @@ static int read_soc_platform_sysfs(char out[92]) {
                     buf[i] = (char)(buf[i] - 'A' + 'a');
                 }
             }
-            if (len > 0 && len < 92 && valid_product_value(buf, 1)) {
+            if (len > 0 && len < 92 && sd_valid_property_value(buf, "._,-")) {
                 memcpy(out, buf, len + 1);
                 fclose(fp);
                 return 1;
@@ -855,7 +563,7 @@ static int read_soc_platform_sysfs(char out[92]) {
             if (comma && comma[1]) {
                 const char *tok = comma + 1;
                 size_t tlen = strlen(tok);
-                if (tlen > 0 && tlen < sizeof(best) && valid_product_value(tok, 1) &&
+                if (tlen > 0 && tlen < sizeof(best) && sd_valid_property_value(tok, "._,-") &&
                     strcmp(tok, "mtp") != 0 && strcmp(tok, "cdp") != 0 &&
                     strcmp(tok, "qrd") != 0 && strcmp(tok, "idp") != 0) {
                     /* Prefer pure SoC token (no board suffix hyphen) over <soc>-mtp. */
@@ -880,8 +588,7 @@ static int read_soc_platform_sysfs(char out[92]) {
 }
 
 /* Synchronize board, platform, flavor, and vendor product mirrors with the
- * running device's imported ro.product.* identity so non-bonito devices never
- * expose stale default bionic_translation properties (e.g. bonito/sdm670). */
+ * the running device's imported ro.product.* identity. */
 int sd_import_host_board_properties(void *private_libc) {
     int (*get_private)(const char *, char *) =
         private_libc ? dlsym(private_libc, "bionic___system_property_get") : NULL;
@@ -915,6 +622,7 @@ int sd_import_host_board_properties(void *private_libc) {
     (void)set_private("ro.board.platform", platform);
     (void)set_private("ro.build.flavor", flavor);
     (void)set_private("ro.boot.hardware", platform);
+    (void)set_private("ro.hardware", platform);
 
     if (valid_product_value(manufacturer, 0)) {
         (void)set_private("ro.product.vendor.manufacturer", manufacturer);
@@ -941,8 +649,40 @@ int sd_import_host_board_properties(void *private_libc) {
         (void)set_private("ro.adb.secure", "1");
     }
     cur[0] = '\0';
+    if (get_private("ro.secure", cur) <= 0) {
+        (void)set_private("ro.secure", "1");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.debuggable", cur) <= 0) {
+        (void)set_private("ro.debuggable", "0");
+    }
+    cur[0] = '\0';
     if (get_private("init.svc.adbd", cur) <= 0) {
         (void)set_private("init.svc.adbd", "stopped");
+    }
+    cur[0] = '\0';
+    if (get_private("sys.usb.state", cur) <= 0) {
+        (void)set_private("sys.usb.state", "none");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.boot.verifiedbootstate", cur) <= 0) {
+        (void)set_private("ro.boot.verifiedbootstate", "green");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.boot.flash.locked", cur) <= 0) {
+        (void)set_private("ro.boot.flash.locked", "1");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.boot.vbmeta.device_state", cur) <= 0) {
+        (void)set_private("ro.boot.vbmeta.device_state", "locked");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.boot.veritymode", cur) <= 0) {
+        (void)set_private("ro.boot.veritymode", "enforcing");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.crypto.state", cur) <= 0) {
+        (void)set_private("ro.crypto.state", "encrypted");
     }
     cur[0] = '\0';
     if (get_private("ro.opengles.version", cur) <= 0 || strcmp(cur, "196608") == 0) {
@@ -972,6 +712,10 @@ int sd_import_host_board_properties(void *private_libc) {
     (void)get_private("ro.build.version.incremental", inc);
     (void)get_private("ro.build.type", btype);
     (void)get_private("ro.build.tags", btags);
+    if (!btags[0] || strcmp(btags, "dev-keys") == 0 || strcmp(btags, "test-keys") == 0) {
+        strcpy(btags, "release-keys");
+        (void)set_private("ro.build.tags", btags);
+    }
     if (bid[0]) {
         cur[0] = '\0';
         if (get_private("ro.build.display.id", cur) <= 0) {
@@ -989,22 +733,41 @@ int sd_import_host_board_properties(void *private_libc) {
                 (void)set_private("ro.build.description", desc);
             }
         }
+        char fp_brand[92] = {0};
+        if (brand[0]) {
+            size_t bi = 0;
+            for (; brand[bi] && bi + 1 < sizeof(fp_brand); ++bi) {
+                unsigned char c = (unsigned char)brand[bi];
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || strchr("._,-", c)) {
+                    fp_brand[bi] = (char)c;
+                } else {
+                    fp_brand[bi] = '-';
+                }
+            }
+            fp_brand[bi] = '\0';
+        } else {
+            snprintf(fp_brand, sizeof(fp_brand), "%s", device);
+        }
         cur[0] = '\0';
-        if (get_private("ro.build.fingerprint", cur) > 0 &&
-            (strncmp(cur, "SailDroid/saidroid/", 19) == 0 ||
-             strncmp(cur, "saidroid/saidroid/", 18) == 0) &&
-            valid_product_value(brand, 1) && valid_product_value(flavor_base, 1)) {
+        if ((get_private("ro.build.fingerprint", cur) <= 0 ||
+             strncmp(cur, "generic/generic/generic:", 24) == 0) &&
+            sd_valid_property_value(fp_brand, "._,-") && valid_product_value(flavor_base, 1)) {
             char fp[92];
             int fpn = snprintf(fp, sizeof(fp), "%s/%s/%s:%s/%s/%s:%s/%s",
-                               brand, flavor_base, device, rel, bid, inc,
+                               fp_brand, flavor_base, device, rel, bid, inc,
                                btype[0] ? btype : "user", btags);
             if (fpn > 0 && (size_t)fpn < sizeof(fp)) {
                 (void)set_private("ro.build.fingerprint", fp);
+                (void)set_private("ro.vendor.build.fingerprint", fp);
+            } else if (cur[0]) {
+                (void)set_private("ro.vendor.build.fingerprint", cur);
             }
         }
     }
 
-    fprintf(stderr, "SDBOARD_PROPERTIES=imported|board=%s|platform=%s|flavor=%s\n",
-            device, platform, flavor);
+    if (!sd_prop_quiet())
+        fprintf(stderr, "SDBOARD_PROPERTIES=imported|board=%s|platform=%s|flavor=%s\n",
+                device, platform, flavor);
     return 1;
 }

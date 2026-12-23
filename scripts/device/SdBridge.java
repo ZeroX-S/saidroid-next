@@ -17,6 +17,7 @@ public class SdBridge {
     public static native void publishNetworkIds(int[] networkIds);
     @FastNative
     public static native long lastThawMonoMs();
+    public static native boolean enableJavaPathView();
     public static native boolean isPathSandboxAllowed(String path, boolean writeMode);
     public static native int pathSandboxErrno(String path, boolean writeMode);
 }

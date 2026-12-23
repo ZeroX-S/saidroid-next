@@ -42,6 +42,11 @@ struct sd_shared_props_v1 {
 
 static inline const char *const *sd_hybris_library_candidates(void) {
     static const char *const kCandidates[] = {
+        "/usr/lib64/libandroid-properties.so.1",
+        "/usr/lib/libandroid-properties.so.1",
+        "/usr/lib/aarch64-linux-gnu/libandroid-properties.so.1",
+        "/usr/lib/arm-linux-gnueabihf/libandroid-properties.so.1",
+        "/usr/lib/x86_64-linux-gnu/libandroid-properties.so.1",
         "/usr/lib64/libhybris-common.so.1",
         "/usr/lib/libhybris-common.so.1",
         "/usr/lib/aarch64-linux-gnu/libhybris-common.so.1",

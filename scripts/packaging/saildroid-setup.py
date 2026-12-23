@@ -211,6 +211,29 @@ def trusted(path, floor=Path('/'), directory=False):
             'Wrong trusted path type: ' + str(path))
 
 
+def valid_product_value(value, token=False):
+    pattern = r'[A-Za-z0-9._-]{1,91}' if token else r'[ -~]{1,91}'
+    return value == value.strip(' ') and re.fullmatch(pattern, value) is not None
+
+
+def hardware_release_identity(hw, device):
+    # Some ports append a parenthesized annotation to the display name.
+    def display_name(key):
+        value = re.sub(r' +\([^()]*\)\Z', '', hw.get(key, ''))
+        return value if valid_product_value(value) else ''
+
+    name, pretty = display_name('NAME'), display_name('PRETTY_NAME')
+    if not name:
+        return None
+    if pretty and name.endswith(' ' + pretty):
+        manufacturer = name[:-len(pretty) - 1]
+    else:
+        manufacturer = name.split(' ', 1)[0]
+    if not valid_product_value(manufacturer):
+        return None
+    return manufacturer, manufacturer, pretty or name, device, device
+
+
 def safe_relative(name):
     p = PurePosixPath(name)
     require(name and not p.is_absolute() and '..' not in p.parts and '.' not in p.parts
@@ -359,17 +382,53 @@ class Platform:
             return result.returncode == 0
         return False
 
+    def host_product_identity(self, hw_device):
+        """Read a single complete Android group confirmed by hw-release."""
+        cli = self.path('/usr/bin/getprop')
+        try:
+            trusted(cli.parent, self.prefix, directory=True)
+            target = cli.resolve(strict=True)
+            if not target.is_relative_to(self.prefix.resolve()):
+                return None
+            trusted(target, self.prefix.resolve())
+            if not os.access(cli, os.X_OK):
+                return None
+            for group in ('ro.product.vendor.', 'ro.product.odm.', 'ro.product.'):
+                values = []
+                for field in ('manufacturer', 'brand', 'model', 'name', 'device'):
+                    result = subprocess.run(
+                        [str(cli), group + field], timeout=1, stdout=subprocess.PIPE,
+                        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+                    # Remove only the CLI's line terminator. Additional bytes
+                    # (including CR, LF and padding) must survive validation.
+                    value = result.stdout.removesuffix(b'\n').decode('ascii', 'replace')
+                    if result.returncode or not valid_product_value(value, field in ('name', 'device')):
+                        break
+                    values.append(value)
+                else:
+                    if values[-1] == hw_device:
+                        return tuple(values)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            pass
+        return None
+
     def prepare_device_props(self, release):
-        """Generate immutable device-specific system/vendor build.prop files on
-        non-Halium hosts where host /system does not exist."""
-        if self.path('/system').is_dir():
-            return False
+        """Prepare guest overlays independently of the host partition layout."""
         base_prop = release / 'build.prop'
         if not base_prop.is_file():
             return False
         trusted(base_prop, self.prefix)
         hw_path = self.path('/etc/hw-release')
-        if not hw_path.is_file():
+        try:
+            hw_path = hw_path.resolve(strict=True)
+            if not hw_path.is_relative_to(self.prefix.resolve()):
+                return False
+            hw_stat = hw_path.stat()
+        except (OSError, RuntimeError):
+            return False
+        if (not stat.S_ISREG(hw_stat.st_mode) or hw_stat.st_uid != 0
+                or hw_stat.st_mode & 0o022 or hw_stat.st_size > 16384):
             return False
         hw = {}
         for line in hw_path.read_text(encoding='utf-8', errors='replace').splitlines():
@@ -380,22 +439,13 @@ class Platform:
             if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
                 v = v[1:-1]
             hw[k.strip()] = v
-        device = hw.get('MER_HA_DEVICE') or hw.get('ID') or ''
-        hw_name = hw.get('NAME') or ''
-        pretty = hw.get('PRETTY_NAME') or ''
-        if not device or not hw_name:
+        hw_device = hw.get('MER_HA_DEVICE') or hw.get('ID') or ''
+        if not valid_product_value(hw_device, token=True):
             return False
-        mfg = ''
-        mdl = ''
-        if pretty and len(hw_name) > len(pretty) + 1 and hw_name.endswith(' ' + pretty):
-            mfg = hw_name[:len(hw_name) - len(pretty) - 1]
-            mdl = pretty
-        else:
-            parts = hw_name.split(' ', 1)
-            mfg = parts[0]
-            mdl = pretty or hw_name
-        brand = mfg
-        name = device
+        identity = self.host_product_identity(hw_device) or hardware_release_identity(hw, hw_device)
+        if not identity:
+            return False
+        mfg, brand, mdl, name, device = identity
         plat = device
         soc_path = self.path('/sys/devices/soc0/machine')
         if soc_path.is_file():
@@ -417,17 +467,26 @@ class Platform:
                 if best:
                     plat = best
         flavor = name + '-user'
+        if len(flavor) > 91:
+            flavor = device
         base_lines = base_prop.read_text(encoding='utf-8', errors='replace').splitlines()
         base_kv = {}
         for ln in base_lines:
             if '=' in ln and not ln.startswith('#'):
                 k, v = ln.split('=', 1)
                 base_kv[k] = v
-        rel = base_kv.get('ro.build.version.release', '9')
-        bid = base_kv.get('ro.build.id', 'SAILDROID28')
-        inc = base_kv.get('ro.build.version.incremental', 'saidroid-api28-pr7')
-        btype = base_kv.get('ro.build.type', 'user')
-        btags = base_kv.get('ro.build.tags', 'dev-keys')
+        # The prepared files describe the API 28 guest. Host/vendor release
+        # metadata must not leak a newer Android generation into this view.
+        rel = '9'
+        bid = base_kv.get('ro.build.id', 'PQ3A.190801.002')
+        inc = base_kv.get('ro.build.version.incremental', '5670241')
+        btype = 'user'
+        btags = 'release-keys'
+        fp_brand = re.sub(r'[^A-Za-z0-9._,-]', '-', brand) or device
+        fingerprint = f'{fp_brand}/{name}/{device}:{rel}/{bid}/{inc}:{btype}/{btags}'
+        if len(fingerprint) > 91:
+            # The native property table keeps its base fingerprint on overflow.
+            fingerprint = base_kv.get('ro.build.fingerprint', '')
         overrides = {
             'ro.product.manufacturer': mfg,
             'ro.product.brand': brand,
@@ -439,16 +498,30 @@ class Platform:
             'ro.board.platform': plat,
             'ro.build.flavor': flavor,
             'ro.boot.hardware': plat,
+            'ro.hardware': plat,
+            'ro.build.version.sdk': '28',
+            'ro.build.version.release': rel,
+            'ro.product.first_api_level': '28',
+            'ro.build.type': btype,
+            'ro.build.user': 'android-build',
+            'ro.build.host': 'abfarm-0001',
+            'ro.build.tags': btags,
             'ro.opengles.version': '196610',
             'ro.build.date.utc': '1567641600',
             'ro.build.characteristics': 'default',
             'ro.product.locale': 'en-US',
             'ro.adb.secure': '1',
             'ro.secure': '1',
+            'ro.debuggable': '0',
+            'ro.boot.verifiedbootstate': 'green',
+            'ro.boot.flash.locked': '1',
+            'ro.boot.vbmeta.device_state': 'locked',
+            'ro.boot.veritymode': 'enforcing',
+            'ro.crypto.state': 'encrypted',
             'init.svc.adbd': 'stopped',
             'ro.build.display.id': bid,
             'ro.build.description': f'{name}-{btype} {rel} {bid} {inc} {btags}',
-            'ro.build.fingerprint': f'{brand}/{name}/{device}:{rel}/{bid}/{inc}:{btype}/{btags}',
+            'ro.build.fingerprint': fingerprint,
         }
         seen = set()
         sys_out = []
@@ -473,7 +546,14 @@ class Platform:
             f'ro.vendor.build.fingerprint={overrides["ro.build.fingerprint"]}',
             f'ro.vendor.build.date.utc=1567641600',
             f'ro.vendor.build.version.release={rel}',
-            f'ro.vendor.build.version.sdk=28',
+            'ro.vendor.build.version.sdk=28',
+            'ro.product.first_api_level=28',
+            f'ro.vendor.build.version.incremental={inc}',
+            f'ro.vendor.build.id={bid}',
+            f'ro.vendor.build.type={btype}',
+            f'ro.vendor.build.tags={btags}',
+            'ro.vendor.build.user=android-build',
+            'ro.vendor.build.host=abfarm-0001',
             f'ro.board.platform={plat}',
             f'ro.hardware={plat}',
         ]
@@ -705,8 +785,10 @@ class Setup:
             trusted(self.host.path(path), self.host.prefix, True)
         trusted(self.state, self.host.prefix, True)
         for path in ('/home/art/apps', '/home/art/data', '/home/art/data/shared', '/home/art/data/logs',
-                     '/home/art/data/manager', '/home/art/data/binder', '/home/art/runtime'):
-            self.make_directory(path, self.account['uid'], 0o700)
+                     '/home/art/data/manager', '/home/art/data/binder', '/home/art/data/settings',
+                     '/home/art/data/accounts', '/home/art/runtime'):
+            self.make_directory(path, self.account['uid'],
+                                0o755 if path in ('/home/art/data/settings', '/home/art/data/accounts') else 0o700)
         if binder:
             self.make_directory('/home/art/runtime/binder', self.account['uid'], 0o700)
         runtime = '/run/user/' + str(self.account['uid']) + '/saildroid'
@@ -896,6 +978,35 @@ class Setup:
             fsync_directory(path.parent)
         return False
 
+    def ctl_wrapper(self, release=None):
+        """Maintain /home/art/bin/saildroidctl -> ../current/bin/saildroidctl when shipped."""
+        path = self.host.path('/home/art/bin/saildroidctl')
+        expected = '../current/bin/saildroidctl'
+        has_ctl = release is not None and (Path(release) / 'bin/saildroidctl').is_file()
+        if not has_ctl:
+            if path.is_symlink() and os.readlink(path) == expected:
+                path.unlink()
+                fsync_directory(path.parent)
+            return False
+        if path.is_symlink():
+            if os.readlink(path) == expected:
+                return True
+            temporary = path.with_name('.saildroidctl-' + str(os.getpid()))
+            require(not temporary.exists() and not temporary.is_symlink(), 'Temporary saildroidctl link already exists')
+            temporary.symlink_to(expected)
+            try:
+                os.replace(temporary, path)
+                fsync_directory(path.parent)
+            finally:
+                if temporary.is_symlink():
+                    temporary.unlink()
+            return True
+        if not path.exists():
+            path.symlink_to(expected)
+            fsync_directory(path.parent)
+            return True
+        return False
+
     def _migrate_paths(self):
         user_result = self.host.user_files(self.account, 'migrate', {})
         system_desktops = []
@@ -1036,6 +1147,7 @@ class Setup:
             self.quiet()
             self.wrapper()
             self.switch(str(release))
+            self.ctl_wrapper(release)
             self.refresh(release, release, records)
             self._migrate_paths()
             self.quiet()
@@ -1102,6 +1214,7 @@ class Setup:
                 self.host.user_files(self.account, 'restore', extra)
                 if not saved['wrapper_existed']:
                     self.host.path('/home/art/bin/saildroid-open').unlink()
+                self.ctl_wrapper(None)
             self.quiet()
             atomic_json(self.state / 'history.json', history[:-1])
             (self.state / 'pending.json').unlink()
@@ -1138,6 +1251,7 @@ class Setup:
             wrapper = self.host.path('/home/art/bin/saildroid-open')
             if wrapper.is_symlink():
                 wrapper.unlink()
+            self.ctl_wrapper(None)
             if hasattr(self.host, 'remove_permissions_service'):
                 self.host.remove_permissions_service()
             try:

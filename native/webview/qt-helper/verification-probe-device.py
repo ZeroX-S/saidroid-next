@@ -30,7 +30,14 @@ try:
  assert 'SDHWUI=first_app_frame_presented|parent_mapped=true' in text
  subprocess.run(['mcetool','--unblank-screen','--set-tklock-mode=unlocked'],check=True,timeout=4)
  subprocess.run(['/home/art/bin/saildroid-open','--package',pkg],env=env,check=True,timeout=5,**user)
- wait('SDWEBVIEW=draw|renderer=qt-wpe');time.sleep(.7);subprocess.run(['python3',tool,'shot',label+'-before'],check=True,timeout=10)
+ deadline=time.monotonic()+15
+ while time.monotonic()<deadline:
+  t=Path(record['log']).read_text(errors='replace')
+  if 'SDWEBVIEW=draw|renderer=qt-wpe' in t or 'SDWEBVIEW=frame|transport=' in t:break
+  time.sleep(.05)
+ else:
+  raise AssertionError('missing webview frame draw/transport marker')
+ time.sleep(.7);subprocess.run(['python3',tool,'shot',label+'-before'],check=True,timeout=10)
  # Button occupies the central half-height area in a normal Android WebView.
  subprocess.run(['/home/art/bin/sdinput','tap','540','650','70'],check=True,timeout=5)
  wait('SDVERIFY=java_call|count=1');wait('SDVERIFY=prompt|handled=true');wait('SDVERIFY=navigation|scheme=testbridge');wait('SDVERIFY=finished|path=/next')

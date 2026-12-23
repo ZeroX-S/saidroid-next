@@ -21,6 +21,10 @@ public final class SdConnectivity implements InvocationHandler {
     private static volatile int[] publishedIds = new int[0];
     private static volatile String lastPublishedDns1 = "";
     private static volatile String lastPublishedDns2 = "";
+    private static volatile String lastPublishedProxySpec = "";
+    private static final String DEFAULT_PROXY_EXCLUDES = "localhost,127.0.0.1,::1";
+    private static final ProxyFile appProxy = new ProxyFile();
+    private static final ProxyFile globalProxy = new ProxyFile();
     private static volatile Method cachedSysPropSetMethod;
     private static volatile boolean sysPropSetResolved;
     private static volatile long ipv6ProbeAtMs;
@@ -45,7 +49,203 @@ public final class SdConnectivity implements InvocationHandler {
     private int lastActiveType = ConnectivityManager.TYPE_NONE;
     private boolean lastActiveConnected;
     private LinkProperties lastActiveProps;
+    private String lastActiveProxySpec = "";
     private int nextRequest = 1;
+
+    private static final class ProxySpec {
+        final String host;
+        final int port;
+        final String excludes;
+
+        ProxySpec(String host, int port, String excludes) {
+            this.host = host;
+            this.port = port;
+            this.excludes = (excludes == null || excludes.isEmpty()) ? DEFAULT_PROXY_EXCLUDES : excludes;
+        }
+
+        ProxyInfo toProxyInfo() {
+            return new ProxyInfo(host, port, excludes);
+        }
+
+        String hostPort() {
+            return host.indexOf(':') >= 0 ? ("[" + host + "]:" + port) : (host + ":" + port);
+        }
+
+        String httpUrl() {
+            return "http://" + hostPort();
+        }
+
+        String identity() {
+            return host + ":" + port + "|" + excludes;
+        }
+    }
+
+    private static ProxySpec parseProxySpec(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || "none".equalsIgnoreCase(trimmed) || "direct".equalsIgnoreCase(trimmed)) {
+            return null;
+        }
+        String excludes = DEFAULT_PROXY_EXCLUDES;
+        int nl = trimmed.indexOf('\n');
+        if (nl >= 0) {
+            String second = trimmed.substring(nl + 1).trim();
+            trimmed = trimmed.substring(0, nl).trim();
+            if (!second.isEmpty()) excludes = second;
+        }
+        int bar = trimmed.indexOf('|');
+        if (bar >= 0) {
+            String rest = trimmed.substring(bar + 1).trim();
+            trimmed = trimmed.substring(0, bar).trim();
+            if (rest.startsWith("excludes=")) rest = rest.substring("excludes=".length()).trim();
+            if (!rest.isEmpty()) excludes = rest;
+        }
+        int scheme = trimmed.indexOf("://");
+        if (scheme >= 0) {
+            String proto = trimmed.substring(0, scheme).toLowerCase(Locale.US);
+            if (!"http".equals(proto) && !"https".equals(proto)) return null;
+            trimmed = trimmed.substring(scheme + 3);
+        }
+        int slash = trimmed.indexOf('/');
+        if (slash >= 0) trimmed = trimmed.substring(0, slash);
+        String host = null;
+        String portText = null;
+        if (trimmed.startsWith("[")) {
+            int rb = trimmed.indexOf(']');
+            if (rb > 1 && rb + 2 < trimmed.length() && trimmed.charAt(rb + 1) == ':') {
+                host = trimmed.substring(1, rb).trim();
+                portText = trimmed.substring(rb + 2).trim();
+            }
+        } else {
+            int colon = trimmed.lastIndexOf(':');
+            if (colon > 0 && colon + 1 < trimmed.length()) {
+                host = trimmed.substring(0, colon).trim();
+                portText = trimmed.substring(colon + 1).trim();
+            }
+        }
+        if (host == null || host.isEmpty() || portText == null || portText.isEmpty()) return null;
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@') return null;
+        }
+        int port;
+        try {
+            port = Integer.parseInt(portText);
+        } catch (NumberFormatException bad) {
+            return null;
+        }
+        if (port <= 0 || port > 65535) return null;
+        return new ProxySpec(host, port, excludes);
+    }
+
+    // A selection with a null spec is an explicit app opt-out. It must also
+    // suppress a proxy learned from the host's LinkProperties.
+    private static final class ProxySelection {
+        final ProxySpec spec;
+        final boolean app;
+        ProxySelection(ProxySpec spec, boolean app) {
+            this.spec = spec;
+            this.app = app;
+        }
+    }
+
+    static File appProxyFile() {
+        String data = System.getProperty("saidroid.data");
+        if (data == null || data.isEmpty()) data = System.getenv("SAILDROID_DATA_DIR");
+        return data != null && data.startsWith("/") ? new File(data, ".saildroid/http-proxy") : null;
+    }
+
+    static File globalProxyFile() {
+        return new File(System.getProperty("saidroid.settings.directory", "/home/art/data/settings"), "http-proxy");
+    }
+
+    private static final class ProxyFile {
+        private File path;
+        private long mtime, length;
+        private ProxySelection cached;
+
+        synchronized ProxySelection read(File file, boolean app) {
+            if (file == null || !file.isFile()) {
+                path = null;
+                return null;
+            }
+            long time = file.lastModified(), len = file.length();
+            if (file.equals(path) && time == mtime && len == length) return cached;
+            ProxySelection result = null;
+            if (len > 0 && len <= 4096) {
+                try (java.io.DataInputStream in = new java.io.DataInputStream(new FileInputStream(file))) {
+                    byte[] bytes = new byte[(int)len];
+                    in.readFully(bytes);
+                    String raw = new String(bytes, "UTF-8").trim();
+                    String first = raw.split("[\r\n]", 2)[0].trim();
+                    boolean direct = app && ("direct".equalsIgnoreCase(first) ||
+                            "none".equalsIgnoreCase(first) || "off".equalsIgnoreCase(first));
+                    ProxySpec spec = direct ? null : parseProxySpec(raw);
+                    if (direct || spec != null) result = new ProxySelection(spec, app);
+                } catch (IOException ignored) {
+                    path = null;
+                    return null;
+                }
+            }
+            path = file;
+            mtime = time;
+            length = len;
+            return cached = result;
+        }
+    }
+
+    private static ProxySelection readConfiguredProxySpec() {
+        ProxySelection local = appProxy.read(appProxyFile(), true);
+        if (local != null) return local;
+        String override = System.getProperty("saidroid.http.proxy");
+        if (override == null || override.trim().isEmpty()) override = System.getenv("SAILDROID_HTTP_PROXY");
+        if (override != null && !override.trim().isEmpty()) {
+            ProxySpec parsed = parseProxySpec(override);
+            return parsed != null ? new ProxySelection(parsed, false) : null;
+        }
+        return globalProxy.read(globalProxyFile(), false);
+    }
+
+    private static ProxySelection proxySelection(LinkProperties observed) {
+        ProxySelection configured = readConfiguredProxySpec();
+        if (configured != null) return configured;
+        ProxyInfo lp = observed != null ? observed.getHttpProxy() : null;
+        ProxySpec spec = lp != null && lp.getHost() != null && !lp.getHost().isEmpty() && lp.getPort() > 0
+                ? new ProxySpec(lp.getHost(), lp.getPort(), lp.getExclusionListAsString()) : null;
+        return new ProxySelection(spec, false);
+    }
+
+    private static ProxySpec resolveEffectiveProxySpec(LinkProperties observed) {
+        return proxySelection(observed).spec;
+    }
+
+    private static ProxyInfo resolveEffectiveProxy(LinkProperties observed) {
+        ProxySpec spec = resolveEffectiveProxySpec(observed);
+        return spec != null ? spec.toProxyInfo() : null;
+    }
+
+    public static ProxyInfo currentHttpProxyInfo() {
+        Link selected = active(INSTANCE.lastObservedLinks);
+        return resolveEffectiveProxy(selected != null ? selected.observedProperties : null);
+    }
+
+    public static String currentHttpProxyHostPort() {
+        Link selected = active(INSTANCE.lastObservedLinks);
+        ProxySpec spec = resolveEffectiveProxySpec(selected != null ? selected.observedProperties : null);
+        return spec != null ? spec.hostPort() : "";
+    }
+
+    public static String currentHttpProxyUrl() {
+        Link selected = active(INSTANCE.lastObservedLinks);
+        ProxySpec spec = resolveEffectiveProxySpec(selected != null ? selected.observedProperties : null);
+        return spec != null ? spec.httpUrl() : "";
+    }
+
+    public static String currentHttpProxyExcludes() {
+        Link selected = active(INSTANCE.lastObservedLinks);
+        ProxySpec spec = resolveEffectiveProxySpec(selected != null ? selected.observedProperties : null);
+        return spec != null ? spec.excludes : DEFAULT_PROXY_EXCLUDES;
+    }
 
     private static final class LinuxLinks implements HostProvider {
         private final SdHostNetworkObservation host = new SdHostNetworkObservation();
@@ -207,6 +407,7 @@ public final class SdConnectivity implements InvocationHandler {
         }
         synchronized (PUBLISH_LOCK) {
             syncDnsSystemPropertiesLocked(selected);
+            syncJvmProxyPropertiesLocked(selected);
             if (Arrays.equals(publishedIds, next)) return;
             publishedIds = next;
             ipv6ProbeState = 0;
@@ -275,21 +476,54 @@ public final class SdConnectivity implements InvocationHandler {
         }
     }
 
-    static boolean isKnownNetworkId(int netId) {
-        if (netId == 0) return true;
-        if (netId < 0 || netId > 65535) return false;
-        int[] current = publishedIds;
-        for (int id : current) {
-            if (id > 0 && id == netId) return true;
-        }
+    private static void syncJvmProxyPropertiesLocked(Link selected) {
+        ProxySelection chosen = proxySelection(selected != null ? selected.observedProperties : null);
+        ProxySpec spec = chosen.spec;
+        String source = chosen.app ? "|source=app-override" : "";
+        String nextSpec = source + (spec != null ? spec.identity() : "");
+        if (nextSpec.equals(lastPublishedProxySpec)) return;
+        lastPublishedProxySpec = nextSpec;
         try {
-            INSTANCE.provider.read();
-            current = publishedIds;
-            for (int id : current) {
-                if (id > 0 && id == netId) return true;
+            if (spec != null) {
+                String portStr = Integer.toString(spec.port);
+                String nonProxy = spec.excludes.replace(',', '|');
+                System.setProperty("http.proxyHost", spec.host);
+                System.setProperty("http.proxyPort", portStr);
+                System.setProperty("https.proxyHost", spec.host);
+                System.setProperty("https.proxyPort", portStr);
+                System.setProperty("http.nonProxyHosts", nonProxy);
+                setSysPropSafe("net.gprs.http-proxy", spec.httpUrl());
+                System.err.println("SDCONNECTIVITY=http_proxy|active=true" + source + "|endpoint=" + spec.hostPort());
+            } else {
+                System.clearProperty("http.proxyHost");
+                System.clearProperty("http.proxyPort");
+                System.clearProperty("https.proxyHost");
+                System.clearProperty("https.proxyPort");
+                System.clearProperty("http.nonProxyHosts");
+                setSysPropSafe("net.gprs.http-proxy", "");
+                System.err.println("SDCONNECTIVITY=http_proxy|active=false" + source);
             }
-        } catch (IOException ignored) { }
-        return false;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static int resolverNetworkId(int netId) {
+        if (netId <= 0 || netId > 65535) return netId;
+        int[] current = publishedIds;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            // Slot zero is the active default (possibly zero). Use one publication
+            // for both checks so a handover cannot turn a secondary into a wildcard.
+            if (current.length > 0 && current[0] == netId) return 0;
+            for (int i = 1; i < current.length; i++) {
+                if (current[i] == netId)
+                    throw new android.system.GaiException("android_getaddrinfo", android.system.OsConstants.EAI_FAIL);
+            }
+            if (attempt == 0) {
+                try { INSTANCE.provider.read(); } catch (IOException ignored) { break; }
+                current = publishedIds;
+            }
+        }
+        return netId; // Preserve the delegate's handling of unknown network IDs.
     }
 
     private static int hintFamily(Object hints) {
@@ -412,7 +646,7 @@ public final class SdConnectivity implements InvocationHandler {
                                             && args != null && args.length == 3 && args[2] instanceof Integer;
                                     if (isGetAddrInfo) {
                                         int netId = (Integer) args[2];
-                                        if (netId != 0 && isKnownNetworkId(netId)) {
+                                        if (netId != 0 && resolverNetworkId(netId) == 0) {
                                             args = new Object[]{args[0], args[1], Integer.valueOf(0)};
                                         }
                                     }
@@ -456,21 +690,30 @@ public final class SdConnectivity implements InvocationHandler {
         Network network() { return new Network(networkId); }
 
         NetworkInfo info() {
-            NetworkInfo result = new NetworkInfo(type, 0,
-                    type == ConnectivityManager.TYPE_WIFI ? "WIFI" : type == ConnectivityManager.TYPE_MOBILE ? "MOBILE" : "ETHERNET", "");
+            int subtype = type == ConnectivityManager.TYPE_MOBILE ? 13 : 0;
+            String subtypeName = type == ConnectivityManager.TYPE_MOBILE ? "LTE" : "";
+            NetworkInfo result = new NetworkInfo(type, subtype,
+                    type == ConnectivityManager.TYPE_WIFI ? "WIFI" : type == ConnectivityManager.TYPE_MOBILE ? "MOBILE" : "ETHERNET", subtypeName);
             result.setIsAvailable(true);
             result.setDetailedState(NetworkInfo.DetailedState.CONNECTED, null, iface.getName());
             return result;
         }
 
         LinkProperties properties() {
-            if (observedProperties != null) return new LinkProperties(observedProperties);
-            LinkProperties value = new LinkProperties();
-            value.setInterfaceName(iface.getName());
-            for (java.net.InterfaceAddress address : iface.getInterfaceAddresses()) {
-                if (address.getAddress() != null)
-                    value.addLinkAddress(new LinkAddress(address.getAddress(), address.getNetworkPrefixLength()));
+            LinkProperties value;
+            if (observedProperties != null) {
+                value = new LinkProperties(observedProperties);
+            } else {
+                value = new LinkProperties();
+                value.setInterfaceName(iface.getName());
+                for (java.net.InterfaceAddress address : iface.getInterfaceAddresses()) {
+                    if (address.getAddress() != null)
+                        value.addLinkAddress(new LinkAddress(address.getAddress(), address.getNetworkPrefixLength()));
+                }
             }
+            ProxySelection chosen = proxySelection(value);
+            if (chosen.app || defaultRoute || value.getHttpProxy() == null)
+                value.setHttpProxy(chosen.spec == null ? null : chosen.spec.toProxyInfo());
             return value;
         }
 
@@ -674,6 +917,7 @@ public final class SdConnectivity implements InvocationHandler {
         try { observed = provider.read(); lastObservedLinks = observed; publishNativeNetworks(observed); }
         catch (IOException failure) { System.err.println("SDCONNECTIVITY=sample_failed|error=" + failure); }
         android.content.Intent pendingBroadcast = null;
+        android.content.Intent pendingProxyBroadcast = null;
         boolean broadcastConnected = false;
         int broadcastType = ConnectivityManager.TYPE_NONE;
         String broadcastNetwork = "none";
@@ -685,32 +929,43 @@ public final class SdConnectivity implements InvocationHandler {
                 String nextIdentity = selected == null ? null : selected.identity();
                 int nextType = selected == null ? ConnectivityManager.TYPE_NONE : selected.type;
                 LinkProperties nextProps = selected == null ? null : selected.properties();
+                ProxySpec nextProxy = resolveEffectiveProxySpec(selected != null ? selected.observedProperties : null);
+                String nextProxySpec = nextProxy != null ? nextProxy.identity() : "";
                 if (!hasBroadcastBaseline) {
                     hasBroadcastBaseline = true;
-                } else if (lastActiveConnected != nextConnected
-                        || !Objects.equals(lastActiveIdentity, nextIdentity)
-                        || lastActiveType != nextType
-                        || !linkAddressesEqual(lastActiveProps, nextProps)) {
-                    if (broadcastListening) {
-                        int reportedType = nextConnected ? nextType : lastActiveType;
-                        NetworkInfo info = nextConnected ? selected.info() : disconnectedInfo(reportedType);
-                        pendingBroadcast = new android.content.Intent(ConnectivityManager.CONNECTIVITY_ACTION);
-                        if (info != null) {
-                            pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NETWORK_INFO, info);
+                } else {
+                    if (lastActiveConnected != nextConnected
+                            || !Objects.equals(lastActiveIdentity, nextIdentity)
+                            || lastActiveType != nextType
+                            || !linkAddressesEqual(lastActiveProps, nextProps)) {
+                        if (broadcastListening) {
+                            int reportedType = nextConnected ? nextType : lastActiveType;
+                            NetworkInfo info = nextConnected ? selected.info() : disconnectedInfo(reportedType);
+                            pendingBroadcast = new android.content.Intent(ConnectivityManager.CONNECTIVITY_ACTION);
+                            if (info != null) {
+                                pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NETWORK_INFO, info);
+                            }
+                            if (reportedType != ConnectivityManager.TYPE_NONE) {
+                                pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NETWORK_TYPE, reportedType);
+                            }
+                            pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY, !nextConnected);
+                            broadcastConnected = nextConnected;
+                            broadcastType = reportedType;
+                            broadcastNetwork = selected == null ? "none" : String.valueOf(selected.networkId);
                         }
-                        if (reportedType != ConnectivityManager.TYPE_NONE) {
-                            pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NETWORK_TYPE, reportedType);
+                    }
+                    if (!Objects.equals(lastActiveProxySpec, nextProxySpec) && broadcastListening) {
+                        pendingProxyBroadcast = new android.content.Intent(android.net.Proxy.PROXY_CHANGE_ACTION);
+                        if (nextProxy != null) {
+                            pendingProxyBroadcast.putExtra("android.intent.extra.PROXY_INFO", nextProxy.toProxyInfo());
                         }
-                        pendingBroadcast.putExtra(ConnectivityManager.EXTRA_NO_CONNECTIVITY, !nextConnected);
-                        broadcastConnected = nextConnected;
-                        broadcastType = reportedType;
-                        broadcastNetwork = selected == null ? "none" : String.valueOf(selected.networkId);
                     }
                 }
                 lastActiveConnected = nextConnected;
                 lastActiveIdentity = nextIdentity;
                 lastActiveType = nextType;
                 lastActiveProps = nextProps;
+                lastActiveProxySpec = nextProxySpec;
             }
             long delay = POLL_MS;
             for (Subscription registration : new ArrayList<Subscription>(registrations.values())) {
@@ -747,6 +1002,9 @@ public final class SdConnectivity implements InvocationHandler {
             System.err.println("SDCONNECTIVITY=broadcast|connected=" + broadcastConnected
                     + "|type=" + broadcastType + "|network=" + broadcastNetwork);
             dispatchConnectivityBroadcast(pendingBroadcast);
+        }
+        if (pendingProxyBroadcast != null) {
+            dispatchConnectivityBroadcast(pendingProxyBroadcast);
         }
     }
 
@@ -785,7 +1043,6 @@ public final class SdConnectivity implements InvocationHandler {
             return register((NetworkCapabilities) args[0], (Messenger) args[1], (IBinder) args[2], NetworkRequest.Type.LISTEN, 0, ConnectivityManager.TYPE_NONE);
         }
         if (name.equals("releaseNetworkRequest")) { release((NetworkRequest) args[0]); return null; }
-        if (name.equals("getGlobalProxy") || name.equals("getProxyForNetwork")) return null;
         if (name.equals("isTetheringSupported")) return false;
         if (name.equals("isNetworkSupported")) {
             int type = (Integer) args[0];
@@ -801,6 +1058,9 @@ public final class SdConnectivity implements InvocationHandler {
             links = lastObservedLinks;
         }
         Link selected = active(links);
+        if (name.equals("getGlobalProxy") || name.equals("getProxyForNetwork")) {
+            return resolveEffectiveProxy(selected != null ? selected.observedProperties : null);
+        }
         if (name.equals("getNetworkInfoForUid")) {
             if ((Integer) args[1] != android.os.Process.myUid()) throw new SecurityException("Cross-user network query unavailable");
             for (Link link : links) if (link.network().equals(args[0])) return link.info();

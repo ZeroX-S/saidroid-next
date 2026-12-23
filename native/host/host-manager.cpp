@@ -90,13 +90,88 @@ static std::deque<std::string> heavy_queue;
 static std::string latest_activation;
 static uint64_t activation_serial;
 static constexpr size_t kMaxClipboardBytes = 1024 * 1024;
+static constexpr size_t kMaxClipboardMediaBytes = 16 * 1024 * 1024;
 struct SessionClipboard {
   uint64_t counter = 0;
   uint64_t seq = 0;
   std::string origin;
   std::string text;
   std::string html;
+  uint64_t media_seq = 0;
+  std::string media_mime;
+  int media_fd = -1;
+  size_t media_size = 0;
 } static session_clipboard;
+
+static std::string normalize_clip_image_mime(const std::string &raw) {
+  std::string s = raw;
+  auto semi = s.find(';');
+  if (semi != std::string::npos) s.resize(semi);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+  for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (s == "image/png") return "image/png";
+  if (s == "image/jpeg" || s == "image/jpg") return "image/jpeg";
+  if (s == "image/webp") return "image/webp";
+  return "";
+}
+
+static int create_sealed_memfd(const void *data, size_t len) {
+  int fd = -1;
+#ifdef __NR_memfd_create
+  fd = static_cast<int>(syscall(__NR_memfd_create, "saildroid-clip",
+                                static_cast<unsigned>(MFD_CLOEXEC | MFD_ALLOW_SEALING)));
+  if (fd < 0) {
+    fd = static_cast<int>(syscall(__NR_memfd_create, "saildroid-clip",
+                                  static_cast<unsigned>(MFD_CLOEXEC)));
+  }
+#endif
+  if (fd < 0) {
+    std::string tmpl = "/tmp/saildroid-clip-XXXXXX";
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && xdg[0] == '/') {
+      std::string dir = std::string(xdg) + "/saildroid";
+      (void)mkdir(dir.c_str(), 0700);
+      tmpl = dir + "/.clip-media-XXXXXX";
+    }
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    fd = mkostemp(buf.data(), O_CLOEXEC);
+    if (fd >= 0) {
+      (void)fchmod(fd, 0600);
+      unlink(buf.data());
+    }
+  }
+  if (fd < 0) return -1;
+  const char *p = static_cast<const char *>(data);
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = write(fd, p + off, len - off);
+    if (n > 0) off += static_cast<size_t>(n);
+    else if (n < 0 && errno == EINTR) continue;
+    else {
+      close(fd);
+      return -1;
+    }
+  }
+  if (lseek(fd, 0, SEEK_SET) < 0) {
+    close(fd);
+    return -1;
+  }
+#ifdef F_ADD_SEALS
+  (void)fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
+#endif
+  return fd;
+}
+
+static void clear_session_clipboard_media() {
+  if (session_clipboard.media_fd >= 0) {
+    close(session_clipboard.media_fd);
+    session_clipboard.media_fd = -1;
+  }
+  session_clipboard.media_seq = 0;
+  session_clipboard.media_mime.clear();
+  session_clipboard.media_size = 0;
+}
 
 static std::map<std::string, guint> freeze_timers;
 static std::unordered_map<std::string, gint64> last_resume_event_us;
@@ -246,7 +321,9 @@ static gint64 thaw_cooldown_us() {
 }
 static bool is_unfreezable_package(const std::string &package) {
   return package.empty() || package == "org.saildroid.binder" ||
-         package == "org.saildroid.manager";
+         package == "org.saildroid.manager" ||
+         package == "com.google.android.gms" ||
+         package == "com.google.android.gsf";
 }
 static bool is_entry_backgrounded(const Entry &e) {
   if (e.record.value("focused", false))
@@ -493,6 +570,8 @@ static gboolean on_wayland_wake(gint, GIOCondition condition, gpointer data) {
     }
     if (!e.frozen)
       return G_SOURCE_REMOVE;
+    if (!host_display_interactive)
+      return G_SOURCE_REMOVE;
     thaw_family(e.record.value("package", ""), "wayland-event", false);
   }
   return G_SOURCE_REMOVE;
@@ -518,6 +597,7 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='WindowEvent'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='i' direction='in'/></method>
  <method name='WatchWaylandFd'><arg type='s' direction='in'/><arg type='h' direction='in'/></method>
  <method name='SetProcessFlag'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='b' direction='in'/></method>
+ <method name='Freeze'><arg type='s' direction='in'/></method>
  <method name='Thaw'><arg type='s' direction='in'/></method>
  <method name='SetState'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='TryAcquireHeavy'><arg type='s' direction='in'/><arg type='b' direction='out'/></method>
@@ -569,6 +649,8 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='Close'><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='ClipboardPut'><arg type='t' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/></method>
  <method name='ClipboardGet'><arg type='t' direction='out'/><arg type='s' direction='out'/><arg type='s' direction='out'/></method>
+ <method name='ClipboardPutMedia'><arg type='t' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='h' direction='in'/></method>
+ <method name='ClipboardGetMedia'><arg type='t' direction='out'/><arg type='s' direction='out'/><arg type='h' direction='out'/></method>
  <method name='ReclaimMemory'><arg type='i' direction='in'/><arg type='i' direction='out'/></method>
  <signal name='StateChanged'><arg type='s'/></signal>
  <signal name='TimeZoneChanged'><arg type='s'/></signal>
@@ -1246,8 +1328,23 @@ static void retire_entry(const std::string &key) {
         }
         service.record["close_requested"] = true;
         signal_owned(service.record, SIGCONT);
-        signal_owned(service.record, SIGTERM);
-        retiring.push_back({service.record, g_get_monotonic_time() + 3000000});
+        Json svc_rec = service.record;
+        std::string child_key = child;
+        std::string svc_lid = svc_rec.value("launch_id", "");
+        retiring.push_back({svc_rec, g_get_monotonic_time() + 1200000});
+        if (!dispatch_control_async(svc_rec, "close", [child_key, svc_lid, svc_rec](bool ok) {
+              if (!ok) {
+                auto eit = entries.find(child_key);
+                if (eit != entries.end() && !eit->second.cleaned &&
+                    eit->second.record.value("launch_id", "") == svc_lid) {
+                  signal_owned(eit->second.record, SIGTERM);
+                } else {
+                  signal_owned(svc_rec, SIGTERM);
+                }
+              }
+            })) {
+          signal_owned(service.record, SIGTERM);
+        }
       }
     ensure_retiring_timer();
     if (!package.empty()) {
@@ -1471,12 +1568,32 @@ static bool parse_mce_tklock_locked(const char *mode, bool &out) {
 static void update_host_power_state(bool interactive, bool locked) {
   if (interactive == host_display_interactive && locked == host_tklock_locked)
     return;
+  bool prev_interactive = host_display_interactive;
   host_display_interactive = interactive;
   host_tklock_locked = locked;
   ++host_power_seq;
   std::cerr << "SDHOST_MANAGER=power_state|interactive="
             << (interactive ? 1 : 0) << "|locked=" << (locked ? 1 : 0)
             << "|seq=" << host_power_seq << '\n';
+  if (interactive != prev_interactive) {
+    for (auto &[k, e] : entries) {
+      if (e.cleaned || !e.frozen || !alive(e.record))
+        continue;
+      if (!interactive) {
+        if (e.wayland_watch) {
+          g_source_remove(e.wayland_watch);
+          e.wayland_watch = 0;
+        }
+      } else if (e.wayland_fd >= 0 && !e.wayland_watch) {
+        e.wayland_watch = g_unix_fd_add_full(
+            G_PRIORITY_DEFAULT, e.wayland_fd,
+            static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
+            on_wayland_wake,
+            new WatchToken{k, e.record.value("launch_id", "")},
+            delete_watch_token);
+      }
+    }
+  }
   std::string verb = format_power_event("host_power");
   for (const auto &[k, e] : entries) {
     // Never wake frozen background families on display/lock transitions; they
@@ -1571,22 +1688,25 @@ static void thaw_family(const std::string &package, const char *reason,
   bool is_wl_wake = !strcmp(reason, "wayland-event");
   gint64 cooldown = thaw_cooldown_us();
   if (is_wl_wake) {
+    // Background Wayland wakes only need enough time for sdwindow to drain the
+    // socket (and send WindowEvent visibility=1 if tapped to foreground).
+    // Never hold background map/video families unfrozen for 30s on streak!
+    const char *explicit_thaw = getenv("SAILDROID_THAW_COOLDOWN_MS");
+    gint64 base_drain = (explicit_thaw && *explicit_thaw) ? cooldown : 500000;
     int max_streak = 0;
     for (auto &[key, e] : entries) {
       if (e.cleaned || e.record.value("package", "") != package)
         continue;
       if (e.frozen) {
         if (e.last_frozen_us > 0 && (now - e.last_frozen_us) < 10LL * 1000 * 1000)
-          e.wayland_wake_streak = std::min(e.wayland_wake_streak + 1, 4);
+          e.wayland_wake_streak = std::min(e.wayland_wake_streak + 1, 3);
         else
           e.wayland_wake_streak = 0;
         if (e.wayland_wake_streak > max_streak)
           max_streak = e.wayland_wake_streak;
       }
     }
-    if (max_streak > 0) {
-      cooldown = std::min<gint64>(30LL * 1000 * 1000, cooldown << max_streak);
-    }
+    cooldown = std::min<gint64>(1500000, base_drain + static_cast<gint64>(max_streak) * 250000);
   }
   bool any_thawed = false;
   for (auto &[key, e] : entries) {
@@ -1624,6 +1744,8 @@ static void thaw_family(const std::string &package, const char *reason,
   if (foreground_transition) {
     apply_family_tier(package, TIER_FOREGROUND_UI);
     dispatch_family_resume_event(package, any_thawed);
+  } else if (is_wl_wake && any_thawed) {
+    apply_family_tier(package, TIER_BACKGROUND);
   }
   if (any_thawed || had_timer || !strcmp(reason, "wayland-event")) {
     evaluate_freeze(package);
@@ -1715,8 +1837,9 @@ static void evaluate_freeze(const std::string &package) {
           e.wayland_fd = -1;
           return;
         }
-        e.temp_thaw_until_us = now + thaw_cooldown_us();
-        schedule_freeze_eval(package, static_cast<guint>((thaw_cooldown_us() + 999) / 1000));
+        gint64 drain_us = std::min<gint64>(thaw_cooldown_us(), 350000);
+        e.temp_thaw_until_us = now + drain_us;
+        schedule_freeze_eval(package, static_cast<guint>((drain_us + 999) / 1000));
         return;
       }
     }
@@ -1730,7 +1853,7 @@ static void evaluate_freeze(const std::string &package) {
       continue;
     freeze_entry(e, key);
     e.last_frozen_us = now;
-    if (e.wayland_fd >= 0 && !e.wayland_watch) {
+    if (host_display_interactive && e.wayland_fd >= 0 && !e.wayland_watch) {
       e.wayland_watch = g_unix_fd_add_full(
           G_PRIORITY_DEFAULT, e.wayland_fd,
           static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
@@ -1785,7 +1908,9 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
 
   int actions = 0;
 
-  // Step 1: Retire idle background child service/sandboxed processes of frozen families.
+  // Step 1: Retire orphaned or disposable (:sandboxed_process*) background service
+  // processes of frozen families while preserving bound services (e.g. :MSF) whose
+  // parent activity process is still alive and frozen (0% CPU).
   std::vector<std::string> idle_services;
   for (const auto &[k, e] : entries) {
     if (e.cleaned || !e.frozen || e.record.value("role", "") != "service")
@@ -1793,6 +1918,16 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
     if (e.foreground_service || e.audio_active || e.wake_lock_held || e.gpu_busy)
       continue;
     if (!alive(e.record))
+      continue;
+    std::string svc_pkg = e.record.value("package", "");
+    std::string owner_lid = e.record.value("owner_launch_id", "");
+    std::string proc_name = e.record.value("process", "");
+    bool disposable_child =
+        proc_name.find(":sandboxed_process") != std::string::npos ||
+        proc_name.find(":privileged_process") != std::string::npos;
+    bool owner_alive =
+        find_live_activity_owner(svc_pkg, owner_lid) != entries.end();
+    if (owner_alive && !disposable_child)
       continue;
     idle_services.push_back(k);
   }
@@ -2122,12 +2257,24 @@ static std::string sanitize_notif_text(const std::string &raw, size_t max_len) {
 }
 
 static bool send_host_event_now(const std::string &package,
-                                const std::string &payload) {
+                                const std::string &payload,
+                                const std::string &preferred_instance = "") {
   if (payload.empty() || payload.size() > 14000 ||
       payload.find('\n') != std::string::npos)
     return false;
   const bool activity_only = is_activity_only_host_event(payload);
-  auto act_it = find_live_activity_owner(package);
+  auto act_it = entries.end();
+  if (!preferred_instance.empty()) {
+    auto pref = entries.find(preferred_instance);
+    if (pref != entries.end() && !pref->second.cleaned &&
+        alive(pref->second.record) &&
+        pref->second.record.value("package", "") == package &&
+        pref->second.record.value("role", "") == "activity") {
+      act_it = pref;
+    }
+  }
+  if (act_it == entries.end())
+    act_it = find_live_activity_owner(package);
   if (act_it != entries.end() && !act_it->second.cleaned &&
       alive(act_it->second.record) &&
       act_it->second.record.value("role", "") == "activity" &&
@@ -2160,8 +2307,9 @@ static bool send_host_event_now(const std::string &package,
 
 static void queue_or_send_host_event(const std::string &package,
                                      const std::string &payload,
-                                     bool launch_if_absent) {
-  if (send_host_event_now(package, payload))
+                                     bool launch_if_absent,
+                                     const std::string &preferred_instance = "") {
+  if (send_host_event_now(package, payload, preferred_instance))
     return;
   auto &q = pending_host_events[package];
   if (q.size() >= 16)
@@ -2697,6 +2845,7 @@ struct MprisState {
   bool name_owned = false;
   bool objects_registered = false;
   std::string package;
+  std::string owner_instance;
   std::string app_name;
   std::string title;
   std::string artist;
@@ -2880,6 +3029,7 @@ static void clear_mpris_for_package(const std::string &pkg) {
   if (mpris_state.package.empty() || mpris_state.package != pkg)
     return;
   mpris_state.package.clear();
+  mpris_state.owner_instance.clear();
   mpris_state.app_name.clear();
   mpris_state.title.clear();
   mpris_state.artist.clear();
@@ -2899,7 +3049,8 @@ static void update_mpris_media_session(const std::string &pkg, const std::string
                                        const std::string &title, const std::string &artist,
                                        const std::string &album, int32_t pb_state,
                                        int64_t duration_us, int64_t position_us,
-                                       int64_t actions_mask, const std::string &art_url) {
+                                       int64_t actions_mask, const std::string &art_url,
+                                       const std::string &owner_instance = "") {
   if (!valid_package(pkg))
     return;
   std::string next_status = "Stopped";
@@ -2914,6 +3065,7 @@ static void update_mpris_media_session(const std::string &pkg, const std::string
   bool owner_changed = (mpris_state.package != pkg);
   bool track_changed = owner_changed || mpris_state.title != title || mpris_state.artist != artist;
   mpris_state.package = pkg;
+  mpris_state.owner_instance = owner_instance;
   mpris_state.app_name = sanitize_notif_text(app_name.empty() ? pkg : app_name, 96);
   mpris_state.title = sanitize_notif_text(title, 192);
   mpris_state.artist = sanitize_notif_text(artist, 192);
@@ -2949,7 +3101,7 @@ static void mpris_dispatch_command(const std::string &cmd) {
       entry.temp_thaw_until_us = std::max(entry.temp_thaw_until_us, now + 3000000);
     }
   }
-  queue_or_send_host_event(pkg, "media_cmd:" + cmd, false);
+  queue_or_send_host_event(pkg, "media_cmd:" + cmd, false, mpris_state.owner_instance);
   defer_evaluate_freeze(pkg);
   std::cerr << "SDMPRIS=command|package=" << pkg << "|cmd=" << cmd << '\n';
 }
@@ -2963,7 +3115,14 @@ static void mpris_method_call(GDBusConnection *, const gchar *, const gchar *,
     if (method == "Raise" && !mpris_state.package.empty()) {
       std::string pkg = mpris_state.package;
       thaw_family(pkg, "mpris-raise", true);
-      auto it = find_live_activity_owner(pkg);
+      auto it = entries.end();
+      if (!mpris_state.owner_instance.empty()) {
+        auto pref = entries.find(mpris_state.owner_instance);
+        if (pref != entries.end() && !pref->second.cleaned && alive(pref->second.record))
+          it = pref;
+      }
+      if (it == entries.end())
+        it = find_live_activity_owner(pkg);
       if (it != entries.end() && !it->second.cleaned && alive(it->second.record)) {
         try { control(it->second.record, "activate"); } catch (...) {}
       }
@@ -3370,6 +3529,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         session_clipboard.origin = std::move(pkg);
         session_clipboard.text.clear();
         session_clipboard.html.clear();
+        clear_session_clipboard_media();
       } else {
         session_clipboard.seq = next;
         session_clipboard.origin = std::move(pkg);
@@ -3389,6 +3549,106 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           reply, g_variant_new("(tss)", (guint64)session_clipboard.seq,
                                session_clipboard.text.c_str(),
                                session_clipboard.html.c_str()));
+      return;
+    }
+    if (m == "ClipboardPutMedia") {
+      guint64 in_seq = 0;
+      const char *origin = "", *raw_mime = "";
+      gint32 fd_index = -1;
+      g_variant_get(params, "(t&s&sh)", &in_seq, &origin, &raw_mime, &fd_index);
+      std::string pkg = origin;
+      if (!pkg.empty() && !valid_package(pkg))
+        throw std::runtime_error("Invalid clipboard media origin package");
+      if (!is_privileged_host_caller(caller_pkg) && !pkg.empty() && pkg != caller_pkg)
+        throw std::runtime_error("Clipboard media origin package differs from caller");
+      if (in_seq == 0) {
+        clear_session_clipboard_media();
+        g_dbus_method_invocation_return_value(reply, nullptr);
+        return;
+      }
+      std::string mime = normalize_clip_image_mime(raw_mime);
+      if (mime.empty())
+        throw std::runtime_error("Unsupported clipboard media MIME type");
+      GDBusMessage *msg = g_dbus_method_invocation_get_message(reply);
+      GUnixFDList *fd_list = msg ? g_dbus_message_get_unix_fd_list(msg) : nullptr;
+      if (!fd_list || fd_index < 0 || fd_index >= g_unix_fd_list_get_length(fd_list))
+        throw std::runtime_error("Missing clipboard media file descriptor");
+      GError *fd_err = nullptr;
+      int src_fd = g_unix_fd_list_get(fd_list, fd_index, &fd_err);
+      if (src_fd < 0) {
+        std::string em = fd_err ? fd_err->message : "Invalid clipboard media FD";
+        g_clear_error(&fd_err);
+        throw std::runtime_error(em);
+      }
+      (void)lseek(src_fd, 0, SEEK_SET);
+      std::vector<char> bytes;
+      bytes.reserve(65536);
+      char buf[16384];
+      bool too_large = false;
+      for (;;) {
+        ssize_t n = read(src_fd, buf, sizeof(buf));
+        if (n > 0) {
+          if (bytes.size() + static_cast<size_t>(n) > kMaxClipboardMediaBytes) {
+            too_large = true;
+            break;
+          }
+          bytes.insert(bytes.end(), buf, buf + n);
+        } else if (n == 0) {
+          break;
+        } else if (errno == EINTR) {
+          continue;
+        } else {
+          close(src_fd);
+          throw std::runtime_error("Failed reading clipboard media FD");
+        }
+      }
+      close(src_fd);
+      if (too_large)
+        throw std::runtime_error("Clipboard media payload exceeds 16 MiB");
+      if (bytes.empty())
+        throw std::runtime_error("Clipboard media payload is empty");
+      int stored_fd = create_sealed_memfd(bytes.data(), bytes.size());
+      if (stored_fd < 0)
+        throw std::runtime_error("Failed allocating clipboard media store");
+      clear_session_clipboard_media();
+      session_clipboard.media_seq = ++session_clipboard.counter;
+      session_clipboard.media_mime = std::move(mime);
+      session_clipboard.media_fd = stored_fd;
+      session_clipboard.media_size = bytes.size();
+      g_dbus_method_invocation_return_value(reply, nullptr);
+      return;
+    }
+    if (m == "ClipboardGetMedia") {
+      bool allowed = is_privileged_host_caller(caller_pkg) || caller_focused;
+      int out_fd = -1;
+      guint64 out_seq = 0;
+      std::string out_mime;
+      if (allowed && session_clipboard.media_seq > 0 && session_clipboard.media_fd >= 0) {
+        out_fd = fcntl(session_clipboard.media_fd, F_DUPFD_CLOEXEC, 3);
+        if (out_fd >= 0) {
+          (void)lseek(out_fd, 0, SEEK_SET);
+          out_seq = session_clipboard.media_seq;
+          out_mime = session_clipboard.media_mime;
+        }
+      }
+      if (out_fd < 0) {
+        out_fd = create_sealed_memfd("", 0);
+        out_seq = 0;
+        out_mime.clear();
+      }
+      GUnixFDList *fd_list = g_unix_fd_list_new();
+      GError *fd_err = nullptr;
+      gint idx = (out_fd >= 0) ? g_unix_fd_list_append(fd_list, out_fd, &fd_err) : -1;
+      if (out_fd >= 0) close(out_fd);
+      if (idx < 0) {
+        std::string em = fd_err ? fd_err->message : "Failed attaching clipboard media FD";
+        g_clear_error(&fd_err);
+        g_object_unref(fd_list);
+        throw std::runtime_error(em);
+      }
+      g_dbus_method_invocation_return_value_with_unix_fd_list(
+          reply, g_variant_new("(tsh)", out_seq, out_mime.c_str(), idx), fd_list);
+      g_object_unref(fd_list);
       return;
     }
     if (m == "ReclaimMemory") {
@@ -3436,12 +3696,19 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       }
       if (role == "service") {
         std::string owner_lid = r.value("owner_launch_id", "");
-        auto owner_it = find_live_activity_owner(package, owner_lid);
-        if (owner_it == entries.end())
-          throw std::runtime_error("Service owner ended");
-        if (r.at("component") != owner_it->second.record.at("component"))
-          throw std::runtime_error("Service component differs");
-        thaw_family(package, "service-register", false);
+        bool headless_standalone = r.value("headless", false) && owner_lid.empty();
+        if (headless_standalone) {
+          if (!fs::is_regular_file(apps_dir() / package / "record.json"))
+            throw std::runtime_error("Standalone headless package not installed");
+          thaw_family(package, "headless-register", false);
+        } else {
+          auto owner_it = find_live_activity_owner(package, owner_lid);
+          if (owner_it == entries.end())
+            throw std::runtime_error("Service owner ended");
+          if (r.at("component") != owner_it->second.record.at("component"))
+            throw std::runtime_error("Service component differs");
+          thaw_family(package, "service-register", false);
+        }
       }
       r["pid"] = pid;
       r["start_ticks"] = start_ticks(pid);
@@ -3514,10 +3781,20 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         if (!existing_it->second.cleaned && alive(existing_it->second.record))
           clear_app_tombstone_armed_if_live(a);
       }
-      thaw_family(a, "open-app", true);
-      std::vector<std::string> req = {"--package", a};
-      if (!try_zygote_launch(req))
-        launch(std::move(req));
+      if (existing_it != entries.end() && !existing_it->second.cleaned &&
+          alive(existing_it->second.record) &&
+          existing_it->second.record.value("headless", false)) {
+        thaw_family(a, "open-headless-app", true);
+        latest_activation = a;
+        existing_it->second.record["activation_serial"] = ++activation_serial;
+        publish(a, false);
+        dispatch_control_async(existing_it->second.record, "event open_main", nullptr);
+      } else {
+        thaw_family(a, "open-app", true);
+        std::vector<std::string> req = {"--package", a};
+        if (!try_zygote_launch(req))
+          launch(std::move(req));
+      }
     } else if (m == "OpenExternalUrl") {
       g_variant_get(params, "(&s)", &a);
       open_external_url_on_host(a);
@@ -3548,8 +3825,27 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
                     &malbum, &mstate, &mdur, &mpos, &mact, &mart_url);
       if (!is_privileged_host_caller(caller_pkg) && caller_pkg != mpkg)
         throw std::runtime_error("Media session package differs from caller");
+      std::string mpris_instance;
+      for (const auto &[k, entry] : entries) {
+        if (!entry.cleaned && alive(entry.record) &&
+            entry.record.at("pid") == pid &&
+            entry.record.value("package", "") == mpkg) {
+          if (entry.record.value("role", "") == "activity") {
+            mpris_instance = k;
+            break;
+          }
+          std::string olid = entry.record.value("owner_launch_id", "");
+          if (!olid.empty()) {
+            auto owner_it = find_live_activity_owner(mpkg, olid);
+            if (owner_it != entries.end()) {
+              mpris_instance = owner_it->first;
+              break;
+            }
+          }
+        }
+      }
       update_mpris_media_session(mpkg, mapp, mtitle, martist, malbum, mstate,
-                                 mdur, mpos, mact, mart_url);
+                                 mdur, mpos, mact, mart_url, mpris_instance);
     } else if (m == "KernelCaps") {
       std::string caps_json = sd_kernel_caps().to_json().dump();
       g_dbus_method_invocation_return_value(
@@ -3658,29 +3954,84 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       }
       if (it == entries.end())
         it = find_live_activity_owner(a);
-      if (it == entries.end() || !alive(it->second.record))
-        throw std::runtime_error("Service application owner ended");
-      if (!caller_owned)
+      bool cross_pkg_allowed =
+          !caller_owned && m != "StartActivityProcess" &&
+          (!caller_pkg.empty() || is_privileged_host_caller(caller_pkg)) &&
+          fs::is_regular_file(apps_dir() / std::string(a) / "record.json");
+      if (!caller_owned && !cross_pkg_allowed) {
+        if (it == entries.end() || !alive(it->second.record))
+          throw std::runtime_error("Service application owner ended");
         throw std::runtime_error(
             "Service caller differs from application family");
-      thaw_family(a, "start-child", m == "StartActivityProcess");
-      pending_child_until_us[a] = g_get_monotonic_time() + 3000000;
-      std::vector<std::string> req = {
-          "--package",
-          a,
-          m == "StartService"           ? "--service"
-          : m == "StartActivityProcess" ? "--activity-process"
-          : m == "StartReceiverProcess" ? "--receiver-process"
-                                        : "--provider-process",
-          b,
-          "--process",
-          c,
-          "--owner-launch",
-          it->second.record.at("launch_id"),
-          "--component",
-          it->second.record.at("component")};
-      if (!try_zygote_launch(req))
-        launch(std::move(req));
+      }
+      if (it != entries.end() && alive(it->second.record)) {
+        thaw_family(a, "start-child", m == "StartActivityProcess");
+        if (std::string(c) == std::string(a)) {
+          // Target package's main process is already running as the activity owner.
+          g_dbus_method_invocation_return_value(reply, nullptr);
+          return;
+        }
+        pending_child_until_us[a] = g_get_monotonic_time() + 3000000;
+        std::vector<std::string> req = {
+            "--package",
+            a,
+            m == "StartService"           ? "--service"
+            : m == "StartActivityProcess" ? "--activity-process"
+            : m == "StartReceiverProcess" ? "--receiver-process"
+                                          : "--provider-process",
+            b,
+            "--process",
+            c,
+            "--owner-launch",
+            it->second.record.at("launch_id"),
+            "--component",
+            it->second.record.at("component")};
+        if (!try_zygote_launch(req))
+          launch(std::move(req));
+      } else if (cross_pkg_allowed) {
+        // Standalone headless spawn for cross-package exported service/provider/receiver
+        // (e.g. microG com.google.android.gms / com.android.vending).
+        if (std::string(c) == std::string(a)) {
+          auto head_it = entries.find(a);
+          if (head_it != entries.end() && !head_it->second.cleaned && alive(head_it->second.record)) {
+            thaw_family(a, "start-headless-existing", false);
+            g_dbus_method_invocation_return_value(reply, nullptr);
+            return;
+          }
+          thaw_family(a, "start-headless-main", false);
+          pending_child_until_us[a] = g_get_monotonic_time() + 3000000;
+          std::vector<std::string> req = {
+              "--package", a, "--headless", "--component", component.string()};
+          if (!try_zygote_launch(req))
+            launch(std::move(req));
+        } else {
+          std::string svc_key = std::string(a) + ".service." + sha(c).substr(0, 16);
+          auto svc_it = entries.find(svc_key);
+          if (svc_it != entries.end() && !svc_it->second.cleaned && alive(svc_it->second.record)) {
+            thaw_family(a, "start-headless-svc-existing", false);
+            g_dbus_method_invocation_return_value(reply, nullptr);
+            return;
+          }
+          thaw_family(a, "start-headless-svc", false);
+          pending_child_until_us[a] = g_get_monotonic_time() + 3000000;
+          std::vector<std::string> req = {
+              "--package",
+              a,
+              m == "StartService"           ? "--service"
+              : m == "StartReceiverProcess" ? "--receiver-process"
+                                            : "--provider-process",
+              b,
+              "--process",
+              c,
+              "--headless",
+              "--component",
+              component.string()};
+          if (!try_zygote_launch(req))
+            launch(std::move(req));
+        }
+      } else {
+        throw std::runtime_error("Service application owner ended");
+      }
     } else {
       int number = 0;
       gint32 fd_index = -1;
@@ -3712,6 +4063,26 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         throw std::runtime_error("Host no longer exists");
       }
       auto &host = it->second;
+      if (m == "Freeze") {
+        if (!is_privileged_host_caller(caller_pkg) &&
+            host.record.value("package", "") != caller_pkg)
+          throw std::runtime_error("Cannot freeze another application");
+        std::string pkg = host.record.value("package", "");
+        cancel_freeze_timer(pkg);
+        for (auto &[k, e] : entries) {
+          if (e.cleaned || !alive(e.record) || e.record.value("role", "") == "broker")
+            continue;
+          if (e.record.value("package", "") != pkg)
+            continue;
+          if (!e.frozen) {
+            freeze_entry(e, k);
+            e.last_frozen_us = g_get_monotonic_time();
+            publish(k, false);
+          }
+        }
+        g_dbus_method_invocation_return_value(reply, nullptr);
+        return;
+      }
       if (m == "Thaw") {
         thaw_family(host.record.value("package", ""), "explicit-thaw", false);
         g_dbus_method_invocation_return_value(reply, nullptr);

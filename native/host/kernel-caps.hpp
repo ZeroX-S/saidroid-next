@@ -51,6 +51,12 @@ struct SdKernelCaps {
   int landlock_abi = 0; // 0 = unavailable, >= 1 = kernel Landlock ABI version
   bool has_cgroup_v2_freeze = false;
   std::string cgroup_v2_freeze_path;
+  bool has_unpriv_userns = false;
+  bool has_binderfs = false;
+
+  bool ns_sandbox_eligible() const {
+    return has_unpriv_userns && has_binderfs;
+  }
 
   std::string freeze_backend() const {
     return has_cgroup_v2_freeze ? "cgroup-v2" : "sigstop";
@@ -70,6 +76,9 @@ struct SdKernelCaps {
         {"close_range", has_close_range},
         {"landlock_abi", landlock_abi},
         {"cgroup_v2_freeze", has_cgroup_v2_freeze},
+        {"unpriv_userns", has_unpriv_userns},
+        {"binderfs", has_binderfs},
+        {"ns_sandbox_eligible", ns_sandbox_eligible()},
         {"freeze_backend", freeze_backend()},
         {"sandbox_tier", sandbox_tier()},
     };
@@ -83,7 +92,9 @@ struct SdKernelCaps {
         << "|close_range=" << (has_close_range ? "yes" : "fallback")
         << "|landlock_abi=" << landlock_abi
         << "|freeze=" << freeze_backend()
-        << "|sandbox=" << sandbox_tier();
+        << "|sandbox=" << sandbox_tier()
+        << "|userns=" << (has_unpriv_userns ? "yes" : "no")
+        << "|binderfs=" << (has_binderfs ? "yes" : "no");
     return oss.str();
   }
 };
@@ -173,6 +184,41 @@ inline bool probe_cgroup_v2_freeze(std::string &out_path) {
   return false;
 }
 
+inline bool probe_unpriv_userns() {
+  if (env_flag_enabled("SAILDROID_DISABLE_USERNS"))
+    return false;
+  // Debian/Ubuntu/SFOS kernels expose unprivileged_userns_clone when gated.
+  {
+    std::ifstream clone_sys("/proc/sys/kernel/unprivileged_userns_clone");
+    int val = 1;
+    if (clone_sys && (clone_sys >> val) && val == 0)
+      return false;
+  }
+  {
+    std::ifstream max_ns("/proc/sys/user/max_user_namespaces");
+    long val = 0;
+    if (max_ns && (max_ns >> val))
+      return val > 0;
+  }
+  return false;
+}
+
+inline bool probe_binderfs() {
+  if (env_flag_enabled("SAILDROID_DISABLE_BINDERFS"))
+    return false;
+  std::ifstream fs("/proc/filesystems");
+  if (!fs)
+    return false;
+  std::string line;
+  while (std::getline(fs, line)) {
+    if (line.find("\tbinder") != std::string::npos ||
+        line.find(" binder") != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace sd_kernel_detail
 
 inline SdKernelCaps sd_probe_kernel_caps() {
@@ -188,6 +234,8 @@ inline SdKernelCaps sd_probe_kernel_caps() {
   caps.landlock_abi = sd_kernel_detail::probe_landlock_abi();
   caps.has_cgroup_v2_freeze =
       sd_kernel_detail::probe_cgroup_v2_freeze(caps.cgroup_v2_freeze_path);
+  caps.has_unpriv_userns = sd_kernel_detail::probe_unpriv_userns();
+  caps.has_binderfs = sd_kernel_detail::probe_binderfs();
   return caps;
 }
 

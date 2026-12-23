@@ -91,6 +91,30 @@ def verify_native_builds(
         if so_path.name == 'libsdwebview-bundle-preload.so':
             continue
         ctypes.CDLL(str(so_path), mode=os.RTLD_NOW | os.RTLD_LOCAL)
+    # Guard against Qt > 5.6 ABI drift on Sailfish OS (qt5-qtcore 5.6.3).
+    if (out / 'sdwebviewd').is_file():
+        prebuilt = os.environ.get('SAILDROID_PREBUILT_SDWEBVIEWD')
+        if prebuilt:
+            import hashlib
+            def sha256(path: Path) -> str:
+                h = hashlib.sha256()
+                with path.open('rb') as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                        h.update(chunk)
+                return h.hexdigest()
+            if sha256(out / 'sdwebviewd') != sha256(Path(prebuilt)):
+                raise RuntimeError('Prebuilt sdwebviewd was not copied byte-for-byte')
+        undef = subprocess.check_output(['nm', '-D', '-u', str(out / 'sdwebviewd')], text=True)
+        bad_qt = [
+            ln.strip() for ln in undef.splitlines()
+            if any(tok in ln for tok in (
+                'QSocketDescriptor', 'QJsonObjectC1ESt16initializer_list',
+                'QJsonArrayC1ESt16initializer_list', 'QJsonObjectC1EOS_',
+                'QJsonArrayC1EOS_', 'QJsonValue8toStringEv',
+            ))
+        ]
+        if bad_qt:
+            raise RuntimeError('sdwebviewd links Qt > 5.6 ABI symbols incompatible with Sailfish OS: ' + '; '.join(bad_qt))
     return out
 
 
@@ -124,12 +148,99 @@ def main() -> None:
         passed += 1
 
         native_out: Path | None = None
+        runtime_root = env.get('SAILDROID_TEST_RUNTIME_ROOT')
         if not args.skip_native:
             print('==> [native-compile-all]', flush=True)
             t0 = time.monotonic()
             native_out = verify_native_builds(work, jni_include)
             print(f'    PASS ({time.monotonic() - t0:.2f}s)', flush=True)
             passed += 1
+
+            run_step('gles-yuv-extension-filter', [
+                sys.executable, 'native/compat/tests/check-gles-yuv-filter.py',
+                '--sdcompat-so', str(native_out / 'libsdcompat.so'),
+            ], env=env)
+            passed += 1
+
+            bridge_libs = Path(runtime_root) / 'lib' if runtime_root else native_out
+            run_step('egl-producer-colors', [
+                sys.executable, 'native/compat/tests/check-egl-producer.py',
+                '--libdir', str(bridge_libs),
+            ], env=env)
+            passed += 1
+
+            run_step('telephony-modem-order', [
+                sys.executable, 'native/host/tests/check-telephony-modems.py',
+                '--host-api', str(bridge_libs / 'libsdhostapi.so'), '--classes', str(classes_dir),
+            ], env=env)
+            passed += 1
+
+            run_step('private-pm', [
+                sys.executable, 'native/commands/tests/check-private-pm.py',
+                '--framework', str(framework), '--classes', str(classes_dir),
+            ], env=env)
+            passed += 1
+
+            run_step('platform-contracts', [
+                sys.executable, 'native/compat/tests/check-platform-contracts.py',
+                '--sdcompat-so', str(native_out / 'libsdcompat.so'),
+            ], env=env)
+            passed += 1
+
+            # Packaged ART and ICU 63 headers are separate from the host SDK inputs.
+            if runtime_root:
+                run_step('host-loader-environment', [
+                    sys.executable, 'native/host/tests/check-loader-environment.py',
+                    '--runtime-root', runtime_root,
+                ], env=env)
+                passed += 1
+                run_step('art-thread-exit', [
+                    sys.executable, 'native/compat/tests/check-art-thread-exit.py',
+                    '--runtime-root', runtime_root,
+                ], env=env)
+                passed += 1
+                core_cmd = [sys.executable, 'native/compat/build-javacore-vm.py',
+                            '--runtime-root', runtime_root, '--output', str(native_out)]
+                if env.get('SAILDROID_JAVACORE_INCLUDE'):
+                    core_cmd.extend(['--include', env['SAILDROID_JAVACORE_INCLUDE']])
+                run_step('javacore-clean-build', core_cmd, env=env)
+                run_step('javacore-art-views', [
+                    sys.executable, 'native/compat/tests/check-javacore-views.py',
+                    '--runtime-root', runtime_root, '--inputs', str(inputs),
+                    '--native', str(native_out), '--runtime-jar', str(product_out / 'runtime.jar'),
+                ], env=env)
+                passed += 2
+                run_step('hwbinder-jni-contract', [
+                    sys.executable, 'scripts/runtime/tests/check-hwbinder-jni.py',
+                    '--runtime-root', runtime_root, '--inputs', str(inputs),
+                ], env=env)
+                passed += 1
+                run_step('binder-device-names', [
+                    sys.executable, 'scripts/runtime/tests/check-hwbinder-jni.py',
+                    '--runtime-root', runtime_root, '--inputs', str(inputs), '--device-names', str(classes_dir),
+                ], env=env)
+                passed += 1
+                run_step('linker-diagnostics', [
+                    sys.executable, 'native/compat/tests/check-linker-diagnostics.py',
+                    '--runtime-root', runtime_root,
+                ], env=env)
+                passed += 1
+                if os.uname().machine == 'aarch64':
+                    run_step('linker-aarch64-ifunc', [
+                        sys.executable, 'native/compat/tests/check-linker-ifunc.py',
+                        '--runtime-root', runtime_root,
+                    ], env=env)
+                    passed += 1
+                run_step('build-prop-contract', [
+                    sys.executable, 'scripts/runtime/tests/check-build-prop.py',
+                    '--runtime-root', runtime_root,
+                ], env=env)
+                passed += 1
+                run_step('private-getprop', [
+                    sys.executable, 'native/commands/tests/check-private-getprop.py',
+                    '--runtime-root', runtime_root,
+                ], env=env)
+                passed += 1
 
         run_step(
             'compat-unit-tests',
@@ -171,6 +282,12 @@ def main() -> None:
         if native_out and (native_out / 'libsdcompat.so').is_file():
             gles_guard_cmd.extend(['--sdcompat-so', str(native_out / 'libsdcompat.so')])
 
+        timestamps_cmd = [sys.executable, 'native/compat/tests/check-egl-frame-timestamps.py']
+        if native_out and runtime_root and os.uname().machine == 'aarch64':
+            timestamps_cmd.extend(['--runtime-root', runtime_root])
+        elif native_out:
+            timestamps_cmd.extend(['--sdcompat-so', str(native_out / 'libsdcompat.so')])
+
         fs_sandbox_cmd = [sys.executable, 'native/host/tests/check-fs-sandbox-policy.py']
         if native_out and (native_out / 'libsdcompat.so').is_file():
             fs_sandbox_cmd.extend(['--sdcompat-so', str(native_out / 'libsdcompat.so')])
@@ -184,11 +301,28 @@ def main() -> None:
             ('bionic-compat', [sys.executable, 'native/compat/tests/check-bionic-compat-vm.py']),
             ('seccomp-bionic-compat', seccomp_cmd),
             ('gles-no-context-guard', gles_guard_cmd),
+            ('egl-frame-timestamps', timestamps_cmd),
             ('mesa-board-compat', [sys.executable, 'native/compat/tests/check-mesa-board-compat.py']),
             ('shared-props', [sys.executable, 'native/compat/tests/check-shared-props.py']),
             ('kernel-caps-matrix', [sys.executable, 'native/host/tests/check-kernel-caps-matrix.py']),
+            ('memory-policy', [sys.executable, 'native/host/tests/check-memory-policy.py']),
+            ('timing-ring', [sys.executable, 'native/window/tests/check-timing-ring.py']),
+            ('frame-grant', [sys.executable, 'native/window/tests/check-frame-grant.py']),
+            ('webview-zero-readback', [sys.executable, 'native/window/tests/check-webview-zero-readback.py', '--android-jar', str(framework)]),
+            ('compass-sensor-unit', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'gcc -O2 -Wall -o "$tmp/test-compass" native/binder/tests/test-compass.c -lm -ldl && '
+                '"$tmp/test-compass"',
+            ]),
+            ('ime-projection-isolation', ['bash', 'native/ime/tests/check-projection.sh']),
+            ('ime-maliit-contract', [sys.executable, 'native/ime/tests/check-maliit-contract.py']),
+            ('contracts-index', [sys.executable, 'scripts/perf/check-contracts-index.py']),
+            ('saildroidctl-cli', [sys.executable, 'scripts/cli/tests/check-saildroidctl.py']),
             ('fs-sandbox-policy', fs_sandbox_cmd),
+            ('codec-reliability', [sys.executable, 'native/media/codec-host/tests/check-codec-reliability.py']),
             ('mediacodec-contract', [sys.executable, 'native/media/codec-host/tests/check-mediacodec-contract.py']),
+            ('mediadrm-contract', [sys.executable, 'native/media/codec-host/tests/check-mediadrm.py']),
             ('zygote-fork-isolation', [sys.executable, 'native/host/tests/check-zygote-fork-isolation.py']),
             ('shared-dex-crc', [sys.executable, 'native/compat/tests/check-shared-dex-crc.py']),
             ('app-aot-cache', [sys.executable, 'scripts/perf/test-app-aot-cache-vm.py']),
@@ -250,13 +384,17 @@ def main() -> None:
             'check-connectivity-snapshot.py',
             'check-coolapk-compat-and-exec.py',
             'check-cover-snapshot.py',
+            'check-fingerprint-bridge.py',
+            'check-gms-policy.py',
             'check-status-bar.py',
+            'check-storage-volumes.py',
             'check-foreign-broadcast.py',
             'check-running-app-processes.py',
             'check-full-stack-audit-regressions.py',
             'check-hardware-bridges.py',
             'check-ime-insets-pan.py',
             'check-input-method-finish.py',
+            'check-keep-screen-on.py',
             'check-keystore-contracts.py',
             'check-manager-progress-and-lifecycle.py',
             'check-package-safe-mode.py',
@@ -280,6 +418,8 @@ def main() -> None:
                 cmd.extend(['--framework', str(framework), '--classes', str(classes_dir)])
                 if script.name == 'check-keystore-contracts.py' and native_out and (native_out / 'libsdkeystore.so').is_file():
                     cmd.extend(['--keystore-so', str(native_out / 'libsdkeystore.so')])
+                if script.name == 'check-fingerprint-bridge.py' and native_out and (native_out / 'libsdhostapi.so').is_file():
+                    cmd.extend(['--hostapi-so', str(native_out / 'libsdhostapi.so')])
             elif script.name in device_tests_framework_only:
                 cmd.extend(['--framework', str(framework)])
             run_step(f'device-{script.name}', cmd, env=env)

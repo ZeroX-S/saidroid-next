@@ -10,10 +10,16 @@
 #include <cctype>
 #include <cmath>
 #include <cerrno>
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
 #include <dlfcn.h>
 #include <fstream>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -31,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -119,19 +126,444 @@ static constexpr uint32_t kFlagEndOfStream = 4;
 static constexpr int kInfoTryAgainLater = -1;
 static constexpr int kInfoOutputFormatChanged = -2;
 
-static bool gst_ready() {
+static bool is_trusted_root_file(const std::string &path) {
+  struct stat st {};
+  if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  return st.st_uid == 0 && (st.st_mode & 022) == 0;
+}
+
+static bool is_trusted_v4l2_plugin_dir(const std::string &dir) {
+  if (dir.empty() || dir[0] != '/' || dir.find("..") != std::string::npos) return false;
+  if (dir == "/usr/lib64/gstreamer-1.0" || dir == "/usr/lib/gstreamer-1.0") return false;
+  struct stat st {};
+  if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+  if (st.st_uid != 0 || (st.st_mode & 022) != 0) return false;
+  return is_trusted_root_file(dir + "/libgstvideo4linux2.so");
+}
+
+static std::string discover_host_v4l2_gst_plugin_dir(const char **source_out) {
+  // 1. Discover host adaptation GStreamer V4L2 override declared in root-owned
+  // Sailjail profiles (e.g. gallery profile specifying env GST_PLUGIN_PATH_1_0=...)
+  // without hardcoding any board or vendor directory name.
+  static const char *kProfileDir = "/etc/sailjail/permissions";
+  if (DIR *d = opendir(kProfileDir)) {
+    std::vector<std::string> names;
+    while (struct dirent *ent = readdir(d)) {
+      const char *nm = ent->d_name;
+      size_t nlen = strlen(nm);
+      if (nlen > 8 && strcmp(nm + nlen - 8, ".profile") == 0) {
+        names.emplace_back(nm);
+      }
+    }
+    closedir(d);
+    std::sort(names.begin(), names.end());
+    for (const auto &nm : names) {
+      std::string fpath = std::string(kProfileDir) + "/" + nm;
+      if (!is_trusted_root_file(fpath)) continue;
+      std::ifstream in(fpath);
+      std::string line;
+      while (std::getline(in, line)) {
+        size_t s = line.find_first_not_of(" \t");
+        if (s == std::string::npos || line[s] == '#') continue;
+        std::string trimmed = line.substr(s);
+        const char *val_start = nullptr;
+        if (trimmed.rfind("env GST_PLUGIN_PATH_1_0=", 0) == 0) {
+          val_start = trimmed.c_str() + 24;
+        } else if (trimmed.rfind("env GST_PLUGIN_PATH=", 0) == 0) {
+          val_start = trimmed.c_str() + 20;
+        }
+        if (!val_start || !*val_start) continue;
+        std::string list(val_start);
+        while (!list.empty() && (list.back() == '\r' || list.back() == '\n' ||
+                                 list.back() == ' ' || list.back() == '\t')) {
+          list.pop_back();
+        }
+        size_t pos = 0;
+        while (pos < list.size()) {
+          size_t colon = list.find(':', pos);
+          std::string entry = (colon == std::string::npos) ? list.substr(pos)
+                                                           : list.substr(pos, colon - pos);
+          while (entry.size() > 1 && entry.back() == '/') entry.pop_back();
+          if (is_trusted_v4l2_plugin_dir(entry)) {
+            if (source_out) *source_out = "sailjail-profile";
+            return entry;
+          }
+          if (colon == std::string::npos) break;
+          pos = colon + 1;
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: when a writable V4L2 M2M hardware decoder device is present,
+  // check for a root-owned adaptation GStreamer override under /usr/lib{64,}/.
+  if (sd_host_has_v4l2_m2m_codec(0, 1)) {
+    static const char *kLibBases[] = {"/usr/lib64", "/usr/lib"};
+    for (const char *base : kLibBases) {
+      DIR *d = opendir(base);
+      if (!d) continue;
+      std::vector<std::string> subdirs;
+      while (struct dirent *ent = readdir(d)) {
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' || strcmp(nm, "gstreamer-1.0") == 0) continue;
+        subdirs.emplace_back(nm);
+      }
+      closedir(d);
+      std::sort(subdirs.begin(), subdirs.end());
+      for (const auto &sub : subdirs) {
+        std::string cand = std::string(base) + "/" + sub + "/gstreamer-1.0";
+        if (is_trusted_v4l2_plugin_dir(cand)) {
+          if (source_out) *source_out = "usr-lib-scan";
+          return cand;
+        }
+      }
+    }
+  }
+  return {};
+}
+
+extern "C" void sd_prepare_host_gst_plugin_path(void) {
+  static std::once_flag once;
+  std::call_once(once, []() {
+    const char *opt = getenv("SAILDROID_GST_PLUGIN_PATH_DISCOVERY");
+    if (opt && strcmp(opt, "0") == 0) return;
+
+    const char *source = nullptr;
+    std::string dir = discover_host_v4l2_gst_plugin_dir(&source);
+    if (dir.empty()) return;
+
+    const char *existing = getenv("GST_PLUGIN_PATH_1_0");
+    if (!existing || !*existing) existing = getenv("GST_PLUGIN_PATH");
+    bool already_present = false;
+    if (existing && *existing) {
+      std::string ex(existing);
+      size_t pos = 0;
+      while (pos < ex.size()) {
+        size_t colon = ex.find(':', pos);
+        std::string item = (colon == std::string::npos) ? ex.substr(pos)
+                                                        : ex.substr(pos, colon - pos);
+        while (item.size() > 1 && item.back() == '/') item.pop_back();
+        if (item == dir) {
+          already_present = true;
+          break;
+        }
+        if (colon == std::string::npos) break;
+        pos = colon + 1;
+      }
+    }
+    if (!already_present) {
+      std::string next = (existing && *existing) ? (dir + ":" + existing) : dir;
+      setenv("GST_PLUGIN_PATH_1_0", next.c_str(), 1);
+    }
+
+    // Isolate SailDroid's registry cache when an adaptation plugin override is
+    // injected so Sailfish OS's system GStreamer registry stays untouched.
+    const char *existing_reg = getenv("GST_REGISTRY_1_0");
+    if (!existing_reg || !*existing_reg) existing_reg = getenv("GST_REGISTRY");
+    if (!existing_reg || !*existing_reg) {
+      const char *xdg_cache = getenv("XDG_CACHE_HOME");
+      const char *home = getenv("HOME");
+      std::string cache_dir;
+      if (xdg_cache && xdg_cache[0] == '/') {
+        cache_dir = std::string(xdg_cache) + "/gstreamer-1.0";
+      } else if (home && home[0] == '/') {
+        cache_dir = std::string(home) + "/.cache/gstreamer-1.0";
+      }
+      if (!cache_dir.empty()) {
+        (void)mkdir(cache_dir.c_str(), 0700);
+        std::string reg = cache_dir + "/saildroid-v4l2-registry.bin";
+        setenv("GST_REGISTRY_1_0", reg.c_str(), 1);
+      }
+    }
+    fprintf(stderr, "SDCODEC=host_gst_plugin_path|dir=%s|source=%s\n",
+            dir.c_str(), source ? source : "unknown");
+  });
+}
+
+// Only the exec'd worker may run unverified factory code. In particular,
+// never call GLib, malloc or dlopen in a forked copy of a multithreaded VM.
+extern "C" void sd_codec_probe_child(const char *name, const char *file) {
+  struct rlimit no_core{0, 0};
+  setrlimit(RLIMIT_CORE, &no_core);
+  gst_segtrap_set_enabled(FALSE);
+  if (!gst_init_check(nullptr, nullptr, nullptr)) _exit(2);
+  GstElementFactory *factory = gst_element_factory_find(name);
+  if (!factory) _exit(3);
+  GstPlugin *plugin = gst_plugin_feature_get_plugin(GST_PLUGIN_FEATURE(factory));
+  if (!plugin || g_strcmp0(gst_plugin_get_filename(plugin), file)) _exit(4);
+  GstPlugin *loaded = gst_plugin_load(plugin);
+  if (!loaded) _exit(5);
+  GstElement *element = gst_element_factory_make(name, nullptr);
+  if (!element) _exit(6);
+  gst_object_unref(element);
+  gst_object_unref(loaded);
+  gst_object_unref(plugin);
+  gst_object_unref(factory);
+  // A success receipt is necessary when the zygote ignores SIGCHLD.
+  _exit(write(3, "K", 1) == 1 ? 0 : 7);
+}
+
+static std::string codec_probe_program() {
+  Dl_info owner{};
+  if (!dladdr(reinterpret_cast<void *>(&sd_codec_probe_child), &owner) || !owner.dli_fname) return {};
+  struct stat self{}, image{};
+  if (!stat("/proc/self/exe", &self) && !stat(owner.dli_fname, &image) &&
+      self.st_dev == image.st_dev && self.st_ino == image.st_ino)
+    return "/proc/self/exe"; // statically linked codec host
+  std::string path = owner.dli_fname;
+  auto sep = path.rfind('/');
+  return sep == std::string::npos ? "" : path.substr(0, sep) + "/../libexec/saildroid-host";
+}
+
+static std::string codec_probe_cache_dir() {
+  const char *reg = getenv("GST_REGISTRY_1_0");
+  if (!reg || !*reg) reg = getenv("GST_REGISTRY");
+  if (reg && reg[0] == '/') {
+    std::string p(reg);
+    auto sep = p.rfind('/');
+    if (sep != std::string::npos && sep > 0) return p.substr(0, sep);
+  }
+  const char *xdg_cache = getenv("XDG_CACHE_HOME");
+  if (xdg_cache && xdg_cache[0] == '/') return std::string(xdg_cache) + "/gstreamer-1.0";
+  const char *home = getenv("HOME");
+  if (home && home[0] == '/') return std::string(home) + "/.cache/gstreamer-1.0";
+  return {};
+}
+
+static std::string read_small_text_file(const std::string &path) {
+  std::ifstream in(path);
+  if (!in.is_open()) return {};
+  std::string line;
+  std::getline(in, line);
+  while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+  return line;
+}
+
+static std::string read_kernel_boot_id() {
+  return read_small_text_file("/proc/sys/kernel/random/boot_id");
+}
+
+static bool pid_is_wedged_codec_probe(pid_t pid) {
+  if (pid <= 1) return false;
+  if (kill(pid, 0) != 0 && errno != EPERM) return false;
+  std::string stat_line = read_small_text_file("/proc/" + std::to_string(pid) + "/stat");
+  auto rparen = stat_line.rfind(')');
+  if (rparen == std::string::npos || rparen + 2 >= stat_line.size()) return false;
+  if (stat_line[rparen + 2] != 'D') return false;
+  std::ifstream cmd("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
+  if (!cmd.is_open()) return false;
+  std::string raw((std::istreambuf_iterator<char>(cmd)), std::istreambuf_iterator<char>());
+  return raw.find("--codec-probe") != std::string::npos;
+}
+
+static bool has_live_wedged_probe(const char *file, pid_t *stuck_pid_out) {
+  if (!file || !*file) return false;
+  std::string dir = codec_probe_cache_dir();
+  if (dir.empty()) return false;
+  std::string boot_id = read_kernel_boot_id();
+  if (boot_id.empty()) return false;
+  std::ifstream in(dir + "/saildroid-codec-probe-wedged.txt");
+  if (!in.is_open()) return false;
+  std::string line;
+  while (std::getline(in, line)) {
+    auto t1 = line.find('\t');
+    auto t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
+    if (t1 == std::string::npos || t2 == std::string::npos) continue;
+    if (line.compare(0, t1, boot_id) != 0) continue;
+    if (line.compare(t2 + 1, std::string::npos, file) != 0) continue;
+    pid_t pid = static_cast<pid_t>(strtol(line.substr(t1 + 1, t2 - t1 - 1).c_str(), nullptr, 10));
+    if (pid_is_wedged_codec_probe(pid)) {
+      if (stuck_pid_out) *stuck_pid_out = pid;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void record_wedged_probe(const char *file, pid_t pid) {
+  if (!file || !*file || pid <= 1) return;
+  std::string dir = codec_probe_cache_dir();
+  if (dir.empty()) return;
+  std::string boot_id = read_kernel_boot_id();
+  if (boot_id.empty()) return;
+  (void)mkdir(dir.c_str(), 0700);
+  std::string path = dir + "/saildroid-codec-probe-wedged.txt";
+  std::string tmp = path + "." + std::to_string(getpid());
+  std::ofstream out(tmp, std::ios::trunc);
+  if (!out.is_open()) return;
+  out << boot_id << '\t' << pid << '\t' << file << '\n';
+  out.close();
+  if (out.good()) {
+    (void)rename(tmp.c_str(), path.c_str());
+  } else {
+    (void)unlink(tmp.c_str());
+  }
+}
+
+static int codec_probe_timeout_ms() {
+  const char *env = getenv("SAILDROID_CODEC_PROBE_TIMEOUT_MS");
+  if (env && *env) {
+    char *end = nullptr;
+    long v = strtol(env, &end, 10);
+    if (end != env && *end == '\0' && v >= 50 && v <= 15000) return static_cast<int>(v);
+  }
+  return 1500;
+}
+
+// Reap a SIGKILL'd child within a bounded grace window. If a kernel driver
+// deadlock leaves the child in uninterruptible D-state, SIGKILL cannot exit it
+// until the kernel unblocks; never hang the parent app on blocking waitpid(0).
+extern "C" bool sd_codec_reap_killed_bounded(pid_t child, int *status, int grace_ms) {
+  using Clock = std::chrono::steady_clock;
+  auto deadline = Clock::now() + std::chrono::milliseconds(grace_ms > 0 ? grace_ms : 100);
+  for (;;) {
+    pid_t r = waitpid(child, status, WNOHANG);
+    if (r == child || (r < 0 && errno == ECHILD)) return true;
+    if (r < 0 && errno != EINTR) return false;
+    if (Clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+}
+
+static bool probe_video_factory(const std::string &program, const char *name, const char *file,
+                                int timeout_ms = -1) {
+  if (timeout_ms <= 0) timeout_ms = codec_probe_timeout_ms();
+  pid_t wedged_pid = -1;
+  if (has_live_wedged_probe(file, &wedged_pid)) {
+    fprintf(stderr, "SDCODEC=plugin_probe_failed|factory=%.96s|pid=%d|reason=driver-wedged-dstate|signal=0|exit=-1|ms=0\n",
+            name, wedged_pid);
+    return false;
+  }
+  using Clock = std::chrono::steady_clock;
+  auto start = Clock::now();
+  auto deadline = start + std::chrono::milliseconds(timeout_ms);
+  int fds[2], status = 0;
+  pid_t child = -1;
+  const char *reason = "pipe";
+  if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) == 0) {
+    char *args[] = {const_cast<char *>(program.c_str()), (char *)"--codec-probe",
+                    const_cast<char *>(name), const_cast<char *>(file), nullptr};
+    reason = "fork";
+    child = fork();
+    if (!child) {
+      close(fds[0]);
+      if (fds[1] != 3 && dup2(fds[1], 3) < 0) _exit(125);
+      if (fcntl(3, F_SETFD, 0)) _exit(125);
+      syscall(SYS_execve, args[0], args, environ);
+      _exit(127);
+    }
+    close(fds[1]);
+    if (child > 0) {
+      for (;;) {
+        pid_t result = waitpid(child, &status, WNOHANG);
+        if (result == child || (result < 0 && errno == ECHILD)) {
+          char receipt;
+          bool passed = read(fds[0], &receipt, 1) == 1 && receipt == 'K' &&
+                        (result < 0 || (WIFEXITED(status) && !WEXITSTATUS(status)));
+          if (passed) { close(fds[0]); return true; }
+          reason = WIFSIGNALED(status) ? "signal" : "load_or_create";
+          break;
+        }
+        if (result < 0 && errno != EINTR) { reason = "wait"; break; }
+        if (Clock::now() >= deadline) {
+          reason = "timeout";
+          kill(child, SIGKILL);
+          if (!sd_codec_reap_killed_bounded(child, &status, 100)) {
+            reason = "timeout-unkillable";
+            record_wedged_probe(file, child);
+          }
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    close(fds[0]);
+  }
+  fprintf(stderr, "SDCODEC=plugin_probe_failed|factory=%.96s|pid=%d|reason=%s|signal=%d|exit=%d|ms=%lld\n",
+          name, child, reason, WIFSIGNALED(status) ? WTERMSIG(status) : 0,
+          WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+          (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count());
+  return false;
+}
+
+static bool external_plugin(const char *file) {
+  const char *paths = getenv("GST_PLUGIN_PATH_1_0");
+  if (!paths || !*paths) paths = getenv("GST_PLUGIN_PATH");
+  if (!paths) return false;
+  std::istringstream list(paths);
+  std::string dir;
+  while (std::getline(list, dir, ':')) {
+    while (!dir.empty() && dir.back() == '/') dir.pop_back();
+    if (!dir.empty() && !strncmp(file, dir.c_str(), dir.size()) && file[dir.size()] == '/') return true;
+  }
+  return false;
+}
+
+static void prepare_video_plugins() {
+  // Registry metadata comes from the scanner. Probe *all* candidate factories
+  // of a module before loading it here, including playbin's autoplug choices.
+  auto *registry = gst_registry_get();
+  GList *list = gst_element_factory_list_get_elements(
+      GST_ELEMENT_FACTORY_TYPE_DECODER | GST_ELEMENT_FACTORY_TYPE_ENCODER |
+      GST_ELEMENT_FACTORY_TYPE_MEDIA_VIDEO, GST_RANK_NONE);
+  std::map<std::string, std::vector<std::string>> candidates;
+  for (GList *it = list; it; it = it->next) {
+    auto *feature = GST_PLUGIN_FEATURE(it->data);
+    auto *plugin = gst_plugin_feature_get_plugin(feature);
+    if (!plugin) continue;
+    const char *file = gst_plugin_get_filename(plugin);
+    const char *name = gst_plugin_feature_get_name(feature);
+    const char *klass = gst_element_factory_get_metadata(GST_ELEMENT_FACTORY(feature), GST_ELEMENT_METADATA_KLASS);
+    if (file && name && (g_str_has_prefix(name, "v4l2") || g_str_has_prefix(name, "droid") ||
+                         (klass && strstr(klass, "Hardware")) || external_plugin(file)))
+      candidates[gst_plugin_get_name(plugin)].emplace_back(name);
+    gst_object_unref(plugin);
+  }
+  gst_plugin_feature_list_free(list);
+  const auto program = codec_probe_program();
+  for (const auto &group : candidates) {
+    GstPlugin *plugin = gst_registry_find_plugin(registry, group.first.c_str());
+    if (!plugin) continue;
+    bool safe = true;
+    for (const auto &factory : group.second) {
+      if (!probe_video_factory(program, factory.c_str(), gst_plugin_get_filename(plugin))) {
+        safe = false;
+        break;
+      }
+    }
+    GstPlugin *loaded = safe ? gst_plugin_load(plugin) : nullptr;
+    if (loaded) {
+      fprintf(stderr, "SDCODEC=plugin_preloaded|plugin=%.96s|factories=%zu\n",
+              group.first.c_str(), group.second.size());
+      gst_object_unref(loaded);
+    } else {
+      if (safe) fprintf(stderr, "SDCODEC=plugin_probe_failed|plugin=%.96s|reason=preload\n", group.first.c_str());
+      // Remove this module only from this process's registry. A failed load
+      // must not be retried by the software fallback or decodebin.
+      gst_registry_remove_plugin(registry, plugin);
+    }
+    gst_object_unref(plugin);
+  }
+}
+
+extern "C" bool sd_host_gst_ready() {
   static std::once_flag once;
   static bool ok = false;
   std::call_once(once, []() {
+    // ART owns SIGSEGV (implicit null checks). GStreamer's plugin segtrap
+    // is process-wide and would exit the VM on an unrelated thread's fault.
+    gst_segtrap_set_enabled(FALSE);
+    sd_prepare_host_gst_plugin_path();
     GError *err = nullptr;
     ok = gst_init_check(nullptr, nullptr, &err) != FALSE;
     if (err) g_clear_error(&err);
+    if (ok) prepare_video_plugins();
   });
   return ok;
 }
 
 static bool has_gst_factory(const char *name) {
-  if (!name || !*name || !gst_ready()) return false;
+  if (!name || !*name || !sd_host_gst_ready()) return false;
   GstElementFactory *f = gst_element_factory_find(name);
   if (!f) return false;
   gst_object_unref(f);
@@ -139,7 +571,7 @@ static bool has_gst_factory(const char *name) {
 }
 
 static bool gst_factory_accepts_caps(const char *factory_name, const char *caps_str) {
-  if (!factory_name || !*factory_name || !caps_str || !*caps_str || !gst_ready()) return false;
+  if (!factory_name || !*factory_name || !caps_str || !*caps_str || !sd_host_gst_ready()) return false;
   GstElementFactory *f = gst_element_factory_find(factory_name);
   if (!f) return false;
   GstCaps *caps = gst_caps_from_string(caps_str);
@@ -197,7 +629,8 @@ static bool has_hybris_hw_venc() {
          has_v4l2_m2m_cached(true, true) &&
          has_minimediaservice() &&
          (access("/usr/lib64/libgstdroid-1.0.so.0", F_OK) == 0 ||
-          access("/usr/lib/libgstdroid-1.0.so.0", F_OK) == 0);
+          access("/usr/lib/libgstdroid-1.0.so.0", F_OK) == 0) &&
+         gst_factory_accepts_caps("droidvenc", "video/x-h264");
 }
 
 static std::string find_sw_h264_encoder_factory() {
@@ -282,6 +715,90 @@ static std::string bytes_to_hex(const std::vector<uint8_t> &bytes) {
   return out;
 }
 
+struct HevcUnits {
+  unsigned parameters = 0; // VPS, SPS, PPS
+  bool sync = false, picture = false;
+
+  bool add(const uint8_t *nal, size_t size) {
+    // Two-byte NAL header, forbidden_zero_bit, temporal_id_plus1 and RBSP.
+    if (size < 3 || (nal[0] & 0x80) || !(nal[1] & 7)) return false;
+    unsigned type = nal[0] >> 1;
+    if (type >= 32 && type <= 34) parameters |= 1u << (type - 32);
+    if (type <= 21 && (nal[2] & 0x80)) { // first_slice_segment_in_pic_flag
+      picture = true;
+      if (type >= 16) sync = true;
+    }
+    return true;
+  }
+};
+
+static unsigned hevc_start_code(const uint8_t *p, size_t n) {
+  if (n < 3 || p[0] || p[1]) return 0;
+  if (p[2] == 1) return 3;
+  return n >= 4 && !p[2] && p[3] == 1 ? 4 : 0;
+}
+
+// Return the NAL length field width, or zero for a malformed configuration.
+static unsigned hevc_hvcc(const uint8_t *p, size_t n, HevcUnits &units) {
+  if (n < 23 || p[0] != 1 || !p[22] || (p[21] & 3) == 2) return 0;
+  size_t pos = 23;
+  for (unsigned i = 0; i < p[22]; ++i) {
+    if (n - pos < 3 || (p[pos] & 0x40)) return 0;
+    unsigned type = p[pos++] & 63;
+    unsigned count = (p[pos] << 8) | p[pos+1];
+    pos += 2;
+    if (!count) return 0;
+    while (count--) {
+      if (n - pos < 2) return 0;
+      size_t len = (p[pos] << 8) | p[pos+1];
+      pos += 2;
+      if (len > n - pos || !units.add(p + pos, len) || (p[pos] >> 1) != type) return 0;
+      pos += len;
+    }
+  }
+  return pos == n ? (p[21] & 3) + 1 : 0;
+}
+
+// Parse complete NALs only. If requested, repack the access unit to match
+// appsrc caps when Android supplies Annex B samples with hvcC (or vice versa).
+static bool hevc_units(const uint8_t *data, size_t size, unsigned width, HevcUnits &units,
+                       std::vector<uint8_t> *repack = nullptr, unsigned dst_width = 0) {
+  if (!size) return false;
+  for (size_t pos = 0; pos < size; ) {
+    size_t len = 0;
+    if (width) {
+      if (size - pos < width) return false;
+      for (unsigned i = 0; i < width; ++i) len = (len << 8) | data[pos++];
+      if (len > size - pos) return false;
+    } else {
+      unsigned prefix = hevc_start_code(data + pos, size - pos);
+      if (!prefix) return false;
+      pos += prefix;
+      while (len < size - pos && !hevc_start_code(data + pos + len, size - pos - len)) ++len;
+    }
+    if (!units.add(data + pos, len)) return false;
+    if (repack) {
+      if (!dst_width) repack->insert(repack->end(), {0, 0, 0, 1});
+      else {
+        if (len >= (uint64_t{1} << (dst_width * 8))) return false;
+        for (unsigned j = dst_width; j; --j)
+          repack->push_back(static_cast<uint8_t>(len >> ((j-1) * 8)));
+      }
+      repack->insert(repack->end(), data + pos, data + pos + len);
+    }
+    pos += len;
+  }
+  return true;
+}
+
+static bool hevc_configuration(const uint8_t *p, size_t n, unsigned &width, HevcUnits &units) {
+  width = 0;
+  if (!n) return true; // in-band parameter sets are allowed
+  if (hevc_start_code(p, n)) return hevc_units(p, n, 0, units) && units.parameters;
+  width = hevc_hvcc(p, n, units);
+  return width && units.parameters;
+}
+
 static std::string input_caps_for_mime(const std::string &mime, int width, int height,
                                        int sample_rate, int channels,
                                        const std::vector<uint8_t> &csd,
@@ -297,11 +814,14 @@ static std::string input_caps_for_mime(const std::string &mime, int width, int h
     return "video/x-h264,stream-format=byte-stream";
   }
   if (mime == "video/hevc") {
-    if (csd.size() >= 23 && csd[0] == 1) {
+    unsigned width_bytes;
+    HevcUnits units;
+    if (!hevc_configuration(csd.data(), csd.size(), width_bytes, units)) return {};
+    if (width_bytes) {
       if (csd_embedded) *csd_embedded = true;
       return "video/x-h265,stream-format=hvc1,alignment=au,codec_data=(buffer)" + bytes_to_hex(csd);
     }
-    return "video/x-h265,stream-format=byte-stream";
+    return "video/x-h265,stream-format=byte-stream,alignment=au";
   }
   if (mime == "video/x-vnd.on2.vp8") {
     std::ostringstream oss;
@@ -1179,12 +1699,72 @@ static bool is_vendor_hw_codec_name(const std::string &name, bool want_encoder) 
   if (low.rfind("omx.", 0) != 0 && low.rfind("c2.", 0) != 0) return false;
   if (low.find(".google.") != std::string::npos || low.find("c2.android.") != std::string::npos ||
       low.find(".ffmpeg.") != std::string::npos || low.find(".sw.") != std::string::npos ||
-      low.find(".secure") != std::string::npos) {
+      low.find(".secure") != std::string::npos || low.find(".low_latency") != std::string::npos) {
     return false;
   }
   if (want_encoder && low.find("decoder") != std::string::npos) return false;
   if (!want_encoder && low.find("encoder") != std::string::npos) return false;
   return true;
+}
+
+static void parse_vendor_codecs_xml_file(const std::string &path, bool want_encoder,
+                                         int depth, std::map<std::string, std::string> &out) {
+  if (depth > 2) return;
+  std::ifstream in(path);
+  if (!in.is_open()) return;
+  std::string dir = "/vendor/etc/";
+  size_t slash = path.rfind('/');
+  if (slash != std::string::npos) dir = path.substr(0, slash + 1);
+
+  bool in_comment = false;
+  bool in_encoders = false;
+  std::string line;
+  while (std::getline(in, line)) {
+    size_t pos = 0;
+    while (pos < line.size()) {
+      if (in_comment) {
+        size_t end = line.find("-->", pos);
+        if (end == std::string::npos) break;
+        in_comment = false;
+        pos = end + 3;
+        continue;
+      }
+      size_t cstart = line.find("<!--", pos);
+      size_t tstart = line.find('<', pos);
+      if (tstart == std::string::npos) break;
+      if (cstart != std::string::npos && cstart == tstart) {
+        in_comment = true;
+        pos = cstart + 4;
+        continue;
+      }
+      size_t tend = line.find('>', tstart);
+      if (tend == std::string::npos) break;
+      std::string tag = line.substr(tstart, tend - tstart + 1);
+      pos = tend + 1;
+      if (tag.rfind("<Include ", 0) == 0) {
+        std::string href = xml_attr_value(tag, "href");
+        if (!href.empty() && href.find("..") == std::string::npos) {
+          std::string child = (href[0] == '/') ? href : (dir + href);
+          parse_vendor_codecs_xml_file(child, want_encoder, depth + 1, out);
+        }
+        continue;
+      }
+      if (tag.rfind("<Encoders", 0) == 0) { in_encoders = true; continue; }
+      if (tag.rfind("</Encoders", 0) == 0) { in_encoders = false; continue; }
+      if (tag.rfind("<Decoders", 0) == 0) { in_encoders = false; continue; }
+      if (in_encoders != want_encoder || tag.rfind("<MediaCodec ", 0) != 0) continue;
+      if (xml_attr_value(tag, "update") == "true") continue;
+      std::string name = xml_attr_value(tag, "name");
+      std::string type = xml_attr_value(tag, "type");
+      if (type.empty() || !is_vendor_hw_codec_name(name, want_encoder)) continue;
+      std::string low_type = type;
+      for (char &ch : low_type) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      auto it = out.find(low_type);
+      if (it == out.end() || (it->second.rfind("c2.", 0) == 0 && name.rfind("OMX.", 0) == 0)) {
+        out[low_type] = name;
+      }
+    }
+  }
 }
 
 static std::map<std::string, std::string> discover_vendor_hw_codecs(bool want_encoder) {
@@ -1195,52 +1775,11 @@ static std::map<std::string, std::string> discover_vendor_hw_codecs(bool want_en
       "/vendor/etc/media_codecs.xml",
       "/vendor/etc/media_codecs_vendor.xml",
       "/vendor/etc/media_codecs_omx.xml",
+      "/vendor/etc/media_codecs_c2.xml",
       "/system/etc/media_codecs.xml",
   };
   for (const char *path : kPaths) {
-    std::ifstream in(path);
-    if (!in.is_open()) continue;
-    bool in_comment = false;
-    bool in_encoders = false;
-    std::string line;
-    while (std::getline(in, line)) {
-      size_t pos = 0;
-      while (pos < line.size()) {
-        if (in_comment) {
-          size_t end = line.find("-->", pos);
-          if (end == std::string::npos) break;
-          in_comment = false;
-          pos = end + 3;
-          continue;
-        }
-        size_t cstart = line.find("<!--", pos);
-        size_t tstart = line.find('<', pos);
-        if (tstart == std::string::npos) break;
-        if (cstart != std::string::npos && cstart == tstart) {
-          in_comment = true;
-          pos = cstart + 4;
-          continue;
-        }
-        size_t tend = line.find('>', tstart);
-        if (tend == std::string::npos) break;
-        std::string tag = line.substr(tstart, tend - tstart + 1);
-        pos = tend + 1;
-        if (tag.rfind("<Encoders", 0) == 0) { in_encoders = true; continue; }
-        if (tag.rfind("</Encoders", 0) == 0) { in_encoders = false; continue; }
-        if (tag.rfind("<Decoders", 0) == 0) { in_encoders = false; continue; }
-        if (in_encoders != want_encoder || tag.rfind("<MediaCodec ", 0) != 0) continue;
-        if (xml_attr_value(tag, "update") == "true") continue;
-        std::string name = xml_attr_value(tag, "name");
-        std::string type = xml_attr_value(tag, "type");
-        if (type.empty() || !is_vendor_hw_codec_name(name, want_encoder)) continue;
-        std::string low_type = type;
-        for (char &ch : low_type) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        auto it = out.find(low_type);
-        if (it == out.end() || (it->second.rfind("c2.", 0) == 0 && name.rfind("OMX.", 0) == 0)) {
-          out[low_type] = name;
-        }
-      }
-    }
+    parse_vendor_codecs_xml_file(path, want_encoder, 0, out);
   }
   return out;
 }
@@ -1802,6 +2341,22 @@ struct NdkAsyncDispatcher : std::enable_shared_from_this<NdkAsyncDispatcher> {
   void run();
 };
 
+// Protected by the session mutex. Each flush or new configuration requires
+// a fresh random-access picture. Count accepted picture AUs, not CSD or
+// attempted pushes. Bound queued work even when a producer runs unpaced.
+struct FirstOutput {
+  static constexpr unsigned minimum = 16, limit = 64;
+  static constexpr auto budget = std::chrono::seconds(4);
+  unsigned parameters = 0, pictures = 0, length_width = 0;
+  bool delivered = false, timed_out = false, notified = false;
+
+  void submit(bool picture, bool sync, bool configured) {
+    if (picture && configured && (sync || pictures)) ++pictures;
+  }
+  bool armed() const { return !delivered && !timed_out && pictures >= minimum; }
+  bool full() const { return armed() && pictures >= limit; }
+};
+
 struct SdCodecSession {
   SdCodecDescriptor desc;
   std::string mime;
@@ -1836,7 +2391,8 @@ struct SdCodecSession {
   std::atomic<uint64_t> get_fmt_calls{0};
   std::atomic<uint64_t> flushes{0};
   std::atomic<bool> is_ndk{false};
-  std::atomic<uint32_t> in_first_byte{0};
+  std::atomic<uint64_t> sink_samples{0}, rejected_samples{0}, bus_errors{0};
+  std::atomic<uint64_t> decoder_inputs{0}, decoder_outputs{0};
   std::atomic<bool> zero_copy_droid{false};
   std::atomic<bool> is_sw_video_pipe{false};
   std::atomic<bool> pipeline_error{false};
@@ -1850,6 +2406,23 @@ struct SdCodecSession {
   std::condition_variable input_cv;
   std::condition_variable output_cv;
   std::condition_variable space_cv;
+  std::condition_variable progress_cv;
+  FirstOutput first;
+  uint64_t generation = 0;
+  std::thread watchdog;
+  void reset_progress() {
+    ++generation;
+    first = {};
+    if (mime == "video/hevc" && !desc.is_encoder) {
+      HevcUnits config;
+      hevc_configuration(csd.data(), csd.size(), first.length_width, config);
+      first.parameters = config.parameters;
+    }
+    progress_cv.notify_all();
+  }
+  bool watch_hardware() const {
+    return desc.is_video && !desc.is_encoder && desc.is_hardware && active_factory == desc.gst_factory;
+  }
   bool started = false;
   bool stopping = false;
   bool destroyed = false;
@@ -2032,6 +2605,8 @@ struct SdCodecSession {
       denc_meta = droid_enc_meta_mode;
       droid_enc_meta_mode = false;
     }
+    progress_cv.notify_all();
+    if (watchdog.joinable()) watchdog.join();
     if (disp) disp->clear_pending();
     input_cv.notify_all();
     output_cv.notify_all();
@@ -2068,13 +2643,13 @@ struct SdCodecSession {
     drop_pool.reset();
     if (pipe) {
       if (desc.is_video && !desc.is_encoder &&
-          surface_frames.load(std::memory_order_relaxed) == 0) {
+          out_frames.load(std::memory_order_relaxed) == 0) {
         fprintf(stderr,
-                "SDCODEC=no_output|codec=%s|in=%llu|csd=%llu|b0=0x%02x|out=%llu|ren=%llu|drop=%llu|err=%d|async=%d|ndk=%d|di=%llu/%llu|do=%llu/%llu/%llu|gf=%llu|fl=%llu|own=%d|rq=%zu|fmt=%dx%d/%d/0x%x\n",
+                "SDCODEC=no_output|codec=%s|in=%llu|csd=%llu|samples=%llu|rejected=%llu|out=%llu|ren=%llu|drop=%llu|err=%d|async=%d|ndk=%d|di=%llu/%llu|do=%llu/%llu/%llu|gf=%llu|fl=%llu|own=%d|rq=%zu|fmt=%dx%d/%d/0x%x\n",
                 desc.android_name.c_str(),
                 static_cast<unsigned long long>(in_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(in_csd.load(std::memory_order_relaxed)),
-                static_cast<unsigned>(in_first_byte.load(std::memory_order_relaxed)),
+                (unsigned long long)sink_samples.load(), (unsigned long long)rejected_samples.load(),
                 static_cast<unsigned long long>(out_frames.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(rel_render.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(rel_drop.load(std::memory_order_relaxed)),
@@ -2119,6 +2694,57 @@ struct SdCodecSession {
 
 static void post_async_input_available(SdCodecSession *s);
 static void post_async_output_available(SdCodecSession *s);
+
+// An asynchronous codec may stop receiving requests entirely once appsrc
+// credits run out. A session-owned timer can still wake both API front ends.
+static void first_output_watchdog(SdCodecSession *s) {
+  using Clock = std::chrono::steady_clock;
+  std::unique_lock<std::mutex> g(s->lock);
+  auto armed = [&] {
+    return s->first.armed() && !s->flushing && !s->eos_pushed && !s->eos_received &&
+           !s->pipeline_error && !s->bus_errors && s->pipeline;
+  };
+  while (s->started && !s->stopping) {
+    s->progress_cv.wait(g, [&] { return !s->started || s->stopping || armed(); });
+    if (!s->started || s->stopping) break;
+    auto epoch = s->generation;
+    auto since = Clock::now();
+    while (s->started && !s->stopping && epoch == s->generation && armed()) {
+      // A decoder stuck during preroll can stay PAUSED pending PLAYING.
+      // Only a requested pause suspends the first-picture deadline.
+      GstElement *pipe = s->pipeline; // teardown joins us before unref
+      g.unlock();
+      GST_OBJECT_LOCK(pipe);
+      bool playing = GST_STATE_TARGET(pipe) == GST_STATE_PLAYING;
+      GST_OBJECT_UNLOCK(pipe);
+      g.lock();
+      if (!s->started || s->stopping || epoch != s->generation || !armed()) break;
+      if (!playing) since = Clock::now();
+      auto elapsed = Clock::now() - since;
+      if (playing && elapsed >= FirstOutput::budget) {
+        if (s->pipeline_error.exchange(true)) break;
+        s->first.timed_out = true;
+        fprintf(stderr, "SDCODEC=first_output_timeout|factory=%s|ms=%lld|pictures=%u|in=%llu|csd=%llu"
+                "|decoder_in=%llu|decoder_out=%llu|samples=%llu|rejected=%llu|ready=%llu|rendered=%llu"
+                "|bus_errors=%llu|action=recoverable\n", s->active_factory.c_str(),
+                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
+                s->first.pictures, (unsigned long long)s->in_frames.load(), (unsigned long long)s->in_csd.load(),
+                (unsigned long long)s->decoder_inputs.load(), (unsigned long long)s->decoder_outputs.load(),
+                (unsigned long long)s->sink_samples.load(), (unsigned long long)s->rejected_samples.load(),
+                (unsigned long long)s->out_frames.load(), (unsigned long long)s->surface_frames.load(),
+                (unsigned long long)s->bus_errors.load());
+        bool async = s->async_callback;
+        g.unlock();
+        s->input_cv.notify_all();
+        s->output_cv.notify_all();
+        if (async) post_async_output_available(s);
+        g.lock();
+        break;
+      }
+      s->progress_cv.wait_for(g, std::chrono::milliseconds(100));
+    }
+  }
+}
 
 static void droid_enc_buf_unref(void *p) { free(p); }
 
@@ -2763,6 +3389,27 @@ static inline size_t max_ready_frames_for(const SdCodecSession *s) {
   return (s && s->desc.is_video && s->window) ? 4 : 16;
 }
 
+// GStreamer may append serialized caps or a hex dump to an error. Preserve
+// bounded source/reason text only, without binary fields or multiline logs.
+static std::string codec_diagnostic(const char *message) {
+  std::string text;
+  if (!message) return text;
+  for (const char *p = message; *p && text.size() < 240; ) {
+    if (!g_ascii_strncasecmp(p, "codec_data", 10) || !g_ascii_strncasecmp(p, "streamheader", 12) ||
+        !g_ascii_strncasecmp(p, "(buffer)", 8) || !g_ascii_strncasecmp(p, "payload", 7)) break;
+    const char *start = p;
+    while (g_ascii_isxdigit(*p) && p - start < 8) ++p;
+    if (p - start == 8 || (p - start == 2 && *p == ' ' && g_ascii_isxdigit(p[1]) &&
+                           g_ascii_isxdigit(p[2]) && p[3] == ' ')) break;
+    if (p > start) text.append(start, p);
+    else {
+      text += g_ascii_isprint(*p) && *p != '|' ? *p : ' ';
+      ++p;
+    }
+  }
+  return text.substr(0, 240);
+}
+
 static GstBusSyncReply on_video_bus_sync(GstBus *, GstMessage *msg, gpointer user_data) {
   auto *s = static_cast<SdCodecSession *>(user_data);
   if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_STREAM_STATUS) {
@@ -2782,11 +3429,12 @@ static GstBusSyncReply on_video_bus_sync(GstBus *, GstMessage *msg, gpointer use
     GError *err = nullptr;
     gchar *dbg = nullptr;
     gst_message_parse_error(msg, &err, &dbg);
+    ++s->bus_errors;
     if (!s->pipeline_error.exchange(true, std::memory_order_acq_rel)) {
-      fprintf(stderr, "SDCODEC=bus_error|codec=%s|factory=%s|src=%s|err=%s\n",
+      fprintf(stderr, "SDCODEC=bus_error|codec=%s|factory=%s|src=%.96s|err=%s|debug=%s\n",
               s->desc.android_name.c_str(), s->bus_factory_name.c_str(),
               msg->src ? GST_OBJECT_NAME(msg->src) : "?",
-              err && err->message ? err->message : "unknown");
+              codec_diagnostic(err ? err->message : "unknown").c_str(), codec_diagnostic(dbg).c_str());
     }
     if (err) g_clear_error(&err);
     if (dbg) g_free(dbg);
@@ -2817,7 +3465,9 @@ static GstFlowReturn on_codec_sample(GstAppSink *sink, gpointer user_data) {
 
   GstCaps *caps = gst_sample_get_caps(sample);
   GstBuffer *buf = gst_sample_get_buffer(sample);
+  ++s->sink_samples;
   if (!caps || !buf) {
+    ++s->rejected_samples;
     gst_sample_unref(sample);
     return GST_FLOW_OK;
   }
@@ -2926,11 +3576,13 @@ static GstFlowReturn on_codec_sample(GstAppSink *sink, gpointer user_data) {
       if (gst_structure_get_int(ast, "channels", &ch) && ch > 0) frame.height = ch;
     }
   }
-  if (!kept_sample) {
-    gst_sample_unref(sample);
+  if (!kept_sample) gst_sample_unref(sample);
+  if (!frame.logical_size) {
+    ++s->rejected_samples;
+    return GST_FLOW_OK;
   }
 
-  bool async_cb = false;
+  bool async_cb = false, resume_input = false;
   {
     std::unique_lock<std::mutex> g(s->lock);
     // Backpressure instead of silently dropping decoded frames (P1-6).
@@ -2942,7 +3594,7 @@ static GstFlowReturn on_codec_sample(GstAppSink *sink, gpointer user_data) {
     s->space_cv.wait(g, [&]() {
       return s->stopping || s->flushing || !s->started || s->ready_frames.size() < max_ready;
     });
-    if (s->stopping || s->flushing || !s->started) return GST_FLOW_FLUSHING;
+    if (s->stopping || s->flushing || !s->started || s->first.timed_out) return GST_FLOW_FLUSHING;
     if (s->desc.is_video && !s->desc.is_encoder && frame.width > 0 && frame.height > 0 &&
         (frame.width != s->out_width || frame.height != s->out_height)) {
       s->out_width = frame.width;
@@ -2959,10 +3611,17 @@ static GstFlowReturn on_codec_sample(GstAppSink *sink, gpointer user_data) {
     }
     s->ready_frames.push_back(std::move(frame));
     s->out_frames.fetch_add(1, std::memory_order_relaxed);
+    resume_input = s->first.full() && !s->eos_pushed;
+    if (!s->first.delivered) {
+      s->first.delivered = true;
+      s->progress_cv.notify_all();
+      s->input_cv.notify_all();
+    }
     async_cb = s->async_callback;
   }
   s->output_cv.notify_one();
   if (async_cb) post_async_output_available(s);
+  if (async_cb && resume_input) post_async_input_available(s);
   return GST_FLOW_OK;
 }
 
@@ -3010,12 +3669,8 @@ SdCodecInventory sd_probe_codec_inventory() {
       {"audio/flac", "flac", "flacparse", "audio/x-flac", "", "", "flacdec", "avdec_flac", false},
   };
 
-  // On libhybris Sailfish OS hosts with minimediaservice + kernel VIDC
-  // (/dev/video32), droidvdec uses zero-copy DroidMediaQueueBuffer -> EGLImage
-  // on a dedicated SdCodecEgl thread for Surface outputs (set
-  // SAILDROID_CODEC_ZERO_COPY=0 to force CPU I420 caps). Keep audio on
-  // in-process avdec_aac (faster, no Binder IPC or OMX instance cap) unless
-  // explicitly opted in or on Marble.
+  // Probe before inventory construction, including direct NDK use.
+  if (!sd_host_gst_ready()) return inv;
   // Set SAILDROID_CODEC_ENABLE_DROID=0 or SAILDROID_CODEC_FORCE_SOFTWARE=1 to disable.
   const char *enable_droid = getenv("SAILDROID_CODEC_ENABLE_DROID");
   bool explicit_droid = enable_droid && strcmp(enable_droid, "1") == 0;
@@ -3035,18 +3690,19 @@ SdCodecInventory sd_probe_codec_inventory() {
   bool has_droid_venc_broker = allow_droid_broker && has_gst_factory("droidvenc");
   bool has_droid_adec = allow_droid_adec && has_gst_factory("droidadec");
   bool has_droid_aenc = (allow_droid_venc_hw || allow_droid_broker) && has_gst_factory("droidaenc");
+  bool any_droid_hw = false;
   bool any_v4l2 = false;
   const std::map<std::string, std::string> vendor_hw_dec =
-      has_droid_vdec_hw ? discover_vendor_hw_codecs(false) : std::map<std::string, std::string>{};
+      allow_hw ? discover_vendor_hw_codecs(false) : std::map<std::string, std::string>{};
   const std::map<std::string, std::string> vendor_hw_enc =
-      (hybris_hw_venc || has_droid_venc_hw) ? discover_vendor_hw_codecs(true) : std::map<std::string, std::string>{};
+      allow_hw ? discover_vendor_hw_codecs(true) : std::map<std::string, std::string>{};
 
   for (const auto &sp : kDecoders) {
     std::string parser = has_gst_factory(sp.parser) ? sp.parser : "";
     if (sp.is_video) {
       bool droid_supports = (has_droid_vdec_hw || has_droid_vdec_broker) &&
                             gst_factory_accepts_caps("droidvdec", sp.gst_caps_probe);
-      // Marble's software-only broker delegates to host libavcodec, which may lack
+      // A software-only broker delegates to host libavcodec, which may lack
       // HEVC; only advertise droidvdec for HEVC when HW VIDC is active or explicit.
       if (has_droid_vdec_broker && !has_droid_vdec_hw && strcmp(sp.mime, "video/hevc") == 0) {
         droid_supports = false;
@@ -3061,15 +3717,24 @@ SdCodecInventory sd_probe_codec_inventory() {
             std::move(hw_name),
             sp.mime, "droidvdec", parser, "gst-droid", false, true, true});
         inv.hw_video_decoders++;
+        any_droid_hw = true;
       } else if (allow_hw && has_gst_factory(sp.v4l2_dec)) {
+        auto vit = vendor_hw_dec.find(sp.mime);
+        std::string hw_name = (vit != vendor_hw_dec.end())
+                                  ? vit->second
+                                  : (std::string("c2.saildroid.") + sp.short_name + ".decoder");
         inv.codecs.push_back(SdCodecDescriptor{
-            std::string("c2.saildroid.") + sp.short_name + ".decoder",
+            std::move(hw_name),
             sp.mime, sp.v4l2_dec, parser, "v4l2", false, true, true});
         inv.hw_video_decoders++;
         any_v4l2 = true;
       } else if (allow_hw && has_gst_factory(sp.v4l2_sl_dec)) {
+        auto vit = vendor_hw_dec.find(sp.mime);
+        std::string hw_name = (vit != vendor_hw_dec.end())
+                                  ? vit->second
+                                  : (std::string("c2.saildroid.") + sp.short_name + ".decoder");
         inv.codecs.push_back(SdCodecDescriptor{
-            std::string("c2.saildroid.") + sp.short_name + ".decoder",
+            std::move(hw_name),
             sp.mime, sp.v4l2_sl_dec, parser, "v4l2", false, true, true});
         inv.hw_video_decoders++;
         any_v4l2 = true;
@@ -3136,12 +3801,25 @@ SdCodecInventory sd_probe_codec_inventory() {
         "video/avc", "droidvenc", "h264parse",
         "gst-droid", true, true, true});
     inv.hw_video_encoders++;
-  } else if (allow_hw && has_gst_factory("v4l2h264enc")) {
-    inv.codecs.push_back(SdCodecDescriptor{
-        "c2.saildroid.avc.encoder", "video/avc", "v4l2h264enc", "h264parse",
-        "v4l2", true, true, true});
-    inv.hw_video_encoders++;
-    any_v4l2 = true;
+  } else if (allow_hw && (has_gst_factory("v4l2h264enc") || has_gst_factory("v4l2h265enc"))) {
+    if (has_gst_factory("v4l2h264enc")) {
+      auto vit = vendor_hw_enc.find("video/avc");
+      inv.codecs.push_back(SdCodecDescriptor{
+          (vit != vendor_hw_enc.end()) ? vit->second : "c2.saildroid.avc.encoder",
+          "video/avc", "v4l2h264enc", has_gst_factory("h264parse") ? "h264parse" : "",
+          "v4l2", true, true, true});
+      inv.hw_video_encoders++;
+      any_v4l2 = true;
+    }
+    if (has_gst_factory("v4l2h265enc")) {
+      auto vit = vendor_hw_enc.find("video/hevc");
+      inv.codecs.push_back(SdCodecDescriptor{
+          (vit != vendor_hw_enc.end()) ? vit->second : "c2.saildroid.hevc.encoder",
+          "video/hevc", "v4l2h265enc", has_gst_factory("h265parse") ? "h265parse" : "",
+          "v4l2", true, true, true});
+      inv.hw_video_encoders++;
+      any_v4l2 = true;
+    }
   }
   std::string sw_h264_enc = find_sw_h264_encoder_factory();
   if (!sw_h264_enc.empty()) {
@@ -3184,7 +3862,7 @@ SdCodecInventory sd_probe_codec_inventory() {
         "software", true, false, false});
   }
 
-  if (has_droid_vdec_hw) inv.active_tier = "gst-droid";
+  if (any_droid_hw) inv.active_tier = "gst-droid";
   else if (any_v4l2) inv.active_tier = "v4l2";
   else if (has_droid_vdec_broker) inv.active_tier = "droid-broker-hybrid";
   else if (!inv.codecs.empty()) inv.active_tier = "software";
@@ -3300,7 +3978,7 @@ int sd_codec_session_configure(SdCodecSession *s, const char *mime, int width, i
 }
 
 static bool build_and_start_pipeline(SdCodecSession *s, const std::string &factory_name) {
-  if (!gst_ready()) return false;
+  if (!sd_host_gst_ready()) return false;
   std::ostringstream desc;
   s->csd_in_caps = false;
   if (s->desc.is_encoder) {
@@ -3340,22 +4018,32 @@ static bool build_and_start_pipeline(SdCodecSession *s, const std::string &facto
     std::string in_caps_str =
         input_caps_for_mime(s->mime, s->width, s->height, s->sample_rate, s->channels,
                             s->csd, s->is_adts, &s->csd_in_caps);
+    if (s->mime == "video/hevc" && in_caps_str.empty()) {
+      fprintf(stderr, "SDCODEC=invalid_hevc_config|size=%zu\n", s->csd.size());
+      return false;
+    }
     desc << "appsrc name=src is-live=false format=time block=false max-bytes=0";
     if (!in_caps_str.empty()) desc << " caps=\"" << in_caps_str << "\"";
-    if (!s->desc.gst_parser.empty() && has_gst_factory(s->desc.gst_parser.c_str())) {
-      desc << " ! " << s->desc.gst_parser;
-      if (factory_name == "droidvdec") {
-        // droidvdec's process_h26xdec_data requires length-prefixed avc/hvc1 AUs with
-        // codec_data (its video/x-h265 sink template omits stream-format, so h265parse
-        // would otherwise pass byte-stream through and fail with nal prefix size 0).
-        if (s->mime == "video/avc") {
-          desc << " ! video/x-h264,stream-format=avc,alignment=au";
-        } else if (s->mime == "video/hevc") {
-          desc << " ! video/x-h265,stream-format=hvc1,alignment=au";
-        }
+    const bool parse = has_gst_factory(s->desc.gst_parser.c_str());
+    if (parse) desc << " ! " << s->desc.gst_parser;
+    if (s->mime == "video/hevc") {
+      // Prefer byte-stream for hardware that accepts it. droidvdec needs
+      // length-prefixed AUs and codec_data even with an unconstrained pad.
+      constexpr auto bytes = "video/x-h265,stream-format=byte-stream,alignment=au";
+      constexpr auto hvc1 = "video/x-h265,stream-format=hvc1,alignment=au";
+      const char *format = !parse ? (s->csd_in_caps ? hvc1 : bytes) :
+          factory_name != "droidvdec" && gst_factory_accepts_caps(factory_name.c_str(), bytes)
+              ? bytes : hvc1;
+      if (!gst_factory_accepts_caps(factory_name.c_str(), format) ||
+          (!parse && factory_name == "droidvdec" && !s->csd_in_caps)) return false;
+      if (parse) {
+        if (format == bytes) desc << " config-interval=-1";
+        desc << " ! " << format;
       }
+    } else if (parse && factory_name == "droidvdec" && s->mime == "video/avc") {
+      desc << " ! video/x-h264,stream-format=avc,alignment=au";
     }
-    desc << " ! " << factory_name;
+    desc << " ! " << factory_name << " name=decoder";
     if (s->desc.is_video && factory_name.rfind("avdec_", 0) == 0) {
       unsigned dec_threads = std::thread::hardware_concurrency() >= 6 ? 3 : 2;
       desc << " max-threads=" << dec_threads;
@@ -3374,12 +4062,12 @@ static bool build_and_start_pipeline(SdCodecSession *s, const std::string &facto
           // releaseOutputBuffer(render=true), so dropped frames cost zero CPU.
           // Non-4:2:0 profiles (10-bit/4:2:2/4:4:4) still fall back cleanly.
           unsigned vc_threads = std::thread::hardware_concurrency() >= 6 ? 2 : 1;
-          desc << " ! videoconvert n-threads=" << vc_threads
+          desc << " ! video/x-raw ! videoconvert n-threads=" << vc_threads
                << " ! video/x-raw,format={I420,NV12,YV12,NV21,RGBA}";
         }
       } else {
         unsigned vc_threads = std::thread::hardware_concurrency() >= 6 ? 4 : 2;
-        desc << " ! videoconvert n-threads=" << vc_threads
+        desc << " ! video/x-raw ! videoconvert n-threads=" << vc_threads
              << " ! video/x-raw,format=NV12";
       }
     } else {
@@ -3392,19 +4080,17 @@ static bool build_and_start_pipeline(SdCodecSession *s, const std::string &facto
 
   GError *err = nullptr;
   GstElement *pipe = gst_parse_launch(desc.str().c_str(), &err);
-  if (!pipe) {
-    if (err) {
-      fprintf(stderr, "SDCODEC=pipeline_parse_failed|factory=%s|error=%s\n",
-              factory_name.c_str(), err->message);
-      g_clear_error(&err);
-    }
+  if (err || !pipe || !GST_IS_BIN(pipe)) {
+    fprintf(stderr, "SDCODEC=pipeline_parse_failed|factory=%s|domain=%u|code=%d\n",
+            factory_name.c_str(), err ? err->domain : 0, err ? err->code : -1);
+    if (pipe) gst_object_unref(pipe);
+    g_clear_error(&err);
     return false;
   }
-  if (err) g_clear_error(&err);
 
   GstElement *src = gst_bin_get_by_name(GST_BIN(pipe), "src");
   GstElement *sink = gst_bin_get_by_name(GST_BIN(pipe), "sink");
-  if (!src || !sink) {
+  if (!GST_IS_APP_SRC(src) || !GST_IS_APP_SINK(sink)) {
     if (src) gst_object_unref(src);
     if (sink) gst_object_unref(sink);
     gst_object_unref(pipe);
@@ -3426,7 +4112,23 @@ static bool build_and_start_pipeline(SdCodecSession *s, const std::string &facto
       s->desc.is_video && (!s->desc.is_hardware || factory_name.rfind("avdec_", 0) == 0);
   s->is_sw_video_pipe.store(is_sw_video, std::memory_order_release);
   s->pipeline_error.store(false, std::memory_order_release);
+  s->bus_errors = 0;
   s->bus_factory_name = factory_name;
+  if (!s->desc.is_encoder && s->desc.is_video) {
+    if (auto *decoder = gst_bin_get_by_name(GST_BIN(pipe), "decoder")) {
+      for (const char *pad_name : {"sink", "src"}) {
+        if (auto *pad = gst_element_get_static_pad(decoder, pad_name)) {
+          gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER,
+              [](GstPad *, GstPadProbeInfo *, gpointer data) {
+                ++*static_cast<std::atomic<uint64_t> *>(data);
+                return GST_PAD_PROBE_OK;
+              }, !strcmp(pad_name, "sink") ? &s->decoder_inputs : &s->decoder_outputs, nullptr);
+          gst_object_unref(pad);
+        }
+      }
+      gst_object_unref(decoder);
+    }
+  }
   if (GstBus *bus = gst_element_get_bus(pipe)) {
     gst_bus_set_sync_handler(bus, on_video_bus_sync, s, nullptr);
     gst_object_unref(bus);
@@ -3543,7 +4245,6 @@ int sd_codec_session_start(SdCodecSession *s) {
   bool async_cb = false;
   int log_w = 0, log_h = 0, log_caps = 0;
   size_t log_csd_sz = 0;
-  unsigned log_csd0 = 0;
   DroidEncBlitter *armed_blitter = blitter.get();
   {
     std::lock_guard<std::mutex> g(s->lock);
@@ -3554,6 +4255,7 @@ int sd_codec_session_start(SdCodecSession *s) {
     s->eos_pushed = false;
     s->eos_received = false;
     s->csd_sent = s->csd_in_caps;
+    s->reset_progress();
     s->surface_frames.store(0, std::memory_order_relaxed);
     s->in_frames.store(0, std::memory_order_relaxed);
     s->in_csd.store(0, std::memory_order_relaxed);
@@ -3567,11 +4269,11 @@ int sd_codec_session_start(SdCodecSession *s) {
     s->deq_out_try.store(0, std::memory_order_relaxed);
     s->get_fmt_calls.store(0, std::memory_order_relaxed);
     s->flushes.store(0, std::memory_order_relaxed);
-    s->in_first_byte.store(0, std::memory_order_relaxed);
+    s->sink_samples = s->rejected_samples = 0;
+    s->decoder_inputs = s->decoder_outputs = 0;
     log_w = s->width;
     log_h = s->height;
     log_csd_sz = s->csd.size();
-    log_csd0 = s->csd.empty() ? 0u : static_cast<unsigned>(s->csd[0]);
     log_caps = s->csd_in_caps ? 1 : 0;
     if (!use_droid_enc) {
       s->format_changed_pending = false;
@@ -3607,15 +4309,16 @@ int sd_codec_session_start(SdCodecSession *s) {
       for (int i = 0; i < kNumSlots; ++i) s->output_slot_sizes[i] = 0;
     }
     async_cb = s->async_callback && !has_input_surface;
+    if (s->watch_hardware()) s->watchdog = std::thread(first_output_watchdog, s);
   }
   if (armed_blitter) armed_blitter->arm();
   if (async_cb) post_async_input_available(s);
   fprintf(stderr,
-          "SDCODEC=started|codec=%s|mime=%s|factory=%s|surface=%s|zerocopy=%d|size=%dx%d|csd=%zu|csd0=0x%02x|caps=%d|async=%d\n",
+          "SDCODEC=started|codec=%s|mime=%s|factory=%s|surface=%s|zerocopy=%d|size=%dx%d|csd=%zu|caps=%d|async=%d\n",
           s->desc.android_name.c_str(), s->mime.c_str(), s->active_factory.c_str(),
           has_input_surface ? "input" : (s->window ? "yes" : "bytebuffer"),
           s->zero_copy_droid.load(std::memory_order_acquire) ? 1 : 0,
-          log_w, log_h, log_csd_sz, log_csd0, log_caps, async_cb ? 1 : 0);
+          log_w, log_h, log_csd_sz, log_caps, async_cb ? 1 : 0);
   return 0;
 }
 
@@ -3763,6 +4466,7 @@ int sd_codec_session_flush(SdCodecSession *s) {
     {
       std::lock_guard<std::mutex> g(s->lock);
       s->flushing = true;
+      s->reset_progress();
       drop_ready.swap(s->ready_frames);
       drop_slots.swap(s->output_slot_frames);
       s->output_slot_frames.resize(kNumSlots);
@@ -3810,9 +4514,10 @@ int sd_codec_session_flush(SdCodecSession *s) {
 int sd_codec_session_dequeue_input(SdCodecSession *s, int64_t timeout_us) {
   if (!s) return -22;
   std::unique_lock<std::mutex> g(s->lock);
+  if (s->first.timed_out) return -ETIMEDOUT;
   if (s->input_bridge) return kInfoTryAgainLater;
   auto find_free = [&]() -> int {
-    if (s->flushing || s->ready_frames.size() >= max_ready_frames_for(s) || s->appsrc_queued >= 16) return -1;
+    if (s->flushing || s->first.full() || s->ready_frames.size() >= max_ready_frames_for(s) || s->appsrc_queued >= 16) return -1;
     for (int i = 0; i < kNumSlots; ++i) {
       if (!s->input_owned_by_client[i]) return i;
     }
@@ -3821,11 +4526,12 @@ int sd_codec_session_dequeue_input(SdCodecSession *s, int64_t timeout_us) {
   int idx = find_free();
   if (idx < 0 && timeout_us != 0 && s->started && !s->stopping) {
     if (timeout_us < 0) {
-      s->input_cv.wait(g, [&]() { return s->stopping || !s->started || find_free() >= 0; });
+      s->input_cv.wait(g, [&]() { return s->stopping || !s->started || s->first.timed_out || find_free() >= 0; });
     } else {
       s->input_cv.wait_for(g, std::chrono::microseconds(timeout_us),
-                           [&]() { return s->stopping || !s->started || find_free() >= 0; });
+                           [&]() { return s->stopping || !s->started || s->first.timed_out || find_free() >= 0; });
     }
+    if (s->first.timed_out) return -ETIMEDOUT;
     idx = find_free();
   }
   if (idx < 0 || !s->started) {
@@ -3850,6 +4556,9 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
   std::vector<uint8_t> payload;
   bool send_eos = (flags & kFlagEndOfStream) != 0;
   bool is_csd = (flags & kFlagCodecConfig) != 0;
+  bool prefixed = false, picture = false, sync = false;
+  uint64_t generation = 0;
+  HevcUnits units;
 
   void *denc = nullptr;
   int denc_w = 0, denc_h = 0, denc_in_cf = 21, denc_stride = 0, denc_slice_h = 0;
@@ -3857,6 +4566,10 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
   bool async_cb = false;
   {
     std::lock_guard<std::mutex> g(s->lock);
+    if (s->first.timed_out) {
+      s->input_owned_by_client[idx] = false;
+      return -ETIMEDOUT;
+    }
     if (s->input_bridge) {
       s->input_owned_by_client[idx] = false;
       s->input_cv.notify_one();
@@ -3871,7 +4584,7 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
       denc_slice_h = s->enc_params.slice_height;
       s->droid_enc_users.fetch_add(1, std::memory_order_acq_rel);
       auto &slot = s->input_slots[idx];
-      if (offset + size > slot.size()) {
+      if (offset > slot.size() || size > slot.size() - offset) {
         s->input_owned_by_client[idx] = false;
         s->droid_enc_users.fetch_sub(1, std::memory_order_acq_rel);
         s->space_cv.notify_all();
@@ -3891,18 +4604,33 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
     } else {
       src = static_cast<GstElement *>(gst_object_ref(s->appsrc));
       auto &slot = s->input_slots[idx];
-      if (offset + size > slot.size()) {
+      if (offset > slot.size() || size > slot.size() - offset) {
         s->input_owned_by_client[idx] = false;
         s->input_cv.notify_one();
         gst_object_unref(src);
         return -22;
       }
       const bool audio_caps_csd = (s->mime == "audio/mp4a-latm" || s->mime == "audio/opus");
+      const bool hevc = !s->desc.is_encoder && s->mime == "video/hevc";
+      auto reject_input = [&] {
+        s->input_owned_by_client[idx] = false;
+        s->input_cv.notify_one();
+        gst_object_unref(src);
+        return -EINVAL;
+      };
+      unsigned width = 0;
+      if (hevc && is_csd && size && !hevc_configuration(slot.data()+offset, size, width, units))
+        return reject_input();
       const bool video_caps_csd =
-          is_csd && ((s->mime == "video/avc" && size >= 7 && slot[offset] == 1) ||
-                     (s->mime == "video/hevc" && size >= 23 && slot[offset] == 1));
+          is_csd && ((s->mime == "video/avc" && size >= 7 && slot[offset] == 1) || width);
       if (is_csd && size > 0) {
         s->in_csd.fetch_add(1, std::memory_order_relaxed);
+        if (hevc && !width && s->csd_in_caps) {
+          // Switching from length-prefixed to Annex B after a new CSD.
+          s->csd.clear();
+          s->csd_in_caps = false;
+          update_caps_str = "video/x-h265,stream-format=byte-stream,alignment=au";
+        }
         if (video_caps_csd) {
           const bool changed = !s->csd_in_caps || s->csd.size() != size ||
                                memcmp(s->csd.data(), slot.data() + offset, size) != 0;
@@ -3933,10 +4661,8 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
             s->csd_sent = false;
           }
         }
+        if (hevc) s->reset_progress();
       } else if (size > 0) {
-        if (s->in_frames.fetch_add(1, std::memory_order_relaxed) == 0) {
-          s->in_first_byte.store(slot[offset], std::memory_order_relaxed);
-        }
         if (s->mime == "audio/mp4a-latm" && !s->is_adts && !s->csd_in_caps && s->csd.empty() &&
             size >= 7 && slot[offset] == 0xFF && (slot[offset + 1] & 0xF0) == 0xF0) {
           s->is_adts = true;
@@ -3949,13 +4675,28 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
         }
         if (!s->csd_in_caps && !s->csd_sent && !s->csd.empty() && !audio_caps_csd) {
           payload.insert(payload.end(), s->csd.begin(), s->csd.end());
-          s->csd_sent = true;
+          prefixed = true;
         }
-        payload.insert(payload.end(), slot.begin() + offset, slot.begin() + offset + size);
+        const uint8_t *data = slot.data() + offset;
+        bool converted = false;
+        if (hevc) {
+          width = s->first.length_width;
+          if (!hevc_units(data, size, width, units)) {
+            units = {};
+            if (!hevc_units(data, size, width ? 0 : 4, units, &payload, width)) return reject_input();
+            converted = true;
+          }
+          picture = units.picture;
+          sync = units.sync;
+        } else if (s->watch_hardware()) {
+          picture = true;
+          sync = classify_encoded_packet(s->mime, data, size, flags & kFlagKeyFrame, false) & kFlagKeyFrame;
+        }
+        if (!converted) payload.insert(payload.end(), data, data + size);
+        if (prefixed) s->csd_sent = true;
       }
-      if (!payload.empty()) {
-        ++s->appsrc_queued;
-      }
+      generation = s->generation;
+      if (!payload.empty()) ++s->appsrc_queued;
       s->input_owned_by_client[idx] = false;
       async_cb = s->async_callback && !send_eos;
     }
@@ -4031,32 +4772,42 @@ int sd_codec_session_queue_input(SdCodecSession *s, int idx, size_t offset, size
 
   int rc = 0;
   if (!payload.empty()) {
-    GstBuffer *buf = gst_buffer_new_allocate(nullptr, payload.size(), nullptr);
-    if (!buf) {
-      {
-        std::lock_guard<std::mutex> g(s->lock);
-        if (s->appsrc_queued > 0) --s->appsrc_queued;
+    auto undo_credit = [&] {
+      std::lock_guard<std::mutex> g(s->lock);
+      if (s->appsrc == src && s->generation == generation) {
+        if (s->appsrc_queued) --s->appsrc_queued;
+        if (prefixed) s->csd_sent = false;
       }
       s->input_cv.notify_one();
+    };
+    GstBuffer *buf = gst_buffer_new_allocate(nullptr, payload.size(), nullptr);
+    GstMapInfo map{};
+    if (!buf || !gst_buffer_map(buf, &map, GST_MAP_WRITE)) {
+      if (buf) gst_buffer_unref(buf);
+      undo_credit();
       gst_object_unref(src);
-      return -12;
+      return buf ? -EIO : -ENOMEM;
     }
-    GstMapInfo map;
-    if (gst_buffer_map(buf, &map, GST_MAP_WRITE)) {
-      memcpy(map.data, payload.data(), payload.size());
-      gst_buffer_unmap(buf, &map);
-    }
+    memcpy(map.data, payload.data(), payload.size());
+    gst_buffer_unmap(buf, &map);
     GST_BUFFER_PTS(buf) = pts_us >= 0 ? static_cast<GstClockTime>(pts_us) * GST_USECOND
                                       : GST_CLOCK_TIME_NONE;
-    GstFlowReturn fr = gst_app_src_push_buffer(GST_APP_SRC(src), buf);
+    GstFlowReturn fr = gst_app_src_push_buffer(GST_APP_SRC(src), buf); // takes ownership
     if (fr != GST_FLOW_OK) {
-      {
-        std::lock_guard<std::mutex> g(s->lock);
-        if (s->appsrc_queued > 0) --s->appsrc_queued;
-      }
-      s->input_cv.notify_one();
-      if (fr != GST_FLOW_FLUSHING) {
-        rc = -5;
+      undo_credit();
+      if (fr != GST_FLOW_FLUSHING) rc = -EIO;
+    } else {
+      std::lock_guard<std::mutex> g(s->lock);
+      if (s->appsrc == src && generation == s->generation && !s->flushing) {
+        ++s->in_frames;
+        if (send_eos) s->eos_pushed = true;
+        if (s->watch_hardware() && !s->first.delivered && !s->eos_pushed) {
+          s->first.parameters |= units.parameters;
+          bool configured = s->mime == "video/hevc" ? s->first.parameters == 7 :
+                            s->width > 0 && s->height > 0;
+          s->first.submit(picture, sync, configured);
+          if (s->first.armed()) s->progress_cv.notify_one();
+        }
       }
     }
   }
@@ -4076,6 +4827,7 @@ int sd_codec_session_dequeue_output(SdCodecSession *s, SdCodecBufferInfo *info, 
   if (!s || !info) return -22;
   std::unique_lock<std::mutex> g(s->lock);
   if (!s->started) return kInfoTryAgainLater;
+  if (s->first.timed_out) return -ETIMEDOUT;
   if (s->format_changed_pending) {
     s->format_changed_pending = false;
     s->deq_out_fmt.fetch_add(1, std::memory_order_relaxed);
@@ -4090,11 +4842,11 @@ int sd_codec_session_dequeue_output(SdCodecSession *s, SdCodecBufferInfo *info, 
   if (s->ready_frames.empty() && timeout_us != 0 && !s->stopping) {
     if (timeout_us < 0) {
       s->output_cv.wait(g, [&]() {
-        return s->stopping || !s->started || s->format_changed_pending || !s->ready_frames.empty();
+        return s->stopping || !s->started || s->first.timed_out || s->format_changed_pending || !s->ready_frames.empty();
       });
     } else {
       s->output_cv.wait_for(g, std::chrono::microseconds(timeout_us), [&]() {
-        return s->stopping || !s->started || s->format_changed_pending || !s->ready_frames.empty();
+        return s->stopping || !s->started || s->first.timed_out || s->format_changed_pending || !s->ready_frames.empty();
       });
     }
   }
@@ -4103,6 +4855,7 @@ int sd_codec_session_dequeue_output(SdCodecSession *s, SdCodecBufferInfo *info, 
     s->deq_out_fmt.fetch_add(1, std::memory_order_relaxed);
     return kInfoOutputFormatChanged;
   }
+  if (s->first.timed_out) return -ETIMEDOUT;
   if (s->ready_frames.empty()) {
     s->deq_out_try.fetch_add(1, std::memory_order_relaxed);
     return kInfoTryAgainLater;
@@ -4918,9 +5671,31 @@ static void jni_mc_flush(JNIEnv *e, jobject self) {
   if (s) sd_codec_session_flush(s.get());
 }
 
+static constexpr jint kActionRecoverable = 2; // API 28 CodecException
+static constexpr auto kTimeoutDetail = "Decoder did not produce its first frame";
+
+static jthrowable codec_timeout_exception(JNIEnv *env) {
+  auto cls = env->FindClass("android/media/MediaCodec$CodecException");
+  auto ctor = cls ? env->GetMethodID(cls, "<init>", "(IILjava/lang/String;)V") : nullptr;
+  if (!ctor) return nullptr;
+  auto detail = env->NewStringUTF(kTimeoutDetail);
+  auto ex = (jthrowable)env->NewObject(cls, ctor, -ETIMEDOUT, kActionRecoverable, detail);
+  env->DeleteLocalRef(detail);
+  env->DeleteLocalRef(cls);
+  return ex;
+}
+
+static int check_codec_timeout(JNIEnv *env, int value) {
+  if (value == -ETIMEDOUT) {
+    auto error = codec_timeout_exception(env);
+    if (error) env->Throw(error);
+  }
+  return value;
+}
+
 static jint jni_mc_dequeue_input(JNIEnv *e, jobject self, jlong timeout_us) {
   auto s = session_of(e, self);
-  return s ? sd_codec_session_dequeue_input(s.get(), timeout_us) : kInfoTryAgainLater;
+  return s ? check_codec_timeout(e, sd_codec_session_dequeue_input(s.get(), timeout_us)) : kInfoTryAgainLater;
 }
 
 static void jni_mc_queue_input(JNIEnv *e, jobject self, jint idx, jint offset, jint size,
@@ -4933,14 +5708,15 @@ static void jni_mc_queue_input(JNIEnv *e, jobject self, jint idx, jint offset, j
   int rc = sd_codec_session_queue_input(s.get(), idx, static_cast<size_t>(std::max(0, offset)),
                                         static_cast<size_t>(std::max(0, size)), pts_us,
                                         static_cast<uint32_t>(flags));
-  if (rc != 0) throw_ise(e, "MediaCodec queueInputBuffer failed");
+  if (rc == -ETIMEDOUT) check_codec_timeout(e, rc);
+  else if (rc != 0) throw_ise(e, "MediaCodec queueInputBuffer failed");
 }
 
 static jint jni_mc_dequeue_output(JNIEnv *e, jobject self, jobject jinfo, jlong timeout_us) {
   auto s = session_of(e, self);
   if (!s) return kInfoTryAgainLater;
   SdCodecBufferInfo info{};
-  int idx = sd_codec_session_dequeue_output(s.get(), &info, timeout_us);
+  int idx = check_codec_timeout(e, sd_codec_session_dequeue_output(s.get(), &info, timeout_us));
   if (idx >= 0 && jinfo && g_bi_offset) {
     e->SetIntField(jinfo, g_bi_offset, info.offset);
     e->SetIntField(jinfo, g_bi_size, info.size);
@@ -5067,7 +5843,8 @@ static void drain_ndk_output(SdCodecSession *s, const NdkAsyncDispatcher &disp) 
     {
       std::lock_guard<std::mutex> g(s->lock);
       if (!s->ndk_async_enabled ||
-          (!s->ndk_async_cb.onAsyncOutputAvailable && !s->ndk_async_cb.onAsyncFormatChanged) ||
+          (!s->ndk_async_cb.onAsyncOutputAvailable && !s->ndk_async_cb.onAsyncFormatChanged &&
+           !(s->first.timed_out && s->ndk_async_cb.onAsyncError)) ||
           s->stopping || !s->started) {
         break;
       }
@@ -5083,6 +5860,15 @@ static void drain_ndk_output(SdCodecSession *s, const NdkAsyncDispatcher &disp) 
         delete static_cast<SdNdkMediaFormat *>(fmt);
       }
       continue;
+    }
+    if (idx == -ETIMEDOUT && cb.onAsyncError) {
+      {
+        std::lock_guard<std::mutex> g(s->lock);
+        if (s->first.notified || !s->first.timed_out || s->stopping) break;
+        s->first.notified = true;
+      }
+      cb.onAsyncError(s, ud, idx, kActionRecoverable, kTimeoutDetail);
+      break;
     }
     if (idx < 0) break;
     if (cb.onAsyncOutputAvailable) {
@@ -5135,7 +5921,8 @@ static bool enqueue_ndk_async(SdCodecSession *s, bool input, bool output) {
     if (!s->ndk_async_enabled) return false;
     want_in = input && s->ndk_async_cb.onAsyncInputAvailable != nullptr;
     want_out = output && (s->ndk_async_cb.onAsyncOutputAvailable != nullptr ||
-                          s->ndk_async_cb.onAsyncFormatChanged != nullptr);
+                          s->ndk_async_cb.onAsyncFormatChanged != nullptr ||
+                          (s->first.timed_out && s->ndk_async_cb.onAsyncError));
     if ((!want_in && !want_out) || s->destroyed || s->stopping) return true;
     if (!s->ndk_dispatcher) {
       s->ndk_dispatcher = std::make_shared<NdkAsyncDispatcher>(s);
@@ -5205,6 +5992,20 @@ static void post_async_output_available(SdCodecSession *s) {
         if (fmt) env->DeleteLocalRef(fmt);
         if (env->ExceptionCheck()) env->ExceptionClear();
         continue;
+      }
+      if (idx == -ETIMEDOUT) {
+        {
+          std::lock_guard<std::mutex> g(s->lock);
+          if (s->first.notified || !s->first.timed_out || s->stopping) break;
+          s->first.notified = true;
+        }
+        auto ex = codec_timeout_exception(env);
+        if (ex) {
+          env->CallVoidMethod(self, g_mc_post_event, 1 /* EVENT_CALLBACK */, 3 /* CB_ERROR */, 0, ex);
+          env->DeleteLocalRef(ex);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        break;
       }
       if (idx < 0) break;
       jobject jinfo = bi_ctor ? env->NewObject(g_bufinfo_class, bi_ctor) : nullptr;
@@ -5496,7 +6297,7 @@ bool sd_install_mediacodec_jni(JNIEnv *e, JavaVM *vm,
   // Preload core GStreamer demuxer/parser/decoder plugins once during framework startup,
   // before any app native libraries (such as APM/anti-cheat /proc/self/maps GOT hookers)
   // can race with late dlopen() inside GStreamer's streaming threads (~10ms total).
-  if (gst_ready()) {
+  if (sd_host_gst_ready()) {
     static const char *kPreloadPlugins[] = {
         "coreelements", "app", "typefindfunctions", "playback", "isomp4",
         "videoparsersbad", "audioparsers", "videoconvertscale", "audioconvert", "libav",
@@ -5504,13 +6305,6 @@ bool sd_install_mediacodec_jni(JNIEnv *e, JavaVM *vm,
     int loaded = 0;
     for (const char *pname : kPreloadPlugins) {
       GstPlugin *pl = gst_plugin_load_by_name(pname);
-      if (pl) {
-        gst_object_unref(pl);
-        loaded++;
-      }
-    }
-    if (cached_inventory().active_tier == "gst-droid") {
-      GstPlugin *pl = gst_plugin_load_by_name("droid");
       if (pl) {
         gst_object_unref(pl);
         loaded++;

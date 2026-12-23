@@ -33,13 +33,29 @@ public final class SdClassLoaderNamespaces {
         }
     }
 
+    // A bind mount has two canonical paths. Persisted native-library paths
+    // remain valid only while both names refer to this app's data inode.
+    private static File backingData(File data) throws java.io.IOException {
+        String pkg = System.getProperty("saidroid.package", "");
+        if (pkg.isEmpty() || !data.getName().equals(pkg) || !"/data/user/0".equals(data.getParent()))
+            return null;
+        File backing = new File("/home/art/apps/" + pkg, "data");
+        return backing.isDirectory() && backing.equals(backing.getCanonicalFile()) &&
+                java.nio.file.Files.isSameFile(data.toPath(), backing.toPath()) ? backing : null;
+    }
+
     public static void allowApplicationPaths(String dataDir, String deviceProtectedDir,
             String nativeLibraryDir, String sourceDir, String[] splitSourceDirs) throws java.io.IOException {
         synchronized (BOUNDS_LOCK) {
             LinkedHashSet<String> dataSet = new LinkedHashSet<String>(allowedDataRoots);
             LinkedHashSet<String> nativeSet = new LinkedHashSet<String>(allowedNativeRoots);
             LinkedHashSet<String> archiveSet = new LinkedHashSet<String>(allowedArchives);
-            if (dataDir != null && !dataDir.isEmpty()) dataSet.add(new File(dataDir).getCanonicalPath());
+            if (dataDir != null && !dataDir.isEmpty()) {
+                File data = new File(dataDir).getCanonicalFile();
+                dataSet.add(data.getPath());
+                File backing = backingData(data);
+                if (backing != null) dataSet.add(backing.getPath());
+            }
             if (deviceProtectedDir != null && !deviceProtectedDir.isEmpty())
                 dataSet.add(new File(deviceProtectedDir).getCanonicalPath());
             if (nativeLibraryDir != null && !nativeLibraryDir.isEmpty())
@@ -282,6 +298,8 @@ public final class SdClassLoaderNamespaces {
         File data=new File(app.dataDir).getCanonicalFile();
         ArrayList<String> paths=new ArrayList<String>();
         paths.add(data.getPath()+"/*");
+        File backing = backingData(data);
+        if (backing != null) paths.add(backing.getPath()+"/*");
         if(app.deviceProtectedDataDir!=null&&!app.deviceProtectedDataDir.isEmpty()){
             File device=new File(app.deviceProtectedDataDir).getCanonicalFile();
             if(device.equals(new File(data,"device-protected"))){

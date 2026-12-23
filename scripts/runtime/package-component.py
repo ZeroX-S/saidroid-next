@@ -2,13 +2,55 @@
 """Assemble an isolated, reviewable SailDroid API28 component; no device writes."""
 from pathlib import Path
 import argparse,subprocess,shutil,json,hashlib,tarfile,os,zipfile,re
+import sys
+from product_artifacts import check_product, refresh_component, write_receipt
+
+properties='''ro.build.version.sdk=28
+ro.build.version.release=9
+ro.build.version.preview_sdk=0
+ro.build.version.codename=REL
+ro.build.version.all_codenames=REL
+ro.build.version.security_patch=2019-09-05
+ro.build.version.incremental=5670241
+ro.build.id=PQ3A.190801.002
+ro.build.type=user
+ro.build.user=android-build
+ro.build.host=abfarm-0001
+ro.build.tags=release-keys
+ro.build.fingerprint=generic/generic/generic:9/PQ3A.190801.002/5670241:user/release-keys
+ro.product.brand=Android
+ro.product.manufacturer=Android
+ro.product.name=generic
+ro.product.model=Generic
+ro.product.device=generic
+ro.hardware=generic
+ro.product.first_api_level=28
+ro.product.cpu.abi=arm64-v8a
+ro.product.cpu.abilist=arm64-v8a
+ro.product.cpu.abilist64=arm64-v8a
+ro.product.cpu.abilist32=
+ro.sf.lcd_density=420
+ro.opengles.version=0
+ro.debuggable=0
+'''
+
+if sys.argv[1:2] == ['refresh']:
+    parser = argparse.ArgumentParser(description='Refresh an extracted component from verified builds')
+    for argument in ('base', 'output', 'product', 'linker', 'getprop'):
+        parser.add_argument('--' + argument, required=True, type=Path)
+    refresh_component(**vars(parser.parse_args(sys.argv[2:])), properties=properties)
+    raise SystemExit(0)
+
 p=argparse.ArgumentParser()
 for name in ['inputs','framework','core','product','manager','native','linker','output']:p.add_argument(name,type=Path)
 p.add_argument('--command-runtime',type=Path)
+p.add_argument('--getprop-runtime', type=Path)
 p.add_argument('--hardware-profile',type=Path,help='Public hardware profile captured on the target phone; no persistent identifiers')
 p.add_argument('--binder-device',choices=['/home/art/runtime/binder/binder'])
 p.add_argument('--boot-image',type=Path,help='Verified ART boot image directory with recipe.json and manifest.json')
-a=p.parse_args();assert not a.output.exists();a.output.mkdir(parents=True);root=a.output/'root';root.mkdir()
+a=p.parse_args()
+receipt=check_product(a.product, a.linker, a.getprop_runtime)
+assert not a.output.exists();a.output.mkdir(parents=True);root=a.output/'root';root.mkdir()
 repo=Path(__file__).resolve().parents[2]
 def copy(source,relative):
  target=root/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,target);target.chmod(0o644);return target
@@ -16,20 +58,24 @@ def copy(source,relative):
 for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so','libsdkeystore.so']:copy(a.product/name,'lib/'+name)
 for opt_lib in ['libsdmediaplayer-host.so','libsdcamera-host.so','libsdtexture-host.so']:
  if (a.product/opt_lib).is_file():copy(a.product/opt_lib,'lib/'+opt_lib)
-for name in ['saildroid-app','saildroid-host','saildroid-binder-broker']:copy(a.product/name,'libexec/'+name).chmod(0o755)
+for name in ['saildroid-app','saildroid-launch','saildroid-host','saildroid-binder-broker']:copy(a.product/name,'libexec/'+name).chmod(0o755)
 if (a.product/'sdcamera-helper').is_file():copy(a.product/'sdcamera-helper','libexec/sdcamera-helper').chmod(0o755)
 for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']:
  copy(a.product/'webview-host'/name,'libexec/'+name).chmod(0o644 if name.endswith(('.qml','.json')) else 0o755)
 copy(a.linker/'libdl_bio.so.0','lib/linker/libdl_bio.so.0')
 copy(a.linker/'libdl_bio.so.0','lib/libdl_bio.so.0')
+if (a.linker/'libc_bio.so.0').is_file():
+ copy(a.linker/'libc_bio.so.0','lib/libc_bio.so.0')
+if (a.linker/'libpthread_bio.so.0').is_file() and not (a.product/'libpthread_bio.so.0').is_file():
+ copy(a.linker/'libpthread_bio.so.0','lib/libpthread_bio.so.0')
 if (a.product/'libpthread_bio.so.0').is_file():copy(a.product/'libpthread_bio.so.0','lib/libpthread_bio.so.0')
 if (a.product/'libsdpermissions.so').is_file():copy(a.product/'libsdpermissions.so','lib/libsdpermissions.so')
 if (a.product/'saildroid-permission-broker').is_file():copy(a.product/'saildroid-permission-broker','libexec/saildroid-permission-broker').chmod(0o755)
 copy(repo/'native/permissions/install-service.sh','bin/saildroid-permission-service').chmod(0o755)
+if (repo/'scripts/cli/saildroidctl').is_file():copy(repo/'scripts/cli/saildroidctl','bin/saildroidctl').chmod(0o755)
 for perm_name in ['PermissionPrompt.qml','org.saildroid.Permissions.conf','saildroid-permissions.unit']:copy(repo/'native/permissions'/perm_name,'share/permissions/'+perm_name)
 copy(a.manager/'manager.apk','share/manager.apk')
 (root/'libexec/saildroid-open').symlink_to('saildroid-app')
-subprocess.run(['gcc','-O2','-Wall','-o',str(root/'libexec/saildroid-launch'),str(repo/'native/launcher/saildroid-launch.c')],check=True);(root/'libexec/saildroid-launch').chmod(0o755)
 (root/'empty-libs').mkdir()
 (root/'mntroot').mkdir()
 (root/'linker-config').mkdir();(root/'linker-config/runtime.cfg').write_text('libc.so libc_bio.so.0\nlibstdc++.so libstdc++_bio.so.0\nlibm.so libm.so.6\nlibdl.so libdl.so.2\nlibEGL.so libEGL.so.1\nlibGLESv2.so libGLESv2.so.2\nlibGLESv3.so libGLESv2.so.2\nlibGLESv1_CM.so libGLESv2.so.2\n')
@@ -84,31 +130,6 @@ with zipfile.ZipFile(a.inputs/'android-all-9-robolectric-4913185-2.jar')as z:
 (root/'framework').symlink_to('system/framework',target_is_directory=True);(root/'etc').symlink_to('system/etc',target_is_directory=True);(root/'fonts').symlink_to('system/fonts',target_is_directory=True)
 (root/'apex/com.android.runtime.debug/etc/icu').mkdir(parents=True)
 for f in (root/'usr/icu').glob('icudt63*.dat'):(root/'apex/com.android.runtime.debug/etc/icu'/f.name).symlink_to('../../../../usr/icu/'+f.name)
-properties='''ro.build.version.sdk=28
-ro.build.version.release=9
-ro.build.version.preview_sdk=0
-ro.build.version.codename=REL
-ro.build.version.all_codenames=REL
-ro.build.version.security_patch=2019-09-05
-ro.build.version.incremental=saidroid-api28-0.3
-ro.build.id=SAILDROID28
-ro.build.type=user
-ro.build.tags=dev-keys
-ro.build.fingerprint=saidroid/saidroid/saidroid:9/SAILDROID28/0.3:user/dev-keys
-ro.product.brand=SailDroid
-ro.product.manufacturer=SailDroid
-ro.product.name=saidroid
-ro.product.model=SailDroid
-ro.product.device=saidroid
-ro.hardware=saidroid-wayland
-ro.product.cpu.abi=arm64-v8a
-ro.product.cpu.abilist=arm64-v8a
-ro.product.cpu.abilist64=arm64-v8a
-ro.product.cpu.abilist32=
-ro.sf.lcd_density=420
-ro.opengles.version=0
-ro.debuggable=0
-'''
 boot_image=None
 if a.boot_image:
  recipe=json.loads((a.boot_image/'recipe.json').read_text());images=json.loads((a.boot_image/'manifest.json').read_text())
@@ -140,18 +161,37 @@ subprocess.run(['python3',str(repo/'scripts/runtime/make-startup-icon.py'),str(i
 for source in [repo/'native/ime/LICENSE.LGPL',repo/'native/ime/UPSTREAM.md',repo/'native/window/surface-extension.xml']:copy(source,'share/licenses/'+source.name)
 copy(repo/'native/host/third_party/LICENSE.json.MIT','share/licenses/host-json-LICENSE.MIT')
 copy(repo/'native/host/third_party/manifest.json','share/licenses/host-json-manifest.json')
+command_metadata = dict(schema='saildroid-private-commands-v1', commands=[])
 if a.command_runtime:
  from command_runtime import validate_commands
  command_metadata=validate_commands(a.command_runtime,repo)
  copy(a.command_runtime/'toybox','bin/touch').chmod(0o755)
  copy(a.command_runtime/'manifest.json','share/build/android-commands/manifest.json')
  copy(a.command_runtime/'NOTICE','share/licenses/android-commands-NOTICE')
+if a.getprop_runtime:
+ from private_getprop_runtime import validate_getprop
+ getprop = validate_getprop(a.getprop_runtime, repo)
+ copy(a.getprop_runtime / 'getprop', 'bin/getprop').chmod(0o755)
+ copy(a.getprop_runtime / 'libc_bio.so.0', 'lib/private-getprop/libc_bio.so.0')
+ copy(a.getprop_runtime / 'NOTICE', 'share/licenses/private-getprop-NOTICE')
+ command_metadata['commands'].append('getprop')
+ command_metadata['getprop_sha256'] = getprop['binary_sha256']
+if 'private-pm/pm' in product_manifest['files']:
+ from command_runtime import validate_pm
+ pm = validate_pm(a.product / 'private-pm', repo)
+ assert pm['binary_sha256'] == product_manifest['files']['private-pm/pm']
+ copy(a.product / 'private-pm/pm', 'bin/pm').chmod(0o755)
+ copy(a.product / 'private-pm/manifest.json', 'share/build/private-pm/manifest.json')
+ command_metadata['commands'].append('pm')
+ command_metadata['pm_sha256'] = pm['binary_sha256']
+if command_metadata['commands']:
  metadata=json.loads((root/'runtime.json').read_text());metadata['private_commands']=command_metadata
  (root/'runtime.json').write_text(json.dumps(metadata,indent=2)+'\n')
 
 copy(repo/'native/webview/qt-helper/UPSTREAM.md','share/licenses/webview-UPSTREAM.md')
 if hardware:copy(repo/'native/hwui/UPSTREAM.md','share/licenses/hwui-UPSTREAM.md')
 copy(repo/'native/webview/qt-helper/include/wpe-input.h','share/licenses/wpe-input.h')
+write_receipt(root, receipt)
 # Normalize only our new component, never an existing phone/runtime directory.
 files={};symlinks={}
 for path in sorted(root.rglob('*')):

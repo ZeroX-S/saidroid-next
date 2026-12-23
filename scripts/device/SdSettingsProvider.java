@@ -13,9 +13,55 @@ import java.io.FileOutputStream;
 /** Runtime-local Android settings; never writes Sailfish system settings. */
 public final class SdSettingsProvider extends ContentProvider {
     private final HashMap<String,String> values=new HashMap<String,String>();
+    private final HashMap<String,String> persistedOverrides=new HashMap<String,String>();
     private boolean defaultsLoaded=false;
     private void putDefault(String key,String value){
         if(value!=null&&!values.containsKey(key))values.put(key,value);
+    }
+    private static File resolveAppSettingsOverrideFile(){
+        String dataDir=System.getenv("SAILDROID_DATA_DIR");
+        if(dataDir==null||dataDir.isEmpty())dataDir=System.getProperty("saidroid.data");
+        if(dataDir==null||dataDir.isEmpty())return null;
+        File base=new File(dataDir);
+        if(!base.isDirectory()||!base.canWrite())return null;
+        return new File(new File(base,".saildroid"),"settings-overrides.json");
+    }
+    private void loadPersistedOverridesLocked(){
+        File f=resolveAppSettingsOverrideFile();
+        if(f==null||!f.isFile()||f.length()>262144)return;
+        try{
+            byte[] raw=java.nio.file.Files.readAllBytes(f.toPath());
+            org.json.JSONObject obj=new org.json.JSONObject(new String(raw,java.nio.charset.StandardCharsets.UTF_8));
+            java.util.Iterator<String> keys=obj.keys();
+            while(keys.hasNext()){
+                String k=keys.next();
+                if(k==null||k.startsWith("_"))continue;
+                String v=obj.optString(k,null);
+                if(v!=null){
+                    values.put(k,v);
+                    persistedOverrides.put(k,v);
+                }
+            }
+        }catch(Throwable ignored){}
+    }
+    private void savePersistedOverridesLocked(){
+        File f=resolveAppSettingsOverrideFile();
+        if(f==null)return;
+        try{
+            File dir=f.getParentFile();
+            if(dir!=null&&!dir.isDirectory())dir.mkdirs();
+            org.json.JSONObject obj=new org.json.JSONObject();
+            for(java.util.Map.Entry<String,String> e:persistedOverrides.entrySet()){
+                if(e.getKey()!=null&&e.getValue()!=null)obj.put(e.getKey(),e.getValue());
+            }
+            byte[] payload=obj.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            File tmp=new File(dir,".settings-overrides.tmp."+android.os.Process.myPid());
+            try(FileOutputStream out=new FileOutputStream(tmp)){
+                out.write(payload);
+                out.getFD().sync();
+            }
+            if(!tmp.renameTo(f))tmp.delete();
+        }catch(Throwable ignored){}
     }
     private synchronized void ensureDefaults(){
         if(defaultsLoaded)return;
@@ -80,6 +126,7 @@ public final class SdSettingsProvider extends ContentProvider {
         putDefault("secure/location_mode","3");
         putDefault("secure/location_providers_allowed","gps,network");
         putDefault("secure/bluetooth_name",model);
+        loadPersistedOverridesLocked();
     }
     @Override public boolean onCreate(){
         ensureDefaults();
@@ -110,28 +157,48 @@ public final class SdSettingsProvider extends ContentProvider {
             return hex.toString();
         }catch(Exception failure){throw new IllegalStateException("Cannot derive per-app Android SSAID",failure);}
     }
+    private static String readHexSeedFile(File file){
+        if(file==null||!file.isFile()||!file.canRead())return null;
+        try(FileInputStream input=new FileInputStream(file)){
+            byte[] raw=new byte[32];
+            int off=0;
+            while(off<raw.length){
+                int n=input.read(raw,off,raw.length-off);
+                if(n<=0)break;
+                off+=n;
+            }
+            String s=new String(raw,0,Math.max(0,off),"US-ASCII").trim();
+            if(s.length()>=16){
+                String candidate=s.substring(0,16).toLowerCase(java.util.Locale.US);
+                boolean hexOk=true;
+                for(int i=0;i<16;i++){
+                    char c=candidate.charAt(i);
+                    if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))){hexOk=false;break;}
+                }
+                if(hexOk)return candidate;
+            }
+        }catch(Throwable ignored){}
+        return null;
+    }
     private String loadOrCreateDeviceSeed(){
         String seed=values.get("_seed/android_id");
         if(seed!=null)return seed;
         File dir=new File(System.getProperty("saidroid.settings.directory","/home/art/data/settings"));
         File file=new File(dir,"android-id");
+        // Fast read-only path: under Landlock, /home/art/data/settings is exposed read-only
+        // to untrusted apps and pre-populated by saildroid-host --session. Never open
+        // android-id.lock "rw" when android-id is already readable on disk.
+        seed=readHexSeedFile(file);
+        if(seed!=null){
+            values.put("_seed/android_id",seed);
+            return seed;
+        }
         File lockFile=new File(dir,"android-id.lock");
         try{
             dir.mkdirs();
             try(java.io.RandomAccessFile raf=new java.io.RandomAccessFile(lockFile,"rw");
                 java.nio.channels.FileLock flock=raf.getChannel().lock()){
-                if(file.isFile()){
-                    try(FileInputStream input=new FileInputStream(file)){
-                        byte[] raw=new byte[16];
-                        int off=0;
-                        while(off<16){
-                            int n=input.read(raw,off,16-off);
-                            if(n<=0)break;
-                            off+=n;
-                        }
-                        if(off==16)seed=new String(raw,"US-ASCII");
-                    }
-                }
+                seed=readHexSeedFile(file);
                 if(seed==null){
                     byte[] random=new byte[8];
                     new java.security.SecureRandom().nextBytes(random);
@@ -153,7 +220,33 @@ public final class SdSettingsProvider extends ContentProvider {
                 }
             }
             values.put("_seed/android_id",seed);return seed;
-        }catch(java.io.IOException failure){throw new IllegalStateException("Cannot persist Android runtime identity",failure);}
+        }catch(java.io.IOException readOnlySandbox){
+            // Fallback to per-app persistent seed if /home/art/data/settings is read-only and unseeded.
+            File overrideFile=resolveAppSettingsOverrideFile();
+            if(overrideFile!=null){
+                File appSeedFile=new File(overrideFile.getParentFile(),"android-id-seed");
+                seed=readHexSeedFile(appSeedFile);
+                if(seed==null){
+                    try{
+                        appSeedFile.getParentFile().mkdirs();
+                        byte[] random=new byte[8];
+                        new java.security.SecureRandom().nextBytes(random);
+                        StringBuilder text=new StringBuilder();
+                        for(byte b:random)text.append(String.format(java.util.Locale.US,"%02x",b&255));
+                        seed=text.toString();
+                        try(FileOutputStream output=new FileOutputStream(appSeedFile)){
+                            output.write(seed.getBytes("US-ASCII"));
+                            output.getFD().sync();
+                        }
+                    }catch(Throwable ignored){}
+                }
+                if(seed!=null){
+                    values.put("_seed/android_id",seed);
+                    return seed;
+                }
+            }
+            throw new IllegalStateException("Cannot persist Android runtime identity",readOnlySandbox);
+        }
     }
     private synchronized String get(String table,String name){
         ensureDefaults();
@@ -166,13 +259,23 @@ public final class SdSettingsProvider extends ContentProvider {
             values.put(cacheKey,scoped);
             return scoped;
         }
+        if(table.equals("global")&&name.equals("http_proxy")&&!persistedOverrides.containsKey("global/http_proxy")){
+            try{
+                String liveProxy=SdConnectivity.currentHttpProxyHostPort();
+                if(liveProxy!=null&&!liveProxy.isEmpty())return liveProxy;
+            }catch(Throwable ignored){}
+        }
         return values.get(table+"/"+name);
     }
     private void enforceWrite(){getContext().enforceCallingOrSelfPermission("android.permission.WRITE_SETTINGS","Writing Android runtime settings requires authorization");}
     @Override public synchronized Bundle call(String method,String argument,Bundle extras){
         if(method.startsWith("GET_")){Bundle result=new Bundle();result.putString("value",get(method.substring(4),argument));return result;}
-        if(method.startsWith("PUT_")){enforceWrite();String value=extras==null?null:extras.getString("value");String key=method.substring(4)+"/"+argument;String previous=value==null?values.remove(key):values.put(key,value);
-            if(!java.util.Objects.equals(previous,value))getContext().getContentResolver().notifyChange(Uri.parse("content://settings/"+key),null,false);
+        if(method.startsWith("PUT_")){enforceWrite();ensureDefaults();String value=extras==null?null:extras.getString("value");String key=method.substring(4)+"/"+argument;String previous=value==null?values.remove(key):values.put(key,value);
+            if(value==null)persistedOverrides.remove(key);else persistedOverrides.put(key,value);
+            if(!java.util.Objects.equals(previous,value)){
+                savePersistedOverridesLocked();
+                getContext().getContentResolver().notifyChange(Uri.parse("content://settings/"+key),null,false);
+            }
             return new Bundle();}
         throw new UnsupportedOperationException("Settings operation: "+method);
     }

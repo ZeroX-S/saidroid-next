@@ -320,6 +320,9 @@ Java_SdBridge_loadBionicLibrary(JNIEnv* env, jclass cls, jstring jpath, jstring 
                     (*env)->ReleaseStringUTFChars(env, jdirs, dirs);
                     return JNI_FALSE;
                 }
+                /* Publish the cold-start snapshot only after all live imports. */
+                int (*publish_prop)(void) = dlsym(RTLD_DEFAULT, "sd_prepare_runtime_build_prop");
+                if (publish_prop) (void)publish_prop();
                 fprintf(stderr, "SDBRIDGE private native font root=%s\n", g_system_root);
             }
         }
@@ -850,6 +853,75 @@ JNIEXPORT jlong JNICALL Java_SdBridge_lastThawMonoMs(JNIEnv *env, jclass cls) {
     (void)cls;
     int64_t (*fn)(void) = (int64_t (*)(void))dlsym(RTLD_DEFAULT, "sd_last_thaw_mono_ms");
     return fn ? (jlong)fn() : 0;
+}
+
+/* OpenJDK's File.list calls glibc directly. Keep its filename conversion and
+ * error handling, then apply the same four directory views as guest Bionic. */
+static jobjectArray (*original_list)(JNIEnv *, jobject, jobject);
+static unsigned (*listing_id)(const char *);
+static int (*listing_hidden)(unsigned, const char *);
+static jfieldID file_path;
+
+static jobjectArray guest_file_list(JNIEnv *env, jobject fs, jobject file) {
+    jobjectArray entries = original_list(env, fs, file);
+    if (!entries) return NULL;
+    jstring path = (*env)->GetObjectField(env, file, file_path);
+    if (!path) return NULL;
+    const char *dir = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!dir) return NULL;
+    unsigned id = listing_id(dir);
+    (*env)->ReleaseStringUTFChars(env, path, dir);
+    if (!id) return entries;
+    jsize count = (*env)->GetArrayLength(env, entries), kept = 0;
+    for (jsize i = 0; i < count; ++i) {
+        jstring name = (*env)->GetObjectArrayElement(env, entries, i);
+        if (!name) return NULL;
+        const char *str = (*env)->GetStringUTFChars(env, name, NULL);
+        if (!str) return NULL;
+        int hidden = listing_hidden(id, str);
+        (*env)->ReleaseStringUTFChars(env, name, str);
+        if (!hidden) {
+            if (kept != i) (*env)->SetObjectArrayElement(env, entries, kept, name);
+            ++kept;
+        }
+        (*env)->DeleteLocalRef(env, name);
+    }
+    if (kept == count) return entries;
+    jclass string = (*env)->FindClass(env, "java/lang/String");
+    if (!string) return NULL;
+    jobjectArray result = (*env)->NewObjectArray(env, kept, string, NULL);
+    if (!result) return NULL;
+    for (jsize i = 0; i < kept; ++i) {
+        jobject name = (*env)->GetObjectArrayElement(env, entries, i);
+        (*env)->SetObjectArrayElement(env, result, i, name);
+        (*env)->DeleteLocalRef(env, name);
+    }
+    return result;
+}
+
+static void install_guest_file_list(JNIEnv *env) {
+    void *jdk = dlopen("libopenjdk.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!jdk) return;
+    original_list = dlsym(jdk, "Java_java_io_UnixFileSystem_list0");
+    dlclose(jdk);
+    listing_id = dlsym(RTLD_DEFAULT, "sd_java_listing_id");
+    listing_hidden = dlsym(RTLD_DEFAULT, "sd_listing_hidden");
+    if (!original_list || !listing_id || !listing_hidden) return;
+    jclass file = (*env)->FindClass(env, "java/io/File");
+    if (!file) return;
+    file_path = (*env)->GetFieldID(env, file, "path", "Ljava/lang/String;");
+    if (!file_path) return;
+    jclass fs = (*env)->FindClass(env, "java/io/UnixFileSystem");
+    JNINativeMethod method = {"list0", "(Ljava/io/File;)[Ljava/lang/String;", guest_file_list};
+    if (fs) (*env)->RegisterNatives(env, fs, &method, 1);
+}
+
+JNIEXPORT jboolean JNICALL Java_SdBridge_enableJavaPathView(JNIEnv *env, jclass cls) {
+    (void)cls;
+    int (*enable)(void) = dlsym(RTLD_DEFAULT, "sd_enable_java_path_view");
+    if (!enable || !enable()) return JNI_FALSE;
+    install_guest_file_list(env);
+    return JNI_TRUE;
 }
 
 JNIEXPORT jboolean JNICALL Java_SdBridge_isPathSandboxAllowed(JNIEnv *env, jclass cls, jstring jpath, jboolean writeMode) {

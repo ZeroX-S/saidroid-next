@@ -15,14 +15,19 @@ public final class SdKeyguard implements InvocationHandler {
         throw new IllegalStateException("Unknown MCE lock state: "+state);
     }
     public static boolean secure(){
-        // Sailfish MCE reports lock mode, not credential provisioning; no Android keyguard credential is set here.
-        return false;
+        // Reflect biometric enrollment when Sailfish OS has enrolled fingerprints; never mutates host policy.
+        return SdFingerprintService.hasEnrolledFingerprintsQuiet();
     }
 
     @Override public Object invoke(Object proxy,Method method,Object[] args)throws Throwable{
         String name=method.getName();if(name.equals("asBinder"))return binder;if(name.equals("toString"))return "Sailfish keyguard state";if(name.equals("hashCode"))return System.identityHashCode(proxy);if(name.equals("equals"))return proxy==args[0];
         if(name.equals("isDeviceLocked")){if((Integer)args[0]!=android.os.Process.myUid()/100000)throw new SecurityException("Cross-user keyguard query unavailable");return locked();}
         if(name.equals("isDeviceSecure")){if((Integer)args[0]!=android.os.Process.myUid()/100000)throw new SecurityException("Cross-user keyguard query unavailable");return secure();}
+        if(name.equals("isTrustUsuallyManaged"))return Boolean.FALSE;
+        if(name.equals("reportUnlockAttempt")||name.equals("reportUnlockLockout")
+                ||name.equals("reportEnabledTrustAgentsChanged")||name.equals("registerTrustListener")
+                ||name.equals("unregisterTrustListener")||name.equals("reportKeyguardShowingChanged")
+                ||name.equals("unlockedByBiometricForUser")||name.equals("clearAllBiometricRecognized"))return null;
         throw SdRuntimeDiagnostics.unsupported("Sailfish trust service",method);
     }
 }

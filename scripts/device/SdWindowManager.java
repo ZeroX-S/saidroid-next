@@ -65,6 +65,26 @@ public final class SdWindowManager implements InvocationHandler {
         if(name.equals("isSafeModeEnabled"))return false;
         if(name.equals("isKeyguardLocked")||name.equals("inKeyguardRestrictedInputMode"))return SdKeyguard.locked();
         if(name.equals("isKeyguardSecure"))return SdKeyguard.secure();
+        if(name.equals("dismissKeyguard")){
+            Object cb=(a!=null&&a.length>0)?a[0]:null;
+            if(cb!=null){
+                try{
+                    String cbMethod=SdKeyguard.locked()?"onDismissCancelled":"onDismissSucceeded";
+                    cb.getClass().getMethod(cbMethod).invoke(cb);
+                }catch(Throwable ignored){}
+            }
+            return null;
+        }
+        if(name.equals("exitKeyguardSecurely")){
+            Object cb=(a!=null&&a.length>0)?a[0]:null;
+            if(cb!=null){
+                try{
+                    cb.getClass().getMethod("onKeyguardExitResult",boolean.class).invoke(cb,!SdKeyguard.locked());
+                }catch(Throwable ignored){}
+            }
+            return null;
+        }
+        if(name.equals("disableKeyguard")||name.equals("reenableKeyguard"))return null;
         if(name.equals("getRotation")||name.equals("getDefaultDisplayRotation"))return SdDisplayShim.ROTATION;
         if(name.equals("isRotationFrozen"))return false;
         if(name.equals("watchRotation")){
