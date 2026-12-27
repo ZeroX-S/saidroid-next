@@ -6,13 +6,16 @@ Never run this against an installed release or overwrite an existing seal.
 """
 from pathlib import Path
 import argparse,hashlib,json,os,platform,re,stat,subprocess,sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rpm_policy
 p=argparse.ArgumentParser();p.add_argument('--root',type=Path,required=True);p.add_argument('--release-id',required=True);a=p.parse_args()
 assert platform.system()=='Linux' and 'sailfishos' not in Path('/etc/os-release').read_text().lower()
 root=a.root.resolve();assert not str(root).startswith(('/opt/saildroid/releases/','/home/art/releases/'));assert re.fullmatch('[a-z0-9][a-z0-9.-]{0,100}',a.release_id)
 target=root/'share/packaging/activation-manifest.json';assert not target.exists() and not target.is_symlink();assert(root/'bin/saildroid-setup').is_file()and(root/'share/packaging/setup-registry.jar').is_file();target.parent.mkdir(parents=True,exist_ok=True)
-api=json.loads((root/'runtime.json').read_text())['api'];assert api == 28
-subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'api28/prepare-core-linker.py'),
-                '--root', str(root), '--release-id', a.release_id, '--check'], check=True)
+api=json.loads((root/'runtime.json').read_text())['api'];assert api in rpm_policy.SUPPORTED_APIS
+if api == 28:
+    subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'api28/prepare-core-linker.py'),
+                    '--root', str(root), '--release-id', a.release_id, '--check'], check=True)
 files={};links={};directories=[]
 def sha(p):
  h=hashlib.sha256()
@@ -25,6 +28,7 @@ for p in sorted(root.rglob('*')):
  elif p.is_dir():assert stat.S_IMODE(p.stat().st_mode)==0o755;directories.append(relative)
  else:
   mode=stat.S_IMODE(p.stat().st_mode);assert p.is_file()and not(mode&0o7022);files[relative]=dict(sha256=sha(p),size=p.stat().st_size,mode=mode)
+rpm_policy.audit_zero_scripts(root, files)
 receipt = root / 'share/build/product-inputs.json'
 if receipt.is_file():
     product = json.loads(receipt.read_text())

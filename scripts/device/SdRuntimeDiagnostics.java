@@ -443,6 +443,10 @@ public final class SdRuntimeDiagnostics {
                         String key = payload.substring("notif_click:".length());
                         Class<?> cls = Class.forName("SdNotificationPolicy");
                         cls.getMethod("onHostNotificationClicked", String.class).invoke(null, key);
+                    } else if (payload.startsWith("notif_dismissed:")) {
+                        String key = payload.substring("notif_dismissed:".length());
+                        Class<?> cls = Class.forName("SdNotificationPolicy");
+                        cls.getMethod("onHostNotificationDismissed", String.class).invoke(null, key);
                     } else if (payload.startsWith("cross_intent:")) {
                         String token = payload.substring("cross_intent:".length());
                         Class<?> cls = Class.forName("SdExternalIntents");

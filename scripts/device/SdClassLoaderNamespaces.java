@@ -44,6 +44,33 @@ public final class SdClassLoaderNamespaces {
                 java.nio.file.Files.isSameFile(data.toPath(), backing.toPath()) ? backing : null;
     }
 
+    private static File backingNative(File natDir) throws java.io.IOException {
+        String pkg = System.getProperty("saidroid.package", "");
+        if (pkg.isEmpty() || !natDir.getPath().equals("/data/app/" + pkg + "-1/lib/arm64"))
+            return null;
+        File flat = new File("/home/art/apps/" + pkg, "base.apk");
+        if (!flat.isFile()) return null;
+        File verDir = flat.getCanonicalFile().getParentFile();
+        if (verDir == null) return null;
+        File backing = new File(verDir, "lib");
+        return backing.isDirectory() && backing.equals(backing.getCanonicalFile()) &&
+                java.nio.file.Files.isSameFile(natDir.toPath(), backing.toPath()) ? backing : null;
+    }
+
+    private static File backingArchive(File archive) throws java.io.IOException {
+        String pkg = System.getProperty("saidroid.package", "");
+        if (pkg.isEmpty() || !("/data/app/" + pkg + "-1").equals(archive.getParent()))
+            return null;
+        File flat = new File("/home/art/apps/" + pkg, "base.apk");
+        if (!flat.isFile()) return null;
+        File verDir = flat.getCanonicalFile().getParentFile();
+        if (verDir == null) return null;
+        File backing = "base.apk".equals(archive.getName()) ? flat.getCanonicalFile()
+                : new File(verDir, archive.getName()).getCanonicalFile();
+        return backing.isFile() && java.nio.file.Files.isSameFile(archive.toPath(), backing.toPath())
+                ? backing : null;
+    }
+
     public static void allowApplicationPaths(String dataDir, String deviceProtectedDir,
             String nativeLibraryDir, String sourceDir, String[] splitSourceDirs) throws java.io.IOException {
         synchronized (BOUNDS_LOCK) {
@@ -58,13 +85,26 @@ public final class SdClassLoaderNamespaces {
             }
             if (deviceProtectedDir != null && !deviceProtectedDir.isEmpty())
                 dataSet.add(new File(deviceProtectedDir).getCanonicalPath());
-            if (nativeLibraryDir != null && !nativeLibraryDir.isEmpty())
-                nativeSet.add(new File(nativeLibraryDir).getCanonicalPath());
-            if (sourceDir != null && !sourceDir.isEmpty())
-                archiveSet.add(new File(sourceDir).getCanonicalPath());
+            if (nativeLibraryDir != null && !nativeLibraryDir.isEmpty()) {
+                File nat = new File(nativeLibraryDir).getCanonicalFile();
+                nativeSet.add(nat.getPath());
+                File backing = backingNative(nat);
+                if (backing != null) nativeSet.add(backing.getPath());
+            }
+            if (sourceDir != null && !sourceDir.isEmpty()) {
+                File src = new File(sourceDir).getCanonicalFile();
+                archiveSet.add(src.getPath());
+                File backing = backingArchive(src);
+                if (backing != null) archiveSet.add(backing.getPath());
+            }
             if (splitSourceDirs != null) {
                 for (String split : splitSourceDirs) {
-                    if (split != null && !split.isEmpty()) archiveSet.add(new File(split).getCanonicalPath());
+                    if (split != null && !split.isEmpty()) {
+                        File sp = new File(split).getCanonicalFile();
+                        archiveSet.add(sp.getPath());
+                        File backing = backingArchive(sp);
+                        if (backing != null) archiveSet.add(backing.getPath());
+                    }
                 }
             }
             allowedDataRoots = Collections.unmodifiableList(new ArrayList<String>(dataSet));

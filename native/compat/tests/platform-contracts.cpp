@@ -175,6 +175,20 @@ static void check_mount_tables() {
         for (auto entry : {std::pair{"/vendor", " /vendor "}, {"/storage/emulated/0", " /storage/emulated "}})
             assert((result.find(entry.second) != std::string::npos) == !access(entry.first, F_OK));
     }
+    /* /etc/mtab must also pass through /proc/mounts filtering */
+    std::string mtab_raw = "proc /proc proc rw 0 0\n"
+                           "/dev/mapper/sailfish-root / ext4 rw 0 0\n"
+                           "tmpfs /proc/version tmpfs ro 0 0\n";
+    int mfd = memfd_create("mtab-table", MFD_CLOEXEC);
+    assert(mfd >= 0 && write(mfd, mtab_raw.data(), mtab_raw.size()) == (ssize_t)mtab_raw.size());
+    assert(lseek(mfd, 0, SEEK_SET) == 0);
+    int mview = sd_maybe_filter_proc_mounts_openat(AT_FDCWD, "/etc/mtab", O_RDONLY, mfd);
+    assert(mview >= 0);
+    auto mres = contents(mview);
+    close(mview);
+    assert(mres.find("sailfish-root") == std::string::npos);
+    assert(mres.find("/proc/version") == std::string::npos);
+    assert(mres.find("/system ext4 ro,") != std::string::npos);
 }
 
 static void check_binder_targets() {
@@ -186,6 +200,12 @@ static void check_binder_targets() {
         raw = std::string("/home/art/runtime/binder/") + name;
         clean = sd_sanitize_fd_readlink_target(raw.data(), raw.size());
         assert(clean && std::string(clean) == std::string("/dev/") + name);
+    }
+    for (auto hidden : {"/home/art/data/logs/native-app.log",
+                        "/opt/saildroid/releases/0.4.4/etc/linker-config",
+                        "/home/art/runtime/linker-config"}) {
+        auto clean = sd_sanitize_fd_readlink_target(hidden, strlen(hidden));
+        assert(clean && std::string(clean) == "/dev/null");
     }
     for (auto path : {"/binderfs/binder-control", "/binderfs/sub/binder", "/dev/hwbinder",
                       "/tmp/notbinderfs/binder", "/binderfs/features/oneway_spam_detection"})

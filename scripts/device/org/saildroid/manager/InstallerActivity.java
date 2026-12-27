@@ -60,6 +60,7 @@ import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -1239,6 +1240,19 @@ public final class InstallerActivity extends Activity {
         String aotBadge = snap != null ? snap.aotBadge : CompatStatusProbe.appAotBadge(app);
         addChip(chips, aotBadge, aotReady ? M3_OK_BG : M3_WARN_BG, aotReady ? M3_OK_FG : M3_WARN_FG);
 
+        JSONObject apiPolicy = (cachedData != null && cachedData.report != null)
+                ? cachedData.report.apiPolicy : null;
+        if (apiPolicy != null) {
+            JSONObject perApp = apiPolicy.optJSONObject("per_app");
+            int effGlobal = apiPolicy.optInt("effective_global_api", 28);
+            boolean pinned = perApp != null && perApp.has(pkg);
+            int appApi = pinned ? perApp.optInt(pkg, effGlobal) : effGlobal;
+            addChip(chips,
+                    (pinned ? "固定 API " : "API ") + appApi,
+                    pinned ? M3_INFO_BG : M3_NEUTRAL_BG,
+                    pinned ? M3_INFO_FG : M3_NEUTRAL_FG);
+        }
+
         if (snap != null && snap.runBadge != null) {
             int bg = snap.runLevel == -2 ? M3_INFO_BG
                     : (snap.runLevel == -1 ? M3_NEUTRAL_BG : M3_WARN_BG);
@@ -1353,6 +1367,7 @@ public final class InstallerActivity extends Activity {
         final boolean notifOn = snap != null ? snap.notificationsEnabled : readAppNotificationsEnabled(app);
 
         final String[] items = new String[]{
+                "切换运行 API 档位 (28 / 33 / 35)",
                 "强制停止运行",
                 "清理应用缓存",
                 "查看诊断与崩溃日志",
@@ -1369,14 +1384,16 @@ public final class InstallerActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         if (which == 0) {
-                            forceStopApp(pkg, label);
+                            showAppApiSelectorDialog(pkg, label);
                         } else if (which == 1) {
-                            clearAppCache(app, label);
+                            forceStopApp(pkg, label);
                         } else if (which == 2) {
-                            showAppDiagnosticLogs(app, label);
+                            clearAppCache(app, label);
                         } else if (which == 3) {
-                            compileSingleAppAot(pkg, label);
+                            showAppDiagnosticLogs(app, label);
                         } else if (which == 4) {
+                            compileSingleAppAot(pkg, label);
+                        } else if (which == 5) {
                             boolean next = !notifOn;
                             if (writeAppNotificationsEnabled(app, next)) {
                                 updateCachedAppPermSnapshot(pkg, null, Boolean.valueOf(next));
@@ -1387,11 +1404,64 @@ public final class InstallerActivity extends Activity {
                             } else {
                                 Toast.makeText(InstallerActivity.this, "无法写入通知策略文件", Toast.LENGTH_SHORT).show();
                             }
-                        } else if (which == 5) {
-                            openPermissionsSubpage(app);
                         } else if (which == 6) {
+                            openPermissionsSubpage(app);
+                        } else if (which == 7) {
                             confirmUninstall(pkg, label);
                         }
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showAppApiSelectorDialog(final String pkg, final String label) {
+        JSONObject pol = (cachedData != null && cachedData.report != null)
+                ? cachedData.report.apiPolicy : null;
+        int effGlobal = pol != null ? pol.optInt("effective_global_api", 28) : 28;
+        JSONObject perApp = pol != null ? pol.optJSONObject("per_app") : null;
+        int currentOverride = (perApp != null && perApp.has(pkg)) ? perApp.optInt(pkg, 0) : 0;
+
+        final String[] options = new String[]{
+                (currentOverride == 0 ? "● " : "") + "跟随全局默认 (当前 API " + effGlobal + ")",
+                (currentOverride == 28 ? "● " : "") + "API 28 · Android 9 (轻量进程，零后台常驻)",
+                (currentOverride == 33 ? "● " : "") + "API 33 · Android 13 (原生容器槽位)",
+                (currentOverride == 35 ? "● " : "") + "API 35 · Android 15 (原生容器槽位)"
+        };
+        final String[] values = new String[]{"auto", "28", "33", "35"};
+
+        dismissActiveDialog();
+        activeDialog = new AlertDialog.Builder(this)
+                .setTitle(label + " · 运行 API 档位")
+                .setItems(options, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, final int which) {
+                        final String chosen = values[which];
+                        bgExecutor.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                final String raw = NativeHost.setAppApiOverrideSafe(pkg, chosen);
+                                postSafe(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        boolean ok = false;
+                                        String msg = "切换失败";
+                                        if (raw != null && !raw.isEmpty()) {
+                                            try {
+                                                JSONObject res = new JSONObject(raw);
+                                                ok = res.optBoolean("ok", false);
+                                                msg = res.optString("detail", ok ? "已切换" : "切换失败");
+                                            } catch (Throwable ignored) {
+                                            }
+                                        }
+                                        Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_LONG).show();
+                                        if (ok) {
+                                            requestDashboardRefresh(false);
+                                        }
+                                    }
+                                });
+                            }
+                        });
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -1769,8 +1839,190 @@ public final class InstallerActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
-    // Tab 2: 优化 (AOT Compilation + Memory & Background Session Control)
+    // Tab 2: 优化 (Multi-API Engine + AOT Compilation + Memory Control)
     // -------------------------------------------------------------------------
+
+    private void renderMultiApiEngineCard(LinearLayout body, CompatStatusProbe.Report report) {
+        JSONObject pol = report != null ? report.apiPolicy : null;
+        LinearLayout apiCard = m3Card();
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(labelView("多 API 运行时引擎", 16f, M3_ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        int effGlobal = pol != null ? pol.optInt("effective_global_api", 28) : 28;
+        int recApi = pol != null ? pol.optInt("recommended_api", 28) : 28;
+        String globalMode = pol != null ? pol.optString("global_mode", "auto") : "auto";
+        head.addView(semanticPill("当前 API " + effGlobal, CompatStatusProbe.LEVEL_OK));
+        apiCard.addView(head);
+
+        String kernelInfo = "宿主机原生 SFOS 接口";
+        if (pol != null && pol.optJSONObject("kernel") != null) {
+            JSONObject k = pol.optJSONObject("kernel");
+            kernelInfo = "内核 " + k.optString("release", "Linux")
+                    + " · binderfs:" + (k.optBoolean("binderfs", false) ? "就绪" : "无")
+                    + " · Cgroup v2:" + (k.optBoolean("cgroup_v2", false) ? "就绪" : "无")
+                    + " · 推荐 API " + recApi;
+        }
+        TextView sub = labelView(kernelInfo, 12.5f, M3_ON_SURFACE_VARIANT, false);
+        sub.setPadding(0, dp(6), 0, dp(10));
+        apiCard.addView(sub);
+
+        HorizontalScrollView modeScroll = new HorizontalScrollView(this);
+        modeScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        final String[] labels = new String[]{"自动匹配", "API 28 (轻量)", "API 33", "API 35"};
+        final String[] modes = new String[]{"auto", "manual", "manual", "manual"};
+        final int[] apis = new int[]{recApi, 28, 33, 35};
+        for (int i = 0; i < labels.length; i++) {
+            final String targetMode = modes[i];
+            final int targetApi = apis[i];
+            boolean selected = ("auto".equals(targetMode) && "auto".equals(globalMode))
+                    || ("manual".equals(targetMode) && "manual".equals(globalMode)
+                        && effGlobal == targetApi);
+            TextView chip = labelView(labels[i], 12.5f,
+                    selected ? M3_ON_PRIMARY : M3_PRIMARY, true);
+            chip.setBackground(stateBg(
+                    selected ? M3_PRIMARY : M3_SECONDARY_CONTAINER,
+                    selected ? M3_PRIMARY_PRESSED : M3_SECONDARY_PRESSED,
+                    14, 0, 0));
+            chip.setPadding(dp(12), dp(7), dp(12), dp(7));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i > 0) clp.leftMargin = dp(8);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    applyGlobalApiPolicy(targetMode, targetApi);
+                }
+            });
+            modeRow.addView(chip, clp);
+        }
+        modeScroll.addView(modeRow);
+        apiCard.addView(modeScroll);
+
+        JSONArray slots = pol != null ? pol.optJSONArray("slots") : null;
+        if (slots != null && slots.length() > 0) {
+            View div = hairline(M3_SURFACE_LOW);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            dlp.topMargin = dp(10);
+            dlp.bottomMargin = dp(6);
+            apiCard.addView(div, dlp);
+
+            for (int i = 0; i < slots.length(); i++) {
+                final JSONObject s = slots.optJSONObject(i);
+                if (s == null) continue;
+                final String slotId = s.optString("slot_id", "api28");
+                final int sApi = s.optInt("api", 28);
+                final boolean eligible = s.optBoolean("kernel_eligible", false);
+                final boolean installed = s.optBoolean("installed", false);
+                final boolean running = s.optBoolean("running", false);
+                final String blockReason = s.optString("block_reason", "");
+
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(0, dp(6), 0, dp(6));
+
+                LinearLayout infoCol = new LinearLayout(this);
+                infoCol.setOrientation(LinearLayout.VERTICAL);
+                infoCol.addView(labelView("API " + sApi + " · " + s.optString("android_name", slotId),
+                        13.5f, M3_ON_SURFACE, true));
+                String detailLine;
+                if (!eligible) {
+                    detailLine = "不可用: " + blockReason;
+                } else if (!installed) {
+                    detailLine = "内核已满足条件 · 尚未安装 saildroid-slot-" + slotId + " 槽位包";
+                } else if (sApi == 28) {
+                    detailLine = "内置轻量槽位 · 按需启动，后台零常驻";
+                } else {
+                    detailLine = running ? "原生容器运行中 · 可随时停止释放内存" : "原生容器已安装 · 待命";
+                }
+                infoCol.addView(labelView(detailLine, 11.5f, M3_ON_SURFACE_VARIANT, false));
+                row.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                if (sApi != 28 && eligible && installed) {
+                    final String action = running ? "stop" : "start";
+                    TextView ctlChip = labelView(running ? "停止" : "启动", 12f,
+                            running ? M3_WARN_FG : M3_PRIMARY, true);
+                    ctlChip.setBackground(stateBg(
+                            running ? M3_WARN_BG : M3_SECONDARY_CONTAINER,
+                            M3_PRESS_LIGHT, 12, 0, 0));
+                    ctlChip.setPadding(dp(11), dp(5), dp(11), dp(5));
+                    ctlChip.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            controlSlotAsync(slotId, action);
+                        }
+                    });
+                    row.addView(ctlChip);
+                } else {
+                    int lvl = !eligible ? CompatStatusProbe.LEVEL_ERR
+                            : (installed ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN);
+                    String badge = !eligible ? "受限" : (installed ? "就绪" : "未安装");
+                    row.addView(semanticPill(badge, lvl));
+                }
+                apiCard.addView(row);
+            }
+        }
+        addSpaced(body, apiCard, 12);
+    }
+
+    private void applyGlobalApiPolicy(final String mode, final int api) {
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final String raw = NativeHost.setGlobalApiPolicySafe(mode, api);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean ok = false;
+                        String msg = "切换失败";
+                        if (raw != null && !raw.isEmpty()) {
+                            try {
+                                JSONObject res = new JSONObject(raw);
+                                ok = res.optBoolean("ok", false);
+                                msg = res.optString("detail", ok ? "已切换" : "切换失败");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_LONG).show();
+                        if (ok) requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
+    }
+
+    private void controlSlotAsync(final String slotId, final String action) {
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final String raw = NativeHost.controlRuntimeSlotSafe(slotId, action);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean ok = false;
+                        String msg = "操作失败";
+                        if (raw != null && !raw.isEmpty()) {
+                            try {
+                                JSONObject res = new JSONObject(raw);
+                                ok = res.optBoolean("ok", false);
+                                msg = res.optString("detail", ok ? "已完成" : "操作失败");
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_LONG).show();
+                        if (ok) requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
+    }
 
     private void renderOptimizeTab(LinearLayout body) {
         if (cachedData == null && initialLoading) {
@@ -1779,6 +2031,9 @@ public final class InstallerActivity extends Activity {
         }
         List<JSONObject> apps = cachedData != null ? cachedData.apps : Collections.<JSONObject>emptyList();
         CompatStatusProbe.Report report = cachedData != null ? cachedData.report : null;
+
+        // Card 0: Multi-API Runtime Engine Switcher (API 28 / 33 / 35)
+        renderMultiApiEngineCard(body, report);
 
         // Card 1: Memory & 3-Tier Background Guard
         LinearLayout memCard = m3Card();
@@ -2707,7 +2962,11 @@ public final class InstallerActivity extends Activity {
     private static File notificationPolicyFile(JSONObject app) {
         String dataPath = app.optString("data", "");
         if (dataPath.isEmpty()) return null;
-        return new File(new File(dataPath, "files/saildroid-notification-policy"), "policy.properties");
+        File legacyDir = new File(dataPath, "files/saildroid-notification-policy");
+        if (legacyDir.isDirectory()) {
+            return new File(legacyDir, "policy.properties");
+        }
+        return new File(new File(dataPath, "device-protected/notification-policy"), "policy.properties");
     }
 
     private static boolean readAppNotificationsEnabled(JSONObject app) {

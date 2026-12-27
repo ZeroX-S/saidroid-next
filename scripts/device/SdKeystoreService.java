@@ -466,41 +466,182 @@ public final class SdKeystoreService extends IKeystoreService.Stub {
         return bos.toByteArray();
     }
 
+    private static volatile String cachedAttestPkg;
+    private static volatile byte[] cachedAttestAppId;
+
+    private static int compareDerUnsigned(byte[] a, byte[] b) {
+        int min = Math.min(a.length, b.length);
+        for (int i = 0; i < min; i++) {
+            int va = a[i] & 0xff;
+            int vb = b[i] & 0xff;
+            if (va != vb) return va - vb;
+        }
+        return a.length - b.length;
+    }
+
+    private static byte[] extractSignatureBytes(android.content.pm.Signature sig) {
+        if (sig == null) return null;
+        try {
+            return sig.toByteArray();
+        } catch (LinkageError hostJvmFallback) {
+            // Android's compiled Signature.toByteArray() invokes ART's specialized
+            // System.arraycopy(byte[],int,byte[],int,int) overload, which throws
+            // NoSuchMethodError when contract tests run on standard OpenJDK.
+            try {
+                Field f = android.content.pm.Signature.class.getDeclaredField("mSignature");
+                f.setAccessible(true);
+                byte[] raw = (byte[]) f.get(sig);
+                return raw != null ? raw.clone() : null;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
+
     private static byte[] buildDefaultAttestationAppId() {
         try {
             String pkg = System.getProperty("saidroid.package", "");
-            if (pkg == null || pkg.isEmpty()) pkg = "android";
-            byte[] pkgBytes = pkg.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            long versionCode = 1L;
+            long versionCode = 0L;
+            boolean haveRealApkMeta = false;
+            List<byte[]> certBlobs = new ArrayList<byte[]>(2);
+
             try {
-                String vc = System.getProperty("saidroid.version.code", "1");
-                if (vc != null && !vc.isEmpty()) versionCode = Math.max(1L, Long.parseLong(vc));
+                Class<?> apkCls = Class.forName("SdApkPackage");
+                java.lang.reflect.Method pmMethod = apkCls.getMethod("packageInfo", int.class);
+                Object rawInfo = pmMethod.invoke(
+                        null, Integer.valueOf(android.content.pm.PackageManager.GET_SIGNATURES));
+                if (rawInfo instanceof android.content.pm.PackageInfo) {
+                    android.content.pm.PackageInfo pi = (android.content.pm.PackageInfo) rawInfo;
+                    if (pi.packageName != null && !pi.packageName.isEmpty()) {
+                        pkg = pi.packageName;
+                    }
+                    long piVer = pi.getLongVersionCode();
+                    if (piVer != 0L) {
+                        versionCode = piVer;
+                    } else if (pi.versionCode != 0) {
+                        versionCode = pi.versionCode;
+                    }
+                    if (pi.signatures != null && pi.signatures.length > 0) {
+                        for (android.content.pm.Signature sig : pi.signatures) {
+                            byte[] raw = extractSignatureBytes(sig);
+                            if (raw != null && raw.length > 0) {
+                                certBlobs.add(raw);
+                            }
+                        }
+                        haveRealApkMeta = !certBlobs.isEmpty();
+                    }
+                }
             } catch (Throwable ignored) {
             }
-            byte[] verInt = new BigInteger(Long.toString(versionCode)).toByteArray();
-            byte[] pkgInfo = new byte[derTlv(0x04, pkgBytes).length + derTlv(0x02, verInt).length];
+
+            if (pkg == null || pkg.isEmpty()) pkg = "android";
+            if (haveRealApkMeta && versionCode > 0L) {
+                byte[] hit = cachedAttestAppId;
+                if (hit != null && pkg.equals(cachedAttestPkg)) {
+                    return hit;
+                }
+            }
+            if (versionCode <= 0L) {
+                versionCode = 1L;
+                try {
+                    String vc = System.getProperty("saidroid.version.code", "1");
+                    if (vc != null && !vc.isEmpty()) versionCode = Math.max(1L, Long.parseLong(vc));
+                } catch (Throwable ignored) {
+                }
+            }
+
+            byte[] pkgBytes = pkg.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] verInt = BigInteger.valueOf(versionCode).toByteArray();
             byte[] p1 = derTlv(0x04, pkgBytes);
             byte[] p2 = derTlv(0x02, verInt);
+            byte[] pkgInfo = new byte[p1.length + p2.length];
             System.arraycopy(p1, 0, pkgInfo, 0, p1.length);
             System.arraycopy(p2, 0, pkgInfo, p1.length, p2.length);
             byte[] pkgSet = derTlv(0x31, derTlv(0x30, pkgInfo));
+
             java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] sigDigest = sha.digest(pkgBytes);
-            byte[] sigSet = derTlv(0x31, derTlv(0x04, sigDigest));
+            List<byte[]> derSigElements = new ArrayList<byte[]>(Math.max(1, certBlobs.size()));
+            if (!certBlobs.isEmpty()) {
+                for (byte[] cert : certBlobs) {
+                    sha.reset();
+                    byte[] elem = derTlv(0x04, sha.digest(cert));
+                    boolean dup = false;
+                    for (byte[] existing : derSigElements) {
+                        if (java.util.Arrays.equals(existing, elem)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) derSigElements.add(elem);
+                }
+                java.util.Collections.sort(derSigElements, new java.util.Comparator<byte[]>() {
+                    @Override public int compare(byte[] a, byte[] b) {
+                        return compareDerUnsigned(a, b);
+                    }
+                });
+            } else {
+                derSigElements.add(derTlv(0x04, sha.digest(pkgBytes)));
+            }
+
+            int sigSetBodyLen = 0;
+            for (byte[] elem : derSigElements) sigSetBodyLen += elem.length;
+            byte[] sigSetBody = new byte[sigSetBodyLen];
+            int pos = 0;
+            for (byte[] elem : derSigElements) {
+                System.arraycopy(elem, 0, sigSetBody, pos, elem.length);
+                pos += elem.length;
+            }
+            byte[] sigSet = derTlv(0x31, sigSetBody);
+
             byte[] seqBody = new byte[pkgSet.length + sigSet.length];
             System.arraycopy(pkgSet, 0, seqBody, 0, pkgSet.length);
             System.arraycopy(sigSet, 0, seqBody, pkgSet.length, sigSet.length);
-            return derTlv(0x30, seqBody);
+            byte[] encoded = derTlv(0x30, seqBody);
+            if (haveRealApkMeta) {
+                cachedAttestPkg = pkg;
+                cachedAttestAppId = encoded;
+            }
+            return encoded;
         } catch (Throwable ignored) {
             return new byte[0];
         }
     }
 
+    private static final int KM_TAG_ATTESTATION_CHALLENGE = KeymasterDefs.KM_BYTES | 708;
     private static final int KM_TAG_ATTESTATION_APPLICATION_ID = KeymasterDefs.KM_BYTES | 709;
+    private static final int KM_TAG_ATTESTATION_ID_BRAND = KeymasterDefs.KM_BYTES | 710;
+    private static final int KM_TAG_ATTESTATION_ID_MODEL = KeymasterDefs.KM_BYTES | 717;
+    private static final int KM_TAG_ATTESTATION_ID_SECOND_IMEI = KeymasterDefs.KM_BYTES | 723;
+
+    private static boolean hasDeviceIdAttestationTag(int[] tags) {
+        if (tags == null) return false;
+        for (int tag : tags) {
+            if ((tag >= KM_TAG_ATTESTATION_ID_BRAND && tag <= KM_TAG_ATTESTATION_ID_MODEL)
+                    || tag == KM_TAG_ATTESTATION_ID_SECOND_IMEI) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     @Override public int attestKey(String alias, KeymasterArguments params, KeymasterCertificateChain outChain) {
         if (!ensureInitialized() || alias == null || outChain == null) return KeyStore.SYSTEM_ERROR;
         KeymasterArguments effective = params != null ? params : new KeymasterArguments();
+        byte[] challenge = effective.getBytes(KM_TAG_ATTESTATION_CHALLENGE, null);
+        if (challenge == null || challenge.length > 128) {
+            return KeymasterDefs.KM_ERROR_INVALID_ARGUMENT;
+        }
+        FlatTags checkTags = flatten(effective);
+        if (hasDeviceIdAttestationTag(checkTags.tags)) {
+            return KeyStore.CANNOT_ATTEST_IDS;
+        }
+        // Without a hardware-provisioned TEE/StrongBox keybox (is_hardware_backed() == 0),
+        // real non-emulator Android 9 devices return KM_ERROR_UNIMPLEMENTED (-100) rather than
+        // emitting AOSP's emulator-only software attestation chain (whose intermediate EC cert
+        // expired in Jan 2026). Software attestation remains opt-in for DER contract tests.
+        if (!Boolean.getBoolean("saildroid.keystore.software_attestation")) {
+            return KeymasterDefs.KM_ERROR_UNIMPLEMENTED;
+        }
         if (effective.getBytes(KM_TAG_ATTESTATION_APPLICATION_ID, null) == null) {
             byte[] appId = buildDefaultAttestationAppId();
             if (appId.length > 0) {

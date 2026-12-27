@@ -26,6 +26,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -536,7 +537,7 @@ static int sd_guest_inline_path_deny_errno(const char *norm, size_t norm_len,
         case SYS_faccessat:
         case SYS_faccessat2:
             return (call->args[2] & (R_OK | W_OK)) ? EACCES : 0;
-        case SYS_openat:
+        default:
             return EACCES;
         }
     }
@@ -544,6 +545,9 @@ static int sd_guest_inline_path_deny_errno(const char *norm, size_t norm_len,
         return EACCES;
     }
     if (norm_len == 31 && memcmp(norm, "/sys/devices/soc0/serial_number", 31) == 0) {
+        return EACCES;
+    }
+    if (sd_is_restricted_dm_sysfs_path(norm, norm_len)) {
         return EACCES;
     }
     if (sd_path_eq_or_under(norm, norm_len, "/dev/__properties__", 19)) {
@@ -838,6 +842,33 @@ static int sd_ashmem_response(int nfd, const struct seccomp_notif *req, int *err
 }
 
 /* Return a local fd to inject, or -1 with a complete reply in resp. */
+static int sd_check_remote_special_path(pid_t target_pid, pid_t tid,
+                                        const struct seccomp_data *call,
+                                        const char *norm, size_t len) {
+    int err = sd_guest_inline_path_deny_errno(norm, len, call, 1, target_pid, tid);
+    if (err) return err;
+    err = sd_sandbox_shared_no_special_async(norm, len);
+    if (err) return err;
+    const char *slash = (const char *)memrchr(norm, '/', len);
+    if (slash && slash > norm) {
+        char parent[PATH_MAX], resolved[PATH_MAX], full[PATH_MAX];
+        size_t plen = (size_t)(slash - norm);
+        if (plen < sizeof(parent)) {
+            memcpy(parent, norm, plen);
+            parent[plen] = '\0';
+            if (realpath(parent, resolved) != NULL) {
+                int n = snprintf(full, sizeof(full), "%s/%s", resolved, slash + 1);
+                if (n <= 0 || (size_t)n >= sizeof(full)) return EACCES;
+                err = sd_guest_inline_path_deny_errno(full, (size_t)n, call, 1, target_pid, tid);
+                if (err) return err;
+                err = sd_sandbox_shared_no_special_async(full, (size_t)n);
+                if (err) return err;
+            }
+        }
+    }
+    return 0;
+}
+
 static int sd_handle_notification(int nfd, pid_t target_pid, const struct seccomp_notif *req,
                                   struct seccomp_notif_resp *resp) {
     int nr = req->data.nr;
@@ -871,6 +902,69 @@ static int sd_handle_notification(int nfd, pid_t target_pid, const struct seccom
         return -1;
     }
 #endif
+    if (nr == SYS_bind) {
+        const size_t sun_off = offsetof(struct sockaddr_un, sun_path);
+        size_t addrlen = (size_t)(uint32_t)args[2];
+        if (!args[1] || addrlen <= sun_off) {
+            resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            return -1;
+        }
+        size_t copy_len = addrlen < sizeof(struct sockaddr_un) ? addrlen : sizeof(struct sockaddr_un);
+        struct sockaddr_un un;
+        memset(&un, 0, sizeof(un));
+        if (sd_vm_read(tid, (uintptr_t)args[1], &un, copy_len) != (ssize_t)copy_len) {
+            resp->error = -EFAULT;
+            return -1;
+        }
+        if (un.sun_family != AF_UNIX || un.sun_path[0] == '\0') {
+            resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            return -1;
+        }
+        char raw_sun[sizeof(un.sun_path) + 1], norm_sun[PATH_MAX];
+        size_t max_sun = copy_len - sun_off;
+        const void *nul = memchr(un.sun_path, '\0', max_sun);
+        size_t slen = nul ? (size_t)((const char *)nul - un.sun_path) : max_sun;
+        memcpy(raw_sun, un.sun_path, slen);
+        raw_sun[slen] = '\0';
+        size_t nlen = sd_resolve_view_path(tid, AT_FDCWD, raw_sun, norm_sun, sizeof(norm_sun));
+        if (!nlen) {
+            resp->error = -EACCES;
+            return -1;
+        }
+        int berr = sd_check_remote_special_path(target_pid, tid, &req->data, norm_sun, nlen);
+        if (berr) resp->error = -berr;
+        else resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+        return -1;
+    }
+    if (nr == SYS_mknodat
+#ifdef SYS_mknod
+        || nr == SYS_mknod
+#endif
+    ) {
+        int mdirfd = AT_FDCWD;
+        uintptr_t mpath_ptr = args[1];
+#ifdef SYS_mknod
+        if (nr == SYS_mknod) mpath_ptr = args[0];
+        else mdirfd = (int)args[0];
+#else
+        mdirfd = (int)args[0];
+#endif
+        char mraw[PATH_MAX], mnorm[PATH_MAX];
+        int merr = sd_read_remote_string(tid, mpath_ptr, mraw, sizeof(mraw));
+        if (merr) {
+            resp->error = -merr;
+            return -1;
+        }
+        size_t mlen = sd_resolve_view_path(tid, mdirfd, mraw, mnorm, sizeof(mnorm));
+        if (!mlen) {
+            resp->error = -EACCES;
+            return -1;
+        }
+        merr = sd_check_remote_special_path(target_pid, tid, &req->data, mnorm, mlen);
+        if (merr) resp->error = -merr;
+        else resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+        return -1;
+    }
     if (nr == SYS_readlinkat && (int)args[3] <= 0) {
         resp->error = -EINVAL;
         return -1;
@@ -926,6 +1020,7 @@ static int sd_handle_notification(int nfd, pid_t target_pid, const struct seccom
             return -1;
         }
         if (!strcmp(norm, "/proc/cmdline") || !strcmp(norm, "/sys/devices/soc0/serial_number") ||
+            sd_is_restricted_dm_sysfs_path(norm, len) ||
             sd_path_eq_or_under(norm, len, "/dev/__properties__", 19) ||
             sd_is_foreign_proc_pid_path(norm, len, target_pid, tid))
             err = EACCES;
@@ -947,6 +1042,10 @@ static int sd_handle_notification(int nfd, pid_t target_pid, const struct seccom
             resp->error = sd_remote_link(nfd, req, resp, SD_APP_PROCESS, sizeof(SD_APP_PROCESS) - 1);
             return -1;
         }
+        if (!strcmp(norm, "/etc/mtab")) {
+            resp->error = sd_remote_link(nfd, req, resp, "/proc/mounts", sizeof("/proc/mounts") - 1);
+            return -1;
+        }
         if (sd_path_has_prefix(norm, "/proc/") && strstr(norm, "/fd/")) {
             char actual[PATH_MAX], link[PATH_MAX];
             const char *path = sd_proc_for_tid(tid, norm, actual, sizeof(actual));
@@ -965,14 +1064,19 @@ static int sd_handle_notification(int nfd, pid_t target_pid, const struct seccom
                prop_index == SD_PROP_VENDOR ? g_vendor_prop_fd : -1;
     if (!sd_build_prop_ready(prop)) prop = -1;
     char remap[PATH_MAX];
-    const char *target = norm;
-    if (prop_index >= 0 && prop < 0 && !is_write)
-        target = sd_compat_remap_android_path(norm, remap, sizeof(remap));
-    else if (!is_write && same_proc)
-        target = sd_remap_battery_sysfs_path(norm, remap, sizeof(remap));
+    const char *target = same_proc ? sd_compat_remap_binder_path(norm) : norm;
+    if (target == norm) {
+        if (prop_index >= 0 && prop < 0 && !is_write)
+            target = sd_compat_remap_android_path(norm, remap, sizeof(remap));
+        else if (!is_write && same_proc)
+            target = sd_remap_battery_sysfs_path(norm, remap, sizeof(remap));
+    }
     /* A guest issuing inline *at syscalls can run without a private mount
      * namespace. Leave existing files and child processes in their own VFS. */
-    if (!is_write && same_proc && target == norm && sd_path_has_prefix(norm, "/system/framework/") &&
+    if (!is_write && same_proc && target == norm &&
+        (sd_path_has_prefix(norm, "/system/framework/") ||
+         !strcmp(norm, "/system/bin/app_process64") ||
+         !strcmp(norm, "/system/bin/app_process")) &&
         !((nr == SYS_faccessat || nr == SYS_faccessat2) && (args[2] & W_OK)) &&
         access(norm, F_OK) != 0)
         target = sd_compat_remap_android_path(norm, remap, sizeof(remap));
@@ -988,8 +1092,10 @@ static int sd_handle_notification(int nfd, pid_t target_pid, const struct seccom
          * ADDFD sets the target FD_CLOEXEC independently. */
         fd = prop >= 0 ? sd_reopen_snapshot(prop, flags | O_CLOEXEC)
                        : open(target, flags | O_CLOEXEC, 0);
-    } else if (nr == SYS_openat && !is_write && sd_path_has_prefix(norm, "/proc/")) {
-        fd = sd_open_proc_for_tid(same_proc ? target_pid : tid, tid, norm, flags | O_CLOEXEC);
+    } else if (nr == SYS_openat && !is_write &&
+               (sd_path_has_prefix(norm, "/proc/") || !strcmp(norm, "/etc/mtab"))) {
+        const char *proc_path = !strcmp(norm, "/etc/mtab") ? "/proc/mounts" : norm;
+        fd = sd_open_proc_for_tid(same_proc ? target_pid : tid, tid, proc_path, flags | O_CLOEXEC);
     }
     if (fd >= 0) return fd;
     if (fd == SD_NOT_VIRTUAL) resp->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
@@ -1082,6 +1188,44 @@ static long sd_repeat_syscall(int nr, const __u64 *a) {
 
 /* Only async-signal-safe helpers below. No remote supervisor, stdio,
  * environment lookup, allocation via libc, or lazy initialization. */
+static int sd_check_local_special_path(const struct seccomp_data *call,
+                                       const char *norm, size_t len,
+                                       pid_t owner, pid_t tid) {
+    int err = sd_guest_inline_path_deny_errno(norm, len, call, 1, owner, tid);
+    if (err) return err;
+    err = sd_sandbox_shared_no_special_async(norm, len);
+    if (err) return err;
+    const char *slash = (const char *)memrchr(norm, '/', len);
+    if (slash && slash > norm) {
+        char parent[PATH_MAX], base[PATH_MAX], full[PATH_MAX];
+        size_t plen = (size_t)(slash - norm);
+        size_t llen = len - plen - 1;
+        if (plen < sizeof(parent)) {
+            memcpy(parent, norm, plen);
+            parent[plen] = '\0';
+            int pfd = (int)syscall(SYS_openat, AT_FDCWD, parent, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+            if (pfd >= 0) {
+                char link[64];
+                sd_proc_fd_path(link, pfd);
+                ssize_t n = syscall(SYS_readlinkat, AT_FDCWD, link, base, sizeof(base));
+                close(pfd);
+                if (n > 0 && (size_t)n < sizeof(base) && base[0] == '/') {
+                    if ((size_t)n + 1 + llen >= sizeof(full)) return EACCES;
+                    memcpy(full, base, (size_t)n);
+                    full[n] = '/';
+                    memcpy(full + n + 1, slash + 1, llen + 1);
+                    size_t flen = (size_t)n + 1 + llen;
+                    err = sd_guest_inline_path_deny_errno(full, flen, call, 1, owner, tid);
+                    if (err) return err;
+                    err = sd_sandbox_shared_no_special_async(full, flen);
+                    if (err) return err;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static long sd_local_syscall(struct seccomp_notif *req) {
     const int nr = req->data.nr;
     __u64 *a = req->data.args;
@@ -1096,6 +1240,52 @@ static long sd_local_syscall(struct seccomp_notif *req) {
                 sd_prop_metadata(&st);
         }
         return sd_copy_response(-1, req, a[1], &st, sizeof(st));
+    }
+    if (nr == SYS_bind) {
+        const size_t sun_off = offsetof(struct sockaddr_un, sun_path);
+        size_t addrlen = (size_t)(uint32_t)a[2];
+        if (!a[1] || addrlen <= sun_off) return sd_repeat_syscall(nr, a);
+        size_t copy_len = addrlen < sizeof(struct sockaddr_un) ? addrlen : sizeof(struct sockaddr_un);
+        struct sockaddr_un un = {0};
+        if (sd_self_copy(SYS_process_vm_readv, (uintptr_t)a[1], &un, copy_len) != (ssize_t)copy_len)
+            return -EFAULT;
+        if (un.sun_family != AF_UNIX || un.sun_path[0] == '\0')
+            return sd_repeat_syscall(nr, a);
+        char raw_sun[sizeof(un.sun_path) + 1], norm_sun[PATH_MAX];
+        size_t max_sun = copy_len - sun_off;
+        const void *nul = memchr(un.sun_path, '\0', max_sun);
+        size_t slen = nul ? (size_t)((const char *)nul - un.sun_path) : max_sun;
+        memcpy(raw_sun, un.sun_path, slen);
+        raw_sun[slen] = '\0';
+        size_t nlen = sd_local_view_path(AT_FDCWD, raw_sun, norm_sun);
+        if (!nlen) return -EACCES;
+        pid_t owner = getpid(), tid = (pid_t)syscall(SYS_gettid);
+        int berr = sd_check_local_special_path(&req->data, norm_sun, nlen, owner, tid);
+        if (berr) return -berr;
+        return sd_repeat_syscall(nr, a);
+    }
+    if (nr == SYS_mknodat
+#ifdef SYS_mknod
+        || nr == SYS_mknod
+#endif
+    ) {
+        int mdirfd = AT_FDCWD;
+        uintptr_t mpath_ptr = a[1];
+#ifdef SYS_mknod
+        if (nr == SYS_mknod) mpath_ptr = a[0];
+        else mdirfd = (int)a[0];
+#else
+        mdirfd = (int)a[0];
+#endif
+        char mraw[PATH_MAX], mnorm[PATH_MAX];
+        int merr = sd_self_string(mpath_ptr, mraw);
+        if (merr) return -merr;
+        size_t mlen = sd_local_view_path(mdirfd, mraw, mnorm);
+        if (!mlen) return -EACCES;
+        pid_t owner = getpid(), tid = (pid_t)syscall(SYS_gettid);
+        merr = sd_check_local_special_path(&req->data, mnorm, mlen, owner, tid);
+        if (merr) return -merr;
+        return sd_repeat_syscall(nr, a);
     }
     if (nr == SYS_readlinkat && (int)a[3] <= 0) return -EINVAL;
     int storage = nr == SYS_statfs;
@@ -1133,6 +1323,8 @@ static long sd_local_syscall(struct seccomp_notif *req) {
     if (nr == SYS_readlinkat) {
         if (sd_guest_exe_link(norm, owner, tid))
             return sd_local_link(req, SD_APP_PROCESS, sizeof(SD_APP_PROCESS) - 1);
+        if (!strcmp(norm, "/etc/mtab"))
+            return sd_local_link(req, "/proc/mounts", sizeof("/proc/mounts") - 1);
         if (!strncmp(norm, "/proc/", 6) && strstr(norm, "/fd/")) {
             ssize_t n = syscall(SYS_readlinkat, AT_FDCWD, norm, raw, sizeof(raw));
             if (n < 0) return -errno;
@@ -1158,8 +1350,9 @@ static long sd_local_syscall(struct seccomp_notif *req) {
         int rc = sd_emulate_path(-1, req, &resp, target, prop);
         return rc ? rc : resp.val;
     }
-    if (nr == SYS_openat && !write && !strncmp(norm, "/proc/", 6)) {
-        int fd = sd_open_local_proc_view(norm, flags);
+    if (nr == SYS_openat && !write && (!strncmp(norm, "/proc/", 6) || !strcmp(norm, "/etc/mtab"))) {
+        const char *proc_path = !strcmp(norm, "/etc/mtab") ? "/proc/mounts" : norm;
+        int fd = sd_open_local_proc_view(proc_path, flags);
         if (fd != SD_NOT_VIRTUAL) return fd < 0 ? -errno : fd;
     }
     return sd_repeat_syscall(nr, a);

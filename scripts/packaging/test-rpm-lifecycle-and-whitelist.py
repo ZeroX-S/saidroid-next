@@ -18,23 +18,21 @@ def load_module(path: Path, name: str):
 
 
 def main() -> None:
-    setup_mod = load_module(REPO / 'scripts/packaging/saildroid-setup.py', 'saildroid_setup')
+    policy_mod = load_module(REPO / 'scripts/packaging/rpm_policy.py', 'rpm_policy')
 
-    # 1. Verify RPM scriptlets cover preinstall, posttrans, preuninstall, postuninstall
-    scripts = setup_mod.rpm_install_scripts('api28-verify')
-    assert set(scripts.keys()) == {'preinstall', 'posttrans', 'preuninstall', 'postuninstall'}, scripts.keys()
-    assert 'saildroid-permissions.service' in scripts['preinstall'], 'preinstall must stop idle permission broker'
-    assert '--prompt' in scripts['preinstall'], 'preinstall must respect active --prompt dialogs'
-    assert 'sdwebviewd' in scripts['preinstall'] and 'WPEWebProcess' in scripts['preinstall']
-    assert 'deactivate' in scripts['preuninstall']
-    assert 'daemon-reload' in scripts['postuninstall']
+    # 1. Verify native RPM -p ELF triggers cover posttrans and preuninstall with zero /bin/sh
+    scripts = policy_mod.rpm_install_scripts('api28-verify')
+    assert set(scripts.keys()) == {'posttrans', 'preuninstall'}, scripts.keys()
+    assert scripts['posttrans'][0].endswith('/bin/saildroid-setup --rpm-posttrans') and scripts['posttrans'][1] == ''
+    assert scripts['preuninstall'][0].endswith('/bin/saildroid-rpm-preun --rpm-preun') and scripts['preuninstall'][1] == ''
 
-    # 2. Verify build-runtime-rpm-vm.py uses SFOS whitelist and no hardcoded glibc >= 2.38
+    # 2. Verify build-runtime-rpm-vm.py uses SFOS whitelist, zero-script gate, and no hardcoded glibc >= 2.38
     rpm_src = (REPO / 'scripts/packaging/build-runtime-rpm-vm.py').read_text(encoding='utf-8')
     assert 'glibc >= 2.38' not in rpm_src, 'Hardcoded glibc >= 2.38 breaks SFOS 5.2/5.3'
     assert 'libstdc++ >= 13.2' not in rpm_src, 'Hardcoded libstdc++ >= 13.2 breaks SFOS 5.2/5.3'
     assert 'SFOS_BASE_SONAMES' in rpm_src, 'Missing explicit SFOS base shared-library whitelist'
-    assert "'%preun'" in rpm_src and "'%postun'" in rpm_src, 'RPM spec must emit %preun/%postun'
+    assert "'%preun'" in rpm_src and "'%posttrans'" in rpm_src, 'RPM spec must emit %preun/%posttrans'
+    assert 'audit_zero_scripts' in rpm_src, 'RPM builder must enforce zero-script gate'
 
     # 3. Verify package-component.py includes media/camera/texture libs and linker-config mappings
     pkg_src = (REPO / 'scripts/runtime/package-component.py').read_text(encoding='utf-8')

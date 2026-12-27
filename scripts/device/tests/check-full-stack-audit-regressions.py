@@ -212,6 +212,11 @@ public final class AuditJavaRegressionProbe {
 
         // 5. MediaRouter + WiFi display status + audio route watching (API 28 video player readiness)
         IDisplayManager displayMgr = IDisplayManager.Stub.asInterface(SdDisplayShim.binder());
+        require(!Proxy.isProxyClass(displayMgr.getClass()),
+                "Expected non-Proxy IDisplayManager.Stub instance");
+        android.view.DisplayInfo disp0 = displayMgr.getDisplayInfo(0);
+        require(disp0 != null && disp0.ownerUid == 0 && disp0.ownerPackageName == null,
+                "Built-in display 0 must have ownerUid=0 and ownerPackageName=null");
         WifiDisplayStatus wfd = displayMgr.getWifiDisplayStatus();
         require(wfd != null && wfd.getFeatureState() == WifiDisplayStatus.FEATURE_STATE_UNAVAILABLE,
                 "Expected default unavailable WifiDisplayStatus");
@@ -558,6 +563,42 @@ def main() -> None:
         alarm_j = (REPO / 'scripts/device/SdAlarmManager.java').read_text(encoding='utf-8')
         assert 'public static void resync()' in alarm_j and 'SystemClock.elapsedRealtime()' in alarm_j, (
             'SdAlarmManager.java must resync pending alarms against elapsedRealtime on resume/thaw'
+        )
+        assert '"x-nemo.system-update"' not in hm_src.split('post_host_notification(')[1].split('static void cancel_host_notification')[0], (
+            'post_host_notification must not assign x-nemo.system-update (unremovable in Sailfish Events View)'
+        )
+        assert '"x-nemo-user-removable"' in hm_src and 'reap_idle_headless_entries' in hm_src and 'proc_environ_matches_launch' in hm_src, (
+            'host-manager.cpp must mark notifications user-removable, idle-reap non-GMS headless processes, and reap setsid descendants'
+        )
+        win_c = (REPO / 'native/window/sdwindow.c').read_text(encoding='utf-8')
+        assert 'host_window_event("closing",1)' in win_c and 'arm_close_watchdog()' in win_c, (
+            'sdwindow.c must report closing state to host-manager and arm a hard close watchdog'
+        )
+        assert 'SDACTIVITY=close_watchdog_halt|' in host_src, (
+            'SdActivityHost.java must arm a closeTask watchdog so HWUI/onDestroy deadlocks cannot leave zombie apps'
+        )
+        notif_j = (REPO / 'scripts/device/SdNotificationPolicy.java').read_text(encoding='utf-8')
+        assert 'onHostNotificationDismissed' in notif_j and '"notif_dismissed:"' in diag_j, (
+            'SdNotificationPolicy/SdRuntimeDiagnostics must sync host notification dismissals and fire deleteIntent'
+        )
+        assert 'device-protected/notification-policy' in notif_j, (
+            'SdNotificationPolicy must keep policy directory outside Context.getFilesDir() on clean installs'
+        )
+        hb_src = (REPO / 'native/host/host-bootstrap.c').read_text(encoding='utf-8')
+        aot_src = (REPO / 'scripts/device/org/saildroid/manager/InstallAot.java').read_text(encoding='utf-8')
+        probe_src = (REPO / 'scripts/device/org/saildroid/manager/CompatStatusProbe.java').read_text(encoding='utf-8')
+        svc_src = (REPO / 'scripts/device/SdServices.java').read_text(encoding='utf-8')
+        assert 'oat_has_legacy_host_dex_location' in hb_src, (
+            'host-bootstrap.c must skip legacy OAT files carrying host /home/art/apps/ dex_location'
+        )
+        assert '"/data/app/" + pkg.packageName + "-1/base.apk"' in aot_src and 'startsWith("/home/art/")' in probe_src, (
+            'InstallAot and CompatStatusProbe must enforce canonical /data/app/<pkg>-1/base.apk dex_location'
+        )
+        assert 'seedHardwarePowerProfile(' in rt_src and 'charge_full_design' in rt_src, (
+            'SdRuntime.java must seed PowerProfile battery.capacity from sysfs power_supply when available'
+        )
+        assert 'registerAccessibilityService()' in svc_src and 'SailDroidStub:' not in svc_src, (
+            'SdServices.java must expose real IAccessibilityManager.Stub and omit SailDroidStub toString markers'
         )
 
 

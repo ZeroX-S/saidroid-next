@@ -84,7 +84,17 @@ public class MediaStoreWriteProbe {
         }
         require(deniedOpenWrite, "openFile(rw) did not enforce WRITE_EXTERNAL_STORAGE");
 
-        System.out.println("MEDIASTORE_WRITE=PASS|sanitize=ok|mime_ext=ok|write_permission_gates=4");
+        // Verify MediaStore.getVersion query (content://media/none/version) and call("get_version")
+        android.database.Cursor verCur = provider.query(
+                Uri.parse("content://media/none/version"), null, null, null, null);
+        require(verCur != null && verCur.moveToFirst() && "800".equals(verCur.getString(0)),
+                "Expected content://media/none/version -> 800");
+        verCur.close();
+        android.os.Bundle verBundle = provider.call("get_version", null, null);
+        require(verBundle != null && "800".equals(verBundle.getString(android.content.Intent.EXTRA_TEXT)),
+                "Expected call(get_version) -> EXTRA_TEXT=800");
+
+        System.out.println("MEDIASTORE_WRITE=PASS|sanitize=ok|mime_ext=ok|write_permission_gates=4|version=800");
     }
 }
 '''

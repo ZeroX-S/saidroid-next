@@ -100,7 +100,8 @@ def main():
 
         def exercise(label, properties, expected=None, contents='ID=fixture\nMER_HA_DEVICE=fixture\n'):
             for name in list(os.environ):
-                if name.startswith('ro.product.') or name == 'SD_PRODUCT_FAIL_AT':
+                if (name.startswith(('ro.product.', 'ro.board.', 'ro.vendor.build.'))
+                        or name == 'SD_PRODUCT_FAIL_AT'):
                     del os.environ[name]
             os.environ.update(properties)
             hardware.write_text(contents)
@@ -126,6 +127,16 @@ def main():
         odm['ro.product.odm.model'] = os.urandom(6).hex()
         exercise('odm-before-system', {**sibling_vendor, **odm, **current_system}, list(odm.values()))
         exercise('vendor-before-odm', {**vendor, **odm, **current_system}, values)
+        exercise('api28-first-api-level-preserved',
+                 {**vendor, 'ro.product.first_api_level': '28', 'ro.vendor.build.version.sdk': '28'},
+                 values)
+        api28_guest = ['Google', 'google', 'Fixture', 'fixture', 'fixture']
+        exercise('post-api28-product-first-api-level',
+                 {**vendor, 'ro.product.first_api_level': '33'}, api28_guest)
+        exercise('post-api28-board-first-api-level',
+                 {**vendor, 'ro.board.first_api_level': '31'}, api28_guest)
+        exercise('post-api28-vendor-sdk',
+                 {**vendor, 'ro.vendor.build.version.sdk': '32'}, api28_guest)
         exercise('id-anchor-fallback', vendor, values, 'ID=fixture\n')
         exercise('quoted-hardware-device', vendor, values, 'ID="fixture"\nMER_HA_DEVICE=\'fixture\'\n')
         exercise('missing-all-product-fields', {})

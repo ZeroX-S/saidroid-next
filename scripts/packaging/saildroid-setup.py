@@ -216,6 +216,11 @@ def valid_product_value(value, token=False):
     return value == value.strip(' ') and re.fullmatch(pattern, value) is not None
 
 
+def api28_guest_identity(device):
+    model = device[:1].upper() + device[1:]
+    return 'Google', 'google', model, device, device
+
+
 def hardware_release_identity(hw, device):
     # Some ports append a parenthesized annotation to the display name.
     def display_name(key):
@@ -253,7 +258,9 @@ def user_files(home, operation, values):
     def path_for(relative):
         p = PurePosixPath(relative)
         require(p.parent.as_posix() in ('.local/share/applications', '.local/share/dbus-1/services')
-                and p.name.startswith(('org.saildroid.app.p', 'saildroid-'))
+                and ((p.parent.as_posix() == '.local/share/dbus-1/services'
+                      and p.name == 'org.saildroid.HostManager1.service')
+                     or p.name.startswith(('org.saildroid.app.p', 'saildroid-')))
                 and p.suffix in ('.desktop', '.service') and '/' not in p.name,
                 'User file is outside the SailDroid launcher namespace')
         path = home / relative
@@ -382,6 +389,44 @@ class Platform:
             return result.returncode == 0
         return False
 
+    def configured_product_identity(self):
+        """Read an optional root-owned guest product identity override."""
+        override = self.path('/opt/saildroid/device-props/identity.prop')
+        try:
+            if not override.exists() and not override.is_symlink():
+                return None
+            trusted(override, self.prefix)
+            st = override.stat()
+            if st.st_size <= 0 or st.st_size > 4096:
+                return None
+            raw = override.read_bytes()
+            if b'\x00' in raw:
+                return None
+            text = raw.decode('ascii', 'strict')
+        except (OSError, RuntimeError, UnicodeDecodeError):
+            return None
+        fields = ('manufacturer', 'brand', 'model', 'name', 'device')
+        parsed = {}
+        for raw_line in text.split('\n'):
+            line = raw_line.removesuffix('\r')
+            if '\r' in line:
+                return None
+            if not line or line.startswith('#'):
+                continue
+            if '=' not in line:
+                return None
+            key, val = line.split('=', 1)
+            if key.startswith('ro.product.'):
+                key = key[len('ro.product.'):]
+            if key not in fields:
+                continue
+            if not valid_product_value(val, token=(key in ('name', 'device'))):
+                return None
+            parsed[key] = val
+        if len(parsed) != len(fields):
+            return None
+        return tuple(parsed[f] for f in fields)
+
     def host_product_identity(self, hw_device):
         """Read a single complete Android group confirmed by hw-release."""
         cli = self.path('/usr/bin/getprop')
@@ -408,6 +453,18 @@ class Platform:
                     values.append(value)
                 else:
                     if values[-1] == hw_device:
+                        for level_key in ('ro.product.first_api_level',
+                                          'ro.board.first_api_level',
+                                          'ro.vendor.build.version.sdk'):
+                            probe = subprocess.run(
+                                [str(cli), level_key], timeout=1, stdout=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+                            raw = probe.stdout.removesuffix(b'\n').decode('ascii', 'replace')
+                            if not probe.returncode and re.fullmatch(r'[0-9]{1,4}', raw):
+                                level = int(raw)
+                                if 28 < level <= 1000:
+                                    return api28_guest_identity(hw_device)
                         return tuple(values)
         except (OSError, RuntimeError, subprocess.TimeoutExpired):
             pass
@@ -442,7 +499,9 @@ class Platform:
         hw_device = hw.get('MER_HA_DEVICE') or hw.get('ID') or ''
         if not valid_product_value(hw_device, token=True):
             return False
-        identity = self.host_product_identity(hw_device) or hardware_release_identity(hw, hw_device)
+        identity = (self.configured_product_identity()
+                    or self.host_product_identity(hw_device)
+                    or hardware_release_identity(hw, hw_device))
         if not identity:
             return False
         mfg, brand, mdl, name, device = identity
@@ -452,6 +511,10 @@ class Platform:
             tok = soc_path.read_text(encoding='utf-8', errors='replace').strip().lower()
             if tok and re.fullmatch(r'[A-Za-z0-9._,-]{1,91}', tok):
                 plat = tok
+            elif tok:
+                tail = tok.split()[-1]
+                if re.fullmatch(r'[a-z][a-z0-9._-]{0,90}', tail) and any(c.isdigit() for c in tail):
+                    plat = tail
         if plat == device:
             dt_path = self.path('/proc/device-tree/compatible')
             if dt_path.is_file():
@@ -487,6 +550,46 @@ class Platform:
         if len(fingerprint) > 91:
             # The native property table keeps its base fingerprint on overflow.
             fingerprint = base_kv.get('ro.build.fingerprint', '')
+        guest_locale = 'en-US'
+        for loc_rel in ('/var/lib/environment/nemo/70-lang.conf',
+                        '/var/lib/environment/nemo/locale.conf',
+                        '/etc/locale.conf'):
+            lp = self.path(loc_rel)
+            try:
+                if lp.is_file() and not lp.is_symlink() and lp.stat().st_size <= 4096:
+                    for lln in lp.read_text(encoding='utf-8', errors='ignore').splitlines():
+                        if lln.startswith('LANG=zh_CN'):
+                            guest_locale = 'zh-CN'
+                            break
+                    if guest_locale != 'en-US':
+                        break
+            except OSError:
+                pass
+        lcd_dpi = base_kv.get('ro.sf.lcd_density', '420')
+        for vprop_rel in ('/android/vendor/build.prop', '/vendor/build.prop'):
+            vp_src = self.path(vprop_rel)
+            try:
+                if vp_src.is_file() and not vp_src.is_symlink() and vp_src.stat().st_size <= 524288:
+                    for vln in vp_src.read_text(encoding='utf-8', errors='ignore').splitlines():
+                        if vln.startswith('ro.sf.lcd_density='):
+                            cand = vln.split('=', 1)[1].strip()
+                            if re.fullmatch(r'[0-9]{3}', cand) and 120 <= int(cand) <= 640:
+                                lcd_dpi = cand
+                                break
+                    if lcd_dpi != base_kv.get('ro.sf.lcd_density', '420'):
+                        break
+            except OSError:
+                pass
+        vb_seed = fingerprint or f'{brand}/{device}'
+        vb_h = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1]
+        mask64 = (1 << 64) - 1
+        for ch_b in vb_seed.encode('utf-8'):
+            for k in range(4):
+                x = (vb_h[k] ^ ((ch_b + 0x9e3779b97f4a7c15 + k * 0x517cc1b727220a95) & mask64)) & mask64
+                x = (((x << 13) & mask64) | (x >> 51)) & mask64
+                x = (x * 0xff51afd7ed558ccd) & mask64
+                vb_h[k] = (x ^ (x >> 33)) & mask64
+        vbmeta_digest = ''.join(f'{w:016x}' for w in vb_h)
         overrides = {
             'ro.product.manufacturer': mfg,
             'ro.product.brand': brand,
@@ -506,16 +609,28 @@ class Platform:
             'ro.build.user': 'android-build',
             'ro.build.host': 'abfarm-0001',
             'ro.build.tags': btags,
+            'ro.sf.lcd_density': lcd_dpi,
             'ro.opengles.version': '196610',
             'ro.build.date.utc': '1567641600',
             'ro.build.characteristics': 'default',
-            'ro.product.locale': 'en-US',
+            'ro.product.locale': guest_locale,
             'ro.adb.secure': '1',
             'ro.secure': '1',
             'ro.debuggable': '0',
+            'ro.allow.mock.location': '0',
+            'dalvik.vm.isa.arm64.variant': 'generic',
+            'dalvik.vm.isa.arm64.features': 'default',
+            'dalvik.vm.isa.arm.variant': 'cortex-a15',
+            'dalvik.vm.isa.arm.features': 'default',
+            'ro.config.ringtone': 'Ring_Synth_04.ogg',
+            'ro.config.notification_sound': 'pixie_dust.ogg',
+            'ro.config.alarm_alert': 'Alarm_Classic.ogg',
+            'debug.atrace.tags.enableflags': '0',
             'ro.boot.verifiedbootstate': 'green',
             'ro.boot.flash.locked': '1',
             'ro.boot.vbmeta.device_state': 'locked',
+            'ro.boot.vbmeta.hash_alg': 'sha256',
+            'ro.boot.vbmeta.digest': vbmeta_digest,
             'ro.boot.veritymode': 'enforcing',
             'ro.crypto.state': 'encrypted',
             'init.svc.adbd': 'stopped',
@@ -920,13 +1035,19 @@ class Setup:
         return result
 
     def launcher_paths(self, records):
-        paths = set()
+        paths = {'.local/share/dbus-1/services/org.saildroid.HostManager1.service'}
         for package in [MANAGER] + [r['package'] for r in records]:
             name = desktop_id(package)
             paths.update(('.local/share/applications/' + name + '.desktop',
                           '.local/share/applications/saildroid-' + package + '.desktop',
                           '.local/share/dbus-1/services/' + name + '.service'))
         return sorted(paths)
+
+    def session_service_file(self):
+        text = ('[D-BUS Service]\n'
+                'Name=org.saildroid.HostManager1\n'
+                'Exec=' + STABLE_ROOT + '/libexec/saildroid-app --session\n')
+        return dict(data=base64.b64encode(text.encode()).decode(), mode=0o644)
 
     def manager_file(self):
         text = ('[Desktop Entry]\nType=Application\nName=SailDroid\n'
@@ -940,7 +1061,8 @@ class Setup:
         self.host.refresh(self.account, release, helper_release, len(records))
         updates = {'.local/share/applications/' + MANAGER_ID + '.desktop': self.manager_file(),
                    '.local/share/applications/saildroid-' + MANAGER + '.desktop': None,
-                   '.local/share/dbus-1/services/' + MANAGER_ID + '.service': None}
+                   '.local/share/dbus-1/services/' + MANAGER_ID + '.service': None,
+                   '.local/share/dbus-1/services/org.saildroid.HostManager1.service': self.session_service_file()}
         self.host.user_files(self.account, 'restore', updates)
         snapshot = self.host.user_files(self.account, 'snapshot', self.launcher_paths(records))
         for record in records:

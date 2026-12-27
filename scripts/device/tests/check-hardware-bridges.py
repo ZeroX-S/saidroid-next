@@ -53,6 +53,8 @@ public final class HardwareBridgesProbe {
 
     private static void testLocation() throws Exception {
         ILocationManager loc = ILocationManager.Stub.asInterface(SdLocationManager.binder());
+        require(!java.lang.reflect.Proxy.isProxyClass(loc.getClass()), "Dynamic Proxy exposed on ILocationManager");
+        require("android.location.ILocationManager".equals(SdLocationManager.binder().getInterfaceDescriptor()), "Location binder descriptor mismatch");
         require(loc.getAllProviders().isEmpty(), "Default providers should be empty without host Geoclue");
         require(!loc.isProviderEnabledForUser(LocationManager.GPS_PROVIDER, 0), "GPS disabled without host");
 
@@ -249,6 +251,14 @@ public final class HardwareBridgesProbe {
             List<String> plugins = SdSensorService.availableHostSensors();
             require(plugins.equals(Arrays.asList("accelerometeradaptor", "gyroscopeadaptor", "alsadaptor")),
                     "Sensor plugins mismatch: " + plugins);
+            List<SdSensorService.HostSensorDescriptor> adv = SdSensorService.advertisedSensors();
+            boolean sawAccel = false, sawLight = false, sawGravity = false;
+            for (SdSensorService.HostSensorDescriptor d : adv) {
+                if (d.type == 1) sawAccel = true;
+                if (d.type == 5) sawLight = true;
+                if (d.type == 9 && "Gravity Sensor".equals(d.name)) sawGravity = true;
+            }
+            require(sawAccel && sawLight && sawGravity, "Expected TYPE_ACCELEROMETER, TYPE_LIGHT, TYPE_GRAVITY");
         } finally {
             SdSensorService.setBackendForTesting(null);
         }

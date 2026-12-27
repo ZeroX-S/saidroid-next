@@ -58,10 +58,12 @@ def copy(source,relative):
 for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so','libsdkeystore.so']:copy(a.product/name,'lib/'+name)
 for opt_lib in ['libsdmediaplayer-host.so','libsdcamera-host.so','libsdtexture-host.so']:
  if (a.product/opt_lib).is_file():copy(a.product/opt_lib,'lib/'+opt_lib)
-for name in ['saildroid-app','saildroid-launch','saildroid-host','saildroid-binder-broker']:copy(a.product/name,'libexec/'+name).chmod(0o755)
+for name in ['saildroid-app','saildroid-launch','saildroid-host','saildroid-binder-broker','saildroid-binder-setup','saildroid-containerd']:
+ if (a.product/name).is_file():copy(a.product/name,'libexec/'+name).chmod(0o755)
 if (a.product/'sdcamera-helper').is_file():copy(a.product/'sdcamera-helper','libexec/sdcamera-helper').chmod(0o755)
-for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']:
- copy(a.product/'webview-host'/name,'libexec/'+name).chmod(0o644 if name.endswith(('.qml','.json')) else 0o755)
+for name in ['sdwebviewd','sdwebview-host','webview-host-env.json']:
+ if (a.product/'webview-host'/name).is_file():
+  copy(a.product/'webview-host'/name,'libexec/'+name).chmod(0o644 if name.endswith('.json') else 0o755)
 copy(a.linker/'libdl_bio.so.0','lib/linker/libdl_bio.so.0')
 copy(a.linker/'libdl_bio.so.0','lib/libdl_bio.so.0')
 if (a.linker/'libc_bio.so.0').is_file():
@@ -71,9 +73,11 @@ if (a.linker/'libpthread_bio.so.0').is_file() and not (a.product/'libpthread_bio
 if (a.product/'libpthread_bio.so.0').is_file():copy(a.product/'libpthread_bio.so.0','lib/libpthread_bio.so.0')
 if (a.product/'libsdpermissions.so').is_file():copy(a.product/'libsdpermissions.so','lib/libsdpermissions.so')
 if (a.product/'saildroid-permission-broker').is_file():copy(a.product/'saildroid-permission-broker','libexec/saildroid-permission-broker').chmod(0o755)
-copy(repo/'native/permissions/install-service.sh','bin/saildroid-permission-service').chmod(0o755)
-if (repo/'scripts/cli/saildroidctl').is_file():copy(repo/'scripts/cli/saildroidctl','bin/saildroidctl').chmod(0o755)
-for perm_name in ['PermissionPrompt.qml','org.saildroid.Permissions.conf','saildroid-permissions.unit']:copy(repo/'native/permissions'/perm_name,'share/permissions/'+perm_name)
+for elf_name, dest_rel in (('saildroid-setup','bin/saildroid-setup'),('saildroidctl','bin/saildroidctl'),('saildroid-permissions','bin/saildroid-permissions'),('dex2oat-wrapper','compiler/bin/dex2oat')):
+ if (a.product/elf_name).is_file():copy(a.product/elf_name,dest_rel).chmod(0o755)
+if (root/'bin/saildroid-setup').is_file():(root/'bin/saildroid-rpm-preun').symlink_to('saildroid-setup')
+if (root/'bin/saildroid-permissions').is_file():(root/'bin/saildroid-permission-service').symlink_to('saildroid-permissions')
+for perm_name in ['org.saildroid.Permissions.conf','saildroid-permissions.unit']:copy(repo/'native/permissions'/perm_name,'share/permissions/'+perm_name)
 copy(a.manager/'manager.apk','share/manager.apk')
 (root/'libexec/saildroid-open').symlink_to('saildroid-app')
 (root/'empty-libs').mkdir()

@@ -86,9 +86,11 @@ public final class SdSensorService extends Binder {
         List<String> plugins = availableHostSensors();
         if (plugins.isEmpty()) return Collections.emptyList();
         List<HostSensorDescriptor> list = new ArrayList<HostSensorDescriptor>();
+        boolean hasAccel = false;
         for (String raw : plugins) {
             String p = raw.toLowerCase(Locale.US);
             if (p.contains("accelerometer")) {
+                hasAccel = true;
                 list.add(new HostSensorDescriptor(1, 1, "Accelerometer Sensor", "android.sensor.accelerometer",
                         39.24f, 0.001f, 0.25f, 10000, 1000000, 0));
             } else if (p.contains("magnetometer")) {
@@ -110,6 +112,10 @@ public final class SdSensorService extends Binder {
                 list.add(new HostSensorDescriptor(19, 19, "Step Counter Sensor", "android.sensor.step_counter",
                         1000000.0f, 1.0f, 0.1f, 0, 0, 2 /* ON_CHANGE */));
             }
+        }
+        if (hasAccel) {
+            list.add(new HostSensorDescriptor(9, 9, "Gravity Sensor", "android.sensor.gravity",
+                    19.6133f, 0.001f, 0.25f, 10000, 1000000, 0));
         }
         return Collections.unmodifiableList(list);
     }

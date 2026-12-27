@@ -319,6 +319,19 @@ def main() -> None:
             ('ime-maliit-contract', [sys.executable, 'native/ime/tests/check-maliit-contract.py']),
             ('contracts-index', [sys.executable, 'scripts/perf/check-contracts-index.py']),
             ('saildroidctl-cli', [sys.executable, 'scripts/cli/tests/check-saildroidctl.py']),
+            ('zero-scripts-gate', [sys.executable, 'scripts/packaging/test-zero-scripts-gate.py']),
+            ('api-policy-matrix', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -o "$tmp/test-api-policy" '
+                'native/host/tests/test-api-policy-matrix.cpp && "$tmp/test-api-policy"',
+            ]),
+            ('container-hal-broker', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-broker" '
+                'native/container/tests/test-container-broker.cpp && "$tmp/test-broker"',
+            ]),
             ('fs-sandbox-policy', fs_sandbox_cmd),
             ('codec-reliability', [sys.executable, 'native/media/codec-host/tests/check-codec-reliability.py']),
             ('mediacodec-contract', [sys.executable, 'native/media/codec-host/tests/check-mediacodec-contract.py']),

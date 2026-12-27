@@ -252,8 +252,19 @@ public class NotificationDeliveryProbe {
         service.enqueueNotificationWithTag("com.example.im", "com.example.im", "dl", 78, pDone, 1);
         require(fake.posted.size() == 7, "100% progress completion must deliver immediately");
 
+        // 12. Host user-dismissal removes active entry and fires deleteIntent.
+        PendingIntent delPi = new PendingIntent("dismiss-88");
+        Notification dismissNotif = makeNotification("Player", "Paused track", null, "media", 0, 0, 0, null);
+        dismissNotif.deleteIntent = delPi;
+        service.enqueueNotificationWithTag("com.example.im", "com.example.im", "media", 88, dismissNotif, 1);
+        int activeBeforeDismiss = service.getActiveNotifications("com.example.im").length;
+        SdNotificationPolicy.onHostNotificationDismissed("media:88");
+        require(delPi.sendCount == 1, "Dismiss should fire deleteIntent");
+        require(service.getActiveNotifications("com.example.im").length == activeBeforeDismiss - 1,
+                "Dismiss should remove active entry");
+
         SdNotificationPolicy.resetForTesting();
-        System.out.println("NOTIFICATION_DELIVERY=PASS|posted=7|clicks=2|policy_toggle=ok|throttle=ok");
+        System.out.println("NOTIFICATION_DELIVERY=PASS|posted=8|clicks=2|dismiss=1|policy_toggle=ok|throttle=ok");
     }
 }
 '''

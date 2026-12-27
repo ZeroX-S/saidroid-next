@@ -99,6 +99,7 @@ public final class SdNotificationPolicy implements InvocationHandler {
         final int id;
         final StatusBarNotification sbn;
         final PendingIntent contentIntent;
+        final PendingIntent deleteIntent;
         final boolean autoCancel;
         final boolean ongoing;
         final String lastTitle;
@@ -108,7 +109,8 @@ public final class SdNotificationPolicy implements InvocationHandler {
         final long lastPostedMs;
 
         Posted(String key, String tag, int id, StatusBarNotification sbn,
-               PendingIntent contentIntent, boolean autoCancel, boolean ongoing,
+               PendingIntent contentIntent, PendingIntent deleteIntent,
+               boolean autoCancel, boolean ongoing,
                String lastTitle, String lastBody, int lastProgress, int lastProgressMax,
                long lastPostedMs) {
             this.key = key;
@@ -116,6 +118,7 @@ public final class SdNotificationPolicy implements InvocationHandler {
             this.id = id;
             this.sbn = sbn;
             this.contentIntent = contentIntent;
+            this.deleteIntent = deleteIntent;
             this.autoCancel = autoCancel;
             this.ongoing = ongoing;
             this.lastTitle = lastTitle;
@@ -175,7 +178,10 @@ public final class SdNotificationPolicy implements InvocationHandler {
     }
 
     private static File root() {
-        File root = new File(SdApkPackage.applicationInfo().dataDir, "files/saildroid-notification-policy");
+        String dataDir = SdApkPackage.applicationInfo().dataDir;
+        File legacy = new File(dataDir, "files/saildroid-notification-policy");
+        if (legacy.isDirectory()) return legacy;
+        File root = new File(dataDir, "device-protected/notification-policy");
         if (!root.isDirectory() && !root.mkdirs()) throw new IllegalStateException("Notification policy storage unavailable");
         return root;
     }
@@ -464,7 +470,8 @@ public final class SdNotificationPolicy implements InvocationHandler {
                 pkg, opPkg != null ? opPkg : pkg, id, tag,
                 android.os.Process.myUid(), 0, notification, userHandle,
                 null, nowMs);
-        active.put(key, new Posted(key, tag, id, sbn, notification.contentIntent, autoCancel, ongoing,
+        active.put(key, new Posted(key, tag, id, sbn, notification.contentIntent,
+                notification.deleteIntent, autoCancel, ongoing,
                 title, body, progress, progressMax, throttled ? previous.lastPostedMs : nowMs));
         if (!throttled) {
             String iconPath = exportIconPath(notification, key);
@@ -519,6 +526,47 @@ public final class SdNotificationPolicy implements InvocationHandler {
                     System.err.println("SDNOTIF=click_dispatched|key=" + key);
                 } catch (Throwable failure) {
                     System.err.println("SDNOTIF=click_failed|key=" + key + "|error=" + failure);
+                }
+            }
+        };
+        Looper main = null;
+        try {
+            main = Looper.getMainLooper();
+        } catch (Throwable ignored) {
+        }
+        if (main != null && Looper.myLooper() != main) {
+            new Handler(main).post(fire);
+        } else {
+            fire.run();
+        }
+    }
+
+    public static void onHostNotificationDismissed(final String key) {
+        if (key == null || key.isEmpty()) return;
+        final Posted posted;
+        synchronized (instance) {
+            posted = instance.active.remove(key);
+        }
+        try {
+            File icon = new File(notifIconsDir(), SdApkPackage.NAME + "-" + Integer.toHexString(key.hashCode()) + ".png");
+            if (icon.isFile()) icon.delete();
+        } catch (Throwable ignored) {
+        }
+        if (posted == null) {
+            return;
+        }
+        final PendingIntent di = posted.deleteIntent;
+        if (di == null) {
+            System.err.println("SDNOTIF=dismissed|key=" + key);
+            return;
+        }
+        Runnable fire = new Runnable() {
+            @Override public void run() {
+                try {
+                    di.send();
+                    System.err.println("SDNOTIF=dismiss_intent_dispatched|key=" + key);
+                } catch (Throwable failure) {
+                    System.err.println("SDNOTIF=dismiss_intent_failed|key=" + key + "|error=" + failure);
                 }
             }
         };

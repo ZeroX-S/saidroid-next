@@ -188,6 +188,11 @@ extern int sd_execve_sanitized(const char *pathname, char *const argv[], char *c
 struct statfs;
 extern int bionic_statfs(const char *, struct statfs *) __attribute__((weak));
 extern int bionic_uname(struct utsname *u) __attribute__((weak));
+struct sockaddr;
+extern int bionic_bind(int, const struct sockaddr *, unsigned int) __attribute__((weak));
+extern int bionic_connect(int, const struct sockaddr *, unsigned int) __attribute__((weak));
+extern int bionic_mknodat(int, const char *, mode_t, dev_t) __attribute__((weak));
+extern int bionic_mknod(const char *, mode_t, dev_t) __attribute__((weak));
 
 long bionic_syscall(long number,...){
     va_list ap;
@@ -260,6 +265,22 @@ long bionic_syscall(long number,...){
 #ifdef SYS_uname
     else if (number == SYS_uname && bionic_uname)
         return bionic_uname((struct utsname *)a1);
+#endif
+#ifdef SYS_bind
+    else if (number == SYS_bind && bionic_bind)
+        return bionic_bind((int)a1, (const struct sockaddr *)(uintptr_t)a2, (unsigned int)a3);
+#endif
+#ifdef SYS_connect
+    else if (number == SYS_connect && bionic_connect)
+        return bionic_connect((int)a1, (const struct sockaddr *)(uintptr_t)a2, (unsigned int)a3);
+#endif
+#ifdef SYS_mknodat
+    else if (number == SYS_mknodat && bionic_mknodat)
+        return bionic_mknodat((int)a1, (const char *)(uintptr_t)a2, (mode_t)a3, (dev_t)a4);
+#endif
+#ifdef SYS_mknod
+    else if (number == SYS_mknod && bionic_mknod)
+        return bionic_mknod((const char *)(uintptr_t)a1, (mode_t)a2, (dev_t)a3);
 #endif
     return syscall(number,a1,a2,a3,a4,a5,a6);
 }

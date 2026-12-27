@@ -13,7 +13,7 @@ import java.util.*;
 
 /** Real Android InputConnection sessions backed by the existing Sailfish IME. */
 public final class SdInputMethods implements InvocationHandler,SdMaliit.Listener {
-    private static final String ID="org.saildroid.runtime/.Maliit";
+    private static final String ID="android/android.inputmethodservice.InputMethodService";
     private static final SdInputMethods instance=new SdInputMethods();
     private final Binder binder=new Binder();private final IInputMethodManager service;
     private final IdentityHashMap<IBinder,Client> clients=new IdentityHashMap<IBinder,Client>();
@@ -139,7 +139,7 @@ public final class SdInputMethods implements InvocationHandler,SdMaliit.Listener
     public static void hostFocus(boolean active){instance.hostActive=active;instance.syncDismiss();Client c=instance.focused;if(c==null||c.editor==null)return;if(active){instance.widget(c,true);if(c.wantsShow)SdMaliit.show(true);}else{instance.widget(c,true);SdMaliit.show(false);}}
     @Override public Object invoke(Object p,Method m,Object[] a)throws Throwable{
         String n=m.getName();if(n.equals("asBinder"))return binder;if(n.equals("toString"))return "SailDroid Maliit input methods";if(n.equals("hashCode"))return System.identityHashCode(p);if(n.equals("equals"))return p==a[0];
-        if(n.equals("getInputMethodList")||n.equals("getEnabledInputMethodList")){return Arrays.asList(new InputMethodInfo("org.saildroid.runtime","org.saildroid.runtime.Maliit","Sailfish keyboard",null));}
+        if(n.equals("getInputMethodList")||n.equals("getEnabledInputMethodList")){return Arrays.asList(new InputMethodInfo("android","android.inputmethodservice.InputMethodService","Android Keyboard",null));}
         if(n.equals("getEnabledInputMethodSubtypeList")||n.equals("getShortcutInputMethodsAndSubtypes"))return new ArrayList<Object>();
         if(n.equals("getCurrentInputMethodSubtype")||n.equals("getLastInputMethodSubtype"))return null;
         if(n.equals("addClient")){

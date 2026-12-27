@@ -23,7 +23,11 @@ public final class SdSharedLibraries {
                 String name=xml.getAttributeValue(null,"name"),path=xml.getAttributeValue(null,"file");
                 if(name!=null&&path!=null&&path.startsWith("/system/framework/")&&!path.contains("..")){
                     File jar=new File(root,path.substring(1));
-                    if(jar.isFile())values.put(name,new Library(jar.getAbsolutePath(),xml.getAttributeValue(null,"dependency")));
+                    if(jar.isFile()){
+                        File sysJar=new File(path);
+                        String libPath=(sysJar.isFile()&&sysJar.length()==jar.length())?path:jar.getAbsolutePath();
+                        values.put(name,new Library(libPath,xml.getAttributeValue(null,"dependency")));
+                    }
                 }
             }
         }catch(Exception failure){throw new IllegalStateException("Cannot read platform library registry "+file,failure);}

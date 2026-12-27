@@ -22,8 +22,27 @@ public final class SdDisplayShim {
         return ROTATION == android.view.Surface.ROTATION_90
                 || ROTATION == android.view.Surface.ROTATION_270;
     }
+    static String envValue(String name) {
+        try {
+            Object raw = Class.forName("android.system.Os")
+                    .getMethod("getenv", String.class)
+                    .invoke(null, name);
+            if (raw instanceof String && !((String) raw).isEmpty()) {
+                return (String) raw;
+            }
+        } catch (Throwable ignored) {}
+        return System.getenv(name);
+    }
+    private static void refreshShellDisplayProjection() {
+        try {
+            java.lang.reflect.Method m = Class.forName("SdPackageCommand")
+                    .getDeclaredMethod("refreshIfBound");
+            m.setAccessible(true);
+            m.invoke(null);
+        } catch (Throwable ignored) {}
+    }
     static int density(String name, int fallback) {
-        String value = System.getenv(name);
+        String value = envValue(name);
         if (value == null || value.isEmpty()) return fallback;
         try {
             int dpi = Integer.parseInt(value);
@@ -32,14 +51,14 @@ public final class SdDisplayShim {
         return fallback;
     }
     static int dimension(String name, int fallback) {
-        String value = System.getenv(name);
+        String value = envValue(name);
         if (value == null) return fallback;
         int pixels = Integer.parseInt(value);
         if (pixels <= 0) throw new IllegalArgumentException("Invalid display dimension: " + name);
         return pixels;
     }
     static float refreshRate(String name, float fallback) {
-        String value = System.getenv(name);
+        String value = envValue(name);
         if (value == null || value.isEmpty()) return fallback;
         try {
             float hz = Float.parseFloat(value);
@@ -62,6 +81,7 @@ public final class SdDisplayShim {
         HEIGHT = height;
         DENSITY = dpi;
         REFRESH_RATE = hz;
+        refreshShellDisplayProjection();
         local.displayChanged();
         android.app.ActivityThread thread = android.app.ActivityThread.currentActivityThread();
         if (thread != null) {
@@ -82,6 +102,7 @@ public final class SdDisplayShim {
         PHYS_HEIGHT = physH;
         WIDTH = width;
         HEIGHT = height;
+        refreshShellDisplayProjection();
         local.displayChanged();
         android.app.ActivityThread thread = android.app.ActivityThread.currentActivityThread();
         if (thread != null) {
@@ -106,6 +127,7 @@ public final class SdDisplayShim {
         WIDTH = land ? PHYS_HEIGHT : PHYS_WIDTH;
         HEIGHT = land ? PHYS_WIDTH : PHYS_HEIGHT;
         SdWindowHost.setOrientation(normalized);
+        refreshShellDisplayProjection();
         local.displayChanged();
         SdWindowManager.notifyRotationChanged(normalized);
         System.err.println("SDDISPLAY=rotation|rot=" + normalized
@@ -124,16 +146,62 @@ public final class SdDisplayShim {
         d.smallestNominalAppWidth=minDim;d.smallestNominalAppHeight=minDim;
         d.largestNominalAppWidth=maxDim;d.largestNominalAppHeight=maxDim;
         d.logicalDensityDpi=DENSITY;d.physicalXDpi=d.physicalYDpi=DENSITY;
-        d.type=android.view.Display.TYPE_BUILT_IN;d.state=android.view.Display.STATE_ON;d.ownerUid=android.os.Process.myUid();
+        d.type=android.view.Display.TYPE_BUILT_IN;d.state=android.view.Display.STATE_ON;d.ownerUid=0;d.ownerPackageName=null;
         float hz=REFRESH_RATE;
         d.supportedModes=new android.view.Display.Mode[]{new android.view.Display.Mode(1,PHYS_WIDTH,PHYS_HEIGHT,hz)};d.modeId=d.defaultModeId=1;
         d.supportedColorModes=new int[]{0};d.colorMode=0;d.appVsyncOffsetNanos=0;d.presentationDeadlineNanos=Math.round(1_000_000_000.0/hz);return d;
     }
-    public static final class LocalDisplayManager implements InvocationHandler {
-        private final Binder binder=new Binder();private final IDisplayManager service;
+    public static final class LocalDisplayManager {
+        private static final String DESCRIPTOR = "android.hardware.display.IDisplayManager";
+        private static final boolean USE_BINDER_PROXY = SdPackageManagerService.hasKernelBinderDriver();
+        private final DisplayManagerStub stub;
+        private final Binder binder;
+        private final IDisplayManager service;
         private final IdentityHashMap<IBinder,IDisplayManagerCallback> callbacks=new IdentityHashMap<IBinder,IDisplayManagerCallback>();
-        public LocalDisplayManager(){service=(IDisplayManager)Proxy.newProxyInstance(IDisplayManager.class.getClassLoader(),new Class<?>[]{IDisplayManager.class},this);binder.attachInterface(service,"android.hardware.display.IDisplayManager");}
-        public IBinder asBinder(){return binder;}public IDisplayManager service(){return service;}
+        public LocalDisplayManager(){
+            this.stub = new DisplayManagerStub();
+            this.binder = new Binder() {
+                @Override
+                public String getInterfaceDescriptor() {
+                    return DESCRIPTOR;
+                }
+                @Override
+                public android.os.IInterface queryLocalInterface(String descriptor) {
+                    if (USE_BINDER_PROXY) {
+                        return null;
+                    }
+                    return DESCRIPTOR.equals(descriptor) ? stub : null;
+                }
+                @Override
+                protected boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags)
+                        throws android.os.RemoteException {
+                    try {
+                        return stub.onTransact(code, data, reply, flags);
+                    } catch (SecurityException
+                            | android.os.BadParcelableException
+                            | IllegalArgumentException
+                            | NullPointerException
+                            | IllegalStateException
+                            | android.os.NetworkOnMainThreadException
+                            | UnsupportedOperationException
+                            | android.os.ServiceSpecificException e) {
+                        if (reply != null && (flags & IBinder.FLAG_ONEWAY) == 0) {
+                            reply.setDataPosition(0);
+                            reply.setDataSize(0);
+                            reply.writeException(e);
+                            return true;
+                        }
+                        throw e;
+                    }
+                }
+            };
+            if (!USE_BINDER_PROXY) {
+                this.binder.attachInterface(this.stub, DESCRIPTOR);
+            }
+            this.service = IDisplayManager.Stub.asInterface(this.binder);
+        }
+        public IBinder asBinder(){return binder;}
+        public IDisplayManager service(){return service;}
         public void displayChanged() {
             displayEvent(DISPLAY_ID, 2);
         }
@@ -152,24 +220,70 @@ public final class SdDisplayShim {
                 }
             }
         }
-        @Override public Object invoke(Object proxy,Method method,Object[] a){
-            String n=method.getName();if(n.equals("asBinder"))return binder;if(n.equals("toString"))return "SailDroid Wayland display";if(n.equals("hashCode"))return System.identityHashCode(proxy);if(n.equals("equals"))return proxy==a[0];
-            if(n.equals("getDisplayInfo"))return (Integer)a[0]==DISPLAY_ID?makeDisplayInfo():null;
-            if(n.equals("getDisplayIds"))return new int[]{DISPLAY_ID};
-            if (n.equals("registerCallback")) {
-                IDisplayManagerCallback callback = (IDisplayManagerCallback)a[0];
+        private final class DisplayManagerStub extends IDisplayManager.Stub {
+            @Override public IBinder asBinder() { return binder; }
+            @Override public DisplayInfo getDisplayInfo(int displayId) {
+                return displayId == DISPLAY_ID ? makeDisplayInfo() : null;
+            }
+            @Override public int[] getDisplayIds() {
+                return new int[]{DISPLAY_ID};
+            }
+            @Override public void registerCallback(IDisplayManagerCallback callback) {
+                if (callback == null) return;
                 synchronized (callbacks) {
                     callbacks.put(callback.asBinder(), callback);
                 }
+            }
+            @Override public void startWifiDisplayScan() {}
+            @Override public void stopWifiDisplayScan() {}
+            @Override public void connectWifiDisplay(String address) {}
+            @Override public void disconnectWifiDisplay() {}
+            @Override public void renameWifiDisplay(String address, String alias) {}
+            @Override public void forgetWifiDisplay(String address) {}
+            @Override public void pauseWifiDisplay() {}
+            @Override public void resumeWifiDisplay() {}
+            @Override public android.hardware.display.WifiDisplayStatus getWifiDisplayStatus() {
+                return new android.hardware.display.WifiDisplayStatus();
+            }
+            @Override public void requestColorMode(int displayId, int colorMode) {}
+            @Override public void setSaturationLevel(float level) {}
+            @Override public int createVirtualDisplay(
+                    android.hardware.display.IVirtualDisplayCallback callback,
+                    android.media.projection.IMediaProjection projectionToken,
+                    String packageName, String name, int width, int height, int densityDpi,
+                    android.view.Surface surface, int flags, String uniqueId) {
+                throw new SecurityException("Virtual display creation requires system capture permission");
+            }
+            @Override public void resizeVirtualDisplay(
+                    android.hardware.display.IVirtualDisplayCallback token,
+                    int width, int height, int densityDpi) {}
+            @Override public void setVirtualDisplaySurface(
+                    android.hardware.display.IVirtualDisplayCallback token,
+                    android.view.Surface surface) {}
+            @Override public void releaseVirtualDisplay(
+                    android.hardware.display.IVirtualDisplayCallback token) {}
+            @Override public android.graphics.Point getStableDisplaySize() {
+                return new android.graphics.Point(PHYS_WIDTH, PHYS_HEIGHT);
+            }
+            @Override public android.content.pm.ParceledListSlice getBrightnessEvents(String callingPackage) {
+                return new android.content.pm.ParceledListSlice(Collections.emptyList());
+            }
+            @Override public android.content.pm.ParceledListSlice getAmbientBrightnessStats() {
+                return new android.content.pm.ParceledListSlice(Collections.emptyList());
+            }
+            @Override public void setBrightnessConfigurationForUser(
+                    android.hardware.display.BrightnessConfiguration c, int userId, String packageName) {}
+            @Override public android.hardware.display.BrightnessConfiguration getBrightnessConfigurationForUser(int userId) {
                 return null;
             }
-            if(n.equals("getStableDisplaySize"))return new android.graphics.Point(PHYS_WIDTH,PHYS_HEIGHT);
-            if(n.equals("isUidPresentOnDisplay"))return (Integer)a[0]==android.os.Process.myUid()&&(Integer)a[1]==DISPLAY_ID;
-            if(n.equals("getPreferredWideGamutColorSpaceId"))return -1;
-            if(n.equals("getWifiDisplayStatus"))return new android.hardware.display.WifiDisplayStatus();
-            if(n.equals("startWifiDisplayScan")||n.equals("stopWifiDisplayScan")
-                    ||n.equals("connectWifiDisplay")||n.equals("disconnectWifiDisplay"))return null;
-            throw SdRuntimeDiagnostics.unsupported("Wayland display",method);
+            @Override public android.hardware.display.BrightnessConfiguration getDefaultBrightnessConfiguration() {
+                return null;
+            }
+            @Override public void setTemporaryBrightness(int brightness) {}
+            @Override public void setTemporaryAutoBrightnessAdjustment(float adj) {}
+            @Override public android.hardware.display.Curve getMinimumBrightnessCurve() {
+                return new android.hardware.display.Curve(new float[]{0f, 100f}, new float[]{0f, 1f});
+            }
         }
     }
     private static final LocalDisplayManager local=new LocalDisplayManager();

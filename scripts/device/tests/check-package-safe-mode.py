@@ -27,6 +27,8 @@ public class PackageSafeModeProbe {
             return;
         }
         if (manager.isSafeMode() || manager.isSafeMode() || service.isSafeMode()) throw new AssertionError("Safe mode advertised");
+        if (java.lang.reflect.Proxy.isProxyClass(service.getClass())) throw new AssertionError("Dynamic Proxy exposed on IPackageManager");
+        if (!"android.content.pm.IPackageManager".equals(SdPackageManagerService.binder().getInterfaceDescriptor())) throw new AssertionError("Package binder descriptor mismatch");
         if (service.asBinder() != SdPackageManagerService.binder()) throw new AssertionError("Binder identity changed");
         if (!service.equals(service) || service.equals(null)) throw new AssertionError("Proxy identity changed");
         try { service.enterSafeMode(); throw new AssertionError("Unimplemented safe-mode transition accepted"); }

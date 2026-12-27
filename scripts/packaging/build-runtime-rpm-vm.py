@@ -6,7 +6,10 @@ runtime closure nor installs the result. Activation policy comes from the sealed
 runtime configuration. Run only in the build VM.
 """
 from pathlib import Path, PurePosixPath
-import argparse, hashlib, json, os, re, runpy, shutil, stat, subprocess, sys
+import argparse, hashlib, json, os, re, shutil, stat, subprocess, sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rpm_policy
 
 
 def digest(path):
@@ -61,12 +64,14 @@ if a.output.exists():
 root = a.root.resolve()
 runtime = json.loads((root / 'runtime.json').read_text())
 api = runtime['api']
-assert api == 28, 'Only Android API 28 is supported'
+assert api in rpm_policy.SUPPORTED_APIS, f'Unsupported Android API: {api}'
 assert digest(a.manifest) == a.manifest_sha256, 'Snapshot manifest hash mismatch'
 expected = json.loads(a.manifest.read_text())
 assert inventory(root) == expected, 'Payload differs from exact manifest'
-subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'api28/prepare-core-linker.py'),
-                '--root', str(root), '--release-id', a.release_id, '--check'], check=True)
+rpm_policy.audit_zero_scripts(root, expected['files'])
+if api == 28:
+    subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'api28/prepare-core-linker.py'),
+                    '--root', str(root), '--release-id', a.release_id, '--check'], check=True)
 allowed_apks = {'share/manager.apk', 'system/framework/framework-res.apk'}
 assert {s for s in expected['files'] if s.endswith('.apk')} == allowed_apks
 assert not any(s.startswith(('data/', 'apps/', 'home/')) for s in expected['files'])
@@ -105,11 +110,8 @@ provided_compiler = private_names('compiler/lib/')
 provided_webview = provided_runtime | private_names('lib/webview/', recursive=True)
 # Derive exact ABI requirements from ELF GLIBC/GLIBCXX/CXXABI symbol tables rather
 # than hardcoding distro-specific package version floors (P0-12).
+# Zero runtime scripts: never add /usr/bin/python3 or /bin/sh requirements.
 requirements = set()
-if 'bin/saildroid-setup' in expected['files']:
-    # Python's actual file provider is portable across python3/python3-base
-    # package naming. The helper independently checks its supported version.
-    requirements.add('/usr/bin/python3')
 webview = runtime.get('host_webview_runtime')
 webview_bundled = False
 if webview is not None:
@@ -236,16 +238,9 @@ for name in ('SPECS', 'SOURCES', 'BUILD', 'BUILDROOT', 'RPMS', 'SRPMS'):
     (top / name).mkdir(parents=True)
 installed = '/opt/saildroid/releases/' + a.release_id
 name = 'saildroid-runtime-' + a.release_id
-setup = runpy.run_path(str(root / 'bin/saildroid-setup')) if 'bin/saildroid-setup' in expected['files'] else None
-bootstrap_capability = 'cap_sys_resource=ep'
-if runtime.get('native_bootstrap') is not None:
-    assert setup and 'native_bootstrap_capability' in setup, 'Bootstrap policy requires an updated setup helper'
-    bootstrap_capability = setup['native_bootstrap_capability'](runtime)
-auto_activate = False
-if runtime.get('rpm_activation') is not None:
-    assert setup and 'rpm_activation_enabled' in setup, 'Activation policy requires an updated setup helper'
-    auto_activate = setup['rpm_activation_enabled'](runtime, a.release_id)
-scripts_expected = setup['rpm_install_scripts'](a.release_id) if auto_activate else {}
+bootstrap_capability = rpm_policy.native_bootstrap_capability(runtime)
+auto_activate = rpm_policy.rpm_activation_enabled(runtime, a.release_id)
+scripts_expected = rpm_policy.rpm_install_scripts(a.release_id) if auto_activate else {}
 lines = [
     '%global __os_install_post %{nil}', '%global debug_package %{nil}',
     '%global _build_id_links none', '%global _binary_payload w9.gzdio',
@@ -278,10 +273,14 @@ SCRIPT_SECTION_MAP = {
     'preuninstall': '%preun',
     'postuninstall': '%postun',
 }
-for script_name, body in scripts_expected.items():
+for script_name, spec_val in scripts_expected.items():
     section = SCRIPT_SECTION_MAP.get(script_name)
     assert section, 'Unsupported RPM scriptlet: ' + script_name
-    lines.extend(['', section, body])
+    prog, body = spec_val
+    quoted_prog = f'"{prog}"' if ' ' in prog else prog
+    lines.extend(['', f'{section} -p {quoted_prog}'])
+    if body:
+        lines.append(body)
 spec = top / 'SPECS' / (name + '.spec')
 spec.write_text('\n'.join(lines) + '\n')
 command = ['rpmbuild', '-bb', '--define', '_topdir ' + str(top), str(spec)]
@@ -293,12 +292,11 @@ rpm = rpms[0]
 query = lambda *args: subprocess.check_output(['rpm', '-qp', *args, str(rpm)], text=True)
 identity = query('--qf', '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}')
 assert identity == name + '-' + a.version + '-' + a.rpm_release + '.aarch64'
-assert requirements <= set(query('--requires').splitlines()), 'RPM omitted declared host requirements'
+rpm_reqs = query('--requires').splitlines()
+assert requirements <= set(rpm_reqs), 'RPM omitted declared host requirements'
+rpm_policy.audit_zero_scripts(root, expected['files'], rpm_requires=rpm_reqs)
 scripts = query('--scripts')
-if setup and 'check_rpm_scripts' in setup:
-    setup['check_rpm_scripts'](runtime, a.release_id, scripts)
-else:
-    assert not scripts.strip(), 'Unexpected installation scriptlets'
+rpm_policy.check_rpm_scripts(runtime, a.release_id, scripts)
 capabilities = query('--qf', '[%{FILENAMES} %{FILECAPS}\n]')
 cap_lines = [line for line in capabilities.splitlines() if 'cap_' in line]
 assert cap_lines == [installed + '/libexec/saildroid-app ' + bootstrap_capability]

@@ -113,6 +113,7 @@ public final class SdSettingsProvider extends ContentProvider {
         putDefault("global/bluetooth_on","0");
         putDefault("global/usb_mass_storage_enabled","0");
         putDefault("global/http_proxy","");
+        putDefault("global/webview_provider","android");
         // Secure settings
         putDefault("secure/accessibility_enabled","0");
         putDefault("secure/enabled_accessibility_services","");
@@ -121,8 +122,8 @@ public final class SdSettingsProvider extends ContentProvider {
         putDefault("secure/mock_location","0");
         putDefault("secure/user_setup_complete","1");
         putDefault("secure/install_non_market_apps","0");
-        putDefault("secure/default_input_method","org.saildroid.ime/.MaliitInputMethodService");
-        putDefault("secure/enabled_input_methods","org.saildroid.ime/.MaliitInputMethodService");
+        putDefault("secure/default_input_method","android/android.inputmethodservice.InputMethodService");
+        putDefault("secure/enabled_input_methods","android/android.inputmethodservice.InputMethodService");
         putDefault("secure/location_mode","3");
         putDefault("secure/location_providers_allowed","gps,network");
         putDefault("secure/bluetooth_name",model);

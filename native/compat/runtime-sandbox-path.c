@@ -12,11 +12,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <stdatomic.h>
@@ -43,6 +45,7 @@ static pthread_mutex_t g_sandbox_lock = PTHREAD_MUTEX_INITIALIZER;
 #define SD_SANDBOX_DENY_EACCES 0
 #define SD_SANDBOX_DENY_ENOENT (-1)
 #define SD_SANDBOX_MAX_SENSITIVE 24
+#define SD_SANDBOX_MAX_SHARED_NO_SPECIAL 32
 
 static inline int sd_sandbox_deny_errno(int verdict) {
     return (verdict == SD_SANDBOX_DENY_ENOENT) ? ENOENT : EACCES;
@@ -66,6 +69,9 @@ typedef struct {
     char sensitive[SD_SANDBOX_MAX_SENSITIVE][PATH_MAX];
     size_t sensitive_len[SD_SANDBOX_MAX_SENSITIVE];
     size_t sensitive_count;
+    char shared_no_special[SD_SANDBOX_MAX_SHARED_NO_SPECIAL][PATH_MAX];
+    size_t shared_no_special_len[SD_SANDBOX_MAX_SHARED_NO_SPECIAL];
+    size_t shared_no_special_count;
     char apps_roots[3][PATH_MAX];
     size_t apps_root_len[3];
     size_t apps_root_count;
@@ -333,6 +339,14 @@ static SdSandboxState *build_sandbox_state(const char *package_name, const char 
         "/.config/jolla",
         "/.mozilla",
     };
+    static const char *const kSharedMediaSubs[] = {
+        "/Pictures",
+        "/Videos",
+        "/Downloads",
+        "/Music",
+        "/Documents",
+        "/android_storage",
+    };
     const char *homes[3] = {home, home_real, "/home/defaultuser"};
     for (int h = 0; h < 3; ++h) {
         if (!homes[h] || homes[h][0] != '/') continue;
@@ -344,6 +358,46 @@ static SdSandboxState *build_sandbox_state(const char *package_name, const char 
                                   SD_SANDBOX_MAX_SENSITIVE, blocked);
             }
         }
+        for (size_t i = 0; i < sizeof(kSharedMediaSubs) / sizeof(kSharedMediaSubs[0]); ++i) {
+            char media_dir[PATH_MAX], media_real[PATH_MAX];
+            int n = snprintf(media_dir, sizeof(media_dir), "%s%s", homes[h], kSharedMediaSubs[i]);
+            if (n > 0 && (size_t)n < sizeof(media_dir)) {
+                add_unique_prefix(st->shared_no_special, st->shared_no_special_len,
+                                  &st->shared_no_special_count,
+                                  SD_SANDBOX_MAX_SHARED_NO_SPECIAL, media_dir);
+                resolve_real_copy(media_dir, media_real, sizeof(media_real));
+                add_unique_prefix(st->shared_no_special, st->shared_no_special_len,
+                                  &st->shared_no_special_count,
+                                  SD_SANDBOX_MAX_SHARED_NO_SPECIAL, media_real);
+            }
+        }
+    }
+    static const char *const kSharedRoots[] = {
+        "/sdcard",
+        "/storage",
+        "/home/art/data/shared",
+    };
+    for (size_t i = 0; i < sizeof(kSharedRoots) / sizeof(kSharedRoots[0]); ++i) {
+        char sreal[PATH_MAX];
+        add_unique_prefix(st->shared_no_special, st->shared_no_special_len,
+                          &st->shared_no_special_count,
+                          SD_SANDBOX_MAX_SHARED_NO_SPECIAL, kSharedRoots[i]);
+        resolve_real_copy(kSharedRoots[i], sreal, sizeof(sreal));
+        add_unique_prefix(st->shared_no_special, st->shared_no_special_len,
+                          &st->shared_no_special_count,
+                          SD_SANDBOX_MAX_SHARED_NO_SPECIAL, sreal);
+    }
+    if (st->shared_dir[0] == '/') {
+        char ext_copy[PATH_MAX], ext_real[PATH_MAX];
+        snprintf(ext_copy, sizeof(ext_copy), "%s", st->shared_dir);
+        strip_trailing_slashes(ext_copy);
+        add_unique_prefix(st->shared_no_special, st->shared_no_special_len,
+                          &st->shared_no_special_count,
+                          SD_SANDBOX_MAX_SHARED_NO_SPECIAL, ext_copy);
+        resolve_real_copy(ext_copy, ext_real, sizeof(ext_real));
+        add_unique_prefix(st->shared_no_special, st->shared_no_special_len,
+                          &st->shared_no_special_count,
+                          SD_SANDBOX_MAX_SHARED_NO_SPECIAL, ext_real);
     }
 
     add_unique_prefix(st->apps_roots, st->apps_root_len, &st->apps_root_count, 3, apps_root);
@@ -573,9 +627,32 @@ int sd_is_hidden_root_tool_lexical(const char *norm, size_t norm_len) {
 static int sd_host_system_is_halium_newer_cached(void);
 static int sd_line_contains_ci(const char *line, size_t line_len, const char *needle);
 
+int sd_is_restricted_dm_sysfs_path(const char *norm, size_t norm_len) {
+    static const char *const kPrefixes[] = {
+        "/sys/block/dm-",
+        "/sys/devices/virtual/block/dm-",
+    };
+    if (!norm || norm_len < 17 || memcmp(norm, "/sys/", 5) != 0) return 0;
+    for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
+        size_t plen = strlen(kPrefixes[i]);
+        if (norm_len <= plen || memcmp(norm, kPrefixes[i], plen) != 0) continue;
+        size_t pos = plen;
+        while (pos < norm_len && norm[pos] >= '0' && norm[pos] <= '9') ++pos;
+        if (pos == plen) continue;
+        if (norm_len >= pos + 3 && memcmp(norm + pos, "/dm", 3) == 0 &&
+            (norm_len == pos + 3 || norm[pos + 3] == '/')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int sd_is_hidden_host_dev_lexical(const char *norm, size_t norm_len) {
     if (!norm || norm_len < 2 || norm[0] != '/') return 0;
-    if (path_is_prefix_len(norm, norm_len, "/dev/sailfish", sizeof("/dev/sailfish") - 1)) return 1;
+    if (path_is_prefix_len(norm, norm_len, "/dev/sailfish", sizeof("/dev/sailfish") - 1) ||
+        path_is_prefix_len(norm, norm_len, "/dev/mapper", sizeof("/dev/mapper") - 1) ||
+        path_is_prefix_len(norm, norm_len, "/run/mount", sizeof("/run/mount") - 1))
+        return 1;
     if (norm_len >= 8 && memcmp(norm, "/dev/", 5) == 0) {
         const char *name = norm + 5;
         size_t nlen = norm_len - 5;
@@ -661,6 +738,7 @@ static int sd_is_traversable_android_data_root(const char *norm, size_t len) {
 
 static int sd_is_data_parent(const char *norm, size_t len) {
     return (len == 5 && !memcmp(norm, "/data", 5)) ||
+           (len == 9 && !memcmp(norm, "/data/app", 9)) ||
            (len == 10 && !memcmp(norm, "/data/user", 10)) ||
            (len == 13 && !memcmp(norm, "/data/user_de", 13));
 }
@@ -674,11 +752,46 @@ int sd_sandbox_data_ancestor(const char *norm, size_t len) {
     return st && st->enabled && sd_is_data_ancestor(norm, len);
 }
 
+static int sd_is_allowlisted_gms_package(const char *pkg) {
+    if (!pkg || !pkg[0]) return 0;
+    return strcmp(pkg, "com.google.android.gms") == 0 ||
+           strcmp(pkg, "com.google.android.gsf") == 0 ||
+           strcmp(pkg, "com.android.vending") == 0;
+}
+
 static int sd_is_foreign_android_data_path(const SdSandboxState *st,
                                            const char *norm, size_t norm_len) {
-    if (path_is_prefix_len(norm, norm_len, "/data/system", 12) ||
-        path_is_prefix_len(norm, norm_len, "/data/misc", 10) ||
-        path_is_prefix_len(norm, norm_len, "/data/dalvik-cache", 18)) {
+    static const char *const kProtectedDataDirs[] = {
+        "/data/system", "/data/system_ce", "/data/system_de",
+        "/data/misc", "/data/misc_ce", "/data/misc_de",
+        "/data/dalvik-cache", "/data/resource-cache",
+        "/data/app-ephemeral", "/data/app-lib", "/data/app-private",
+        "/data/ss", "/data/media", "/data/drm", "/data/mediadrm",
+    };
+    for (size_t i = 0; i < sizeof(kProtectedDataDirs) / sizeof(kProtectedDataDirs[0]); ++i) {
+        size_t plen = strlen(kProtectedDataDirs[i]);
+        if (path_is_prefix_len(norm, norm_len, kProtectedDataDirs[i], plen)) {
+            return 1;
+        }
+    }
+    if (norm_len > 10 && !memcmp(norm, "/data/app/", 10)) {
+        const char *sub = norm + 10;
+        size_t sub_len = norm_len - 10;
+        const char *slash = memchr(sub, '/', sub_len);
+        size_t comp_len = slash ? (size_t)(slash - sub) : sub_len;
+        if (st->package_len && comp_len > st->package_len + 1 &&
+            sub[st->package_len] == '-' && !memcmp(sub, st->package, st->package_len)) {
+            return 0;
+        }
+        static const char *const gms[] = {
+            "com.google.android.gms", "com.google.android.gsf", "com.android.vending"
+        };
+        for (size_t i = 0; i < sizeof(gms) / sizeof(gms[0]); ++i) {
+            size_t glen = strlen(gms[i]);
+            if (comp_len > glen + 1 && sub[glen] == '-' && !memcmp(sub, gms[i], glen)) {
+                return 0;
+            }
+        }
         return 1;
     }
     size_t root = sd_android_data_root_len(norm, norm_len);
@@ -686,13 +799,6 @@ static int sd_is_foreign_android_data_path(const SdSandboxState *st,
     /* Generic checks (including opens) still deny the root itself. */
     return norm_len == root || !path_is_prefix_len(norm + root + 1, norm_len - root - 1,
                                                    st->package, st->package_len);
-}
-
-static int sd_is_allowlisted_gms_package(const char *pkg) {
-    if (!pkg || !pkg[0]) return 0;
-    return strcmp(pkg, "com.google.android.gms") == 0 ||
-           strcmp(pkg, "com.google.android.gsf") == 0 ||
-           strcmp(pkg, "com.android.vending") == 0;
 }
 
 /* Match the guest partition names even on partial layouts without APEX.
@@ -728,6 +834,9 @@ static int check_blocked_normalized(const SdSandboxState *st, const char *norm,
     if (norm_len == 31 && memcmp(norm, "/sys/devices/soc0/serial_number", 31) == 0) {
         return EACCES;
     }
+    if (sd_is_restricted_dm_sysfs_path(norm, norm_len)) {
+        return EACCES;
+    }
     if (path_is_prefix_len(norm, norm_len, "/dev/__properties__", 19)) {
         return EACCES;
     }
@@ -753,9 +862,10 @@ static int check_blocked_normalized(const SdSandboxState *st, const char *norm,
     }
 
     if (is_write) {
-        /* Block untrusted writes to /data root, shared intent registry (P0-3),
+        /* Block untrusted writes to /data root, /data/app, shared intent registry (P0-3),
          * device settings, and shared account index (allowlisted GMS/microG only). */
         if (sd_is_data_parent(norm, norm_len)) return EACCES;
+        if (path_is_prefix_len(norm, norm_len, "/data/app", 9)) return EACCES;
         if (path_is_prefix_len(norm, norm_len, "/home/art/data/shared-registry", 30)) return EACCES;
         if (path_is_prefix_len(norm, norm_len, "/home/art/data/settings", 23)) return EACCES;
         if (path_is_prefix_len(norm, norm_len, "/home/art/data/accounts", 23) &&
@@ -1345,8 +1455,21 @@ static const char *sd_remap_system_framework_jar(const char *root, const char *r
                                                  char *buf, size_t buf_sz) {
     if (strncmp(rest, "/framework/", 11) != 0) return NULL;
     if (sd_join_parts(buf, buf_sz, root, "/system", rest) && !access(buf, F_OK)) return buf;
+    const char *sub = rest + 11;
+    if (!strncmp(sub, "arm64/", 6) || !strncmp(sub, "arm/", 4)) {
+        const char *slash = strchr(sub, '/');
+        char mapped[96], prefix[32];
+        size_t isa_len = (size_t)(slash - sub);
+        if (slash && isa_len < sizeof(prefix) - 14 &&
+            sd_translate_boot_filename(slash + 1, strlen(slash + 1), 0, mapped, sizeof(mapped))) {
+            snprintf(prefix, sizeof(prefix), "/system/framework/%.*s/", (int)isa_len, sub);
+            if (sd_join_parts(buf, buf_sz, root, prefix, mapped) && !access(buf, F_OK))
+                return buf;
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < sizeof(sd_framework_jars) / sizeof(sd_framework_jars[0]); ++i) {
-        if (strcmp(rest + 11, sd_framework_jars[i].name)) continue;
+        if (strcmp(sub, sd_framework_jars[i].name)) continue;
         if (sd_join_parts(buf, buf_sz, root, "/java/dex/art/", sd_framework_jars[i].art_jar) &&
             !access(buf, F_OK)) return buf;
     }
@@ -1429,6 +1552,18 @@ static int sd_host_system_is_halium_newer_cached(void) {
 static char inline_root[PATH_MAX];
 static _Atomic int inline_prepared;
 
+static int sd_is_public_guest_lib_in_root_lib(const char *name) {
+    if (!name) return 0;
+    size_t n = strlen(name);
+    if (n <= 6 || memcmp(name, "lib", 3) != 0 || memcmp(name + n - 3, ".so", 3) != 0)
+        return 0;
+    if (strncmp(name, "libsd", 5) == 0 || strcmp(name, "libskiko.so") == 0)
+        return 0;
+    if (n > 7 && memcmp(name + n - 7, "_bio.so", 7) == 0)
+        return 0;
+    return 1;
+}
+
 const char *sd_remap_halium_system_lib64(const char *path, char *buf, size_t buf_sz) {
     if (!path || !buf || buf_sz < 64) return path;
     if (strncmp(path, "/system/lib64/", 14) != 0) return path;
@@ -1440,6 +1575,10 @@ const char *sd_remap_halium_system_lib64(const char *path, char *buf, size_t buf
     const char *root = atomic_load(&inline_prepared) ? inline_root : getenv("ANDROID_ROOT");
     if (!root || root[0] != '/') return path;
     if (sd_join_parts(buf, buf_sz, root, "/android-libs/", name) && !access(buf, F_OK)) {
+        return buf;
+    }
+    if (sd_is_public_guest_lib_in_root_lib(name) &&
+        sd_join_parts(buf, buf_sz, root, "/lib/", name) && !access(buf, F_OK)) {
         return buf;
     }
     return path;
@@ -1472,6 +1611,8 @@ int sd_is_hidden_halium_system_lib64(const char *path) {
 
 /* Environment discovery is complete before filter installation. */
 const char *sd_inline_remap(const char *path, char *out, int write, int framework) {
+    const char *binder = sd_compat_remap_binder_path(path);
+    if (binder != path) return binder;
     const SdSandboxState *st = atomic_load(&g_sandbox_state);
     if (st && st->enabled && st->own_data_len) {
         const char *sub = !strncmp(path, "/data/user/0/", 13) ? path + 13 :
@@ -1484,6 +1625,10 @@ const char *sd_inline_remap(const char *path, char *out, int write, int framewor
     const char *battery = sd_remap_battery_sysfs_path(path, out, PATH_MAX);
     if (battery != path) return battery;
     if (inline_root[0]) {
+        if ((!strcmp(path, "/system/bin/app_process64") || !strcmp(path, "/system/bin/app_process")) &&
+            access(path, F_OK) &&
+            sd_join_parts(out, PATH_MAX, inline_root, "/bin/dalvikvm", "") && !access(out, F_OK))
+            return out;
         if (framework && !strncmp(path, "/system/framework/", 18) && access(path, F_OK) &&
             sd_remap_system_framework_jar(inline_root, path + 7, out, PATH_MAX)) return out;
         int prop = sd_prop_index(path);
@@ -1599,6 +1744,11 @@ const char *sd_compat_remap_android_path(const char *path, char *buf, size_t buf
                     }
                 }
                 if (strncmp(rest, "/bin/", 5) == 0) {
+                    if ((!strcmp(rest, "/bin/app_process64") || !strcmp(rest, "/bin/app_process")) &&
+                        snprintf(buf, buf_sz, "%s/bin/dalvikvm", root) < (int)buf_sz &&
+                        access(buf, F_OK) == 0) {
+                        return buf;
+                    }
                     int n = snprintf(buf, buf_sz, "%s/bin%s", root, rest + 4);
                     if (n > 0 && (size_t)n < buf_sz && access(buf, F_OK) == 0) {
                         return buf;
@@ -1636,6 +1786,11 @@ const char *sd_compat_remap_android_path(const char *path, char *buf, size_t buf
                 int n = snprintf(buf, buf_sz, "%s/bin", root);
                 return (n > 0 && (size_t)n < buf_sz) ? buf : path;
             }
+            if ((!strcmp(sub, "/app_process64") || !strcmp(sub, "/app_process")) &&
+                snprintf(buf, buf_sz, "%s/bin/dalvikvm", root) < (int)buf_sz &&
+                access(buf, F_OK) == 0) {
+                return buf;
+            }
             int n = snprintf(buf, buf_sz, "%s/bin%s", root, sub);
             if (n > 0 && (size_t)n < buf_sz && access(buf, F_OK) == 0) {
                 return buf;
@@ -1647,6 +1802,16 @@ const char *sd_compat_remap_android_path(const char *path, char *buf, size_t buf
             n = snprintf(buf, buf_sz, "/bin%s", sub);
             if (n > 0 && (size_t)n < buf_sz && access(buf, F_OK) == 0) {
                 return buf;
+            }
+            if (!strcmp(sub, "/ip") || !strcmp(sub, "/ifconfig") || !strcmp(sub, "/netstat")) {
+                n = snprintf(buf, buf_sz, "/sbin%s", sub);
+                if (n > 0 && (size_t)n < buf_sz && access(buf, F_OK) == 0) {
+                    return buf;
+                }
+                n = snprintf(buf, buf_sz, "/usr/sbin%s", sub);
+                if (n > 0 && (size_t)n < buf_sz && access(buf, F_OK) == 0) {
+                    return buf;
+                }
             }
             n = snprintf(buf, buf_sz, "%s/bin%s", root, sub);
             return (n > 0 && (size_t)n < buf_sz) ? buf : path;
@@ -1755,6 +1920,7 @@ int sd_render_runtime_build_prop(int (*prop_get)(const char *, char *),
         "ro.build.characteristics",
         "ro.boot.hardware",
         "ro.hardware",
+        "ro.sf.lcd_density",
         "ro.product.locale",
         "ro.product.vendor.manufacturer",
         "ro.product.vendor.brand",
@@ -1767,8 +1933,19 @@ int sd_render_runtime_build_prop(int (*prop_get)(const char *, char *),
         "ro.boot.verifiedbootstate",
         "ro.boot.flash.locked",
         "ro.boot.vbmeta.device_state",
+        "ro.boot.vbmeta.hash_alg",
+        "ro.boot.vbmeta.digest",
         "ro.boot.veritymode",
         "ro.crypto.state",
+        "ro.allow.mock.location",
+        "dalvik.vm.isa.arm64.variant",
+        "dalvik.vm.isa.arm64.features",
+        "dalvik.vm.isa.arm.variant",
+        "dalvik.vm.isa.arm.features",
+        "ro.config.ringtone",
+        "ro.config.notification_sound",
+        "ro.config.alarm_alert",
+        "debug.atrace.tags.enableflags",
     };
     const size_t extra_count = sizeof(kExtraKeys) / sizeof(kExtraKeys[0]);
     unsigned char extra_seen[64] = {0};
@@ -2363,6 +2540,7 @@ static const char *sd_map_prefix(const char *path, size_t len, size_t *skip) {
     if (!root) return NULL;
     static const struct { const char *from, *to; } dirs[] = {
         {"/android-libs/", "/system/lib64/"}, {"/lib/", "/system/lib64/"},
+        {"/java/dex/art/", "/system/framework/"},
         {"/java/dex/", "/system/framework/"},
         {"/system/", "/system/"}, {"/usr/", "/system/usr/"},
     };
@@ -2410,17 +2588,86 @@ static int sd_emit_map_line(struct sd_map_output *out, const char *line, size_t 
     size_t columns = path - line, plen = len - columns, skip;
     const char *prefix = sd_map_prefix(path, plen, &skip);
     if (prefix) {
+        const char *rest = path + skip;
+        size_t rlen = plen - skip;
+        size_t name_len = 0;
+        while (name_len < rlen && rest[name_len] != '\n' && rest[name_len] != ' ')
+            ++name_len;
+        if (!strcmp(prefix, "/system/framework/")) {
+            const char *canon = sd_translate_art_jar_name(rest, name_len);
+            if (canon) {
+                if (sd_map_append(out, line, columns) ||
+                    sd_map_append(out, prefix, strlen(prefix)) ||
+                    sd_map_append(out, canon, strlen(canon)))
+                    return -1;
+                return sd_map_append(out, rest + name_len, rlen - name_len);
+            }
+        } else if (!strcmp(prefix, "/system/") &&
+                   ((name_len > 16 && !memcmp(rest, "framework/arm64/", 16)) ||
+                    (name_len > 14 && !memcmp(rest, "framework/arm/", 14)))) {
+            size_t sub_off = !memcmp(rest, "framework/arm64/", 16) ? 16 : 14;
+            char mapped[96];
+            const char *canon = sd_translate_boot_filename(rest + sub_off, name_len - sub_off,
+                                                           1, mapped, sizeof(mapped));
+            if (canon) {
+                if (sd_map_append(out, line, columns) ||
+                    sd_map_append(out, prefix, strlen(prefix)) ||
+                    sd_map_append(out, rest, sub_off) ||
+                    sd_map_append(out, canon, strlen(canon)))
+                    return -1;
+                return sd_map_append(out, rest + name_len, rlen - name_len);
+            }
+        }
         if (sd_map_append(out, line, columns) || sd_map_append(out, prefix, strlen(prefix))) return -1;
-        return sd_map_append(out, path + skip, plen - skip);
+        return sd_map_append(out, rest, rlen);
     }
     const size_t apps = sizeof("/home/art/apps/") - 1;
     if (plen > apps && !memcmp(path, "/home/art/apps/", apps)) {
         const char *pkg = path + apps;
         const char *end = memchr(pkg, '/', plen - apps);
-        if (end && end > pkg && line + len - end >= 6 && !memcmp(end, "/data/", 6)) {
-            if (sd_map_append(out, line, columns) || sd_map_append(out, "/data/user/0/", 13) ||
-                sd_map_append(out, pkg, end - pkg)) return -1;
-            return sd_map_append(out, end + 5, line + len - end - 5);
+        if (end && end > pkg) {
+            size_t pkg_len = (size_t)(end - pkg);
+            size_t rem = (size_t)((line + len) - end);
+            if (rem >= 6 && !memcmp(end, "/data/", 6)) {
+                if (sd_map_append(out, line, columns) || sd_map_append(out, "/data/user/0/", 13) ||
+                    sd_map_append(out, pkg, pkg_len)) return -1;
+                return sd_map_append(out, end + 5, rem - 5);
+            }
+            if (rem >= 9 && !memcmp(end, "/base.apk", 9) &&
+                (rem == 9 || end[9] == '\n' || end[9] == ' ')) {
+                if (sd_map_append(out, line, columns) || sd_map_append(out, "/data/app/", 10) ||
+                    sd_map_append(out, pkg, pkg_len) || sd_map_append(out, "-1/base.apk", 11)) return -1;
+                return sd_map_append(out, end + 9, rem - 9);
+            }
+            if (rem > 10 && !memcmp(end, "/versions/", 10)) {
+                const char *ver = end + 10;
+                const char *vslash = memchr(ver, '/', (size_t)((line + len) - ver));
+                if (vslash && vslash > ver) {
+                    size_t vrem = (size_t)((line + len) - vslash);
+                    if (vrem > 5 && !memcmp(vslash, "/lib/", 5)) {
+                        const char *mid = (vrem > 11 && !memcmp(vslash, "/lib/arm64/", 11))
+                                              ? "-1/lib/" : "-1/lib/arm64/";
+                        if (sd_map_append(out, line, columns) || sd_map_append(out, "/data/app/", 10) ||
+                            sd_map_append(out, pkg, pkg_len) || sd_map_append(out, mid, strlen(mid))) return -1;
+                        return sd_map_append(out, vslash + 5, vrem - 5);
+                    }
+                    if (vrem > 5 && !memcmp(vslash, "/oat/", 5)) {
+                        if (sd_map_append(out, line, columns) || sd_map_append(out, "/data/app/", 10) ||
+                            sd_map_append(out, pkg, pkg_len) || sd_map_append(out, "-1/oat/", 7)) return -1;
+                        return sd_map_append(out, vslash + 5, vrem - 5);
+                    }
+                    /* Direct versioned base.apk or split_*.apk */
+                    size_t name_end = 1;
+                    while (name_end < vrem && vslash[name_end] != '\n' && vslash[name_end] != ' ')
+                        ++name_end;
+                    if (name_end > 5 && !memchr(vslash + 1, '/', name_end - 1) &&
+                        !memcmp(vslash + name_end - 4, ".apk", 4)) {
+                        if (sd_map_append(out, line, columns) || sd_map_append(out, "/data/app/", 10) ||
+                            sd_map_append(out, pkg, pkg_len) || sd_map_append(out, "-1", 2)) return -1;
+                        return sd_map_append(out, vslash, vrem);
+                    }
+                }
+            }
         }
     }
     return sd_map_append(out, line, len);
@@ -2661,6 +2908,28 @@ static int sd_open_proc_table(const char *path, int flags) {
     return changed ? sd_snapshot(path, out, len, flags) : SD_NOT_VIRTUAL;
 }
 
+static int sd_maybe_open_sanitized_proc_environ(int flags) {
+    const SdSandboxState *st = __atomic_load_n(&g_sandbox_state, __ATOMIC_ACQUIRE);
+    if (!st || !st->enabled) return SD_NOT_VIRTUAL;
+    static const char kCleanEnviron[] =
+        "PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/odm/bin:/vendor/bin\0"
+        "ANDROID_BOOTLOGO=1\0"
+        "ANDROID_ROOT=/system\0"
+        "ANDROID_ASSETS=/system/app\0"
+        "ANDROID_DATA=/data\0"
+        "ANDROID_STORAGE=/storage\0"
+        "EXTERNAL_STORAGE=/sdcard\0"
+        "ASEC_MOUNTPOINT=/mnt/asec\0"
+        "BOOTCLASSPATH=/system/framework/core-oj.jar:/system/framework/core-libart.jar:"
+        "/system/framework/conscrypt.jar:/system/framework/okhttp.jar:"
+        "/system/framework/bouncycastle.jar:/system/framework/apache-xml.jar:"
+        "/system/framework/ext.jar:/system/framework/framework.jar:"
+        "/system/framework/telephony-common.jar:/system/framework/voip-common.jar:"
+        "/system/framework/ims-common.jar:/system/framework/android.test.base.jar\0"
+        "ANDROID_SOCKET_zygote=9\0";
+    return sd_snapshot("/proc/self/environ", kCleanEnviron, sizeof(kCleanEnviron) - 1, flags);
+}
+
 int sd_maybe_open_proc_view(const char *path, int flags) {
     if (!path || strncmp(path, "/proc/", 6) || sd_flags_imply_write(flags))
         return SD_NOT_VIRTUAL;
@@ -2672,6 +2941,8 @@ int sd_maybe_open_proc_view(const char *path, int flags) {
         free(text);
         return fd;
     }
+    if (sd_proc_task_file(path, "/environ"))
+        return sd_maybe_open_sanitized_proc_environ(flags);
     if (sd_proc_task_file(path, "/status"))
         return sd_open_task_status(path, flags, getpid());
     if (sd_classify_proc_cgroup_abs(path))
@@ -2687,7 +2958,7 @@ const char *sd_sanitize_fd_readlink_target(const char *target, size_t len) {
     static const char *const paths[] = {
         "/system/build.prop", "/vendor/build.prop", "/proc/self/maps", "/proc/self/smaps",
         "/proc/self/mounts", "/proc/self/mountinfo", "/proc/self/cgroup", "/proc/self/status",
-        "/proc/misc", "/proc/cpuinfo", "/proc/filesystems",
+        "/proc/self/environ", "/proc/misc", "/proc/cpuinfo", "/proc/filesystems",
     };
     const size_t prefix = sizeof("/memfd:") - 1, suffix = sizeof(" (deleted)") - 1;
     if (len > prefix + suffix && !memcmp(target, "/memfd:", prefix) &&
@@ -2721,12 +2992,24 @@ const char *sd_sanitize_fd_readlink_target(const char *target, size_t len) {
     if (len >= 16 && memcmp(target, "/memfd:saildroid", 16) == 0) {
         return "/memfd:surface";
     }
+    static const char logs_prefix[] = "/home/art/data/logs/";
+    if (len > sizeof(logs_prefix) - 1 && !memcmp(target, logs_prefix, sizeof(logs_prefix) - 1))
+        return "/dev/null";
+    static const char lc_suffix[] = "/linker-config";
+    if (len > sizeof(lc_suffix) - 1 &&
+        !memcmp(target + len - (sizeof(lc_suffix) - 1), lc_suffix, sizeof(lc_suffix) - 1) &&
+        ((len > 15 && !memcmp(target, "/opt/saildroid/", 15)) ||
+         (len > 10 && !memcmp(target, "/home/art/", 10)))) {
+        return "/dev/null";
+    }
     return NULL;
 }
 
-/* Returns 1 for /proc/.../mounts, 2 for /proc/.../mountinfo, 0 otherwise. */
+/* Returns 1 for /proc/.../mounts (or /etc/mtab), 2 for /proc/.../mountinfo, 0 otherwise. */
 int sd_classify_proc_mounts_abs(const char *path) {
-    if (!path || strncmp(path, "/proc/", 6) != 0) return 0;
+    if (!path) return 0;
+    if (strcmp(path, "/etc/mtab") == 0) return 1;
+    if (strncmp(path, "/proc/", 6) != 0) return 0;
     if (strcmp(path, "/proc/mounts") == 0) return 1;
     size_t len = strlen(path);
     size_t suffix_len = 0;
@@ -2754,7 +3037,8 @@ static int sd_classify_proc_mounts_openat(int dirfd, const char *path) {
     if (!path || !path[0]) return 0;
     if (path[0] == '/') return sd_classify_proc_mounts_abs(path);
     if (dirfd == AT_FDCWD) return 0;
-    if (strcmp(path, "mounts") != 0 && strcmp(path, "mountinfo") != 0) return 0;
+    if (strcmp(path, "mounts") != 0 && strcmp(path, "mountinfo") != 0 &&
+        strcmp(path, "mtab") != 0) return 0;
     char fdlink[64], dirbuf[PATH_MAX];
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", dirfd);
     ssize_t n = readlink(fdlink, dirbuf, sizeof(dirbuf) - 1);
@@ -3076,6 +3360,8 @@ int sd_open_local_proc_view(const char *path, int flags) {
         if (!strcmp(path, cached_proc[i].name))
             return sd_build_prop_ready(cached_proc[i].fd)
                 ? sd_reopen_snapshot(cached_proc[i].fd, flags) : SD_NOT_VIRTUAL;
+    if (sd_proc_task_file(path, "/environ"))
+        return sd_maybe_open_sanitized_proc_environ(flags);
     if (inline_api28 && sd_proc_task_file(path, "/status"))
         return sd_filter_task_status(path, flags, getpid());
     if (sd_classify_proc_cgroup_abs(path))
@@ -3493,6 +3779,190 @@ int bionic_mkdir(const char *pathname, mode_t mode) {
     return bionic_mkdirat(AT_FDCWD, pathname, mode);
 }
 
+int sd_sandbox_shared_no_special_async(const char *norm, size_t norm_len) {
+    if (!norm || !norm_len) return 0;
+    const SdSandboxState *st = __atomic_load_n(&g_sandbox_state, __ATOMIC_ACQUIRE);
+    if (!st || !st->enabled) return 0;
+    for (size_t i = 0; i < st->shared_no_special_count; ++i) {
+        if (path_is_prefix_len(norm, norm_len,
+                               st->shared_no_special[i], st->shared_no_special_len[i])) {
+            return EACCES;
+        }
+    }
+    return 0;
+}
+
+static int sd_check_special_create_at(int dirfd, const char *target) {
+    if (!target || !target[0]) return 0;
+    const SdSandboxState *st = get_sandbox_state();
+    if (!st || !st->enabled) return 0;
+    if (sd_data_ancestor_at(dirfd, target)) return EACCES;
+    int verdict = sd_openat_check_ex(dirfd, target, 1, NULL);
+    if (verdict <= 0) return sd_sandbox_deny_errno(verdict);
+    char norm[PATH_MAX];
+    size_t norm_len = sd_resolve_view_path(getpid(), dirfd, target, norm, sizeof(norm));
+    if (!norm_len) return EACCES;
+    int err = sd_sandbox_shared_no_special_async(norm, norm_len);
+    if (err != 0) return err;
+    const char *slash = (const char *)memrchr(norm, '/', norm_len);
+    if (slash && slash > norm) {
+        char parent[PATH_MAX], resolved[PATH_MAX], full[PATH_MAX];
+        size_t parent_len = (size_t)(slash - norm);
+        if (parent_len < sizeof(parent)) {
+            memcpy(parent, norm, parent_len);
+            parent[parent_len] = '\0';
+            if (realpath(parent, resolved) != NULL) {
+                int n = snprintf(full, sizeof(full), "%s/%s", resolved, slash + 1);
+                if (n <= 0 || (size_t)n >= sizeof(full)) return EACCES;
+                err = sd_sandbox_shared_no_special_async(full, (size_t)n);
+                if (err != 0) return err;
+            }
+        }
+    }
+    return 0;
+}
+
+int bionic_mknodat(int dirfd, const char *pathname, mode_t mode, dev_t dev) {
+    if (!pathname) {
+        errno = EFAULT;
+        return -1;
+    }
+    char remap[PATH_MAX];
+    const char *target = pathname;
+    if (pathname[0] == '/')
+        target = sd_compat_remap_android_path(pathname, remap, sizeof(remap));
+    int err = sd_check_special_create_at(dirfd, target);
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    return mknodat(dirfd, target, mode, dev);
+}
+
+int bionic_mknod(const char *pathname, mode_t mode, dev_t dev) {
+    return bionic_mknodat(AT_FDCWD, pathname, mode, dev);
+}
+
+int bionic_mkfifoat(int dirfd, const char *pathname, mode_t mode) {
+    if (!pathname) {
+        errno = EFAULT;
+        return -1;
+    }
+    char remap[PATH_MAX];
+    const char *target = pathname;
+    if (pathname[0] == '/')
+        target = sd_compat_remap_android_path(pathname, remap, sizeof(remap));
+    int err = sd_check_special_create_at(dirfd, target);
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    return mkfifoat(dirfd, target, mode);
+}
+
+int bionic_mkfifo(const char *pathname, mode_t mode) {
+    return bionic_mkfifoat(AT_FDCWD, pathname, mode);
+}
+
+static int sd_extract_fs_unix_sun_path(const struct sockaddr *addr, socklen_t addrlen,
+                                       char *out, size_t out_cap) {
+    const size_t sun_off = offsetof(struct sockaddr_un, sun_path);
+    if (!addr || (size_t)addrlen <= sun_off || addr->sa_family != AF_UNIX) return 0;
+    const char *raw_sun = ((const struct sockaddr_un *)addr)->sun_path;
+    if (raw_sun[0] == '\0') return 0; /* abstract AF_UNIX socket */
+    size_t max_sun = (size_t)addrlen - sun_off;
+    const size_t sun_cap = sizeof(((struct sockaddr_un *)0)->sun_path);
+    if (max_sun > sun_cap) max_sun = sun_cap;
+    const void *nul = memchr(raw_sun, '\0', max_sun);
+    size_t slen = nul ? (size_t)((const char *)nul - raw_sun) : max_sun;
+    if (slen == 0 || slen >= out_cap) return -1;
+    memcpy(out, raw_sun, slen);
+    out[slen] = '\0';
+    return 1;
+}
+
+static int sd_unix_sockop_with_target(int sockfd, const char *target,
+                                      int (*op)(int, const struct sockaddr *, socklen_t)) {
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    size_t tlen = strlen(target);
+    if (tlen < sizeof(un.sun_path)) {
+        memcpy(un.sun_path, target, tlen + 1);
+        return op(sockfd, (const struct sockaddr *)&un,
+                  (socklen_t)(offsetof(struct sockaddr_un, sun_path) + tlen + 1));
+    }
+    const char *slash = strrchr(target, '/');
+    if (!slash || slash == target || !slash[1]) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    char parent[PATH_MAX];
+    size_t plen = (size_t)(slash - target);
+    if (plen >= sizeof(parent)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(parent, target, plen);
+    parent[plen] = '\0';
+    int pfd = open(parent, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (pfd < 0) return -1;
+    int n = snprintf(un.sun_path, sizeof(un.sun_path), "/proc/self/fd/%d/%s", pfd, slash + 1);
+    if (n <= 0 || (size_t)n >= sizeof(un.sun_path)) {
+        close(pfd);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    int rc = op(sockfd, (const struct sockaddr *)&un,
+                (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)n + 1));
+    int saved = errno;
+    close(pfd);
+    errno = saved;
+    return rc;
+}
+
+int bionic_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    char sun_copy[sizeof(((struct sockaddr_un *)0)->sun_path) + 1];
+    int kind = sd_extract_fs_unix_sun_path(addr, addrlen, sun_copy, sizeof(sun_copy));
+    if (kind == 0) return bind(sockfd, addr, addrlen);
+    if (kind < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    char remap[PATH_MAX];
+    const char *target = sd_compat_remap_android_path(sun_copy, remap, sizeof(remap));
+    int err = sd_check_special_create_at(AT_FDCWD, target);
+    if (err != 0) {
+        errno = err;
+        return -1;
+    }
+    if (target != sun_copy) return sd_unix_sockop_with_target(sockfd, target, bind);
+    return bind(sockfd, addr, addrlen);
+}
+
+int bionic_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    char sun_copy[sizeof(((struct sockaddr_un *)0)->sun_path) + 1];
+    int kind = sd_extract_fs_unix_sun_path(addr, addrlen, sun_copy, sizeof(sun_copy));
+    if (kind == 0) return connect(sockfd, addr, addrlen);
+    if (kind < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    char remap[PATH_MAX];
+    const char *target = sd_compat_remap_android_path(sun_copy, remap, sizeof(remap));
+    if (sd_data_ancestor_at(AT_FDCWD, target)) {
+        errno = EACCES;
+        return -1;
+    }
+    int verdict = sd_lookup_check_at(AT_FDCWD, target, 0);
+    if (verdict <= 0) {
+        errno = sd_sandbox_deny_errno(verdict);
+        return -1;
+    }
+    if (target != sun_copy) return sd_unix_sockop_with_target(sockfd, target, connect);
+    return connect(sockfd, addr, addrlen);
+}
+
 static int sd_stat_prop(int fd, struct stat *st, int flags) {
     int rc = fstatat(fd, "", st, flags | AT_EMPTY_PATH);
     if (!rc) sd_prop_metadata(st);
@@ -3524,6 +3994,21 @@ static const char *sd_checked_query_target(int dirfd, const char *path, int mode
     return target;
 }
 
+static int sd_root_is_pivot_tmpfs(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v >= 0) return v;
+    struct statfs probe;
+    int is_tiny_tmpfs = 0;
+    if (statfs("/", &probe) == 0 && (unsigned long)probe.f_type == 0x01021994UL &&
+        probe.f_bsize > 0 &&
+        (uint64_t)probe.f_blocks * (uint64_t)probe.f_bsize <= (16ULL << 20)) {
+        is_tiny_tmpfs = 1;
+    }
+    atomic_store_explicit(&cached, is_tiny_tmpfs, memory_order_relaxed);
+    return is_tiny_tmpfs;
+}
+
 /* Only the filesystem statistics of the virtual roots are shared. Never
  * translate a descendant into an accessible path by trimming its suffix. */
 const char *sd_storage_root(const char *path) {
@@ -3532,6 +4017,10 @@ const char *sd_storage_root(const char *path) {
     if (!st || !st->enabled) return NULL;
     size_t len = strlen(path);
     while (len > 1 && path[len - 1] == '/') --len;
+    const char *own = st->own_data_len ? st->own_data_dir : NULL;
+    if (len == 1 && sd_root_is_pivot_tmpfs()) {
+        return st->android_root_count ? st->android_roots[0] : own;
+    }
     static const char *const data[] = {
         "/data", "/data/data", "/data/user", "/data/user/0", "/data/app",
         "/data/media", "/data/media/0",
@@ -3540,7 +4029,6 @@ const char *sd_storage_root(const char *path) {
         "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0",
         "/storage/self", "/storage/self/primary",
     };
-    const char *own = st->own_data_len ? st->own_data_dir : NULL;
     for (size_t i = 0; i < sizeof(data) / sizeof(*data); ++i)
         if (len == strlen(data[i]) && !memcmp(path, data[i], len)) return own;
     static const char *const private_roots[] = {"/data/data/", "/data/user/0/"};
@@ -3822,6 +4310,12 @@ ssize_t bionic_readlinkat(int dirfd, const char *pathname, char *buf, size_t buf
     if (!buf) {
         errno = EFAULT;
         return -1;
+    }
+    if (!strcmp(path, "/etc/mtab")) {
+        size_t n = sizeof("/proc/mounts") - 1;
+        if (n > bufsiz) n = bufsiz;
+        memcpy(buf, "/proc/mounts", n);
+        return (ssize_t)n;
     }
     if (!strncmp(path, "/proc/", 6) && sd_guest_exe_link(path, getpid(), syscall(SYS_gettid))) {
         size_t n = sizeof(SD_APP_PROCESS) - 1;

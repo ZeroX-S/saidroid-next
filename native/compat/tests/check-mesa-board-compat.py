@@ -264,6 +264,13 @@ def test_board_properties_sync(root: Path) -> None:
     assert priv.lookup_prop(b'ro.boot.verifiedbootstate') == b'green'
     assert priv.lookup_prop(b'ro.build.fingerprint') == b'Vendor/fixture/fixture:9/SAILDROID28/saidroid-api28-pr7:user/release-keys'
 
+    # Case 1b: multi-word soc0/machine description extracts trailing SoC identifier
+    soc_file.write_text('Board based on Chipset Vendor, Inc SOC9000\n', encoding='utf-8')
+    seed_fixture()
+    assert hw.sd_import_host_board_properties(priv._handle) == 1
+    assert priv.lookup_prop(b'ro.board.platform') == b'soc9000'
+    assert priv.lookup_prop(b'ro.hardware') == b'soc9000'
+
     # Case 2: soc_machine missing -> fallback to device-tree compatible (vendor,sample)
     soc_file.unlink()
     seed_fixture()

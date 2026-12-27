@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +18,8 @@
 #include <unistd.h>
 
 #if !defined(SD_HOST_PROPERTY_LIBRARY) && !defined(SD_HOST_HARDWARE_FILE) && \
-    !defined(SD_HOST_LOCALTIME_FILE) && !defined(SD_HOST_ZONEINFO_DIRECTORY)
+    !defined(SD_HOST_IDENTITY_FILE) && !defined(SD_HOST_LOCALTIME_FILE) && \
+    !defined(SD_HOST_ZONEINFO_DIRECTORY)
 #define SD_ALLOW_SHARED_PROPS_MMAP 1
 #else
 #define SD_ALLOW_SHARED_PROPS_MMAP 0
@@ -545,6 +547,24 @@ static int read_soc_platform_sysfs(char out[92]) {
                 fclose(fp);
                 return 1;
             }
+            /* Multi-word machine descriptions (e.g. "... based on ... SM7475")
+             * carry the SoC identifier in their final whitespace token. */
+            const char *sp_space = strrchr(buf, ' ');
+            const char *sp_tab = strrchr(buf, '\t');
+            const char *sp = (!sp_space || (sp_tab && sp_tab > sp_space)) ? sp_tab : sp_space;
+            if (sp && sp[1] >= 'a' && sp[1] <= 'z') {
+                const char *tail = sp + 1;
+                size_t tlen = strlen(tail);
+                int has_digit = 0;
+                for (size_t i = 0; i < tlen; ++i) {
+                    if (tail[i] >= '0' && tail[i] <= '9') { has_digit = 1; break; }
+                }
+                if (has_digit && tlen < 92 && sd_valid_property_value(tail, "._-")) {
+                    memcpy(out, tail, tlen + 1);
+                    fclose(fp);
+                    return 1;
+                }
+            }
         }
         fclose(fp);
     }
@@ -693,17 +713,150 @@ int sd_import_host_board_properties(void *private_libc) {
         (void)set_private("ro.build.date.utc", "1567641600");
     }
     cur[0] = '\0';
-    if (get_private("ro.product.locale", cur) <= 0) {
-        char lang[32] = {0}, country[32] = {0};
-        if (get_private("persist.sys.language", lang) > 0 &&
-            get_private("persist.sys.country", country) > 0) {
-            char loc[72];
-            if (snprintf(loc, sizeof(loc), "%s-%s", lang, country) < (int)sizeof(loc)) {
-                (void)set_private("ro.product.locale", loc);
+    {
+        char dev_density[16] = {0}, dev_locale[32] = {0};
+#if SD_ALLOW_SHARED_PROPS_MMAP
+        struct stat dp_st;
+        const char *dp_path = "/opt/saildroid/device-props/system-build.prop";
+        if (lstat(dp_path, &dp_st) == 0 && S_ISREG(dp_st.st_mode) &&
+            dp_st.st_uid == 0 && (dp_st.st_mode & 022) == 0 && dp_st.st_size <= 65536) {
+            FILE *dp = fopen(dp_path, "r");
+            if (dp) {
+                char ln[256];
+                while (fgets(ln, sizeof(ln), dp)) {
+                    ln[strcspn(ln, "\r\n")] = '\0';
+                    if (strncmp(ln, "ro.sf.lcd_density=", 18) == 0) {
+                        const char *v = ln + 18;
+                        long d = strtol(v, NULL, 10);
+                        if (strlen(v) == 3 && d >= 120 && d <= 640)
+                            snprintf(dev_density, sizeof(dev_density), "%ld", d);
+                    } else if (strncmp(ln, "ro.product.locale=", 18) == 0) {
+                        const char *v = ln + 18;
+                        if (strlen(v) == 5 && v[2] == '-' &&
+                            v[0] >= 'a' && v[0] <= 'z' && v[1] >= 'a' && v[1] <= 'z' &&
+                            v[3] >= 'A' && v[3] <= 'Z' && v[4] >= 'A' && v[4] <= 'Z') {
+                            snprintf(dev_locale, sizeof(dev_locale), "%s", v);
+                        }
+                    }
+                }
+                fclose(dp);
             }
-        } else {
-            (void)set_private("ro.product.locale", "en-US");
         }
+#endif
+        if (!dev_density[0]) {
+            const char *env_d = getenv("SAILDROID_DISPLAY_DENSITY");
+            if (env_d && strlen(env_d) == 3) {
+                char *endp = NULL;
+                long d = strtol(env_d, &endp, 10);
+                if (endp && *endp == '\0' && d >= 120 && d <= 640)
+                    snprintf(dev_density, sizeof(dev_density), "%ld", d);
+            }
+        }
+        if (dev_density[0]) {
+            (void)set_private("ro.sf.lcd_density", dev_density);
+        }
+        if (!dev_locale[0]) {
+            static const char *const kLocFiles[] = {
+                "/var/lib/environment/nemo/70-lang.conf",
+                "/var/lib/environment/nemo/locale.conf",
+                "/etc/locale.conf",
+            };
+#if SD_ALLOW_SHARED_PROPS_MMAP
+            for (size_t li = 0; li < sizeof(kLocFiles) / sizeof(kLocFiles[0]) && !dev_locale[0]; ++li) {
+                struct stat lst;
+                if (lstat(kLocFiles[li], &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_size > 4096)
+                    continue;
+                FILE *lf = fopen(kLocFiles[li], "r");
+                if (!lf) continue;
+                char ln[128];
+                while (fgets(ln, sizeof(ln), lf)) {
+                    const char *v = strncmp(ln, "LANG=", 5) == 0 ? ln + 5 : NULL;
+                    if (!v) continue;
+                    if (*v == '"' || *v == '\'') ++v;
+                    if (v[0] >= 'a' && v[0] <= 'z' && v[1] >= 'a' && v[1] <= 'z' &&
+                        (v[2] == '_' || v[2] == '-') &&
+                        v[3] >= 'A' && v[3] <= 'Z' && v[4] >= 'A' && v[4] <= 'Z') {
+                        snprintf(dev_locale, sizeof(dev_locale), "%c%c-%c%c", v[0], v[1], v[3], v[4]);
+                        break;
+                    }
+                }
+                fclose(lf);
+            }
+#else
+            (void)kLocFiles;
+#endif
+        }
+        int cur_loc_len = get_private("ro.product.locale", cur);
+        if (cur_loc_len <= 0 || (dev_locale[0] && strcmp(cur, "en-US") == 0 && strcmp(dev_locale, "en-US") != 0)) {
+            char lang[32] = {0}, country[32] = {0};
+            if (get_private("persist.sys.language", lang) > 0 &&
+                get_private("persist.sys.country", country) > 0) {
+                char loc[72];
+                if (snprintf(loc, sizeof(loc), "%s-%s", lang, country) < (int)sizeof(loc)) {
+                    (void)set_private("ro.product.locale", loc);
+                }
+            } else {
+                const char *host_lang = getenv("LC_ALL");
+                if (!host_lang || !*host_lang || strcmp(host_lang, "C") == 0 ||
+                    strncmp(host_lang, "C.", 2) == 0) {
+                    host_lang = getenv("LANG");
+                }
+                if (host_lang && host_lang[0] >= 'a' && host_lang[0] <= 'z' &&
+                    host_lang[1] >= 'a' && host_lang[1] <= 'z' &&
+                    (host_lang[2] == '_' || host_lang[2] == '-') &&
+                    host_lang[3] >= 'A' && host_lang[3] <= 'Z' &&
+                    host_lang[4] >= 'A' && host_lang[4] <= 'Z') {
+                    char loc[8];
+                    snprintf(loc, sizeof(loc), "%c%c-%c%c",
+                             host_lang[0], host_lang[1], host_lang[3], host_lang[4]);
+                    (void)set_private("ro.product.locale", loc);
+                } else if (dev_locale[0]) {
+                    (void)set_private("ro.product.locale", dev_locale);
+                } else if (cur_loc_len <= 0) {
+                    (void)set_private("ro.product.locale", "en-US");
+                }
+            }
+        }
+    }
+    cur[0] = '\0';
+    if (get_private("ro.allow.mock.location", cur) <= 0) {
+        (void)set_private("ro.allow.mock.location", "0");
+    }
+    cur[0] = '\0';
+    if (get_private("dalvik.vm.isa.arm64.variant", cur) <= 0) {
+        (void)set_private("dalvik.vm.isa.arm64.variant", "generic");
+    }
+    cur[0] = '\0';
+    if (get_private("dalvik.vm.isa.arm64.features", cur) <= 0) {
+        (void)set_private("dalvik.vm.isa.arm64.features", "default");
+    }
+    cur[0] = '\0';
+    if (get_private("dalvik.vm.isa.arm.variant", cur) <= 0) {
+        (void)set_private("dalvik.vm.isa.arm.variant", "cortex-a15");
+    }
+    cur[0] = '\0';
+    if (get_private("dalvik.vm.isa.arm.features", cur) <= 0) {
+        (void)set_private("dalvik.vm.isa.arm.features", "default");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.config.ringtone", cur) <= 0) {
+        (void)set_private("ro.config.ringtone", "Ring_Synth_04.ogg");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.config.notification_sound", cur) <= 0) {
+        (void)set_private("ro.config.notification_sound", "pixie_dust.ogg");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.config.alarm_alert", cur) <= 0) {
+        (void)set_private("ro.config.alarm_alert", "Alarm_Classic.ogg");
+    }
+    cur[0] = '\0';
+    if (get_private("debug.atrace.tags.enableflags", cur) <= 0) {
+        (void)set_private("debug.atrace.tags.enableflags", "0");
+    }
+    cur[0] = '\0';
+    if (get_private("ro.boot.vbmeta.hash_alg", cur) <= 0) {
+        (void)set_private("ro.boot.vbmeta.hash_alg", "sha256");
     }
 
     char rel[32] = {0}, bid[64] = {0}, inc[64] = {0}, btype[32] = {0}, btags[32] = {0};
@@ -764,6 +917,31 @@ int sd_import_host_board_properties(void *private_libc) {
                 (void)set_private("ro.vendor.build.fingerprint", cur);
             }
         }
+    }
+    cur[0] = '\0';
+    if (get_private("ro.boot.vbmeta.digest", cur) <= 0) {
+        char seed_fp[128] = {0};
+        if (get_private("ro.build.fingerprint", seed_fp) <= 0) {
+            snprintf(seed_fp, sizeof(seed_fp), "%s/%s", brand, device);
+        }
+        uint64_t h[4] = {
+            0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL,
+            0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL
+        };
+        for (size_t idx = 0; seed_fp[idx]; ++idx) {
+            uint64_t b = (unsigned char)seed_fp[idx];
+            for (int k = 0; k < 4; ++k) {
+                h[k] ^= (b + 0x9e3779b97f4a7c15ULL + (uint64_t)k * 0x517cc1b727220a95ULL);
+                h[k] = (h[k] << 13) | (h[k] >> 51);
+                h[k] *= 0xff51afd7ed558ccdULL;
+                h[k] ^= h[k] >> 33;
+            }
+        }
+        char digest_hex[65];
+        snprintf(digest_hex, sizeof(digest_hex), "%016llx%016llx%016llx%016llx",
+                 (unsigned long long)h[0], (unsigned long long)h[1],
+                 (unsigned long long)h[2], (unsigned long long)h[3]);
+        (void)set_private("ro.boot.vbmeta.digest", digest_hex);
     }
 
     if (!sd_prop_quiet())

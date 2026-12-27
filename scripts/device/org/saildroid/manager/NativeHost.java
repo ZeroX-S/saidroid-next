@@ -21,6 +21,10 @@ final class NativeHost {
     private static volatile Method mFingerprintDetected;
     private static volatile Method mFingerprintEnrolled;
     private static volatile Method mForceStopPackage;
+    private static volatile Method mGetApiPolicy;
+    private static volatile Method mSetGlobalApiPolicy;
+    private static volatile Method mSetAppApiOverride;
+    private static volatile Method mControlRuntimeSlot;
 
     private NativeHost() {}
 
@@ -207,6 +211,62 @@ final class NativeHost {
             return res instanceof Integer ? (Integer) res : 0;
         } catch (Throwable ignored) {
             return -1;
+        }
+    }
+
+    static String apiPolicySafe() {
+        try {
+            Method m = mGetApiPolicy;
+            if (m == null) {
+                m = hostApiClass().getMethod("getApiPolicy");
+                mGetApiPolicy = m;
+            }
+            Object res = m.invoke(null);
+            return res instanceof String ? (String) res : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static String setGlobalApiPolicySafe(String mode, int api) {
+        try {
+            Method m = mSetGlobalApiPolicy;
+            if (m == null) {
+                m = hostApiClass().getMethod("setGlobalApiPolicy", String.class, int.class);
+                mSetGlobalApiPolicy = m;
+            }
+            Object res = m.invoke(null, mode, api);
+            return res instanceof String ? (String) res : null;
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"detail\":\"" + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
+        }
+    }
+
+    static String setAppApiOverrideSafe(String packageName, String modeOrApi) {
+        try {
+            Method m = mSetAppApiOverride;
+            if (m == null) {
+                m = hostApiClass().getMethod("setAppApiOverride", String.class, String.class);
+                mSetAppApiOverride = m;
+            }
+            Object res = m.invoke(null, packageName, modeOrApi);
+            return res instanceof String ? (String) res : null;
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"detail\":\"" + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
+        }
+    }
+
+    static String controlRuntimeSlotSafe(String slotId, String action) {
+        try {
+            Method m = mControlRuntimeSlot;
+            if (m == null) {
+                m = hostApiClass().getMethod("controlRuntimeSlot", String.class, String.class);
+                mControlRuntimeSlot = m;
+            }
+            Object res = m.invoke(null, slotId, action);
+            return res instanceof String ? (String) res : null;
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"detail\":\"" + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
         }
     }
 }

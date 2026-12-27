@@ -50,14 +50,15 @@ static void check_shutdown(void) {
 int main(void) {
     sfw_add_sensor("accelerometersensor");
     sfw_add_sensor("compasssensor");
+    sfw_add_gravity();
     sfw_add_rotation_vector();
-    assert(vector_slot == 2);
+    assert(gravity_slot == 2 && vector_slot == 3);
     for (const char **p = (const char *[]){"magnetometersensor", "gyroscopesensor", "alssensor",
                                            "pressuresensor", "proximitysensor", NULL}; *p; ++p)
         sfw_add_sensor(*p);
-    const char *names[] = {"Accelerometer Sensor", "Orientation Sensor", "Rotation Vector Sensor",
-                           "Magnetometer Sensor", "Gyroscope Sensor", "Light Sensor", "Pressure Sensor",
-                           "Proximity Sensor"};
+    const char *names[] = {"Accelerometer Sensor", "Orientation Sensor", "Gravity Sensor",
+                           "Rotation Vector Sensor", "Magnetometer Sensor", "Gyroscope Sensor",
+                           "Light Sensor", "Pressure Sensor", "Proximity Sensor"};
     assert(g_host_sensor_count == sizeof(names) / sizeof(*names));
     for (size_t i = 0; i < g_host_sensor_count; ++i) {
         struct parcel_out reply = {0};
@@ -69,7 +70,7 @@ int main(void) {
         memcpy(&n, reply.data + off, 4);
         assert(n == 7 && !memcmp(reply.data + off + 4, "Android", n));
     }
-    puts("SENSOR_PARCELS=PASS|native=8|vendor=Android");
+    puts("SENSOR_PARCELS=PASS|native=9|vendor=Android");
     check_shutdown();
     angle2 = atan2f;
     rootf = sqrtf;
@@ -78,7 +79,7 @@ int main(void) {
     int fd[2];
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0, fd) == 0);
     struct sensor_conn conn = {
-        .send_fd = fd[0], .enabled_mask = (1U << compass_slot) | (1U << vector_slot)
+        .send_fd = fd[0], .enabled_mask = (1U << compass_slot) | (1U << vector_slot) | (1U << gravity_slot)
     };
     g_sensor_conns = &conn;
     g_sensor_conn_count = 1;
@@ -86,6 +87,10 @@ int main(void) {
     float accel[] = {0, 0, 1000};
     memcpy(rec + 8, accel, sizeof(accel));
     sfw_decode_and_broadcast(accel_slot, rec);
+    struct sd_asensor_event ge;
+    assert(recv(fd[1], &ge, sizeof(ge), 0) == sizeof(ge));
+    assert(ge.sensor == 9 && ge.type == 9 && fabsf(ge.u.vec.z - 9.80665f) < 1e-4f);
+    conn.enabled_mask &= ~(1U << gravity_slot);
     for (int32_t degrees = 0; degrees <= 360; degrees += 90) {
         int32_t level = 2;
         memcpy(rec + 8, &degrees, 4);

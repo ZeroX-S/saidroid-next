@@ -5,9 +5,19 @@
  * reader, confirmed product group and hw-release fallback. */
 #include "sd-shared-props.h"
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+#if !defined(SD_HOST_IDENTITY_FILE)
+#if defined(SD_HOST_HARDWARE_FILE)
+#define SD_HOST_IDENTITY_FILE ""
+#else
+#define SD_HOST_IDENTITY_FILE "/opt/saildroid/device-props/identity.prop"
+#endif
+#endif
 
 #ifndef SD_HOST_HARDWARE_FILE
 #define SD_HOST_HARDWARE_FILE "/etc/hw-release"
@@ -163,9 +173,94 @@ static inline int sd_read_hardware_release(struct sd_hardware_release *hw) {
     return valid && hw->device[0];
 }
 
+static inline int sd_read_identity_override(char values[5][92]) {
+    if (!SD_HOST_IDENTITY_FILE[0]) return 0;
+    struct stat info;
+    if (lstat(SD_HOST_IDENTITY_FILE, &info) || !S_ISREG(info.st_mode) ||
+        info.st_uid != 0 || (info.st_mode & 022) || info.st_size <= 0 || info.st_size > 4096)
+        return 0;
+    int fd = open(SD_HOST_IDENTITY_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    struct stat finfo;
+    if (fstat(fd, &finfo) || !S_ISREG(finfo.st_mode) ||
+        finfo.st_uid != 0 || (finfo.st_mode & 022) || finfo.st_size <= 0 || finfo.st_size > 4096) {
+        close(fd);
+        return 0;
+    }
+    FILE *file = fdopen(fd, "r");
+    if (!file) {
+        close(fd);
+        return 0;
+    }
+    char line[256];
+    unsigned seen = 0;
+    int valid = 1;
+    for (size_t i = 0; i < 5; ++i) memset(values[i], 0, sizeof(values[i]));
+    while (fgets(line, sizeof(line), file)) {
+        if (!strchr(line, '\n') && !feof(file)) { valid = 0; break; }
+        size_t eol = strcspn(line, "\r\n");
+        if (line[eol] == '\r' && line[eol + 1] != '\n' && line[eol + 1] != '\0') {
+            valid = 0;
+            break;
+        }
+        line[eol] = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        char *sep = strchr(line, '=');
+        if (!sep) { valid = 0; break; }
+        *sep = '\0';
+        const char *key = line;
+        const char *val = sep + 1;
+        if (!strncmp(key, "ro.product.", 11)) key += 11;
+        size_t field = 0;
+        for (; field < 5; ++field) {
+            if (!strcmp(key, sd_product_fields[field])) break;
+        }
+        if (field == 5) continue;
+        if (!valid_product_value(val, field >= 3)) { valid = 0; break; }
+        strcpy(values[field], val);
+        seen |= (1u << field);
+    }
+    valid = valid && !ferror(file) && seen == 0x1fu;
+    fclose(file);
+    return valid;
+}
+
+static inline int sd_host_generation_exceeds_api28(sd_property_reader get_host) {
+    static const char *const keys[] = {
+        "ro.product.first_api_level",
+        "ro.board.first_api_level",
+        "ro.vendor.build.version.sdk",
+    };
+    if (!get_host) return 0;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); ++i) {
+        char buf[92] = {0};
+        int n = get_host(keys[i], buf, "");
+        if (n <= 0 || n > 4 || strnlen(buf, sizeof(buf)) != (size_t)n) continue;
+        unsigned level = 0;
+        int digits = 1;
+        for (int j = 0; j < n; ++j) {
+            if (buf[j] < '0' || buf[j] > '9') { digits = 0; break; }
+            level = level * 10u + (unsigned)(buf[j] - '0');
+        }
+        if (digits && level > 28u && level <= 1000u) return 1;
+    }
+    return 0;
+}
+
+static inline void sd_synthesize_api28_guest_product(const char *device, char values[5][92]) {
+    strcpy(values[0], "Google");
+    strcpy(values[1], "google");
+    strcpy(values[2], device);
+    if (values[2][0] >= 'a' && values[2][0] <= 'z')
+        values[2][0] = (char)(values[2][0] - 'a' + 'A');
+    strcpy(values[3], device);
+    strcpy(values[4], device);
+}
+
 static inline const char *sd_select_product(sd_property_reader get_host,
                                             const struct sd_hardware_release *hw,
                                             char values[5][92]) {
+    if (sd_read_identity_override(values)) return "device-props";
     static const char *const groups[] = {"ro.product.vendor.", "ro.product.odm.", "ro.product."};
     for (size_t group = 0; get_host && group < sizeof(groups) / sizeof(*groups); ++group) {
         size_t field = 0;
@@ -179,7 +274,13 @@ static inline const char *sd_select_product(sd_property_reader get_host,
                 !valid_product_value(values[field], field >= 3))
                 break;
         }
-        if (field == 5 && !strcmp(values[4], hw->device)) return groups[group];
+        if (field == 5 && !strcmp(values[4], hw->device)) {
+            if (sd_host_generation_exceeds_api28(get_host)) {
+                sd_synthesize_api28_guest_product(hw->device, values);
+                return "api28-guest";
+            }
+            return groups[group];
+        }
     }
     if (!hw->name[0]) return NULL;
     size_t length = strlen(hw->name), pretty = strlen(hw->pretty);

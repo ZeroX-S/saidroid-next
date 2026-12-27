@@ -130,8 +130,15 @@ def main() -> int:
             'SAILDROID_OPEN_BIN': '/bin/true',
         })
 
+        ctl_override = os.environ.get('SAILDROID_TEST_CTL_BIN')
+        if not ctl_override and os.environ.get('SAILDROID_TEST_RUNTIME_ROOT'):
+            cand = Path(os.environ['SAILDROID_TEST_RUNTIME_ROOT']) / 'bin/saildroidctl'
+            if cand.is_file() and cand.open('rb').read(4) == b'\x7fELF':
+                ctl_override = str(cand)
+
         def run_ctl(*args, expect_rc=0):
-            res = subprocess.run([sys.executable, str(CTL), *args], env=env, capture_output=True, text=True, timeout=10)
+            argv = [ctl_override, *args] if ctl_override else [sys.executable, str(CTL), *args]
+            res = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
             assert res.returncode == expect_rc, f'{args} rc={res.returncode} stdout={res.stdout} stderr={res.stderr}'
             return res.stdout
 
@@ -239,6 +246,19 @@ def main() -> int:
                 for secret in ('supersecret123', 'eyJhbGciOiJIUzI1NiJ9', 'alice@example.com', 'hunter2'):
                     assert secret not in redacted_log, f'Secret leaked into diag-bundle: {secret}'
                 assert '[redacted]' in redacted_log and '[email-redacted]' in redacted_log
+
+            # 10. Multi-API policy CLI (when testing native C++ saildroidctl ELF)
+            if ctl_override:
+                ap0 = json.loads(run_ctl('api', 'status', '--json'))
+                assert ap0['schema'] == 'saildroid-api-policy-v1' and len(ap0['slots']) == 3, ap0
+                ap1 = json.loads(run_ctl('api', 'set', '28', '--json'))
+                assert ap1['global_mode'] == 'manual' and ap1['manual_api'] == 28, ap1
+                ap2 = json.loads(run_ctl('api', 'app', 'com.example.demo', '28', '--json'))
+                assert ap2['per_app']['com.example.demo'] == 28, ap2
+                ap3 = json.loads(run_ctl('api', 'set', 'auto', '--json'))
+                assert ap3['global_mode'] == 'auto', ap3
+                sl = json.loads(run_ctl('slot', 'list', '--json'))
+                assert [s['slot_id'] for s in sl] == ['api28', 'api33', 'api35'], sl
         finally:
             stop_ev.set()
             srv_thread.join(timeout=2)

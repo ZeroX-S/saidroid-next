@@ -1,4 +1,5 @@
 #include "foreground-decoder-affinity.hpp"
+#include "host-api-policy.hpp"
 #include "host-common.hpp"
 #include "host-memory-policy.hpp"
 #include "host-props.hpp"
@@ -49,7 +50,10 @@ struct Entry {
   bool audio_active = false;
   bool foreground_service = false;
   bool frozen = false;
+  std::string cgroup_dir;
   std::string cgroup_freeze_file;
+  std::string headless_caller_pkg;
+  gint64 headless_last_active_us = 0;
   bool deep_trimmed = false;
   bool tombstoned = false;
   gint64 heavy_since_us = 0;
@@ -66,6 +70,7 @@ struct Entry {
 };
 static std::map<std::string, Entry> entries;
 static std::map<std::string, gint64> pending_child_until_us;
+static std::map<std::string, std::string> pending_headless_caller;
 struct HostNotification {
   uint32_t host_id = 0;
   std::string package;
@@ -73,6 +78,7 @@ struct HostNotification {
   std::string tag;
   int32_t android_id = 0;
   bool ongoing = false;
+  bool was_ongoing = false;
 };
 static std::map<uint32_t, HostNotification> active_notifications;
 static std::map<std::string, uint32_t> notif_key_to_host_id;
@@ -319,11 +325,14 @@ static void prune_retired_entries(gint64 now_us) {
 static gint64 thaw_cooldown_us() {
   return env_ms("SAILDROID_THAW_COOLDOWN_MS", 2000) * 1000;
 }
+static bool is_persistent_gms_package(const std::string &package) {
+  return package == "com.google.android.gms" ||
+         package == "com.google.android.gsf";
+}
 static bool is_unfreezable_package(const std::string &package) {
   return package.empty() || package == "org.saildroid.binder" ||
          package == "org.saildroid.manager" ||
-         package == "com.google.android.gms" ||
-         package == "com.google.android.gsf";
+         is_persistent_gms_package(package);
 }
 static bool is_entry_backgrounded(const Entry &e) {
   if (e.record.value("focused", false))
@@ -616,6 +625,10 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
   <arg type='s' direction='in'/>
  </method>
  <method name='KernelCaps'><arg type='s' direction='out'/></method>
+ <method name='GetApiPolicy'><arg type='s' direction='out'/></method>
+ <method name='SetGlobalApiPolicy'><arg type='s' direction='in'/><arg type='i' direction='in'/><arg type='b' direction='out'/><arg type='s' direction='out'/></method>
+ <method name='SetAppApiOverride'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='b' direction='out'/><arg type='s' direction='out'/></method>
+ <method name='ControlRuntimeSlot'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='b' direction='out'/><arg type='s' direction='out'/></method>
  <method name='NotificationsAvailable'><arg type='b' direction='out'/></method>
  <method name='PostNotification'>
   <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
@@ -1037,8 +1050,43 @@ static bool reclaim_idle_zygote_if_low_mem() {
             << "|swap_free_mb=" << mem_t.swap_free_mb << '\n';
   return true;
 }
+static bool zygote_mounts_current_for_package(const std::vector<std::string> &args) {
+  std::string pkg;
+  for (size_t i = 0; i + 1 < args.size(); ++i) {
+    if (args[i] == "--package") {
+      pkg = args[i + 1];
+      break;
+    }
+  }
+  if (pkg.empty() || pkg.rfind("org.saildroid.", 0) == 0)
+    return true;
+  struct stat data_view_root{};
+  if (lstat("/data/user/0", &data_view_root) != 0 || !S_ISDIR(data_view_root.st_mode))
+    return true;
+  fs::path app_dir = apps_dir() / pkg;
+  fs::path backing_data = app_dir / "data";
+  fs::path view_data = fs::path("/data/user/0") / pkg;
+  struct stat bd{}, vd{};
+  if (stat(backing_data.c_str(), &bd) == 0 && S_ISDIR(bd.st_mode)) {
+    if (stat(view_data.c_str(), &vd) != 0 || !S_ISDIR(vd.st_mode) ||
+        bd.st_dev != vd.st_dev || bd.st_ino != vd.st_ino)
+      return false;
+  }
+  fs::path backing_apk = app_dir / "base.apk";
+  fs::path view_apk = fs::path("/data/app") / (pkg + "-1") / "base.apk";
+  struct stat ba{}, va{};
+  if (stat(backing_apk.c_str(), &ba) == 0 && S_ISREG(ba.st_mode)) {
+    if (lstat(view_apk.c_str(), &va) != 0 || !S_ISREG(va.st_mode) ||
+        ba.st_dev != va.st_dev || ba.st_ino != va.st_ino)
+      return false;
+  }
+  return true;
+}
+
 static bool try_zygote_launch(const std::vector<std::string> &args) {
   if (!zygote_enabled())
+    return false;
+  if (!zygote_mounts_current_for_package(args))
     return false;
   fs::path sock_path = runtime_dir() / "zygote.sock";
   if (sock_path.string().size() >= sizeof(sockaddr_un::sun_path))
@@ -1094,12 +1142,104 @@ static bool try_zygote_launch(const std::vector<std::string> &args) {
 struct RetiringFamily {
   Json owner;
   gint64 deadline;
+  gint64 soft_term_at;
+  std::string cgroup_dir;
+  bool owner_grace = false;
+  bool soft_term_sent = false;
 };
 static std::vector<RetiringFamily> retiring;
+
+static void erase_retiring_launch(const std::string &launch_id) {
+  if (launch_id.empty())
+    return;
+  retiring.erase(
+      std::remove_if(retiring.begin(), retiring.end(),
+                     [&](const RetiringFamily &rf) {
+                       return rf.owner.value("launch_id", "") == launch_id;
+                     }),
+      retiring.end());
+}
+
+static void push_retiring_family(const Json &owner, gint64 deadline,
+                                 const std::string &cgroup_dir,
+                                 bool owner_grace) {
+  gint64 now = g_get_monotonic_time();
+  gint64 span = std::max<gint64>(0, deadline - now);
+  gint64 soft_term_at = deadline - std::min<gint64>(1000000, span / 2);
+  std::string lid = owner.value("launch_id", "");
+  if (!lid.empty()) {
+    for (auto &rf : retiring) {
+      if (rf.owner.value("launch_id", "") == lid) {
+        if (!owner_grace)
+          rf.owner_grace = false;
+        if (deadline < rf.deadline) {
+          rf.deadline = deadline;
+          rf.soft_term_at = soft_term_at;
+        }
+        if (rf.cgroup_dir.empty() && !cgroup_dir.empty())
+          rf.cgroup_dir = cgroup_dir;
+        return;
+      }
+    }
+  }
+  retiring.push_back({owner, deadline, soft_term_at, cgroup_dir, owner_grace, false});
+}
+
+static bool proc_environ_matches_launch(pid_t pid, const std::string &launch_id,
+                                        bool match_app_id) {
+  if (launch_id.empty() || pid <= 1)
+    return false;
+  std::string dir = "/proc/" + std::to_string(pid);
+  struct stat st{};
+  if (stat(dir.c_str(), &st) != 0 || st.st_uid != getuid())
+    return false;
+  int fd = open((dir + "/environ").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return false;
+  std::string buf;
+  char chunk[4096];
+  ssize_t n;
+  while (buf.size() < 65536 && (n = read(fd, chunk, sizeof(chunk))) > 0) {
+    buf.append(chunk, static_cast<size_t>(n));
+  }
+  close(fd);
+  if (buf.empty())
+    return false;
+  const std::string host_tok = "SAILDROID_HOST_LAUNCH_ID=" + launch_id;
+  const std::string app_tok =
+      match_app_id ? ("SAILDROID_APP_LAUNCH_ID=" + launch_id) : std::string();
+  size_t pos = 0;
+  while (pos < buf.size()) {
+    size_t end = buf.find('\0', pos);
+    if (end == std::string::npos)
+      end = buf.size();
+    size_t len = end - pos;
+    if ((len == host_tok.size() && buf.compare(pos, len, host_tok) == 0) ||
+        (!app_tok.empty() && len == app_tok.size() &&
+         buf.compare(pos, len, app_tok) == 0)) {
+      return true;
+    }
+    pos = end + 1;
+  }
+  return false;
+}
+
 static void reap_helpers() {
+  std::unordered_map<pid_t, std::string> live_pid_to_lid;
+  for (const auto &[k, e] : entries) {
+    if (!e.cleaned && e.record.contains("pid") &&
+        e.record.at("pid").is_number_integer() && alive(e.record)) {
+      live_pid_to_lid[e.record.at("pid").get<pid_t>()] =
+          e.record.value("launch_id", "");
+    }
+  }
+  const pid_t self_pid = getpid();
+  const gint64 now = g_get_monotonic_time();
   for (auto it = retiring.begin(); it != retiring.end();) {
     const auto &r = it->owner;
     pid_t group = r.at("pid");
+    std::string lid = r.value("launch_id", "");
+    bool is_activity = (r.value("role", "") == "activity");
     bool reused = false;
     try {
       if (fs::exists("/proc/" + std::to_string(group)) &&
@@ -1108,44 +1248,83 @@ static void reap_helpers() {
     } catch (...) {
       reused = true;
     }
+    bool owner_alive = !reused && alive(r);
     bool members = false;
-    if (!reused && alive(r)) {
+    if (owner_alive) {
       members = true;
-      if (g_get_monotonic_time() >= it->deadline) {
+      if (now >= it->deadline) {
         signal_owned(r, SIGCONT);
         signal_owned(r, SIGKILL);
+      } else if (it->owner_grace && !it->soft_term_sent &&
+                 now >= it->soft_term_at) {
+        it->soft_term_sent = true;
+        kill(group, SIGCONT);
+        kill(group, SIGTERM);
       }
     }
-    if (!reused) {
+    bool reap_children = !owner_alive || !it->owner_grace || now >= it->deadline;
+    if (reap_children) {
+      std::set<pid_t> matched_children;
+      auto consider_child = [&](pid_t pid) {
+        if (pid <= 1 || pid == self_pid || pid == group)
+          return;
+        auto lit = live_pid_to_lid.find(pid);
+        if (lit != live_pid_to_lid.end() && lit->second != lid)
+          return;
+        matched_children.insert(pid);
+      };
+      if (!it->cgroup_dir.empty()) {
+        std::ifstream cg_in(it->cgroup_dir + "/cgroup.procs");
+        pid_t cg_pid = 0;
+        while (cg_in >> cg_pid) {
+          consider_child(cg_pid);
+        }
+      }
       std::error_code proc_ec;
       for (auto &path : fs::directory_iterator("/proc", proc_ec)) {
         std::string name = path.path().filename();
         if (name.empty() || name.find_first_not_of("0123456789") != name.npos)
           continue;
-        pid_t pid = std::stoi(name);
-        if (pid == group || getpgid(pid) != group)
+        pid_t pid = static_cast<pid_t>(std::strtol(name.c_str(), nullptr, 10));
+        if (pid <= 1 || pid == self_pid || pid == group)
           continue;
+        if (matched_children.count(pid))
+          continue;
+        auto lit = live_pid_to_lid.find(pid);
+        if (lit != live_pid_to_lid.end() && lit->second != lid)
+          continue;
+        bool same_pgid = (!reused && getpgid(pid) == group);
+        if (same_pgid ||
+            (!lid.empty() && proc_environ_matches_launch(pid, lid, is_activity))) {
+          matched_children.insert(pid);
+        }
+      }
+      for (pid_t pid : matched_children) {
         try {
           Json child{{"pid", pid},
                      {"start_ticks", start_ticks(pid)},
                      {"boot", boot_id()}};
-          if (!alive(child) || getpgid(pid) != group)
+          if (!alive(child))
             continue;
           members = true;
           // Pre-thaw stopped helpers so SIGTERM is delivered immediately.
-          if (alive(child) && getpgid(pid) == group) {
-            kill(pid, SIGCONT);
-            kill(pid,
-                 g_get_monotonic_time() < it->deadline ? SIGTERM : SIGKILL);
-          }
+          kill(pid, SIGCONT);
+          kill(pid, now < it->deadline ? SIGTERM : SIGKILL);
         } catch (...) {
         }
       }
     }
-    if (reused || !members)
+    if (!members) {
+      if (!it->cgroup_dir.empty()) {
+        fs::path cg_dir(it->cgroup_dir);
+        if (cg_dir.filename().string().rfind("saildroid-inst-", 0) == 0) {
+          rmdir(cg_dir.c_str());
+        }
+      }
       it = retiring.erase(it);
-    else
+    } else {
       ++it;
+    }
   }
 }
 static gboolean retiring_monitor(gpointer) {
@@ -1246,6 +1425,8 @@ static bool is_launch_trigger_host_event(const std::string &payload) {
 static void thaw_entry(Entry &e);
 static void cancel_ongoing_host_notifications(const std::string &package);
 static void clear_mpris_for_package(const std::string &pkg);
+static void reap_idle_headless_entries();
+static bool ensure_instance_cgroup(Entry &e, const std::string &instance_key);
 
 static void retire_entry(const std::string &key) {
   auto it = entries.find(key);
@@ -1259,14 +1440,15 @@ static void retire_entry(const std::string &key) {
   bool was_closing = r.value("close_requested", false);
   bool was_tombstoned = value.tombstoned;
   pid_t dead_pid = r.value("pid", 0);
-  std::string saved_cg_file = value.cgroup_freeze_file;
-  if (!saved_cg_file.empty()) {
-    thaw_entry(value);
-    fs::path cg_dir = fs::path(saved_cg_file).parent_path();
-    if (cg_dir.filename().string().rfind("saildroid-inst-", 0) == 0) {
-      rmdir(cg_dir.c_str());
-    }
+  std::string saved_cg_dir = value.cgroup_dir;
+  if (saved_cg_dir.empty() && !value.cgroup_freeze_file.empty()) {
+    saved_cg_dir = fs::path(value.cgroup_freeze_file).parent_path().string();
   }
+  if (!value.cgroup_freeze_file.empty()) {
+    thaw_entry(value);
+  }
+  value.cgroup_dir.clear();
+  r.erase("cgroup_dir");
   value.cleaned = true;
   value.retired_at_us = g_get_monotonic_time();
   value.reclaim_in_flight = false;
@@ -1292,7 +1474,8 @@ static void retire_entry(const std::string &key) {
             << "|closing=" << (was_closing ? 1 : 0)
             << "|reason=" << r.at("exit_reason").get<std::string>() << '\n';
   publish(key, true);
-  retiring.push_back({r, g_get_monotonic_time() + 1500000});
+  erase_retiring_launch(r.value("launch_id", ""));
+  push_retiring_family(r, g_get_monotonic_time() + 1500000, saved_cg_dir, false);
   reap_helpers();
   ensure_retiring_timer();
   for (auto field : {"socket", "ready_file"})
@@ -1317,36 +1500,60 @@ static void retire_entry(const std::string &key) {
         unlink(wl_sock.c_str());
     }
   }
+  bool other_live_activity = false;
+  if (!package.empty()) {
+    for (const auto &[k, e] : entries) {
+      if (!e.cleaned && e.record.value("package", "") == package &&
+          e.record.value("role", "") == "activity" && alive(e.record)) {
+        other_live_activity = true;
+        break;
+      }
+    }
+  }
   if (r.value("role", "") == "activity") {
     pending_child_until_us.erase(package);
-    for (auto &[child, service] : entries)
-      if (!service.cleaned && service.record.value("role", "") == "service" &&
-          service.record.value("owner_launch_id", "") ==
-              r.value("launch_id", "")) {
-        if (service.frozen) {
-          thaw_entry(service);
-        }
-        service.record["close_requested"] = true;
-        signal_owned(service.record, SIGCONT);
-        Json svc_rec = service.record;
-        std::string child_key = child;
-        std::string svc_lid = svc_rec.value("launch_id", "");
-        retiring.push_back({svc_rec, g_get_monotonic_time() + 1200000});
-        if (!dispatch_control_async(svc_rec, "close", [child_key, svc_lid, svc_rec](bool ok) {
-              if (!ok) {
-                auto eit = entries.find(child_key);
-                if (eit != entries.end() && !eit->second.cleaned &&
-                    eit->second.record.value("launch_id", "") == svc_lid) {
-                  signal_owned(eit->second.record, SIGTERM);
-                } else {
-                  signal_owned(svc_rec, SIGTERM);
-                }
-              }
-            })) {
-          signal_owned(service.record, SIGTERM);
-        }
+    std::string dead_lid = r.value("launch_id", "");
+    for (auto &[child, service] : entries) {
+      if (service.cleaned || service.record.value("role", "") != "service")
+        continue;
+      bool matches_owner =
+          !dead_lid.empty() &&
+          service.record.value("owner_launch_id", "") == dead_lid;
+      bool matches_pkg_leftover =
+          !package.empty() && !other_live_activity &&
+          !is_persistent_gms_package(package) &&
+          service.record.value("package", "") == package;
+      if (!matches_owner && !matches_pkg_leftover)
+        continue;
+      if (service.frozen) {
+        thaw_entry(service);
       }
+      service.record["close_requested"] = true;
+      signal_owned(service.record, SIGCONT);
+      Json svc_rec = service.record;
+      std::string child_key = child;
+      std::string svc_lid = svc_rec.value("launch_id", "");
+      push_retiring_family(svc_rec, g_get_monotonic_time() + 1200000,
+                           service.cgroup_dir, true);
+      if (!dispatch_control_async(svc_rec, "close", [child_key, svc_lid, svc_rec](bool ok) {
+            if (!ok) {
+              auto eit = entries.find(child_key);
+              if (eit != entries.end() && !eit->second.cleaned &&
+                  eit->second.record.value("launch_id", "") == svc_lid) {
+                signal_owned(eit->second.record, SIGTERM);
+              } else {
+                signal_owned(svc_rec, SIGTERM);
+              }
+            }
+          })) {
+        signal_owned(service.record, SIGTERM);
+      }
+    }
     ensure_retiring_timer();
+    if (!package.empty() && !other_live_activity &&
+        !is_persistent_gms_package(package)) {
+      cancel_ongoing_host_notifications(package);
+    }
     if (!package.empty()) {
       auto pit = pending_host_events.find(package);
       if (pit != pending_host_events.end() && !pit->second.empty()) {
@@ -1375,6 +1582,7 @@ static void retire_entry(const std::string &key) {
         }
       }
     }
+    reap_idle_headless_entries();
   }
   if (!package.empty()) {
     bool any_live = false;
@@ -1400,7 +1608,7 @@ static bool write_cgroup_value(const std::string &path, const std::string &val) 
   return n == static_cast<ssize_t>(val.size());
 }
 
-static bool try_cgroup_freeze_entry(Entry &e, const std::string &instance_key) {
+static bool ensure_instance_cgroup(Entry &e, const std::string &instance_key) {
   const auto &caps = sd_kernel_caps();
   if (!caps.has_cgroup_v2_freeze || caps.cgroup_v2_freeze_path.empty())
     return false;
@@ -1410,17 +1618,24 @@ static bool try_cgroup_freeze_entry(Entry &e, const std::string &instance_key) {
   if (pid <= 1)
     return false;
   fs::path parent = fs::path(caps.cgroup_v2_freeze_path).parent_path();
-  // Create a per-instance leaf cgroup so thawing/reaping a child service never
-  // unfreezes a backgrounded main activity process in the same package (P1-1).
-  std::string safe_key = instance_key;
-  for (char &ch : safe_key) {
-    if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '_' || ch == '-'))
-      ch = '_';
+  fs::path app_cg;
+  if (!e.cgroup_dir.empty()) {
+    app_cg = e.cgroup_dir;
+  } else {
+    // Per-generation leaf cgroup keeps process trees (including setsid/setpgid
+    // descendants) contained and avoids colliding with an immediate relaunch.
+    std::string safe_key = instance_key;
+    for (char &ch : safe_key) {
+      if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '_' || ch == '-'))
+        ch = '_';
+    }
+    if (safe_key.size() > 72) {
+      safe_key = safe_key.substr(0, 48) + "-" + sha(instance_key).substr(0, 16);
+    }
+    std::string lid = e.record.value("launch_id", "");
+    std::string suffix = lid.empty() ? "" : ("-" + lid.substr(0, std::min<size_t>(12, lid.size())));
+    app_cg = parent / ("saildroid-inst-" + safe_key + suffix);
   }
-  if (safe_key.size() > 96) {
-    safe_key = safe_key.substr(0, 64) + "-" + sha(instance_key).substr(0, 16);
-  }
-  fs::path app_cg = parent / ("saildroid-inst-" + safe_key);
   std::error_code ec;
   bool created_dir = false;
   if (!fs::exists(app_cg, ec)) {
@@ -1429,13 +1644,10 @@ static bool try_cgroup_freeze_entry(Entry &e, const std::string &instance_key) {
     created_dir = true;
   }
   std::string procs_file = (app_cg / "cgroup.procs").string();
-  std::vector<pid_t> migrated;
   if (!write_cgroup_value(procs_file, std::to_string(pid))) {
     if (created_dir) rmdir(app_cg.c_str());
     return false;
   }
-  migrated.push_back(pid);
-  // Also migrate helper processes in the same process group (e.g. WebView helpers).
   if (getpgid(pid) == pid) {
     for (auto &ent : fs::directory_iterator("/proc", ec)) {
       std::string name = ent.path().filename().string();
@@ -1445,19 +1657,21 @@ static bool try_cgroup_freeze_entry(Entry &e, const std::string &instance_key) {
       if (member <= 1 || member == pid || member == getpid())
         continue;
       if (getpgid(member) == pid) {
-        if (write_cgroup_value(procs_file, std::to_string(member))) {
-          migrated.push_back(member);
-        }
+        (void)write_cgroup_value(procs_file, std::to_string(member));
       }
     }
   }
+  e.cgroup_dir = app_cg.string();
+  e.record["cgroup_dir"] = e.cgroup_dir;
+  return true;
+}
+
+static bool try_cgroup_freeze_entry(Entry &e, const std::string &instance_key) {
+  if (!ensure_instance_cgroup(e, instance_key))
+    return false;
+  fs::path app_cg(e.cgroup_dir);
   std::string freeze_file = (app_cg / "cgroup.freeze").string();
   if (!write_cgroup_value(freeze_file, "1")) {
-    std::string parent_procs = (parent / "cgroup.procs").string();
-    for (pid_t m : migrated) {
-      write_cgroup_value(parent_procs, std::to_string(m));
-    }
-    if (created_dir) rmdir(app_cg.c_str());
     return false;
   }
   e.cgroup_freeze_file = freeze_file;
@@ -1940,7 +2154,8 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
     thaw_entry(it->second);
     Json rec_copy = it->second.record;
     std::string lid = rec_copy.value("launch_id", "");
-    retiring.push_back({rec_copy, g_get_monotonic_time() + 3000000});
+    push_retiring_family(rec_copy, g_get_monotonic_time() + 3000000,
+                         it->second.cgroup_dir, true);
     ensure_retiring_timer();
     if (!dispatch_control_async(rec_copy, "close", [svc_key, lid, rec_copy](bool ok) {
           auto eit = entries.find(svc_key);
@@ -2047,7 +2262,8 @@ static int reclaim_background_memory(gint64 explicit_target_mb, bool allow_tombs
       Json rec_copy = it->second.record;
       std::string key = oldest.key;
       std::string lid = rec_copy.value("launch_id", "");
-      retiring.push_back({rec_copy, g_get_monotonic_time() + 3000000});
+      push_retiring_family(rec_copy, g_get_monotonic_time() + 3000000,
+                           it->second.cgroup_dir, true);
       ensure_retiring_timer();
       if (!dispatch_control_async(rec_copy, "close", [key, lid, rec_copy](bool ok) {
             auto eit = entries.find(key);
@@ -2155,9 +2371,88 @@ static int reclaim_foreground_memory() {
   return actions;
 }
 
+static void reap_idle_headless_entries() {
+  const gint64 idle_us = env_ms("SAILDROID_HEADLESS_IDLE_MS", 30000) * 1000;
+  if (idle_us <= 0)
+    return;
+  const gint64 fast_idle_us = std::min<gint64>(idle_us, 5000000);
+  const gint64 now = g_get_monotonic_time();
+  bool any_ui_live = false;
+  for (const auto &[k, e] : entries) {
+    if (e.cleaned || !alive(e.record))
+      continue;
+    std::string pkg = e.record.value("package", "");
+    if (pkg == "org.saildroid.binder" || pkg == "org.saildroid.manager")
+      continue;
+    if (e.record.value("role", "") == "activity") {
+      any_ui_live = true;
+      break;
+    }
+  }
+  std::vector<std::string> to_close;
+  for (auto &[k, e] : entries) {
+    if (e.cleaned || !alive(e.record))
+      continue;
+    if (e.record.value("role", "") != "service" ||
+        !e.record.value("headless", false) ||
+        !e.record.value("owner_launch_id", "").empty() ||
+        e.record.value("close_requested", false))
+      continue;
+    std::string pkg = e.record.value("package", "");
+    if (is_persistent_gms_package(pkg) || pkg == "org.saildroid.binder" ||
+        pkg == "org.saildroid.manager")
+      continue;
+    if (e.foreground_service || e.audio_active || e.wake_lock_held ||
+        e.gpu_busy || e.record.value("window_mapped", false))
+      continue;
+    if (e.headless_last_active_us <= 0)
+      e.headless_last_active_us = now;
+    gint64 idle_for = now - e.headless_last_active_us;
+    bool caller_exited = !e.headless_caller_pkg.empty() &&
+                         find_live_activity_owner(e.headless_caller_pkg) == entries.end();
+    gint64 limit = (!any_ui_live || caller_exited) ? fast_idle_us : idle_us;
+    if (idle_for >= limit) {
+      to_close.push_back(k);
+    }
+  }
+  for (const auto &k : to_close) {
+    auto it = entries.find(k);
+    if (it == entries.end() || it->second.cleaned ||
+        it->second.record.value("close_requested", false))
+      continue;
+    auto &e = it->second;
+    std::string pkg = e.record.value("package", "");
+    if (e.frozen)
+      thaw_entry(e);
+    e.record["close_requested"] = true;
+    e.record["state"] = "closing";
+    publish(k, false);
+    Json rec_copy = e.record;
+    std::string lid = rec_copy.value("launch_id", "");
+    push_retiring_family(rec_copy, now + 3000000, e.cgroup_dir, true);
+    ensure_retiring_timer();
+    std::cerr << "SDHOST_MANAGER=headless_idle_retired|package=" << pkg
+              << "|key=" << k << "|ui_live=" << (any_ui_live ? 1 : 0) << '\n';
+    if (!dispatch_control_async(rec_copy, "close", [k, lid, rec_copy](bool ok) {
+          if (!ok) {
+            auto eit = entries.find(k);
+            if (eit != entries.end() && !eit->second.cleaned &&
+                eit->second.record.value("launch_id", "") == lid) {
+              signal_owned(eit->second.record, SIGTERM);
+            } else {
+              signal_owned(rec_copy, SIGTERM);
+            }
+          }
+        })) {
+      signal_owned(e.record, SIGTERM);
+    }
+  }
+}
+
 static gboolean memory_pressure_monitor(gpointer) {
   try {
     prune_retired_entries(g_get_monotonic_time());
+    reap_idle_headless_entries();
     bool any_frozen_app = false;
     for (const auto &[k, e] : entries) {
       if (!e.cleaned && e.frozen && e.record.value("role", "") == "activity") {
@@ -2384,9 +2679,14 @@ static uint32_t post_host_notification(
 
   std::string composite = package + "\x1f" + key;
   uint32_t replaces_id = 0;
+  bool prev_was_ongoing = false;
   auto existing = notif_key_to_host_id.find(composite);
-  if (existing != notif_key_to_host_id.end())
+  if (existing != notif_key_to_host_id.end()) {
     replaces_id = existing->second;
+    auto act_it = active_notifications.find(replaces_id);
+    if (act_it != active_notifications.end())
+      prev_was_ongoing = act_it->second.was_ongoing;
+  }
 
   const bool is_update = (replaces_id != 0);
   const bool is_progress = (progress_max > 0);
@@ -2412,6 +2712,16 @@ static uint32_t post_host_notification(
   std::string safe_app = sanitize_notif_text(app_name.empty() ? package : app_name, 128);
   std::string safe_title = sanitize_notif_text(title, 256);
   std::string safe_body = sanitize_notif_text(body, 1024);
+  if (progress_max > 0 && progress > 0 && progress < progress_max &&
+      safe_body.find('%') == std::string::npos) {
+    int pct = std::clamp(
+        static_cast<int>((static_cast<long long>(progress) * 100LL) / progress_max),
+        0, 100);
+    if (!safe_body.empty())
+      safe_body += " (" + std::to_string(pct) + "%)";
+    else
+      safe_body = std::to_string(pct) + "%";
+  }
   std::string safe_icon = valid_notif_icon_path(icon_path) ? icon_path : "";
   if (safe_icon.empty()) {
     fs::path app_icon = apps_dir() / package / "icon.png";
@@ -2426,12 +2736,15 @@ static uint32_t post_host_notification(
 
   GVariantBuilder hints;
   g_variant_builder_init(&hints, G_VARIANT_TYPE("a{sv}"));
-  const char *category = (ongoing || is_progress)
-                             ? "x-nemo.transfer"
-                             : ((priority >= 1 && show_preview)
-                                    ? "x-nemo.messaging.im"
-                                    : "x-nemo.system-update");
+  // Never use x-nemo.system-update (Lipstick EventsViewList excludes it from
+  // notificationList/housekeeping/Clear All) or x-nemo-progress >= 0 (which
+  // hardcodes LipstickNotification::isUserRemovable() == false).
+  const char *category = (priority >= 1 && show_preview)
+                             ? "x-nemo.messaging.im"
+                             : "x-saildroid.notification";
   g_variant_builder_add(&hints, "{sv}", "category", g_variant_new_string(category));
+  g_variant_builder_add(&hints, "{sv}", "x-nemo-user-removable",
+                        g_variant_new_boolean(TRUE));
   g_variant_builder_add(&hints, "{sv}", "x-nemo-priority",
                         g_variant_new_int32(show_preview ? (priority >= 1 ? 100 : 50) : 10));
   if (show_preview) {
@@ -2448,17 +2761,10 @@ static uint32_t post_host_notification(
                             g_variant_new_boolean(TRUE));
     }
   }
-  if (progress_max > 0) {
-    double ratio = std::clamp(static_cast<double>(progress) /
-                                  static_cast<double>(progress_max),
-                              0.0, 1.0);
-    g_variant_builder_add(&hints, "{sv}", "x-nemo-progress",
-                          g_variant_new_double(ratio));
-  }
   guchar urgency = (!show_preview || priority < 0) ? 0 : (priority >= 1 ? 2 : 1);
   g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(urgency));
   g_variant_builder_add(&hints, "{sv}", "resident",
-                        g_variant_new_boolean((ongoing || is_progress) ? TRUE : FALSE));
+                        g_variant_new_boolean(ongoing ? TRUE : FALSE));
   if (!channel_id.empty() && channel_id.size() <= 128) {
     g_variant_builder_add(&hints, "{sv}", "x-saildroid-channel",
                           g_variant_new_string(channel_id.c_str()));
@@ -2489,7 +2795,8 @@ static uint32_t post_host_notification(
   if (replaces_id != 0 && replaces_id != host_id)
     active_notifications.erase(replaces_id);
   active_notifications[host_id] =
-      HostNotification{host_id, package, key, tag, android_id, ongoing};
+      HostNotification{host_id, package, key, tag, android_id, ongoing,
+                       ongoing || prev_was_ongoing};
   notif_key_to_host_id[composite] = host_id;
 
   // Brief wakeup grace for background/IM service notifications so IPC completes
@@ -2541,7 +2848,7 @@ static void cancel_all_host_notifications(const std::string &package) {
 static void cancel_ongoing_host_notifications(const std::string &package) {
   std::vector<std::string> keys;
   for (const auto &[hid, hn] : active_notifications) {
-    if (hn.package == package && hn.ongoing)
+    if (hn.package == package && (hn.ongoing || hn.was_ongoing))
       keys.push_back(hn.key);
   }
   for (const auto &k : keys)
@@ -2586,11 +2893,37 @@ static void on_host_notification_signal(GDBusConnection *, const gchar *,
     g_variant_get(parameters, "(uu)", &host_id, &reason);
     auto it = active_notifications.find(host_id);
     if (it != active_notifications.end()) {
-      std::string composite = it->second.package + "\x1f" + it->second.key;
+      std::string pkg = it->second.package;
+      std::string key = it->second.key;
+      std::string composite = pkg + "\x1f" + key;
       auto ki = notif_key_to_host_id.find(composite);
       if (ki != notif_key_to_host_id.end() && ki->second == host_id)
         notif_key_to_host_id.erase(ki);
       active_notifications.erase(it);
+      // Sync user-initiated dismissal (reason=2) back to a live app without
+      // launching closed apps so deleteIntent fires and active list stays aligned.
+      if (reason == 2 && !pkg.empty() && !key.empty()) {
+        auto act_it = find_live_activity_owner(pkg);
+        if (act_it != entries.end() && !act_it->second.cleaned &&
+            alive(act_it->second.record) &&
+            !act_it->second.record.value("close_requested", false) &&
+            act_it->second.record.value("state", "") == "art-running") {
+          thaw_family(pkg, "notif-dismiss", false);
+          dispatch_control_async(act_it->second.record,
+                                 "event notif_dismissed:" + key, nullptr);
+        } else {
+          for (auto &[ek, ee] : entries) {
+            if (!ee.cleaned && ee.record.value("package", "") == pkg &&
+                alive(ee.record) && !ee.record.value("close_requested", false) &&
+                ee.record.value("state", "") == "art-running") {
+              thaw_family(pkg, "notif-dismiss-svc", false);
+              dispatch_control_async(ee.record,
+                                     "event notif_dismissed:" + key, nullptr);
+              break;
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -3683,13 +4016,18 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
               reply, g_variant_new("(bs)", true, same.c_str()));
           return;
         }
+        std::string existing = entries[key].record.dump();
         if (role == "activity") {
           thaw_family(package, "register-dup", true);
+          if (entries[key].record.value("headless", false)) {
+            entries[key].record["role"] = "activity";
+            entries[key].record["headless"] = false;
+            entries[key].headless_caller_pkg.clear();
+          }
           latest_activation = key;
           entries[key].record["activation_serial"] = ++activation_serial;
           publish(key, false);
         }
-        std::string existing = entries[key].record.dump();
         g_dbus_method_invocation_return_value(
             reply, g_variant_new("(bs)", false, existing.c_str()));
         return;
@@ -3746,7 +4084,18 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       entry.record = r;
       entry.sender = sender;
       entry.lease = lease;
+      entry.headless_last_active_us = g_get_monotonic_time();
+      if (role == "service" && r.value("headless", false) &&
+          r.value("owner_launch_id", "").empty()) {
+        auto hcit = pending_headless_caller.find(package);
+        if (hcit != pending_headless_caller.end()) {
+          entry.headless_caller_pkg = hcit->second;
+          pending_headless_caller.erase(hcit);
+        }
+      }
       entries[key] = std::move(entry);
+      if (role != "broker")
+        (void)ensure_instance_cgroup(entries[key], key);
       if (!attach_pidfd(key))
         ensure_orphan_timer();
       pending_child_until_us.erase(package);
@@ -3785,9 +4134,12 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           alive(existing_it->second.record) &&
           existing_it->second.record.value("headless", false)) {
         thaw_family(a, "open-headless-app", true);
+        existing_it->second.record["role"] = "activity";
+        existing_it->second.record["headless"] = false;
+        existing_it->second.headless_caller_pkg.clear();
         latest_activation = a;
         existing_it->second.record["activation_serial"] = ++activation_serial;
-        publish(a, false);
+        publish(a, true);
         dispatch_control_async(existing_it->second.record, "event open_main", nullptr);
       } else {
         thaw_family(a, "open-app", true);
@@ -3850,6 +4202,202 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       std::string caps_json = sd_kernel_caps().to_json().dump();
       g_dbus_method_invocation_return_value(
           reply, g_variant_new("(s)", caps_json.c_str()));
+      return;
+    } else if (m == "GetApiPolicy") {
+      auto kc = saildroid::sfos::probe_kernel_caps();
+      auto slots = saildroid::policy::discover_slots(kc);
+      auto pol = saildroid::policy::load_api_policy();
+      std::string snap = saildroid::policy::build_policy_snapshot_json(kc, pol, slots).dump();
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(s)", snap.c_str()));
+      return;
+    } else if (m == "SetGlobalApiPolicy") {
+      const char *mode_c = "";
+      gint32 req_api = 0;
+      g_variant_get(params, "(&si)", &mode_c, &req_api);
+      if (!is_privileged_host_caller(caller_pkg))
+        throw std::runtime_error("SetGlobalApiPolicy requires manager privilege");
+      std::string mode = mode_c ? mode_c : "";
+      auto kc = saildroid::sfos::probe_kernel_caps();
+      auto slots = saildroid::policy::discover_slots(kc);
+      auto pol = saildroid::policy::load_api_policy();
+      bool ok = false;
+      std::string detail;
+      if (mode != "auto" && mode != "manual") {
+        detail = "Unsupported global_mode (expected auto|manual)";
+      } else if (mode == "manual" && !saildroid::policy::is_supported_api(req_api)) {
+        detail = "Unsupported API tier (expected 28|33|35)";
+      } else {
+        bool eligible = true;
+        if (mode == "manual") {
+          for (const auto &s : slots) {
+            if (s.spec.api == req_api) {
+              if (!s.kernel_eligible) {
+                eligible = false;
+                detail = s.block_reason;
+              } else if (!s.installed) {
+                eligible = false;
+                detail = "槽位 " + std::string(s.spec.slot_id) + " 尚未安装";
+              }
+            }
+          }
+        }
+        if (eligible) {
+          pol.global_mode = mode;
+          if (mode == "manual") pol.manual_api = req_api;
+          if (saildroid::policy::save_api_policy(pol)) {
+            ok = true;
+            int eff = saildroid::policy::resolve_global_api(pol, slots);
+            detail = "已切换全局默认档位至 API " + std::to_string(eff);
+            // Stop the non-active container slot if switching between api33 and api35.
+            for (const char *other : {"api33", "api35"}) {
+              if (saildroid::policy::api_for_slot_id(other) != eff &&
+                  saildroid::policy::is_container_slot_running(other)) {
+                fs::path contd = component / "libexec/saildroid-containerd";
+                if (fs::is_regular_file(contd)) {
+                  pid_t cp = fork();
+                  if (cp == 0) {
+                    execl(contd.c_str(), contd.c_str(), "--slot", other, "--stop", nullptr);
+                    _exit(127);
+                  }
+                }
+              }
+            }
+            out = Json{{"event", "api_policy_changed"}, {"effective_global_api", eff}};
+          } else {
+            detail = "Failed writing api-policy.json";
+          }
+        }
+      }
+      g_dbus_method_invocation_return_value(
+          reply, g_variant_new("(bs)", ok ? TRUE : FALSE, detail.c_str()));
+      if (!out.is_null())
+        notify_state_changed("api_policy");
+      return;
+    } else if (m == "SetAppApiOverride") {
+      const char *pkg_c = "", *ov_c = "";
+      g_variant_get(params, "(&s&s)", &pkg_c, &ov_c);
+      if (!is_privileged_host_caller(caller_pkg))
+        throw std::runtime_error("SetAppApiOverride requires manager privilege");
+      std::string pkg = pkg_c ? pkg_c : "";
+      std::string ov = ov_c ? ov_c : "";
+      auto kc = saildroid::sfos::probe_kernel_caps();
+      auto slots = saildroid::policy::discover_slots(kc);
+      auto pol = saildroid::policy::load_api_policy();
+      bool ok = false;
+      std::string detail;
+      if (!saildroid::policy::valid_package_name(pkg)) {
+        detail = "Invalid package name";
+      } else if (ov == "auto") {
+        pol.per_app.erase(pkg);
+        ok = saildroid::policy::save_api_policy(pol);
+        if (ok) {
+          (void)force_stop_package_on_host(pkg);
+          detail = "已恢复跟随全局默认 API";
+          out = Json{{"event", "app_api_changed"}, {"package", pkg}, {"override", "auto"}};
+        } else {
+          detail = "Failed writing api-policy.json";
+        }
+      } else {
+        int api = std::atoi(ov.c_str());
+        if (!saildroid::policy::is_supported_api(api)) {
+          detail = "Unsupported API override (expected auto|28|33|35)";
+        } else {
+          bool eligible = true;
+          for (const auto &s : slots) {
+            if (s.spec.api == api) {
+              if (!s.kernel_eligible) {
+                eligible = false;
+                detail = s.block_reason;
+              } else if (!s.installed) {
+                eligible = false;
+                detail = "槽位 " + std::string(s.spec.slot_id) + " 尚未安装";
+              }
+            }
+          }
+          if (eligible) {
+            pol.per_app[pkg] = api;
+            ok = saildroid::policy::save_api_policy(pol);
+            if (ok) {
+              (void)force_stop_package_on_host(pkg);
+              detail = "已指定应用使用 API " + std::to_string(api);
+              out = Json{{"event", "app_api_changed"}, {"package", pkg}, {"api", api}};
+            } else {
+              detail = "Failed writing api-policy.json";
+            }
+          }
+        }
+      }
+      g_dbus_method_invocation_return_value(
+          reply, g_variant_new("(bs)", ok ? TRUE : FALSE, detail.c_str()));
+      if (!out.is_null())
+        notify_state_changed("api_policy");
+      return;
+    } else if (m == "ControlRuntimeSlot") {
+      const char *slot_c = "", *act_c = "";
+      g_variant_get(params, "(&s&s)", &slot_c, &act_c);
+      if (!is_privileged_host_caller(caller_pkg))
+        throw std::runtime_error("ControlRuntimeSlot requires manager privilege");
+      std::string slot_id = slot_c ? slot_c : "";
+      std::string action = act_c ? act_c : "";
+      int api = saildroid::policy::api_for_slot_id(slot_id);
+      bool ok = false;
+      std::string detail;
+      if (api == 0 || api == 28) {
+        detail = "仅高版本容器槽位 (api33/api35) 需要启停控制，API 28 为按需无常驻进程";
+      } else if (action != "start" && action != "stop" && action != "status") {
+        detail = "Unsupported slot action (expected start|stop|status)";
+      } else if (action == "status") {
+        ok = true;
+        detail = saildroid::policy::is_container_slot_running(slot_id) ? "running" : "stopped";
+      } else {
+        auto kc = saildroid::sfos::probe_kernel_caps();
+        auto slots = saildroid::policy::discover_slots(kc);
+        bool ready = false;
+        for (const auto &s : slots) {
+          if (s.spec.slot_id == slot_id) {
+            if (!s.kernel_eligible) detail = s.block_reason;
+            else if (!s.installed) detail = "槽位 " + slot_id + " 尚未安装";
+            else ready = true;
+          }
+        }
+        fs::path contd = component / "libexec/saildroid-containerd";
+        if (ready && !fs::is_regular_file(contd)) {
+          ready = false;
+          detail = "容器监督器 saildroid-containerd 未安装";
+        }
+        if (ready) {
+          if (action == "start") {
+            // Mutual exclusion: stop the other high-API container slot before starting.
+            std::string other = (slot_id == "api33") ? "api35" : "api33";
+            if (saildroid::policy::is_container_slot_running(other)) {
+              pid_t sp = fork();
+              if (sp == 0) {
+                execl(contd.c_str(), contd.c_str(), "--slot", other.c_str(), "--stop", nullptr);
+                _exit(127);
+              }
+              if (sp > 0) {
+                int st = 0;
+                waitpid(sp, &st, 0);
+              }
+            }
+          }
+          pid_t cp = fork();
+          if (cp == 0) {
+            std::string flag = (action == "start") ? "--start" : "--stop";
+            execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(), flag.c_str(), nullptr);
+            _exit(127);
+          }
+          if (cp > 0) {
+            int st = 0;
+            waitpid(cp, &st, 0);
+            ok = (WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            detail = ok ? (action == "start" ? "容器槽位已启动" : "容器槽位已停止")
+                        : ("容器槽位操作失败 (rc=" + std::to_string(WEXITSTATUS(st)) + ")");
+          }
+        }
+      }
+      g_dbus_method_invocation_return_value(
+          reply, g_variant_new("(bs)", ok ? TRUE : FALSE, detail.c_str()));
       return;
     } else if (m == "NotificationsAvailable") {
       gboolean avail = host_notifications_available() ? TRUE : FALSE;
@@ -3994,10 +4542,15 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         if (std::string(c) == std::string(a)) {
           auto head_it = entries.find(a);
           if (head_it != entries.end() && !head_it->second.cleaned && alive(head_it->second.record)) {
+            head_it->second.headless_last_active_us = g_get_monotonic_time();
+            if (!caller_pkg.empty())
+              head_it->second.headless_caller_pkg = caller_pkg;
             thaw_family(a, "start-headless-existing", false);
             g_dbus_method_invocation_return_value(reply, nullptr);
             return;
           }
+          if (!caller_pkg.empty())
+            pending_headless_caller[std::string(a)] = caller_pkg;
           thaw_family(a, "start-headless-main", false);
           pending_child_until_us[a] = g_get_monotonic_time() + 3000000;
           std::vector<std::string> req = {
@@ -4008,10 +4561,15 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           std::string svc_key = std::string(a) + ".service." + sha(c).substr(0, 16);
           auto svc_it = entries.find(svc_key);
           if (svc_it != entries.end() && !svc_it->second.cleaned && alive(svc_it->second.record)) {
+            svc_it->second.headless_last_active_us = g_get_monotonic_time();
+            if (!caller_pkg.empty())
+              svc_it->second.headless_caller_pkg = caller_pkg;
             thaw_family(a, "start-headless-svc-existing", false);
             g_dbus_method_invocation_return_value(reply, nullptr);
             return;
           }
+          if (!caller_pkg.empty())
+            pending_headless_caller[std::string(a)] = caller_pkg;
           thaw_family(a, "start-headless-svc", false);
           pending_child_until_us[a] = g_get_monotonic_time() + 3000000;
           std::vector<std::string> req = {
@@ -4111,6 +4669,10 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         host.record["state"] = "closing";
         thaw_family(host.record.value("package", ""), "close", false);
         publish(a, true);
+        gint64 close_grace_us = env_ms("SAILDROID_CLOSE_GRACE_MS", 4000) * 1000;
+        push_retiring_family(host.record, g_get_monotonic_time() + close_grace_us,
+                             host.cgroup_dir, true);
+        ensure_retiring_timer();
         try {
           control(host.record, "close");
         } catch (...) {
@@ -4195,6 +4757,11 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             if (!host.record.value("embedded_window", false)) {
             bool newly_mapped = !host.record.value("window_mapped", false);
             host.record["window_mapped"] = true;
+            if (host.record.value("headless", false) && a == pkg) {
+              host.record["role"] = "activity";
+              host.record["headless"] = false;
+              host.headless_caller_pkg.clear();
+            }
             auto selected = entries.find(latest_activation);
             if (newly_mapped && host.record.value("role", "") == "service" &&
                 selected != entries.end() &&
@@ -4216,6 +4783,34 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
               } catch (...) {
               }
             }
+          } else if (event == "closing") {
+            if (number != 0) {
+              host.record["close_requested"] = true;
+              host.record["state"] = "closing";
+              thaw_family(pkg, "window-closing", false);
+              bool has_other_window = false;
+              for (const auto &[ok, oe] : entries) {
+                if (ok == a || oe.cleaned || !alive(oe.record))
+                  continue;
+                if (oe.record.value("package", "") == pkg &&
+                    oe.record.value("window_mapped", false) &&
+                    !oe.record.value("embedded_window", false)) {
+                  has_other_window = true;
+                  break;
+                }
+              }
+              if (!is_persistent_gms_package(pkg) && !has_other_window) {
+                gint64 close_grace_us =
+                    env_ms("SAILDROID_CLOSE_GRACE_MS", 4000) * 1000;
+                push_retiring_family(host.record,
+                                     g_get_monotonic_time() + close_grace_us,
+                                     host.cgroup_dir, true);
+                ensure_retiring_timer();
+              }
+              publish(a, true);
+              g_dbus_method_invocation_return_value(reply, nullptr);
+              return;
+            }
           } else if (event == "embedded") {
             host.record["embedded_window"] = number != 0;
             if (number != 0)
@@ -4225,6 +4820,12 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             host.record["focused"] = false;
             host.record["visibility"] = 0;
             host.record["task_background"] = true;
+            if (host.record.value("close_requested", false)) {
+              host.record["close_requested"] = false;
+              if (host.record.value("state", "") == "closing")
+                host.record["state"] = "art-running";
+              erase_retiring_launch(host.record.value("launch_id", ""));
+            }
           } else
             throw std::runtime_error("Invalid window event");
           bool now_bg = is_entry_backgrounded(host);
@@ -4400,9 +5001,15 @@ int sd_manager_main(const fs::path &root) {
           entry.record = r;
           entry.lease = acquire_lease(key);
           entry.frozen = r.value("frozen", false);
+          if (r.contains("cgroup_dir") && r.at("cgroup_dir").is_string()) {
+            entry.cgroup_dir = r.at("cgroup_dir").get<std::string>();
+          }
           if (r.contains("cgroup_freeze_file") && r.at("cgroup_freeze_file").is_string()) {
             entry.cgroup_freeze_file = r.at("cgroup_freeze_file").get<std::string>();
+            if (entry.cgroup_dir.empty())
+              entry.cgroup_dir = fs::path(entry.cgroup_freeze_file).parent_path().string();
           }
+          entry.headless_last_active_us = g_get_monotonic_time();
           if (entry.frozen) {
             // wayland_fd is lost across restart; thaw so the app cannot stay stuck frozen.
             thaw_entry(entry);

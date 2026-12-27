@@ -197,6 +197,7 @@ public final class SdApkPackage {
             if(SdExternalIntents.SETTINGS_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.SETTINGS_CLASS,"系统设置");
             if(SdExternalIntents.SHARE_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.SHARE_CLASS,"Sailfish 分享");
             if(SdExternalIntents.INSTALLER_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.INSTALLER_CLASS,"SailDroid 应用安装器");
+            if(SdExternalIntents.HOME_CLASS.equals(component.getClassName()))return SdExternalIntents.activityInfo(SdExternalIntents.HOME_CLASS,"Android System");
         }
         if(component==null||!NAME.equals(component.getPackageName()))return null;
         parsed();

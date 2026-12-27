@@ -3788,6 +3788,43 @@ static void cancel_cover(void){
 }
 static void check_callback(void){if((*thread_env)->ExceptionCheck(thread_env)){(*thread_env)->ExceptionDescribe(thread_env);(*thread_env)->ExceptionClear(thread_env);}}
 static _Atomic int close_requested;
+static _Atomic int close_watchdog_cancelled;
+static _Atomic int close_watchdog_started;
+static void *close_watchdog_main(void *arg){
+    long wait_ms=(long)(intptr_t)arg;
+    struct timespec ts;
+    ts.tv_sec=wait_ms/1000L;
+    ts.tv_nsec=(wait_ms%1000L)*1000000L;
+    while(nanosleep(&ts,&ts)<0&&errno==EINTR){}
+    if(atomic_load_explicit(&close_requested,memory_order_acquire)&&
+       !atomic_load_explicit(&close_watchdog_cancelled,memory_order_acquire)){
+        fprintf(stderr,"SDWINDOW=close_watchdog_exit|wait_ms=%ld\n",wait_ms);
+        fflush(stderr);
+        _exit(0);
+    }
+    atomic_store_explicit(&close_watchdog_started,0,memory_order_release);
+    return NULL;
+}
+static void arm_close_watchdog(void){
+    if(atomic_load_explicit(&embedded_mode,memory_order_acquire))return;
+    atomic_store_explicit(&close_watchdog_cancelled,0,memory_order_release);
+    if(atomic_exchange_explicit(&close_watchdog_started,1,memory_order_acq_rel))return;
+    long wait_ms=3000L;
+    const char *env_ms=getenv("SAILDROID_CLOSE_WATCHDOG_MS");
+    if(env_ms&&env_ms[0]){
+        char *end=NULL;
+        long parsed=strtol(env_ms,&end,10);
+        if(end&&*end=='\0'&&parsed>=200&&parsed<=30000)wait_ms=parsed;
+    }
+    pthread_t wd;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+    if(pthread_create(&wd,&attr,close_watchdog_main,(void*)(intptr_t)wait_ms)!=0){
+        atomic_store_explicit(&close_watchdog_started,0,memory_order_release);
+    }
+    pthread_attr_destroy(&attr);
+}
 static void emit_focus(int value){
     int prev_focus,vis,flush_wl=0,back_ind_cleared=0;
     pthread_mutex_lock(&lock);
@@ -3971,6 +4008,8 @@ static int request_close(void){
             pthread_mutex_lock(&proxy_lock);
             if(wl_proxy)sd_wl_proxy_set_host_closing(wl_proxy);
             pthread_mutex_unlock(&proxy_lock);
+            host_window_event("closing",1);
+            arm_close_watchdog();
             wake_host();
             JNIEnv *env=NULL;int attached=(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)!=JNI_OK;
             if(attached&&(*vm)->AttachCurrentThreadAsDaemon(vm,(void**)&env,NULL)!=JNI_OK)return 0;
@@ -3978,7 +4017,12 @@ static int request_close(void){
             if((*env)->ExceptionCheck(env)){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);}
             if(attached)(*vm)->DetachCurrentThread(vm);
         }
-    }else{wake_host();}
+    }else{
+        atomic_store_explicit(&close_requested,1,memory_order_release);
+        host_window_event("closing",1);
+        arm_close_watchdog();
+        wake_host();
+    }
     return active;
 }
 static void visibility_changed(void *data,struct qt_extended_surface *ext,int32_t visible){
@@ -6099,6 +6143,8 @@ JNIEXPORT jboolean JNICALL Java_SdWindowHost_nativeMoveTaskToBack(JNIEnv*e,jclas
 }
 JNIEXPORT void JNICALL Java_SdWindowHost_nativeUnmapIdle(JNIEnv*e,jclass c){
  (void)e;(void)c;
+ atomic_store_explicit(&close_watchdog_cancelled,1,memory_order_release);
+ atomic_store_explicit(&close_requested,0,memory_order_release);
  pthread_mutex_lock(&lock);
  int available=running&&surface!=NULL;
  if(available){want_unmap_idle=1;want_raise=0;}

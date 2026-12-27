@@ -702,6 +702,11 @@ static const char *sd_resolve_exec_path(const char *pathname, char *buf, size_t 
         if (root && *root == '/') {
             int n = snprintf(buf, cap, "%s/bin/%s", root, base);
             if (n > 0 && (size_t)n < cap && access(buf, X_OK) == 0) return buf;
+            if (!strcmp(base, "cmd") ||
+                ((!strcmp(base, "wm") || !strcmp(base, "am")) && access(pathname, X_OK) != 0)) {
+                n = snprintf(buf, cap, "%s/bin/pm", root);
+                if (n > 0 && (size_t)n < cap && access(buf, X_OK) == 0) return buf;
+            }
         }
     }
     return pathname;

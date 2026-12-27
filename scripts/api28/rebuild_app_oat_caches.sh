@@ -413,6 +413,8 @@ for pkg in packages:
         vdex_tmp = tmp / "base.vdex"
         log_tmp = tmp / "dex2oat.log"
 
+        guest_dex_location = f"/data/app/{pkg}-1/base.apk"
+
         def build_cmd(flt: str, prof):
             c = [
                 str(compiler),
@@ -425,7 +427,7 @@ for pkg in packages:
                 "--runtime-arg", f"-Xbootclasspath:{boot_cp}",
                 "--runtime-arg", f"-Xbootclasspath-locations:{boot_locs}",
                 f"--dex-file={apk_path}",
-                f"--dex-location={apk_path}",
+                f"--dex-location={guest_dex_location}",
                 f"--oat-file={odex_tmp}",
                 f"--class-loader-context={clc}",
                 f"--stored-class-loader-context={clc}",
@@ -539,7 +541,7 @@ for pkg in packages:
             "schema": "saildroid-app-aot-key-v1",
             "package": pkg,
             "apk_sha256": apk_sha,
-            "dex_location": str(apk_path),
+            "dex_location": guest_dex_location,
             "boot_order": boot_jars,
             "logical_boot_locations": boot_locs,
             "inputs": runtime_input_hashes,

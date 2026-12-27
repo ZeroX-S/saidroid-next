@@ -139,21 +139,30 @@ int main(int argc, char **argv) {
     std::string key = argv[1], role = argc > 2 ? argv[2] : "activity",
                 owner = argc > 3 ? argv[3] : "";
     std::string package = key;
+    bool headless = false;
     if (argc > 4 && argv[4][0]) {
       package = argv[4];
     } else if (role == "service") {
       auto pos = key.find(".service.");
       package = pos != std::string::npos ? key.substr(0, pos) : "org.example.a";
     }
+    if (argc > 5 && std::string(argv[5]) == "headless") {
+      headless = true;
+    }
+    std::string launch_id = nonce();
     std::string sock_path = (runtime_dir() / ("fixture-" + nonce() + ".sock")).string();
     ControlServer control_server;
     Json record = {
         {"package", package},
         {"role", role},
-        {"launch_id", nonce()},
+        {"headless", headless},
+        {"launch_id", launch_id},
         {"owner_launch_id", owner},
         {"component", root.string()},
         {"socket", sock_path}};
+    setenv("SAILDROID_HOST_LAUNCH_ID", launch_id.c_str(), 1);
+    setenv("SAILDROID_APP_LAUNCH_ID",
+           (role == "activity" || owner.empty()) ? launch_id.c_str() : owner.c_str(), 1);
     auto v = call(bus, "RegisterHost",
                   g_variant_new("(ss)", key.c_str(), record.dump().c_str()));
     gboolean accepted;
@@ -284,6 +293,48 @@ int main(int argc, char **argv) {
               pause();
           }
           std::cout << Json{{"helper_pid", child}}.dump() << std::endl;
+          continue;
+        }
+        if (method == "SpawnSetsidHelper") {
+          pid_t child = fork();
+          if (child < 0)
+            throw std::runtime_error("Fixture setsid fork failed");
+          if (!child) {
+            (void)setsid();
+            close(0);
+            close(1);
+            close(2);
+            execl("/bin/sleep", "sleep", "60", static_cast<char *>(nullptr));
+            for (;;)
+              pause();
+          }
+          std::cout << Json{{"helper_pid", child}}.dump() << std::endl;
+          continue;
+        }
+        if (method == "PostNotification") {
+          Json payload = Json::parse(line.substr(line.find(' ') + 1));
+          v = call(
+              bus, "PostNotification",
+              g_variant_new(
+                  "(sssisssssiiib)",
+                  payload.value("package", package).c_str(),
+                  payload.value("key", "k:1").c_str(),
+                  payload.value("tag", "k").c_str(),
+                  (gint32)payload.value("id", 1),
+                  payload.value("app_name", "Test App").c_str(),
+                  payload.value("title", "Title").c_str(),
+                  payload.value("body", "Body").c_str(),
+                  payload.value("icon", "").c_str(),
+                  payload.value("channel", "ch").c_str(),
+                  (gint32)payload.value("priority", 0),
+                  (gint32)payload.value("progress", 0),
+                  (gint32)payload.value("progress_max", 0),
+                  payload.value("ongoing", false) ? TRUE : FALSE),
+              G_VARIANT_TYPE("(u)"));
+          guint32 hid = 0;
+          g_variant_get(v, "(u)", &hid);
+          g_variant_unref(v);
+          std::cout << Json{{"host_id", hid}}.dump() << std::endl;
           continue;
         }
         if (method == "TryAcquireHeavy" || method == "ReleaseHeavy" ||

@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Hardware-generic live compatibility, bridge, GPU, codec, CPU and memory probe for SailDroid Manager. */
@@ -68,6 +69,7 @@ public final class CompatStatusProbe {
         public final String codecSummary;
         public final String permissionSummary;
         public final List<StatusSection> sections;
+        public JSONObject apiPolicy;
 
         Report(String headline, String subheadline, int okCount, int warnCount, int errCount,
                long memAvailableMb, long memTotalMb, long swapTotalMb,
@@ -147,8 +149,46 @@ public final class CompatStatusProbe {
         runtimeItems.add(new StatusItem(
                 "SailDroid 运行时基座",
                 "API " + api + " 就绪",
-                "Android 9 (Pie) · 组件版本 " + rtVersion + " · " + releaseId,
-                api == 28 ? LEVEL_OK : LEVEL_WARN));
+                "Android " + (api == 35 ? "15" : (api == 33 ? "13" : "9"))
+                        + " · 组件版本 " + rtVersion + " · " + releaseId,
+                (api == 28 || api == 33 || api == 35) ? LEVEL_OK : LEVEL_WARN));
+
+        JSONObject apiPolicyObj = null;
+        String apiPolicyRaw = NativeHost.apiPolicySafe();
+        if (apiPolicyRaw != null && !apiPolicyRaw.isEmpty()) {
+            try {
+                apiPolicyObj = new JSONObject(apiPolicyRaw);
+                int effGlobal = apiPolicyObj.optInt("effective_global_api", api);
+                int recApi = apiPolicyObj.optInt("recommended_api", api);
+                String gMode = apiPolicyObj.optString("global_mode", "auto");
+                JSONArray slotArr = apiPolicyObj.optJSONArray("slots");
+                StringBuilder slotDesc = new StringBuilder();
+                slotDesc.append("模式: ").append("auto".equals(gMode) ? "自动匹配" : "手动指定")
+                        .append(" · 生效 API ").append(effGlobal)
+                        .append(" (设备推荐 API ").append(recApi).append(")");
+                if (slotArr != null) {
+                    slotDesc.append(" · 槽位: ");
+                    for (int si = 0; si < slotArr.length(); si++) {
+                        JSONObject s = slotArr.optJSONObject(si);
+                        if (s == null) continue;
+                        if (si > 0) slotDesc.append(" / ");
+                        int sApi = s.optInt("api", 0);
+                        boolean elig = s.optBoolean("kernel_eligible", false);
+                        boolean inst = s.optBoolean("installed", false);
+                        boolean run = s.optBoolean("running", false);
+                        slotDesc.append("API ").append(sApi).append("(")
+                                .append(!elig ? "内核受限" : (!inst ? "未安装" : (run ? "运行中" : "就绪")))
+                                .append(")");
+                    }
+                }
+                runtimeItems.add(new StatusItem(
+                        "多 API 兼容槽位引擎 (28 / 33 / 35)",
+                        "API " + effGlobal,
+                        slotDesc.toString(),
+                        LEVEL_OK));
+            } catch (Throwable ignored) {
+            }
+        }
 
         JSONObject bootImg = runtimeJson.optJSONObject("boot_image");
         File bootArt = new File(root, "framework/arm64/boot.art");
@@ -478,11 +518,13 @@ public final class CompatStatusProbe {
                 + "|perm_broker=" + permBrokerOnline + "|aot_ready=" + aotReady + "/" + totalApps
                 + "|mem_avail_mb=" + memAvail);
 
-        return new Report(headline, subheadline, ok, warn, err,
+        Report outReport = new Report(headline, subheadline, ok, warn, err,
                 memAvail, memTotal, swapTotal,
                 activeApps, frozenApps, tombstonedApps,
                 aotReady, totalApps,
                 gpuSummary, codecSummary, permissionSummary, sections);
+        outReport.apiPolicy = apiPolicyObj;
+        return outReport;
     }
 
     private static final int AOT_STATE_MISSING = 0;
@@ -596,12 +638,17 @@ public final class CompatStatusProbe {
         File manifestFile = new File(oatDir, "saidroid-cache-manifest.json");
         if (!odex.isFile() || !vdex.isFile() || !manifestFile.isFile()) return AOT_STATE_MISSING;
 
-        // Verify AOT cache manifest matches the currently active runtime.jar & boot.art (P1-17).
+        // Verify AOT cache manifest matches the currently active runtime.jar & boot.art (P1-17)
+        // and uses the canonical /data/app/<pkg>-1/base.apk guest dex_location.
+        JSONObject manifest = readJsonSafe(manifestFile);
+        JSONObject id = manifest.optJSONObject("identity");
+        if (id != null && id.optString("dex_location", "").startsWith("/home/art/")) {
+            return AOT_STATE_STALE;
+        }
         ensureCurrentRuntimeHashes();
         String curRt = cachedRuntimeJarSha;
         String curBoot = cachedBootArtSha;
         if ((curRt != null && !curRt.isEmpty()) || (curBoot != null && !curBoot.isEmpty())) {
-            JSONObject manifest = readJsonSafe(manifestFile);
             JSONObject pre = manifest.optJSONObject("install_preconditions");
             if (pre == null) return AOT_STATE_STALE;
             if (curRt != null && !curRt.isEmpty()) {

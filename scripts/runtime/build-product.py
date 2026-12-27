@@ -137,17 +137,22 @@ if (args.output / 'sdwebviewd').is_file() and (args.output / 'sdwebview-host').i
     webview_host_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(args.output / 'sdwebviewd', webview_host_dir / 'sdwebviewd')
     shutil.copy2(args.output / 'sdwebview-host', webview_host_dir / 'sdwebview-host')
-    shutil.copyfile(repo / 'native/webview/qt-helper/engine.qml', webview_host_dir / 'webview-engine.qml')
     shutil.copyfile(repo / 'native/webview/qt-helper/runtime-env.sailfish52.json', webview_host_dir / 'webview-host-env.json')
 else:
     subprocess.run(['bash', str(repo / 'native/webview/qt-helper/build-host-vm.sh'), str(webview_host_dir)], check=True)
 record=dict(api=api,native_nice_limit=40,native_bootstrap=dict(schema='saildroid-native-bootstrap-v1',capabilities='cap_chown,cap_dac_override,cap_sys_admin,cap_sys_resource=ep'),sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest()for f in sources},files={n:hashlib.sha256((args.output/n).read_bytes()).hexdigest()for n in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','saildroid-app','saildroid-host','saildroid-binder-broker','libsdhostapi.so','libsdvoip.so','libsdkeystore.so']})
 for name in ('saildroid-launch', 'private-pm/pm', 'libsdmediaplayer-host.so',
-             'libsdcamera-host.so', 'libsdtexture-host.so'):
-    record['files'][name] = hashlib.sha256((args.output / name).read_bytes()).hexdigest()
+             'libsdcamera-host.so', 'libsdtexture-host.so',
+             'dex2oat-wrapper', 'saildroid-binder-setup', 'saildroid-permissions',
+             'saildroid-setup', 'saildroidctl', 'saildroid-containerd'):
+    if (args.output / name).is_file():
+        record['files'][name] = hashlib.sha256((args.output / name).read_bytes()).hexdigest()
+if (args.output / 'saildroid-permission-broker').is_file():
+    record['files']['saildroid-permission-broker'] = hashlib.sha256((args.output / 'saildroid-permission-broker').read_bytes()).hexdigest()
 record['compatibility_preflight'] = dict(result='compatibility/result.json',
     sha256=hashlib.sha256((args.output / 'compatibility/result.json').read_bytes()).hexdigest())
-record['webview_host']=dict(files={name:hashlib.sha256((webview_host_dir/name).read_bytes()).hexdigest() for name in ['sdwebviewd','sdwebview-host','webview-engine.qml','webview-host-env.json']},sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((repo/'native/webview/qt-helper').rglob('*')) if f.is_file() and f.suffix in ['.cpp','.h','.qml','.sh','.md','.json']})
+wv_files = [name for name in ['sdwebviewd', 'sdwebview-host', 'webview-host-env.json'] if (webview_host_dir / name).is_file()]
+record['webview_host']=dict(files={name:hashlib.sha256((webview_host_dir/name).read_bytes()).hexdigest() for name in wv_files},sources={str(f.relative_to(repo)):hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted((repo/'native/webview/qt-helper').rglob('*')) if f.is_file() and f.suffix in ['.cpp','.h','.qml','.sh','.md','.json']})
 native_sources=[repo/'native/heap-policy.h',repo/'native/commands/private-pm.cpp',repo/'native/CMakeLists.txt',repo/'native/api28-jni-entries.inc',repo/'scripts/device/sdbridge.c']
 native_sources+=sorted((repo/'native/binder').glob('*.[ch]'))
 native_sources+=sorted((repo/'native/compat').glob('*.[ch]'))+sorted((repo/'native/window').glob('*.c'))+sorted((repo/'native/hwui').glob('*.c'))+sorted((repo/'native/hwui').glob('*.cpp'))

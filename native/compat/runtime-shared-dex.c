@@ -327,20 +327,25 @@ static int eligible(void *archive, const void *entry, uint8_t *bytes, size_t siz
     const char *package = getenv("SAILDROID_PACKAGE");
     if (!package || !*package || strchr(package, '/'))
         return 0;
-    char prefix[PATH_MAX], archive_path[PATH_MAX], descriptor_path[64];
+    char prefix[PATH_MAX], data_app_prefix[PATH_MAX], archive_path[PATH_MAX], descriptor_path[64];
     int length = snprintf(prefix, sizeof(prefix), "/home/art/apps/%s/versions/", package);
-    if (length <= 0 || length >= (int)sizeof(prefix))
+    int data_app_len = snprintf(data_app_prefix, sizeof(data_app_prefix), "/data/app/%s-1/", package);
+    if (length <= 0 || length >= (int)sizeof(prefix) ||
+        data_app_len <= 0 || data_app_len >= (int)sizeof(data_app_prefix))
         return 0;
     int archive_fd = archive_descriptor(archive);
     if (archive_fd < 0)
         return 0;
     snprintf(descriptor_path, sizeof(descriptor_path), "/proc/self/fd/%d", archive_fd);
     ssize_t count = readlink(descriptor_path, archive_path, sizeof(archive_path) - 1);
-    if (count <= length || count >= (ssize_t)sizeof(archive_path) - 1)
+    if (count <= 4 || count >= (ssize_t)sizeof(archive_path) - 1)
         return 0;
     archive_path[count] = '\0';
-    if (strncmp(archive_path, prefix, (size_t)length) != 0 || count < 4 ||
-        strcmp(archive_path + count - 4, ".apk") != 0)
+    int match_versions = (count > length && strncmp(archive_path, prefix, (size_t)length) == 0);
+    int match_data_app = (count > data_app_len &&
+                          strncmp(archive_path, data_app_prefix, (size_t)data_app_len) == 0 &&
+                          strchr(archive_path + data_app_len, '/') == NULL);
+    if ((!match_versions && !match_data_app) || strcmp(archive_path + count - 4, ".apk") != 0)
         return 0;
     struct stat archive_metadata;
     const struct sd_zip_entry *metadata = entry;

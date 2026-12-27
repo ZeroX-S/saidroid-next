@@ -208,7 +208,14 @@ int main(int argc, char **argv) {
              binary = here / "sdwebviewd", qml = here / "webview-engine.qml";
     trusted(config);
     trusted(binary);
-    trusted(qml);
+    bool has_disk_qml = false;
+    {
+      struct stat qst{};
+      if (::lstat(qml.c_str(), &qst) == 0) {
+        trusted(qml);
+        has_disk_qml = true;
+      }
+    }
     std::ifstream file(config);
     Json input;
     file >> input;
@@ -275,7 +282,8 @@ int main(int argc, char **argv) {
               << "|host_overlays=" << (host_overlays.empty() ? "none" : host_overlays)
               << "|source_sha256="
               << input.at("source_sha256").get<std::string>() << '\n';
-    std::string target = binary.string(), document = qml.string();
+    std::string target = binary.string(),
+                document = has_disk_qml ? qml.string() : std::string(":embedded");
     std::vector<char *> args{target.data(), document.data()};
     for (int i = 1; i < argc; i++)
       args.push_back(argv[i]);

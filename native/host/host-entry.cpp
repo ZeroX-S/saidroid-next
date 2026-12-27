@@ -1,3 +1,4 @@
+#include "host-api-policy.hpp"
 #include "host-common.hpp"
 #include "host-locale.hpp"
 #include "../compat/runtime-loader-env.h"
@@ -11,6 +12,7 @@
 #include <condition_variable>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fstream>
 #include <gio/gunixfdlist.h>
 #include <linux/capability.h>
 #include <mutex>
@@ -332,8 +334,9 @@ static fs::path own_root() {
   auto root = fs::canonical("/proc/self/exe").parent_path().parent_path();
   trusted(root);
   trusted(root / "runtime.json");
-  if (read_json(root / "runtime.json").at("api") != 28)
-    throw std::runtime_error("API28 required");
+  int api = read_json(root / "runtime.json").value("api", 0);
+  if (!saildroid::policy::is_supported_api(api))
+    throw std::runtime_error("Unsupported SailDroid runtime API");
   return root;
 }
 static void permissions() {
@@ -630,6 +633,71 @@ static void environment(const fs::path &root) {
           ? "/storage/emulated/0" : "/home/art/data/shared";
   env("EXTERNAL_STORAGE", external_storage);
   env("XDG_RUNTIME_DIR", "/run/user/" + std::to_string(getuid()));
+  const char *proj_mode = getenv("SAILDROID_PROJECTION");
+  const bool is_proj = proj_mode && !strcmp(proj_mode, "1");
+  if (!is_proj) {
+    const char *cur_w = getenv("SAILDROID_DISPLAY_WIDTH");
+    const char *cur_h = getenv("SAILDROID_DISPLAY_HEIGHT");
+    if (!cur_w || !*cur_w || !cur_h || !*cur_h) {
+      int detected_w = 0, detected_h = 0;
+      std::error_code drm_ec;
+      if (fs::is_directory("/sys/class/drm", drm_ec)) {
+        for (const auto &entry : fs::directory_iterator("/sys/class/drm", drm_ec)) {
+          fs::path modes_file = entry.path() / "modes";
+          if (!fs::is_regular_file(modes_file, drm_ec)) continue;
+          std::ifstream mf(modes_file);
+          std::string line;
+          if (std::getline(mf, line)) {
+            auto xpos = line.find('x');
+            if (xpos != std::string::npos && xpos > 0 && xpos + 1 < line.size()) {
+              try {
+                int mw = std::stoi(line.substr(0, xpos));
+                int mh = std::stoi(line.substr(xpos + 1));
+                if (mw >= 240 && mw <= 4096 && mh >= 240 && mh <= 4096) {
+                  detected_w = mw;
+                  detected_h = mh;
+                  break;
+                }
+              } catch (...) {}
+            }
+          }
+        }
+      }
+      if (detected_w > 0 && detected_h > 0) {
+        env("SAILDROID_DISPLAY_WIDTH", std::to_string(detected_w));
+        env("SAILDROID_DISPLAY_HEIGHT", std::to_string(detected_h));
+      }
+    }
+    const char *cur_dpi = getenv("SAILDROID_DISPLAY_DENSITY");
+    if (!cur_dpi || !*cur_dpi) {
+      // Pure SFOS host boundary: read only SailDroid's SFOS-derived device-props,
+      // never probing Halium /android/* partitions.
+      static const char *const kPropFiles[] = {
+          "/opt/saildroid/device-props/system-build.prop",
+      };
+      int detected_dpi = 0;
+      for (const char *pf : kPropFiles) {
+        std::ifstream f(pf);
+        if (!f.is_open()) continue;
+        std::string line;
+        while (std::getline(f, line)) {
+          if (line.rfind("ro.sf.lcd_density=", 0) == 0) {
+            try {
+              int v = std::stoi(line.substr(18));
+              if (v >= 120 && v <= 640) {
+                detected_dpi = v;
+                break;
+              }
+            } catch (...) {}
+          }
+        }
+        if (detected_dpi > 0) break;
+      }
+      if (detected_dpi > 0) {
+        env("SAILDROID_DISPLAY_DENSITY", std::to_string(detected_dpi));
+      }
+    }
+  }
   const char *custom_wl = getenv("SAILDROID_WAYLAND_DISPLAY");
   if (custom_wl && *custom_wl) {
     env("WAYLAND_DISPLAY", custom_wl);
@@ -718,6 +786,60 @@ static fs::path app_data_view(const std::string &package, const fs::path &backin
   return backing;
 }
 
+static bool sd_same_regular_file(const char *backing, const char *view) {
+  struct stat src{}, dst{};
+  return !stat(backing, &src) && S_ISREG(src.st_mode) &&
+         !lstat(view, &dst) && S_ISREG(dst.st_mode) &&
+         src.st_dev == dst.st_dev && src.st_ino == dst.st_ino;
+}
+
+static std::string app_apk_view(const std::string &package,
+                                const std::string &real_apk) {
+  std::string flat = ensure_flat_apk_link(package, real_apk);
+  if (package.empty() || package.rfind("org.saildroid.", 0) == 0)
+    return flat;
+  fs::path android = fs::path("/data/app") / (package + "-1") / "base.apk";
+  if (sd_same_regular_file(real_apk.c_str(), android.c_str()))
+    return android.string();
+  return flat;
+}
+
+static std::string app_native_view(const std::string &package,
+                                   const std::string &real_native) {
+  if (package.empty() || package.rfind("org.saildroid.", 0) == 0)
+    return real_native;
+  fs::path android = fs::path("/data/app") / (package + "-1") / "lib/arm64";
+  if (sd_same_app_data(real_native.c_str(), android.c_str()))
+    return android.string();
+  return real_native;
+}
+
+static std::string app_split_apks_view(const std::string &package,
+                                       const Json &splits) {
+  if (!splits.is_array() || splits.empty())
+    return {};
+  std::string out;
+  for (const auto &item : splits) {
+    if (!item.is_string())
+      continue;
+    std::string sp = item.get<std::string>();
+    if (sp.empty())
+      continue;
+    if (!package.empty() && package.rfind("org.saildroid.", 0) != 0) {
+      fs::path fname = fs::path(sp).filename();
+      if (!fname.empty()) {
+        fs::path android = fs::path("/data/app") / (package + "-1") / fname;
+        if (sd_same_regular_file(sp.c_str(), android.c_str()))
+          sp = android.string();
+      }
+    }
+    if (!out.empty())
+      out += ':';
+    out += sp;
+  }
+  return out;
+}
+
 static Json app_record(const std::string &name) {
   if (!valid(name) || name == "android" || name.rfind("org.saildroid.", 0) == 0)
     throw std::runtime_error("Invalid installed application");
@@ -795,15 +917,35 @@ static void connect_manager(const fs::path &root) {
   if (guard < 0 || flock(guard, LOCK_EX))
     throw std::runtime_error("Manager startup lock unavailable");
   if (!ping()) {
-    std::string exe = (root / "libexec/saildroid-app").string();
-    char *av[] = {exe.data(), (char *)"--session", nullptr};
-    if (!g_spawn_async(nullptr, av, nullptr,
-                       (GSpawnFlags)(G_SPAWN_STDOUT_TO_DEV_NULL |
-                                     G_SPAWN_STDERR_TO_DEV_NULL),
-                       [](gpointer) { if (setsid() < 0) _exit(127); },
-                       nullptr, nullptr, &e)) {
-      close(guard);
-      throw std::runtime_error(e ? e->message : "Cannot start manager");
+    bool dbus_activated = false;
+    std::error_code root_ec;
+    fs::path stable_canon = fs::canonical(kStableRoot, root_ec);
+    if (!root_ec && stable_canon == fs::canonical(root, root_ec) && !root_ec) {
+      GError *act_err = nullptr;
+      GVariant *act_res = g_dbus_connection_call_sync(
+          bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+          "org.freedesktop.DBus", "StartServiceByName",
+          g_variant_new("(su)", BUS, (guint32)0), G_VARIANT_TYPE("(u)"),
+          G_DBUS_CALL_FLAGS_NONE, 4000, nullptr, &act_err);
+      if (act_res) {
+        guint32 code = 0;
+        g_variant_get(act_res, "(u)", &code);
+        g_variant_unref(act_res);
+        dbus_activated = (code == 1 || code == 2);
+      }
+      g_clear_error(&act_err);
+    }
+    if (!dbus_activated) {
+      std::string exe = (root / "libexec/saildroid-app").string();
+      char *av[] = {exe.data(), (char *)"--session", nullptr};
+      if (!g_spawn_async(nullptr, av, nullptr,
+                         (GSpawnFlags)(G_SPAWN_STDOUT_TO_DEV_NULL |
+                                       G_SPAWN_STDERR_TO_DEV_NULL),
+                         [](gpointer) { if (setsid() < 0) _exit(127); },
+                         nullptr, nullptr, &e)) {
+        close(guard);
+        throw std::runtime_error(e ? e->message : "Cannot start manager");
+      }
     }
   }
   bool ready = false;
@@ -915,10 +1057,10 @@ static void apply_app_sandbox(const fs::path &root, const Json &manifest,
       if (fs::canonical(path) != path || !fs::is_regular_file(path) || access(path.c_str(), X_OK))
         throw std::runtime_error("Invalid private application command");
     }
-    env("PATH", (root / "bin").string() + ":/usr/bin:/bin");
+    env("PATH", (root / "bin").string() + ":/usr/bin:/bin:/system/bin");
     std::cerr << "SDHOST=app_commands|owner=component-private|scope=application-process\n";
   } else {
-    env("PATH", "/usr/bin:/bin");
+    env("PATH", "/usr/bin:/bin:/system/bin");
   }
   SdSandboxPolicyConfig cfg;
   collect_host_sandbox_extra_paths(cfg.extra_ro_paths, cfg.extra_rw_paths);
@@ -1092,6 +1234,13 @@ int sd_host_post_fork_setup(
       if (role == "activity") {
         for (int i = 0; i < 100; i++) {
           try {
+            if (result.value("headless", false)) {
+              std::string rep = control(result, "event open_main");
+              if (rep.rfind("delivered", 0) == 0) {
+                std::cerr << "SDHOST=existing_request|kind=promote-headless|pid=" << result.at("pid") << "|same_host=true\n";
+                return 1;
+              }
+            }
             auto activated = call(
                 bus, "ActivateApplication",
                 g_variant_new("(ss)", instance.c_str(),
@@ -1148,6 +1297,28 @@ int sd_host_post_fork_setup(
     sd_host_phase("registered");
     verify_native_preload_owners(root);
 
+    if (role == "activity" && package != "org.saildroid.manager" &&
+        package != "org.saildroid.binder") {
+      auto kc = saildroid::sfos::probe_kernel_caps();
+      auto slots = saildroid::policy::discover_slots(kc);
+      auto pol = saildroid::policy::load_api_policy();
+      int eff_api = saildroid::policy::resolve_app_api(package, pol, slots);
+      if (eff_api == 33 || eff_api == 35) {
+        std::string slot_id = saildroid::policy::slot_id_for_api(eff_api);
+        fs::path contd = root / "libexec/saildroid-containerd";
+        if (fs::is_regular_file(contd)) {
+          std::cerr << "SDHOST=slot_route|package=" << package
+                    << "|api=" << eff_api << "|slot=" << slot_id
+                    << "|engine=aosp-container\n";
+          std::string apk_path = app.value("apk", "");
+          state("container-routed");
+          execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
+                "--launch", package.c_str(), "--apk", apk_path.c_str(), nullptr);
+          std::cerr << "SDHOST=slot_route_fallback|slot=" << slot_id
+                    << "|errno=" << errno << '\n';
+        }
+      }
+    }
     fs::path data = app.at("data").get<std::string>();
     if (fs::create_directories(data)) chmod(data.c_str(), 0700);
     for (auto child : {"cache", "files", "code_cache", "device-protected"}) {
@@ -1177,9 +1348,9 @@ int sd_host_post_fork_setup(
     java_props.emplace_back("saidroid.package", package);
     java_props.emplace_back(
         "saidroid.apk",
-        ensure_flat_apk_link(package, app.at("apk").get<std::string>()));
+        app_apk_view(package, app.at("apk").get<std::string>()));
     if (app.contains("splitApks") && app.at("splitApks").is_array() && !app.at("splitApks").empty()) {
-      std::string joined_apks = join_json_string_array(app.at("splitApks"));
+      std::string joined_apks = app_split_apks_view(package, app.at("splitApks"));
       if (!joined_apks.empty())
         java_props.emplace_back("saidroid.split.apks", joined_apks);
       if (app.contains("splitNames")) {
@@ -1188,7 +1359,8 @@ int sd_host_post_fork_setup(
           java_props.emplace_back("saidroid.split.names", joined_names);
       }
     }
-    java_props.emplace_back("saidroid.native", app.at("native").get<std::string>());
+    java_props.emplace_back("saidroid.native",
+                            app_native_view(package, app.at("native").get<std::string>()));
     java_props.emplace_back("saidroid.data", data.string());
     java_props.emplace_back("saidroid.package.debuggable",
                             out_debuggable ? "true" : "false");
@@ -1898,6 +2070,28 @@ int main(int argc, char **argv) {
     verify_native_preload_owners(root);
     if (!broker)
       preload_hybris_platform_backends();
+    if (role == "activity" && package != "org.saildroid.manager" &&
+        package != "org.saildroid.binder") {
+      auto kc = saildroid::sfos::probe_kernel_caps();
+      auto slots = saildroid::policy::discover_slots(kc);
+      auto pol = saildroid::policy::load_api_policy();
+      int eff_api = saildroid::policy::resolve_app_api(package, pol, slots);
+      if (eff_api == 33 || eff_api == 35) {
+        std::string slot_id = saildroid::policy::slot_id_for_api(eff_api);
+        fs::path contd = root / "libexec/saildroid-containerd";
+        if (fs::is_regular_file(contd)) {
+          std::cerr << "SDHOST=slot_route|package=" << package
+                    << "|api=" << eff_api << "|slot=" << slot_id
+                    << "|engine=aosp-container\n";
+          std::string apk_path = app.value("apk", "");
+          state("container-routed");
+          execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
+                "--launch", package.c_str(), "--apk", apk_path.c_str(), nullptr);
+          std::cerr << "SDHOST=slot_route_fallback|slot=" << slot_id
+                    << "|errno=" << errno << '\n';
+        }
+      }
+    }
     fs::path data = app.at("data").get<std::string>();
     if (fs::create_directories(data)) chmod(data.c_str(), 0700);
     for (auto child : {"cache", "files", "code_cache", "device-protected"}) {
@@ -1925,9 +2119,9 @@ int main(int argc, char **argv) {
         build_common_art_args(root, manifest, !broker && !manager, &hidden_api_option, locale_options);
     args.push_back("-Dsaidroid.package=" + package);
     args.push_back("-Dsaidroid.apk=" +
-                   ensure_flat_apk_link(package, app.at("apk").get<std::string>()));
+                   app_apk_view(package, app.at("apk").get<std::string>()));
     if (app.contains("splitApks") && app.at("splitApks").is_array() && !app.at("splitApks").empty()) {
-      std::string joined_apks = join_json_string_array(app.at("splitApks"));
+      std::string joined_apks = app_split_apks_view(package, app.at("splitApks"));
       if (!joined_apks.empty())
         args.push_back("-Dsaidroid.split.apks=" + joined_apks);
       if (app.contains("splitNames")) {
@@ -1936,7 +2130,8 @@ int main(int argc, char **argv) {
           args.push_back("-Dsaidroid.split.names=" + joined_names);
       }
     }
-    args.push_back("-Dsaidroid.native=" + app.at("native").get<std::string>());
+    args.push_back("-Dsaidroid.native=" +
+                   app_native_view(package, app.at("native").get<std::string>()));
     args.push_back("-Dsaidroid.data=" + data.string());
     if (!broker && !manager) {
       std::string prof = prepare_app_jit_profile(package);

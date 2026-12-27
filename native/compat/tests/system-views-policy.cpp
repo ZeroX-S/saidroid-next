@@ -139,6 +139,8 @@ static void check_data_walk(bool raw) {
 static void check_data_paths(int parent, bool all, bool forced) {
     check_data_walk(false);
     check_data_walk(true);
+    check_directory("/data/local");
+    check_foreign("/data/system_ce", EACCES);
     for (auto path : {"/data/data", "/data/user/0", "/data/user_de/0"})
         assert(sd_path_sandbox_check(path, 0) == 0);
     for (auto path : {"/data", "/data/user", "/data/user/0", "/data//user/./0///", "/data/data/"})
@@ -183,12 +185,25 @@ void check_data_policy(int all) {
     assert(!sd_same_app_data("/home/art/apps/fixture.peer/data", cfg.app_data_dir));
     assert(!sd_same_app_data("/home/art/apps/fixture.peer/data", "/data/user/0/fixture.new"));
     assert(!access("/data/user/0/fixture.peer", F_OK) == !!all);
-    // Bootstrap creates the credential storage tree. Exercise both an
-    // absent and a populated device-protected tree on the same private tmpfs.
+    // Bootstrap creates both credential and AOSP /data skeleton trees.
+    // Exercise both an absent and a populated device-protected/system tree on
+    // the same private tmpfs.
+    for (auto name : {"/data/local", "/data/local/tmp", "/data/user_de", "/data/user_de/0",
+                      "/data/system", "/data/system/locksettings.db", "/data/misc", "/data/dalvik-cache"})
+        assert(!access(name, F_OK));
     if (all) {
-        for (auto name : {"/data/user_de", "/data/user_de/0", "/data/user_de/0/fixture.peer",
-                          "/data/system", "/data/misc", "/data/dalvik-cache"})
-            assert(!mkdir(name, 0711));
+        assert(!mkdir("/data/user_de/0/fixture.peer", 0711));
+    } else {
+        for (auto f : {"/data/system/locksettings.db", "/data/system/users/userlist.xml",
+                       "/data/system/device_policies.xml"})
+            assert(!unlink(f));
+        for (auto d : {"/data/user_de/0", "/data/user_de",
+                       "/data/dalvik-cache/arm", "/data/dalvik-cache/arm64", "/data/dalvik-cache",
+                       "/data/misc/user/0", "/data/misc/user", "/data/misc",
+                       "/data/system/users/0", "/data/system/users", "/data/system/procstats",
+                       "/data/system/ifw", "/data/system/netstats", "/data/system/job",
+                       "/data/system/sync", "/data/system/install_sessions", "/data/system"})
+            assert(!rmdir(d));
     }
     int parent = open("/data/user", O_DIRECTORY | O_PATH);
     assert(parent >= 0);

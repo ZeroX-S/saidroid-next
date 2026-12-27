@@ -470,7 +470,32 @@ public final class SdMediaProvider extends ContentProvider {
         return new File(dir, stem + "_" + System.nanoTime() + ext);
     }
 
+    private static final String MEDIA_VERSION = "800";
+
+    private static boolean isVersionUri(Uri uri) {
+        if (uri == null || !"media".equals(uri.getAuthority())) return false;
+        List<String> segs = uri.getPathSegments();
+        return segs != null && segs.size() == 2 && "version".equals(segs.get(1));
+    }
+
+    @Override public Bundle call(String method, String arg, Bundle extras) {
+        if ("get_version".equals(method)) {
+            Bundle out = new Bundle();
+            out.putString(Intent.EXTRA_TEXT, MEDIA_VERSION);
+            return out;
+        }
+        return super.call(method, arg, extras);
+    }
+
     @Override public synchronized Cursor query(Uri uri, String[] columns, String selection, String[] args, String order) {
+        if (isVersionUri(uri)) {
+            String[] cols = (columns != null && columns.length > 0) ? columns : new String[]{"version"};
+            android.database.MatrixCursor mc = new android.database.MatrixCursor(cols, 1);
+            Object[] row = new Object[cols.length];
+            Arrays.fill(row, MEDIA_VERSION);
+            mc.addRow(row);
+            return mc;
+        }
         readPermission();
         String where = uriWhere(uri);
         try {

@@ -1128,7 +1128,8 @@ public final class SdActivityHost {
         e.remoteForResult=remoteForResult;
         e.aboveEmbedded=isMainProcess()&&hasAnyEmbeddedRemote();
         if(requestCode>=0){find(resultTo);e.resultTo=resultTo;e.resultWho=resultWho;e.requestCode=requestCode;}
-        info.applicationInfo=ActivityThread.currentApplication().getApplicationInfo();
+        Application boundApp=ActivityThread.currentApplication();
+        if(boundApp!=null)info.applicationInfo=boundApp.getApplicationInfo();
         final ActivityThread thread=ActivityThread.currentActivityThread();
         // Android pauses the outgoing Activity before creating/resuming its
         // successor. Stop remains deferred until the new Activity draws Frame #1.
@@ -1966,43 +1967,70 @@ public final class SdActivityHost {
     public static void closeTask(){
         ActivityThread thread=ActivityThread.currentActivityThread();
         for(Entry entry:stack)if(entry.activity==null){closeWhenReady=true;return;}
-        for(Remote r:new ArrayList<Remote>(remoteActivities)){
-            if(r.embedded&&r.callbackToken!=null){
-                SdRemoteActivities.requestFinish(r.info,r.callbackToken);
+        final boolean retainForIndependent=isMainProcess()&&hasLiveIndependentRemote();
+        final boolean retainForGms=SdGmsPolicy.isGmsPackage(SdApkPackage.NAME)&&(SdServiceHost.hasLiveServices()||Boolean.getBoolean("saidroid.headless"));
+        final boolean willExit=!retainForIndependent&&!retainForGms;
+        if(willExit){
+            try{SdRuntime.flushPendingPersistenceBeforeExit();}catch(Throwable ignored){}
+            Thread watchdog=new Thread(new Runnable(){
+                @Override public void run(){
+                    try{Thread.sleep(2000L);}catch(InterruptedException ignored){}
+                    System.err.println("SDACTIVITY=close_watchdog_halt|package="+SdApkPackage.NAME);
+                    Runtime.getRuntime().halt(0);
+                }
+            },"sd-close-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
+        }
+        try{
+            for(Remote r:new ArrayList<Remote>(remoteActivities)){
+                if(r.embedded&&r.callbackToken!=null){
+                    try{SdRemoteActivities.requestFinish(r.info,r.callbackToken);}catch(Throwable ignored){}
+                }
+            }
+            try{flushPendingTransitions("task-close",true);}catch(Throwable ignored){}
+            try{SdRuntimeDiagnostics.clearTombstoneSnapshot();}catch(Throwable ignored){}
+            while(!stack.isEmpty()){
+                Entry e=stack.get(stack.size()-1);
+                try{SdPermissionController.cancel(e.token);}catch(Throwable ignored){}
+                try{pause(e);}catch(Throwable ignored){}
+                for(IBinder callback:remoteCallbacks(e))try{SdRemoteActivities.finish(callback,Activity.RESULT_CANCELED,null,false);}catch(Throwable ignored){}
+                try{destroyNow(e,"Sailfish task closed");}catch(Throwable failure){
+                    System.err.println("SDACTIVITY=close_destroy_error|class="+(e.info!=null?e.info.name:"")+"|type="+failure.getClass().getSimpleName());
+                }
+                stack.remove(e);
+            }
+            try{refreshTask();}catch(Throwable ignored){}
+            if(isMainProcess()&&hasLiveIndependentRemote()){
+                // Keep main process alive (unmapped from Switcher) while an independent
+                // multi-window task (e.g. a mini-app) is still open so its services stay up.
+                mainTaskClosed=true;
+                embeddedHiddenByLocal=false;
+                hostVisible=false;
+                foregroundWindowDrawn=false;
+                SdWindowHost.setEmbeddedAbove(false);
+                SdWindowHost.unmapIdle();
+                System.err.println("SDACTIVITY=main_task_closed|retained_for_independent_tasks=true");
+                return;
+            }
+            if(SdGmsPolicy.isGmsPackage(SdApkPackage.NAME)&&(SdServiceHost.hasLiveServices()||Boolean.getBoolean("saidroid.headless"))){
+                mainTaskClosed=true;
+                hostVisible=false;
+                foregroundWindowDrawn=false;
+                SdWindowHost.unmapIdle();
+                System.err.println("SDACTIVITY=gms_main_closed|retained_for_services=true");
+                return;
+            }
+            try{SdServiceHost.closeAll();}catch(Throwable failure){
+                System.err.println("SDACTIVITY=close_services_error|type="+failure.getClass().getSimpleName());
+            }
+            try{SdRuntime.flushPendingPersistenceBeforeExit();}catch(Throwable ignored){}
+            try{SdWindowHost.stop();}catch(Throwable ignored){}
+        }finally{
+            if(willExit){
+                System.exit(0);
             }
         }
-        flushPendingTransitions("task-close",true);
-        SdRuntimeDiagnostics.clearTombstoneSnapshot();
-        while(!stack.isEmpty()){
-            Entry e=stack.get(stack.size()-1);SdPermissionController.cancel(e.token);pause(e);
-            for(IBinder callback:remoteCallbacks(e))try{SdRemoteActivities.finish(callback,Activity.RESULT_CANCELED,null,false);}catch(RemoteException ignored){}
-            destroyNow(e,"Sailfish task closed");stack.remove(e);
-        }
-        refreshTask();
-        if(isMainProcess()&&hasLiveIndependentRemote()){
-            // Keep main process alive (unmapped from Switcher) while an independent
-            // multi-window task (e.g. a mini-app) is still open so its services stay up.
-            mainTaskClosed=true;
-            embeddedHiddenByLocal=false;
-            hostVisible=false;
-            foregroundWindowDrawn=false;
-            SdWindowHost.setEmbeddedAbove(false);
-            SdWindowHost.unmapIdle();
-            System.err.println("SDACTIVITY=main_task_closed|retained_for_independent_tasks=true");
-            return;
-        }
-        if(SdGmsPolicy.isGmsPackage(SdApkPackage.NAME)&&(SdServiceHost.hasLiveServices()||Boolean.getBoolean("saidroid.headless"))){
-            mainTaskClosed=true;
-            hostVisible=false;
-            foregroundWindowDrawn=false;
-            SdWindowHost.unmapIdle();
-            System.err.println("SDACTIVITY=gms_main_closed|retained_for_services=true");
-            return;
-        }
-        try{SdServiceHost.closeAll();}catch(Exception failure){throw new IllegalStateException("Service cleanup failed",failure);}
-        SdRuntime.flushPendingPersistenceBeforeExit();
-        SdWindowHost.stop();
-        System.exit(0);
     }
     public static boolean requestMoveTaskToBack(IBinder token,boolean nonRoot){
         Entry caller=findOrNull(token);

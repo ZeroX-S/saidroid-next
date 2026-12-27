@@ -86,6 +86,11 @@ sd_install_app_filesystem_policy(const SdSeccompInlineTrapConfig *inline_cfg = n
 #endif
     trapped_nrs.push_back(static_cast<uint32_t>(SYS_readlinkat));
     trapped_nrs.push_back(static_cast<uint32_t>(SYS_statfs));
+    trapped_nrs.push_back(static_cast<uint32_t>(SYS_bind));
+    trapped_nrs.push_back(static_cast<uint32_t>(SYS_mknodat));
+#ifdef SYS_mknod
+    trapped_nrs.push_back(static_cast<uint32_t>(SYS_mknod));
+#endif
     if (inline_cfg->trap_uname)
       trapped_nrs.push_back(static_cast<uint32_t>(SYS_uname));
 
@@ -390,6 +395,11 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
   const uint64_t ro_dir = kFsExecute | kFsReadFile | kFsReadDir;
   const uint64_t ro_file = kFsExecute | kFsReadFile;
   const uint64_t rw_dir = handled_fs;
+  // Match Android FUSE/sdcardfs semantics on shared external storage: regular
+  // files and directories are read-write, while AF_UNIX socket nodes, FIFOs,
+  // and device special nodes are forbidden (EACCES).
+  const uint64_t shared_rw_dir =
+      rw_dir & ~(kFsMakeSock | kFsMakeFifo | kFsMakeChar | kFsMakeBlock);
   const uint64_t rw_file = kFsExecute | kFsReadFile | kFsWriteFile | kFsTruncate;
 
   const char *ro_paths[] = {
@@ -441,6 +451,8 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
       std::string item = base + "/" + sub;
       add_path_rule(ruleset_fd, item.c_str(), ro_dir, ro_file, handled_fs);
     }
+    std::string app_alias = std::string("/data/app/") + spkg + "-1";
+    add_path_rule(ruleset_fd, app_alias.c_str(), ro_dir, ro_file, handled_fs);
   }
 
   if (cfg.runtime_root && cfg.runtime_root[0] == '/')
@@ -463,6 +475,8 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
         for (const auto &alias : {user, legacy})
           if (sd_same_app_data(backing.c_str(), alias.c_str()))
             add_path_rule(ruleset_fd, alias.c_str(), rw_dir, rw_file, handled_fs);
+        std::string code_alias = "/data/app/" + pkg + "-1";
+        add_path_rule(ruleset_fd, code_alias.c_str(), ro_dir, ro_file, handled_fs);
       }
     }
     if (pkg_root != "/" && pkg_root != "/home" && pkg_root != "/home/art" &&
@@ -472,10 +486,15 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
     add_path_rule(ruleset_fd, cfg.app_data_dir, rw_dir, rw_file, handled_fs);
   }
 
-  const char *rw_paths[] = {
+  const char *shared_storage_rw_paths[] = {
       "/home/art/data/shared",
       "/storage",
       "/sdcard",
+  };
+  for (const char *p : shared_storage_rw_paths)
+    add_path_rule(ruleset_fd, p, shared_rw_dir, rw_file, handled_fs);
+
+  const char *rw_paths[] = {
       "/home/art/runtime",
       "/dev",
       "/tmp",
@@ -540,7 +559,7 @@ sd_install_adaptive_filesystem_sandbox(const SdSandboxPolicyConfig &cfg) {
     };
     for (const char *sub : media_subs) {
       std::string full = std::string(home) + sub;
-      add_path_rule(ruleset_fd, full.c_str(), rw_dir, rw_file, handled_fs);
+      add_path_rule(ruleset_fd, full.c_str(), shared_rw_dir, rw_file, handled_fs);
     }
   }
 

@@ -46,6 +46,10 @@ public final class HostApi {
     public static native Object[] clipboardGetMedia();
     public static native int reclaimMemory(int targetFreeMb);
     public static native String kernelCaps();
+    public static native String getApiPolicy();
+    public static native String setGlobalApiPolicy(String mode, int api);
+    public static native String setAppApiOverride(String packageName, String modeOrApi);
+    public static native String controlRuntimeSlot(String slotId, String action);
     public static native boolean notificationsAvailable();
     public static native int postNotification(String packageName, String key, String tag,
             int androidId, String appName, String title, String body, String iconPath,

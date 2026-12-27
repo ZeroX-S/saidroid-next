@@ -69,10 +69,13 @@ public final class SdPackageInstaller {
         if (cached != null) return cached;
         synchronized (LOCK) {
             if (INSTANCE == null) {
-                INSTANCE = (IPackageInstaller) Proxy.newProxyInstance(
+                InstallerHandler handler = new InstallerHandler();
+                IPackageInstaller proxy = (IPackageInstaller) Proxy.newProxyInstance(
                         IPackageInstaller.class.getClassLoader(),
                         new Class<?>[]{IPackageInstaller.class},
-                        new InstallerHandler());
+                        handler);
+                handler.binder.attachInterface(proxy, "android.content.pm.IPackageInstaller");
+                INSTANCE = proxy;
             }
             return INSTANCE;
         }
@@ -122,7 +125,7 @@ public final class SdPackageInstaller {
     }
 
     private static IPackageInstallerSession createSessionProxy(final SessionRecord rec) {
-        return (IPackageInstallerSession) Proxy.newProxyInstance(
+        IPackageInstallerSession session = (IPackageInstallerSession) Proxy.newProxyInstance(
                 IPackageInstallerSession.class.getClassLoader(),
                 new Class<?>[]{IPackageInstallerSession.class},
                 new InvocationHandler() {
@@ -280,6 +283,8 @@ public final class SdPackageInstaller {
                         throw SdRuntimeDiagnostics.unsupported("SailDroid PackageInstallerSession", method);
                     }
                 });
+        rec.binder.attachInterface(session, "android.content.pm.IPackageInstallerSession");
+        return session;
     }
 
     private static final class InstallerHandler implements InvocationHandler {

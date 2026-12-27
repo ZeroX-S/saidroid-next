@@ -177,6 +177,8 @@ def check(args, root):
 
     def view(all_packages, *changes):
         env = dict(os.environ, ANDROID_ROOT=str(root), SAILDROID_PACKAGE=caller,
+                   SAILDROID_DISPLAY_WIDTH='1080', SAILDROID_DISPLAY_HEIGHT='2400',
+                   SAILDROID_DISPLAY_DENSITY='440',
                    TEST_APK=registry[caller]['apk'], TEST_UID=str(uid))
         out = subprocess.check_output(['java', '-cp', classpath, '-Dsaidroid.apps.directory=' + str(apps),
                                        '-Dsaildroid.intent.registry=' + str(index),
@@ -205,10 +207,17 @@ def check(args, root):
     visible = set(paths) - {other}
     run('path', caller, expected=lines_for_path(paths[caller]))
     run('path', '--user', user, queried, expected=lines_for_path(paths[queried], split))
+    run('path', queried, '--user', user, expected=lines_for_path(paths[queried], split))
     run('path', other, good=False)
     run('path', other, snapshot=full, expected=lines_for_path(paths[other]))
     run('path', 'fixture.missing', snapshot=full, good=False)
     run('list', 'packages', expected=lines(visible))
+    run('list', 'packages', '-a', expected=lines(visible))
+    run('list', 'packages', 'quer', '--user', user, expected=lines([queried]))
+    run('list', 'package', expected=lines(visible))
+    run('list', 'package', '-e', expected=lines(visible))
+    run('list', 'packages', '-d')
+    run('list', 'packages', '-3f', expected=lines(visible - {'android'}, True))
     run('list', 'packages', '-f', '--user', user, expected=lines(visible, True))
     run('list', 'packages', '-3', expected=lines(visible - {'android'}))
     run('list', 'packages', '-s', expected=lines({'android'}))
@@ -216,6 +225,42 @@ def check(args, root):
     run('list', 'packages', '-f', 'quer', expected=lines([queried], True))
     run('list', 'packages', other)
     run('list', 'packages', '-3', snapshot=full, expected=lines(set(paths) - {'android'}))
+    run('list', 'packages', '-i', expected=''.join(
+        f'package:{n}  installer=null\n' for n in sorted(visible)))
+    run('list', 'packages', '-U', expected=''.join(
+        f'package:{n} uid:{1000 if n == "android" else uid}\n' for n in sorted(visible)))
+    run('list', 'packages', '--show-versioncode', caller, expected=f'package:{caller} versionCode:1\n')
+    run('list', 'packages', '--uid', str(uid), expected=lines(visible - {'android'}))
+    run('list', 'users', expected=f'Users:\n\tUserInfo{{{user}:Owner:13}} running\n')
+    run('get-install-location', expected='0[auto]\n')
+    run('dump', other, expected=f'Unable to find package: {other}\n', good=False)
+    run('list', 'instrumentation', expected='')
+    run('list', 'instrumentation', '-f', caller, expected='')
+    for alias in ('cmd', 'wm', 'am'):
+        link = command / alias
+        if not link.exists():
+            link.symlink_to('pm')
+
+    def run_tool(tool, *argv, expected='', snapshot=restricted, good=True, error=False, **extra):
+        nonlocal checks
+        env = dict(snapshot['env'], PATH=str(command) + ':/usr/bin:/bin', SAILDROID_PACKAGE=caller)
+        env.update(extra)
+        identity = dict(user=uid, group=uid, extra_groups=[]) if os.getuid() == 0 else {}
+        result = subprocess.run(['/bin/sh', '-c', f'{tool} "$@"', 'sh', *argv], cwd=root, env=env,
+                                text=True, capture_output=True, timeout=5, **identity)
+        assert ((result.returncode == 0) == good and result.stdout == expected
+                and bool(result.stderr) == error), (tool, argv, result, expected)
+        checks += 1
+
+    run_tool('cmd', 'package', 'list', 'packages', expected=lines(visible))
+    run_tool('cmd', 'window', 'size', expected='Physical size: 1080x2400\n')
+    run_tool('wm', 'density', expected='Physical density: 440\n')
+    env_cfg = dict(restricted['env'], PATH=str(command) + ':/usr/bin:/bin', SAILDROID_PACKAGE=caller)
+    id_cfg = dict(user=uid, group=uid, extra_groups=[]) if os.getuid() == 0 else {}
+    am_res = subprocess.run(['/bin/sh', '-c', 'am get-config'], cwd=root, env=env_cfg,
+                            text=True, capture_output=True, timeout=5, **id_cfg)
+    assert am_res.returncode == 0 and not am_res.stderr and 'config: ' in am_res.stdout and 'abi: ' in am_res.stdout, am_res
+    checks += 1
     for key, prefix in [('features', 'feature:'), ('libraries', 'library:')]:
         assert restricted[key]
         run('list', key, expected=''.join(prefix + name + '\n' for name in sorted(set(restricted[key]))))

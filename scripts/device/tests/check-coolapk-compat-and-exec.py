@@ -189,6 +189,22 @@ public class CoolApkCompatProbe {
         if (!pm.isPackageAvailable("com.tencent.mm", 0) || pm.getPackageUid("com.tencent.mm", 0, 0) != 100000) {
             throw new AssertionError("Cross-app availability/UID check failed");
         }
+        if (java.lang.reflect.Proxy.isProxyClass(pm.getClass())) {
+            throw new AssertionError("IPackageManager exposed java.lang.reflect.Proxy");
+        }
+        android.content.pm.PackageInfo verPkg = pm.getPackageInfoVersioned(
+                new android.content.pm.VersionedPackage("com.tencent.mm", android.content.pm.PackageManager.VERSION_CODE_HIGHEST),
+                android.content.pm.PackageManager.GET_SIGNATURES, 0);
+        if (verPkg == null || verPkg.versionCode != 2800) {
+            throw new AssertionError("getPackageInfoVersioned failed");
+        }
+        byte[] rawCert = java.util.Base64.getDecoder().decode("MIIB");
+        byte[] sha256Cert = java.security.MessageDigest.getInstance("SHA-256").digest(rawCert);
+        if (!pm.hasSigningCertificate("com.tencent.mm", rawCert, android.content.pm.PackageManager.CERT_INPUT_RAW_X509)
+                || !pm.hasSigningCertificate("com.tencent.mm", sha256Cert, android.content.pm.PackageManager.CERT_INPUT_SHA256)
+                || pm.hasSigningCertificate("com.tencent.mm", new byte[]{1, 2, 3}, android.content.pm.PackageManager.CERT_INPUT_SHA256)) {
+            throw new AssertionError("hasSigningCertificate raw/SHA-256 parity check failed");
+        }
 
         System.out.println("COOLAPK_JAVA_COMPAT=PASS|lazy_webview_suffix=true|cross_app_sigs=true|get_installed_apps_perm=true");
     }

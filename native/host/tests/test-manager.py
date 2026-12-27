@@ -13,10 +13,12 @@ def line(p):
     return json.loads(raw)
 
 
-def start(key, role='activity', owner='', package=''):
+def start(key, role='activity', owner='', package='', headless=False):
     args = [str(exe), key, role, owner]
-    if package:
+    if package or headless:
         args.append(package)
+    if headless:
+        args.append('headless')
     p = subprocess.Popen(
         args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
@@ -505,6 +507,92 @@ try:
     wl_srv_fb.close()
     wl_fb_path.unlink(missing_ok=True)
 
+    # 10. Escaped setsid() helper daemon must be reaped via launch-id / cgroup even
+    #     under Linux 4.9 fallback where PGID has changed and cgroup-v2 is disabled.
+    ss_app, rss = start('org.example.setsid')
+    assert rss['accepted']
+    ss_helper = request(ss_app, 'SpawnSetsidHelper')['helper_pid']
+    assert os.getpgid(ss_helper) != ss_app.pid, 'SpawnSetsidHelper did not escape PGID'
+    stop(ss_app)
+    wait_state(ss_helper, ('X', 'Z'), timeout=3.0)
+
+    # 11. WindowEvent(closing, 1) prevents re-freeze and force-kills a wedged closing
+    #     app after SAILDROID_CLOSE_GRACE_MS, while unmap cancels the kill timer;
+    #     and standalone non-GMS --headless entries auto-retire on idle while GMS stays alive.
+    daemon.terminate()
+    daemon.wait(timeout=3)
+    apps_tmp = root / 'tmp-apps-test'
+    for pkg_name in ('org.example.headless', 'com.google.android.gms', 'org.example.cascade'):
+        pdir = apps_tmp / pkg_name
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / 'record.json').write_text(json.dumps({'package': pkg_name}), encoding='utf-8')
+    daemon = start_daemon({
+        'SAILDROID_CLOSE_GRACE_MS': '500',
+        'SAILDROID_HEADLESS_IDLE_MS': '400',
+        'SAILDROID_LOWMEM_POLL_MS': '1000',
+        'SAILDROID_APPS_DIR': str(apps_tmp),
+    })
+    # 11a. Wedged closing app gets killed even if it never exits on its own.
+    wedged, rwedged = start('org.example.wedged')
+    assert rwedged['accepted']
+    assert request(wedged, 'SetState org.example.wedged art-running')['reply'] == '()'
+    assert request(wedged, 'WindowEvent org.example.wedged mapped 1')['reply'] == '()'
+    assert request(wedged, 'WindowEvent org.example.wedged closing 1')['reply'] == '()'
+    for _ in range(60):
+        if wedged.poll() is not None:
+            break
+        time.sleep(0.05)
+    assert wedged.poll() is not None, 'wedged closing app survived close grace deadline'
+
+    # 11b. Retained app that transitions closing -> unmapped must NOT be killed.
+    ret_app, rret = start('org.example.retained')
+    assert rret['accepted']
+    assert request(ret_app, 'SetState org.example.retained art-running')['reply'] == '()'
+    assert request(ret_app, 'WindowEvent org.example.retained mapped 1')['reply'] == '()'
+    assert request(ret_app, 'WindowEvent org.example.retained closing 1')['reply'] == '()'
+    assert request(ret_app, 'WindowEvent org.example.retained unmapped 1')['reply'] == '()'
+    time.sleep(0.9)
+    assert ret_app.poll() is None, 'unmapped retained app was erroneously killed'
+    stop(ret_app)
+
+    # 11c. Standalone non-GMS --headless entry auto-retires on idle; GMS stays alive.
+    hl_app, rhl = start('org.example.headless', 'service', '', 'org.example.headless', headless=True)
+    assert rhl['accepted']
+    gms_app, rgms = start('com.google.android.gms', 'service', '', 'com.google.android.gms', headless=True)
+    assert rgms['accepted']
+    deadline_hl = time.monotonic() + 5.0
+    hl_closed = False
+    while time.monotonic() < deadline_hl:
+        if hl_app.poll() is not None:
+            hl_closed = True
+            break
+        try:
+            cmds = request(hl_app, 'ControlLog')['commands']
+            if 'close' in cmds:
+                hl_closed = True
+                break
+        except Exception:
+            if hl_app.poll() is not None:
+                hl_closed = True
+                break
+        time.sleep(0.05)
+    assert hl_closed, 'non-GMS standalone headless app did not idle-retire'
+    assert gms_app.poll() is None, 'persistent GMS headless app was erroneously retired'
+    assert 'close' not in request(gms_app, 'ControlLog')['commands'], 'GMS received idle close'
+    stop(gms_app)
+
+    # 11d. Closing a non-GMS activity cascades to leftover standalone headless service of same package.
+    cas_svc, rcas_svc = start('org.example.cascade.service.1', 'service', '', 'org.example.cascade', headless=True)
+    assert rcas_svc['accepted']
+    cas_act, rcas_act = start('org.example.cascade', 'activity', '', 'org.example.cascade')
+    assert rcas_act['accepted']
+    stop(cas_act)
+    for _ in range(60):
+        if cas_svc.poll() is not None:
+            break
+        time.sleep(0.05)
+    assert cas_svc.poll() is not None, 'leftover same-package headless service survived activity exit'
+
     print(
         'NATIVE_MANAGER=PASS|cases=dedup,concurrent-apps,fair-admission,lease-auth,'
         'stale-close,install-lock,service-generation,owner-cleanup,immediate-relaunch-cleanup,'
@@ -513,7 +601,8 @@ try:
         'host-props-mmap,timezone-changed-signal,'
         'no-wl-guard,manager-unfreezable,startup-first-frame-guard,family-sigstop-freeze,wayland-instant-wake-no-read,'
         'freeze-guards-4,activate-prethaw,close-prethaw,pidfd-fallback-zero-poll,'
-        'pidfd-fallback-orphan-helper-reap'
+        'pidfd-fallback-orphan-helper-reap,setsid-helper-reap,closing-grace-kill,'
+        'unmap-cancels-close-kill,headless-idle-retire-gms-exempt,same-pkg-headless-cascade'
     )
 finally:
     for p in children:

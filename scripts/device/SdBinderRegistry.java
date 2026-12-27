@@ -6,7 +6,10 @@ import java.io.*;
 public final class SdBinderRegistry extends ServiceManagerNative {
     private final HashMap<String,IBinder> entries=new HashMap<String,IBinder>();
     private final HashMap<Integer,IBinder> processes=new HashMap<Integer,IBinder>();
-    public SdBinderRegistry(){entries.put("sensorservice",new SdSensorService(this));}
+    public SdBinderRegistry(){
+        entries.put("sensorservice",new SdSensorService(this));
+        entries.put("package",SdPackageManagerService.binder());
+    }
     synchronized IBinder endpointForPid(int pid){return processes.get(pid);}
     @Override public boolean onTransact(int code,Parcel data,Parcel reply,int flags){
         // API 28's Java proxy uses the native servicemanager's indexed protocol;
@@ -20,7 +23,7 @@ public final class SdBinderRegistry extends ServiceManagerNative {
     }
     private static boolean privateName(String name){return name!=null&&(name.startsWith("saidroid.process.")||name.startsWith("saidroid.provider.")||name.startsWith("saidroid.sip."));}
     private void check(String name){if(Binder.getCallingUid()!=android.os.Process.myUid()||!privateName(name))throw new SecurityException("Private service identity differs");}
-    @Override public synchronized IBinder getService(String name){if(Binder.getCallingUid()!=android.os.Process.myUid())throw new SecurityException("Private service UID differs");return privateName(name)||"sensorservice".equals(name)?entries.get(name):null;}
+    @Override public synchronized IBinder getService(String name){if(Binder.getCallingUid()!=android.os.Process.myUid())throw new SecurityException("Private service UID differs");return privateName(name)||"sensorservice".equals(name)||"package".equals(name)?entries.get(name):null;}
     @Override public IBinder checkService(String name){return getService(name);}
     @Override public synchronized void addService(final String name,final IBinder binder,boolean isolated,int priority)throws RemoteException{
         check(name);if(binder==null)throw new NullPointerException("Service Binder required");IBinder old=entries.get(name);if(old!=null&&old.isBinderAlive()&&old!=binder)throw new IllegalStateException("Private process endpoint already registered");

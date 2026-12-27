@@ -1092,6 +1092,144 @@ public:
     }
 };
 
+static const char kEmbeddedPermissionPromptQml[] = R"QML(import QtQuick 2.6
+import Sailfish.Silica 1.0
+import Sailfish.Lipstick 1.0
+
+SystemDialog {
+    id: dialog
+
+    property int activeRequestId: 0
+    property string promptTitle: requestApplication
+    property string promptDescription: requestDescription
+    property string promptIcon: requestIcon
+
+    autoDismiss: true
+    contentHeight: content.height
+
+    function present(reqId, title, desc, icon) {
+        activeRequestId = reqId
+        promptTitle = title
+        promptDescription = desc
+        promptIcon = icon
+        timeoutTimer.restart()
+        dialog.activate()
+        if (decision.daemonMode) {
+            decision.reportShown(reqId)
+        }
+    }
+
+    function complete(code) {
+        if (activeRequestId <= 0) {
+            return
+        }
+        var reqId = activeRequestId
+        activeRequestId = 0
+        timeoutTimer.stop()
+        if (decision.daemonMode) {
+            dialog.dismiss()
+            decision.reportResult(reqId, code)
+        } else {
+            decision.finishResult(code)
+        }
+    }
+
+    onDismissed: complete(5)
+
+    Connections {
+        target: decision
+        onPromptRequested: dialog.present(requestId, title, description, icon)
+        onPromptCanceled: {
+            if (dialog.activeRequestId === requestId) {
+                dialog.activeRequestId = 0
+                timeoutTimer.stop()
+                dialog.dismiss()
+            }
+        }
+    }
+
+    Component.onCompleted: {
+        if (!decision.daemonMode) {
+            dialog.present(1, requestApplication, requestDescription, requestIcon)
+        }
+    }
+
+    Timer {
+        id: timeoutTimer
+        interval: 60000
+        repeat: false
+        onTriggered: dialog.complete(5)
+    }
+
+    Column {
+        id: content
+
+        width: parent.width
+        topPadding: Math.max(Theme.paddingLarge * 3,
+                             (dialog.orientation === Qt.PortraitOrientation
+                              && Screen.topCutout && Screen.topCutout.height > 0)
+                             ? Screen.topCutout.height + Theme.paddingSmall : 0)
+        bottomPadding: Theme.paddingLarge
+
+        Image {
+            visible: dialog.promptIcon !== ""
+            width: visible ? Theme.iconSizeExtraLarge : 0
+            height: visible ? Theme.iconSizeExtraLarge : 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            horizontalAlignment: Image.AlignHCenter
+            verticalAlignment: Image.AlignVCenter
+            fillMode: Image.PreserveAspectFit
+            sourceSize.width: Theme.iconSizeExtraLarge
+            sourceSize.height: Theme.iconSizeExtraLarge
+            source: dialog.promptIcon
+        }
+
+        SystemDialogHeader {
+            topPadding: 2 * Theme.paddingLarge
+            title: dialog.promptTitle
+            description: dialog.promptDescription
+        }
+
+        Column {
+            width: parent.width
+
+            SystemDialogTextButton {
+                width: parent.width
+                bottomPadding: topPadding
+                text: "始终允许"
+                onClicked: dialog.complete(0)
+            }
+
+            SystemDialogTextButton {
+                width: parent.width
+                bottomPadding: topPadding
+                text: "仅本次允许"
+                onClicked: dialog.complete(4)
+            }
+
+            SystemDialogTextButton {
+                width: parent.width
+                bottomPadding: topPadding
+                text: "拒绝"
+                onClicked: dialog.complete(1)
+            }
+        }
+    }
+}
+)QML";
+
+static void loadPermissionPromptQml(QQmlApplicationEngine &engine) {
+    const QString localPath =
+        QCoreApplication::applicationDirPath() + "/../share/permissions/PermissionPrompt.qml";
+    if (QFile::exists(localPath)) {
+        engine.load(QUrl::fromLocalFile(localPath));
+    } else {
+        engine.loadData(QByteArray::fromRawData(kEmbeddedPermissionPromptQml,
+                                                sizeof(kEmbeddedPermissionPromptQml) - 1),
+                        QUrl(QStringLiteral("qrc:/saildroid/PermissionPrompt.qml")));
+    }
+}
+
 static int runUiDaemon(int argc, char **argv) {
     if (geteuid() == 0) return 2;
     const int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -1106,8 +1244,7 @@ static int runUiDaemon(int argc, char **argv) {
     engine.rootContext()->setContextProperty("requestApplication", QString());
     engine.rootContext()->setContextProperty("requestDescription", QString());
     engine.rootContext()->setContextProperty("requestIcon", QString());
-    engine.load(QUrl::fromLocalFile(
-        QCoreApplication::applicationDirPath() + "/../share/permissions/PermissionPrompt.qml"));
+    loadPermissionPromptQml(engine);
     if (engine.rootObjects().isEmpty()) {
         const char failMsg[] = "{\"ready\":false}\n";
         (void)std::fwrite(failMsg, 1, sizeof(failMsg) - 1, stdout);
@@ -1172,8 +1309,7 @@ int main(int argc, char **argv) {
         engine.rootContext()->setContextProperty("requestDescription", QString::fromUtf8(argv[3]));
         engine.rootContext()->setContextProperty("requestIcon",
                                                  argc == 5 ? QString::fromUtf8(argv[4]) : QString());
-        engine.load(QUrl::fromLocalFile(
-            QCoreApplication::applicationDirPath() + "/../share/permissions/PermissionPrompt.qml"));
+        loadPermissionPromptQml(engine);
         return engine.rootObjects().isEmpty() ? 2 : app.exec();
     }
     QCoreApplication app(argc, argv);

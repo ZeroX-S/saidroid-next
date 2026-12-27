@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <linux/capability.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -214,6 +215,26 @@ static void add_system_bin_symlink(const char *sys_bin, const char *name, const 
     chown_root(dst);
 }
 
+/* Match AOSP /system/bin/init DAC (0750 root:shell) so stat/lstat succeeds
+ * while untrusted app read/exec receives kernel EACCES instead of running a
+ * world-executable host/container init binary. */
+static void add_system_bin_restricted_init(const char *sys_bin) {
+  char dst[PATH_MAX];
+  struct stat st;
+  if (snprintf(dst, sizeof(dst), "%s/init", sys_bin) >= (int)sizeof(dst))
+    return;
+  if (lstat(dst, &st) == 0)
+    return;
+  int fd = open(dst, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0750);
+  if (fd < 0)
+    return;
+  int chown_rc = fchown(fd, 0, 2000);
+  if (fchmod(fd, 0750) != 0) {}
+  close(fd);
+  if (chown_rc != 0)
+    chown_root(dst);
+}
+
 static void add_system_bin_overrides(const char *sys_bin, const char *root) {
   char path[PATH_MAX];
   if (snprintf(path, sizeof(path), "%s/bin", root) < (int)sizeof(path) &&
@@ -224,11 +245,53 @@ static void add_system_bin_overrides(const char *sys_bin, const char *root) {
           trusted_regular_or_dir(path, 0) && access(path, X_OK) == 0)
         add_system_bin_symlink(sys_bin, name, path);
     }
+    if (snprintf(path, sizeof(path), "%s/bin/pm", root) < (int)sizeof(path) &&
+        trusted_regular_or_dir(path, 0) && access(path, X_OK) == 0) {
+      add_system_bin_symlink(sys_bin, "cmd", path);
+      add_system_bin_symlink(sys_bin, "wm", path);
+      add_system_bin_symlink(sys_bin, "am", path);
+    }
+    if (snprintf(path, sizeof(path), "%s/bin/dalvikvm", root) < (int)sizeof(path) &&
+        trusted_regular_or_dir(path, 0) && access(path, X_OK) == 0) {
+      char app_proc64[PATH_MAX];
+      struct stat app_st;
+      if (snprintf(app_proc64, sizeof(app_proc64), "%s/app_process64", sys_bin) <
+              (int)sizeof(app_proc64) &&
+          lstat(app_proc64, &app_st) != 0 && errno == ENOENT) {
+        if (bind_mount_ro(path, app_proc64, 0) == 0)
+          add_system_bin_symlink(sys_bin, "app_process", "app_process64");
+      }
+    }
   }
+  add_system_bin_restricted_init(sys_bin);
   if (access("/bin/sh", X_OK) == 0)
     add_system_bin_symlink(sys_bin, "sh", "/bin/sh");
   else if (access("/usr/bin/sh", X_OK) == 0)
     add_system_bin_symlink(sys_bin, "sh", "/usr/bin/sh");
+}
+
+static void add_system_bin_posix_tools(const char *sys_bin) {
+  /* Expose standard POSIX shell & network query utilities under /system/bin as on Android. */
+  static const char *const kTools[] = {
+      "ls", "cat", "id", "uname", "ps", "stat", "grep", "sed", "awk", "tr",
+      "cut", "head", "tail", "wc", "df", "mount", "env", "which", "echo",
+      "test", "[", "true", "false", "sleep", "rm", "cp", "mv", "mkdir",
+      "chmod", "readlink", "dirname", "basename", "realpath", "date", "pwd",
+      "printenv", "whoami", "find", "xargs", "sort", "uniq", "tee", "dd",
+      "kill", "expr", "seq", "mktemp", "ping", "ip", "ifconfig", "netstat",
+  };
+  static const char *const kSearchDirs[] = {"/bin", "/usr/bin", "/sbin", "/usr/sbin"};
+  struct stat st;
+  for (size_t i = 0; i < sizeof(kTools) / sizeof(kTools[0]); ++i) {
+    for (size_t d = 0; d < sizeof(kSearchDirs) / sizeof(kSearchDirs[0]); ++d) {
+      char cand[PATH_MAX];
+      if (snprintf(cand, sizeof(cand), "%s/%s", kSearchDirs[d], kTools[i]) < (int)sizeof(cand) &&
+          stat(cand, &st) == 0 && access(cand, X_OK) == 0) {
+        add_system_bin_symlink(sys_bin, kTools[i], cand);
+        break;
+      }
+    }
+  }
 }
 
 static void populate_system_bin(const char *mntroot, const char *root) {
@@ -239,7 +302,6 @@ static void populate_system_bin(const char *mntroot, const char *root) {
   chown_root(sys_bin);
 
   add_system_bin_overrides(sys_bin, root);
-  struct stat st;
   /* Symlink SailDroid tools (e.g. getprop, dalvikvm) back to <root>/bin/<name>
    * so /proc/self/exe canonicalizes inside the verified component tree. */
   if (snprintf(root_bin, sizeof(root_bin), "%s/bin", root) < (int)sizeof(root_bin) &&
@@ -258,33 +320,17 @@ static void populate_system_bin(const char *mntroot, const char *root) {
     }
   }
 
-  /* Expose standard POSIX shell utilities under /system/bin as on Android. */
-  static const char *const kTools[] = {
-      "ls", "cat", "id", "uname", "ps", "stat", "grep", "sed", "awk", "tr",
-      "cut", "head", "tail", "wc", "df", "mount", "env", "which", "echo",
-      "test", "[", "true", "false", "sleep", "rm", "cp", "mv", "mkdir",
-      "chmod", "readlink", "dirname", "basename", "realpath", "date", "pwd",
-      "printenv", "whoami", "find", "xargs", "sort", "uniq", "tee", "dd",
-      "kill", "expr", "seq", "mktemp", "ping", "ip", "ifconfig", "netstat",
-  };
-  for (size_t i = 0; i < sizeof(kTools) / sizeof(kTools[0]); ++i) {
-    char cand[PATH_MAX];
-    if (snprintf(cand, sizeof(cand), "/bin/%s", kTools[i]) < (int)sizeof(cand) &&
-        stat(cand, &st) == 0) {
-      add_system_bin_symlink(sys_bin, kTools[i], cand);
-    } else if (snprintf(cand, sizeof(cand), "/usr/bin/%s", kTools[i]) < (int)sizeof(cand) &&
-               stat(cand, &st) == 0) {
-      add_system_bin_symlink(sys_bin, kTools[i], cand);
-    }
-  }
+  add_system_bin_posix_tools(sys_bin);
 }
 
-static void bind_framework_entries(const char *src, const char *dst) {
+static void bind_framework_entries(const char *src, const char *dst, int skip_isa_dirs) {
   DIR *dir = opendir(src);
   if (!dir) return;
   struct dirent *e;
   while ((e = readdir(dir)) != NULL) {
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    if (skip_isa_dirs && (!strcmp(e->d_name, "arm64") || !strcmp(e->d_name, "arm")))
+      continue;
     char s[PATH_MAX], d[PATH_MAX];
     struct stat st;
     if (snprintf(s, sizeof(s), "%s/%s", src, e->d_name) >= (int)sizeof(s) ||
@@ -305,15 +351,46 @@ static void bind_framework_entries(const char *src, const char *dst) {
   closedir(dir);
 }
 
+static void populate_framework_isa_dir(const char *root_fw, const char *sys_fw, const char *isa) {
+  char src_isa[PATH_MAX], dst_isa[PATH_MAX];
+  if (snprintf(src_isa, sizeof(src_isa), "%s/%s", root_fw, isa) >= (int)sizeof(src_isa) ||
+      !trusted_regular_or_dir(src_isa, 1) ||
+      snprintf(dst_isa, sizeof(dst_isa), "%s/%s", sys_fw, isa) >= (int)sizeof(dst_isa) ||
+      mkdir(dst_isa, 0755) != 0)
+    return;
+  DIR *dir = opendir(src_isa);
+  if (dir) {
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") ||
+          !strcmp(e->d_name, "manifest.json"))
+        continue;
+      char mapped[96];
+      const char *canon = sd_translate_boot_filename(e->d_name, strlen(e->d_name), 1,
+                                                     mapped, sizeof(mapped));
+      const char *dst_name = canon ? canon : e->d_name;
+      char s[PATH_MAX], d[PATH_MAX];
+      struct stat st;
+      if (snprintf(s, sizeof(s), "%s/%s", src_isa, e->d_name) >= (int)sizeof(s) ||
+          snprintf(d, sizeof(d), "%s/%s", dst_isa, dst_name) >= (int)sizeof(d) ||
+          lstat(d, &st) == 0 || errno != ENOENT || !trusted_regular_or_dir(s, 0))
+        continue;
+      (void)bind_mount_ro(s, d, 0);
+    }
+    closedir(dir);
+  }
+  chown_root(dst_isa);
+}
+
 static int populate_system_framework(const char *mntroot, const char *root) {
   char sys_fw[PATH_MAX], root_fw[PATH_MAX];
   if (snprintf(sys_fw, sizeof(sys_fw), "%s/system/framework", mntroot) >= (int)sizeof(sys_fw) ||
       mkdir(sys_fw, 0755) != 0)
     return 0;
-  chown_root(sys_fw);
-  if (snprintf(root_fw, sizeof(root_fw), "%s/system/framework", root) < (int)sizeof(root_fw) &&
-      trusted_regular_or_dir(root_fw, 1))
-    bind_framework_entries(root_fw, sys_fw);
+  int have_root_fw = snprintf(root_fw, sizeof(root_fw), "%s/system/framework", root) < (int)sizeof(root_fw) &&
+                     trusted_regular_or_dir(root_fw, 1);
+  if (have_root_fw)
+    bind_framework_entries(root_fw, sys_fw, 1);
 
   for (size_t i = 0; i < sizeof(sd_framework_jars) / sizeof(sd_framework_jars[0]); ++i) {
     char s[PATH_MAX], d[PATH_MAX];
@@ -324,6 +401,11 @@ static int populate_system_framework(const char *mntroot, const char *root) {
     if (lstat(d, &st) != 0 && errno == ENOENT && trusted_regular_or_dir(s, 0))
       (void)bind_mount_ro(s, d, 0);
   }
+  if (have_root_fw) {
+    populate_framework_isa_dir(root_fw, sys_fw, "arm64");
+    populate_framework_isa_dir(root_fw, sys_fw, "arm");
+  }
+  chown_root(sys_fw);
   return 1;
 }
 
@@ -440,7 +522,120 @@ static int valid_app_directory(const char *name) {
 }
 
 static int private_data_dir(const char *path) {
-  return mkdir(path, 0711) == 0 && lchown(path, 0, 0) == 0;
+  if (mkdir(path, 0711) != 0) return 0;
+  (void)chmod(path, 0711);
+  return lchown(path, 0, 0) == 0;
+}
+
+static int g_bootstrap_instrumented = 0;
+
+static int has_cli_flag(int argc, char **argv, const char *flag) {
+  for (int i = 1; i < argc; ++i) {
+    if (argv[i] && !strcmp(argv[i], flag)) return 1;
+  }
+  return 0;
+}
+
+static uint64_t read_android_id_seed(void) {
+  int fd = open("/home/art/data/settings/android-id", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return 0;
+  char buf[64];
+  ssize_t n = read(fd, buf, sizeof(buf));
+  close(fd);
+  if (n <= 0) return 0;
+  uint64_t h = 1469598103934665603ULL;
+  int seen = 0;
+  for (ssize_t i = 0; i < n; ++i) {
+    unsigned char c = (unsigned char)buf[i];
+    if (c <= ' ') continue;
+    h ^= (uint64_t)c;
+    h *= 1099511628211ULL;
+    seen = 1;
+  }
+  return seen ? (h ? h : 1ULL) : 0;
+}
+
+static void resolve_stable_data_timestamp(struct timespec ts_out[2], uint64_t seed) {
+  static const char *const kAnchors[] = {
+      "/etc/machine-id",
+      "/home/art/data",
+      "/home/art/apps",
+      "/opt/saildroid/device-props/identity.prop",
+  };
+  struct timespec best = {0, 0};
+  int found = 0;
+  for (size_t i = 0; i < sizeof(kAnchors) / sizeof(kAnchors[0]); ++i) {
+    struct stat st;
+    if (lstat(kAnchors[i], &st) == 0 && st.st_mtim.tv_sec > 1262304000L) {
+      if (!found || st.st_mtim.tv_sec < best.tv_sec ||
+          (st.st_mtim.tv_sec == best.tv_sec && st.st_mtim.tv_nsec < best.tv_nsec)) {
+        best = st.st_mtim;
+        found = 1;
+      }
+    }
+  }
+  if (!found) {
+    struct stat st;
+    if (lstat("/opt/saildroid/device-props/system-build.prop", &st) == 0 &&
+        st.st_mtim.tv_sec > 946684800L) {
+      best = st.st_mtim;
+    } else {
+      best.tv_sec = 1567641600L;
+      best.tv_nsec = 241853000L;
+    }
+  }
+  if (seed != 0) {
+    best.tv_nsec = 100000000L + (long)(seed % 700000000ULL);
+  } else if (best.tv_nsec == 0) {
+    best.tv_nsec = 241853000L;
+  }
+  ts_out[0] = best;
+  ts_out[1] = best;
+}
+
+static void offset_data_timestamp(const struct timespec base[2], size_t step,
+                                  struct timespec out[2]) {
+  long long nsec = (long long)base[0].tv_nsec + (long long)(step * 173421UL);
+  out[0].tv_sec = base[0].tv_sec + (time_t)(nsec / 1000000000LL);
+  out[0].tv_nsec = (long)(nsec % 1000000000LL);
+  out[1] = out[0];
+}
+
+static void stamp_path_ts(const char *path, const struct timespec ts[2]) {
+  if (path && ts)
+    (void)utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW);
+}
+
+/* Without CAP_FOWNER, chmod and utimensat must run while the newly created
+ * tmpfs inode is still owned by geteuid(), before CAP_CHOWN transfers it. */
+static void finalize_data_dir(const char *path, mode_t mode, uid_t uid, gid_t gid,
+                              const struct timespec ts[2]) {
+  if (!path) return;
+  (void)chmod(path, mode);
+  stamp_path_ts(path, ts);
+  if (lchown(path, uid, gid) != 0)
+    chown_root(path);
+}
+
+static int bind_package_de_data(int apps, const char *pkg, const char *user_de) {
+  if (!valid_app_directory(pkg)) return 0;
+  int flags = O_DIRECTORY | O_NOFOLLOW | O_PATH | O_CLOEXEC;
+  int parent = openat(apps, pkg, flags);
+  if (parent < 0) return 0;
+  int data = openat(parent, "data", flags);
+  close(parent);
+  if (data < 0) return 0;
+  int de = openat(data, "device-protected", flags);
+  close(data);
+  if (de < 0) return 0;
+  char from[64], to[PATH_MAX];
+  snprintf(from, sizeof(from), "/proc/self/fd/%d", de);
+  int created = snprintf(to, sizeof(to), "%s/%s", user_de, pkg) < (int)sizeof(to) &&
+                private_data_dir(to);
+  int mounted = created && mount(from, to, NULL, MS_BIND, NULL) == 0;
+  if (!mounted && created) (void)rmdir(to);
+  close(de);
+  return mounted;
 }
 
 /* Pin both components without following links. Never chmod or chown the
@@ -466,13 +661,303 @@ static int bind_package_data(int apps, const char *pkg, const char *user) {
   return mounted;
 }
 
-static int setup_app_data(const char *root, const char *scope) {
-  char data[PATH_MAX], user[PATH_MAX], path[PATH_MAX];
+static int valid_version_segment(const char *s, size_t len) {
+  if (len == 0 || len > NAME_MAX || s[0] == '.') return 0;
+  for (size_t i = 0; i < len; ++i) {
+    char c = s[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+      return 0;
+  }
+  return 1;
+}
+
+static int extract_active_version_dir(int pkg_fd, char ver_out[NAME_MAX + 1]) {
+  ver_out[0] = '\0';
+  int rfd = openat(pkg_fd, "record.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (rfd >= 0) {
+    char buf[32768];
+    size_t used = 0;
+    while (used + 1 < sizeof(buf)) {
+      ssize_t n = read(rfd, buf + used, sizeof(buf) - 1 - used);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      used += (size_t)n;
+    }
+    close(rfd);
+    buf[used] = '\0';
+    static const char *const kMarkers[] = {"/versions/", "\\/versions\\/"};
+    for (size_t m = 0; m < sizeof(kMarkers) / sizeof(kMarkers[0]); ++m) {
+      const char *hit = strstr(buf, kMarkers[m]);
+      while (hit) {
+        const char *start = hit + strlen(kMarkers[m]);
+        const char *end = start;
+        while (*end && *end != '/' && *end != '\\' && *end != '"') ++end;
+        size_t vlen = (size_t)(end - start);
+        const char *tail = (*end == '\\' && end[1] == '/') ? end + 2 : (*end == '/' ? end + 1 : NULL);
+        if (tail && !strncmp(tail, "base.apk\"", 9) && valid_version_segment(start, vlen)) {
+          memcpy(ver_out, start, vlen);
+          ver_out[vlen] = '\0';
+          return 1;
+        }
+        hit = strstr(start, kMarkers[m]);
+      }
+    }
+  }
+  char linkbuf[PATH_MAX];
+  ssize_t ln = readlinkat(pkg_fd, "base.apk", linkbuf, sizeof(linkbuf) - 1);
+  if (ln > 10 && ln < (ssize_t)sizeof(linkbuf)) {
+    linkbuf[ln] = '\0';
+    if (!strncmp(linkbuf, "versions/", 9)) {
+      const char *start = linkbuf + 9;
+      const char *slash = strchr(start, '/');
+      if (slash && !strcmp(slash + 1, "base.apk") &&
+          valid_version_segment(start, (size_t)(slash - start))) {
+        size_t vlen = (size_t)(slash - start);
+        memcpy(ver_out, start, vlen);
+        ver_out[vlen] = '\0';
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static int oat_has_legacy_host_dex_location(int oat_fd) {
+  int arm64_fd = openat(oat_fd, "arm64", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (arm64_fd < 0) return 0;
+  int odex_fd = openat(arm64_fd, "base.odex", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  close(arm64_fd);
+  if (odex_fd < 0) return 0;
+  static const char kNeedle[] = "/home/art/apps/";
+  const size_t nlen = sizeof(kNeedle) - 1;
+  char window[16384 + 32];
+  size_t carry = 0, scanned = 0;
+  int legacy = 0;
+  while (scanned < 262144) {
+    ssize_t n = read(odex_fd, window + carry, 16384);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    size_t total = carry + (size_t)n;
+    if (memmem(window, total, kNeedle, nlen) != NULL) {
+      legacy = 1;
+      break;
+    }
+    scanned += (size_t)n;
+    carry = total >= nlen ? (nlen - 1) : total;
+    memmove(window, window + total - carry, carry);
+  }
+  close(odex_fd);
+  return legacy;
+}
+
+static int bind_package_code(int apps, const char *pkg, const char *data_app) {
+  if (!valid_app_directory(pkg)) return 0;
+  int dir_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  int parent = openat(apps, pkg, dir_flags);
+  if (parent < 0) return 0;
+  char ver[NAME_MAX + 1];
+  int ok = extract_active_version_dir(parent, ver);
+  int versions_fd = ok ? openat(parent, "versions", dir_flags) : -1;
+  close(parent);
+  if (versions_fd < 0) return 0;
+  int ver_fd = openat(versions_fd, ver, dir_flags);
+  close(versions_fd);
+  if (ver_fd < 0) return 0;
+
+  char pkg_dir[PATH_MAX];
+  if (snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s-1", data_app, pkg) >= (int)sizeof(pkg_dir) ||
+      mkdir(pkg_dir, 0755) != 0) {
+    close(ver_fd);
+    return 0;
+  }
+
+  struct stat ver_st;
+  int have_ver_ts = fstat(ver_fd, &ver_st) == 0 && ver_st.st_mtim.tv_sec > 946684800L;
+  struct timespec ver_ts[2];
+  if (have_ver_ts) {
+    ver_ts[0] = ver_st.st_mtim;
+    ver_ts[1] = ver_st.st_mtim;
+  }
+
+  DIR *vd = fdopendir(ver_fd);
+  if (!vd) {
+    close(ver_fd);
+    (void)rmdir(pkg_dir);
+    return 0;
+  }
+  int bound_base = 0;
+  char lib_parent_created[PATH_MAX] = {0};
+  struct dirent *ent;
+  while ((ent = readdir(vd)) != NULL) {
+    const char *name = ent->d_name;
+    if (name[0] == '.') continue;
+    struct stat st;
+    if (fstatat(dirfd(vd), name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+    size_t nlen = strlen(name);
+    if (S_ISREG(st.st_mode) && nlen > 4 && !strcmp(name + nlen - 4, ".apk")) {
+      int afd = openat(dirfd(vd), name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      if (afd >= 0) {
+        char from[64], to[PATH_MAX];
+        snprintf(from, sizeof(from), "/proc/self/fd/%d", afd);
+        if (snprintf(to, sizeof(to), "%s/%s", pkg_dir, name) < (int)sizeof(to) &&
+            bind_mount_ro(from, to, 0) == 0 && !strcmp(name, "base.apk")) {
+          bound_base = 1;
+        }
+        close(afd);
+      }
+    } else if (S_ISDIR(st.st_mode) && !strcmp(name, "lib")) {
+      int lfd = openat(dirfd(vd), "lib", dir_flags);
+      if (lfd >= 0) {
+        char lib_parent[PATH_MAX], lib_arm64[PATH_MAX], from[64];
+        snprintf(from, sizeof(from), "/proc/self/fd/%d", lfd);
+        if (snprintf(lib_parent, sizeof(lib_parent), "%s/lib", pkg_dir) < (int)sizeof(lib_parent) &&
+            mkdir(lib_parent, 0755) == 0) {
+          snprintf(lib_parent_created, sizeof(lib_parent_created), "%s", lib_parent);
+          if (snprintf(lib_arm64, sizeof(lib_arm64), "%s/lib/arm64", pkg_dir) < (int)sizeof(lib_arm64)) {
+            (void)bind_mount_ro(from, lib_arm64, 1);
+          }
+        }
+        close(lfd);
+      }
+    } else if (S_ISDIR(st.st_mode) && !strcmp(name, "oat")) {
+      int ofd = openat(dirfd(vd), "oat", dir_flags);
+      if (ofd >= 0) {
+        if (oat_has_legacy_host_dex_location(ofd)) {
+          fprintf(stderr, "SDHOST=oat_bind_skipped|package=%s|reason=legacy-host-dex-location\n", pkg);
+        } else {
+          char oat_dst[PATH_MAX], from[64];
+          snprintf(from, sizeof(from), "/proc/self/fd/%d", ofd);
+          if (snprintf(oat_dst, sizeof(oat_dst), "%s/oat", pkg_dir) < (int)sizeof(oat_dst)) {
+            (void)bind_mount_ro(from, oat_dst, 1);
+          }
+        }
+        close(ofd);
+      }
+    }
+  }
+  closedir(vd);
+  if (lib_parent_created[0]) {
+    (void)chmod(lib_parent_created, 0755);
+    if (have_ver_ts) stamp_path_ts(lib_parent_created, ver_ts);
+    chown_root(lib_parent_created);
+  }
+  (void)chmod(pkg_dir, 0755);
+  if (have_ver_ts) stamp_path_ts(pkg_dir, ver_ts);
+  chown_root(pkg_dir);
+  return bound_base;
+}
+
+static void populate_android_data_skeleton(const char *data, const struct timespec base_ts[2],
+                                           int instrumented) {
+  static const struct {
+    const char *rel;
+    mode_t mode;
+    uid_t uid;
+    gid_t gid;
+  } kDirs[] = {
+      {"local", 0751, 0, 0},
+      {"local/tmp", 0771, 2000, 2000},
+      {"app-ephemeral", 0771, 1000, 1000},
+      {"app-lib", 0771, 1000, 1000},
+      {"app-private", 0771, 1000, 1000},
+      {"dalvik-cache", 0771, 0, 0},
+      {"dalvik-cache/arm", 0711, 0, 0},
+      {"dalvik-cache/arm64", 0711, 0, 0},
+      {"resource-cache", 0771, 1000, 1000},
+      {"ss", 0700, 1000, 1000},
+      {"drm", 0770, 1019, 1019},
+      {"mediadrm", 0770, 1031, 1031},
+      {"misc", 01771, 1000, 9998},
+      {"misc/user", 0755, 0, 0},
+      {"misc/user/0", 0700, 1000, 9998},
+      {"misc_ce", 01771, 1000, 9998},
+      {"misc_ce/0", 01771, 1000, 9998},
+      {"misc_de", 01771, 1000, 9998},
+      {"misc_de/0", 01771, 1000, 9998},
+      {"system", 0775, 1000, 1000},
+      {"system/users", 0755, 1000, 1000},
+      {"system/users/0", 0700, 1000, 1000},
+      {"system/procstats", 0700, 1000, 1000},
+      {"system/ifw", 0700, 1000, 1000},
+      {"system/netstats", 0700, 1000, 1000},
+      {"system/job", 0700, 1000, 1000},
+      {"system/sync", 0700, 1000, 1000},
+      {"system/install_sessions", 0700, 1000, 1000},
+      {"system_ce", 0770, 1000, 1000},
+      {"system_ce/0", 0770, 1000, 1000},
+      {"system_de", 0770, 1000, 1000},
+      {"system_de/0", 0770, 1000, 1000},
+      {"media", 0770, 1023, 1023},
+      {"media/0", 0770, 1023, 1023},
+  };
+  char path[PATH_MAX];
+  for (size_t i = 0; i < sizeof(kDirs) / sizeof(kDirs[0]); ++i) {
+    if (snprintf(path, sizeof(path), "%s/%s", data, kDirs[i].rel) >= (int)sizeof(path))
+      continue;
+    (void)mkdir(path, 0755);
+  }
+  static const char *const kProtectedFiles[] = {
+      "system/locksettings.db",
+      "system/users/userlist.xml",
+      "system/device_policies.xml",
+  };
+  for (size_t i = 0; i < sizeof(kProtectedFiles) / sizeof(kProtectedFiles[0]); ++i) {
+    if (snprintf(path, sizeof(path), "%s/%s", data, kProtectedFiles[i]) >= (int)sizeof(path))
+      continue;
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      struct timespec file_ts[2];
+      offset_data_timestamp(base_ts, 48 + i, file_ts);
+      (void)fchmod(fd, 0600);
+      (void)futimens(fd, file_ts);
+      if (fchown(fd, 1000, 1000) != 0) {}
+      close(fd);
+    }
+  }
+  int bound_local_tmp = 0;
+  if (instrumented) {
+    struct stat hst;
+    if (lstat("/data/local/tmp", &hst) == 0 && S_ISDIR(hst.st_mode) &&
+        snprintf(path, sizeof(path), "%s/local/tmp", data) < (int)sizeof(path)) {
+      if (mount("/data/local/tmp", path, NULL, MS_BIND | MS_REC, NULL) == 0)
+        bound_local_tmp = 1;
+    }
+  }
+  /* Apply mode, historical timestamp, and target ownership in leaf-to-root
+   * order so child creation never overwrites parent mtime and chmod/utimensat
+   * always run before lchown transfers ownership away from geteuid(). */
+  for (size_t i = sizeof(kDirs) / sizeof(kDirs[0]); i > 0; --i) {
+    if (bound_local_tmp && !strcmp(kDirs[i - 1].rel, "local/tmp"))
+      continue;
+    if (snprintf(path, sizeof(path), "%s/%s", data, kDirs[i - 1].rel) < (int)sizeof(path)) {
+      struct timespec dir_ts[2];
+      offset_data_timestamp(base_ts, i + 6, dir_ts);
+      finalize_data_dir(path, kDirs[i - 1].mode, kDirs[i - 1].uid, kDirs[i - 1].gid, dir_ts);
+    }
+  }
+}
+
+static int setup_app_data(const char *root, const char *scope, int instrumented) {
+  char data[PATH_MAX], user_parent[PATH_MAX], user[PATH_MAX];
+  char user_de_parent[PATH_MAX], user_de[PATH_MAX], data_app[PATH_MAX], path[PATH_MAX];
   if (snprintf(data, sizeof(data), "%s/data", root) >= (int)sizeof(data) ||
       !private_data_dir(data) ||
-      mount("tmpfs", data, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0711,uid=0,gid=0") ||
+      mount("tmpfs", data, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0711") ||
       mount(NULL, data, NULL, MS_PRIVATE, NULL))
     return 0;
+  uint64_t seed = read_android_id_seed();
+  struct timespec base_ts[2];
+  resolve_stable_data_timestamp(base_ts, seed);
+  if (seed != 0 && snprintf(path, sizeof(path), "%s/.sd-ino", data) < (int)sizeof(path)) {
+    unsigned pad = 12U + (unsigned)(seed % 40ULL);
+    for (unsigned k = 0; k < pad; ++k) {
+      int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+      if (fd < 0) break;
+      close(fd);
+      (void)unlink(path);
+    }
+  }
   static const char *const vendor_dirs[] = {"/data/vendor", "/data/vendor_de"};
   for (size_t i = 0; i < sizeof(vendor_dirs) / sizeof(*vendor_dirs); ++i) {
     struct stat st;
@@ -482,24 +967,68 @@ static int setup_app_data(const char *root, const char *scope) {
          !private_data_dir(path) || mount(src, path, NULL, MS_BIND | MS_REC, NULL)))
       return 0;
   }
-  if (snprintf(path, sizeof(path), "%s/user", data) >= (int)sizeof(path) ||
-      !private_data_dir(path) ||
-      snprintf(user, sizeof(user), "%s/0", path) >= (int)sizeof(user) ||
-      !private_data_dir(user) ||
+  if (snprintf(data_app, sizeof(data_app), "%s/app", data) >= (int)sizeof(data_app) ||
+      mkdir(data_app, 0711) != 0 ||
+      snprintf(user_parent, sizeof(user_parent), "%s/user", data) >= (int)sizeof(user_parent) ||
+      mkdir(user_parent, 0711) != 0 ||
+      snprintf(user, sizeof(user), "%s/0", user_parent) >= (int)sizeof(user) ||
+      mkdir(user, 0711) != 0 ||
+      snprintf(user_de_parent, sizeof(user_de_parent), "%s/user_de", data) >= (int)sizeof(user_de_parent) ||
+      mkdir(user_de_parent, 0711) != 0 ||
+      snprintf(user_de, sizeof(user_de), "%s/0", user_de_parent) >= (int)sizeof(user_de) ||
+      mkdir(user_de, 0711) != 0 ||
       snprintf(path, sizeof(path), "%s/data", data) >= (int)sizeof(path) ||
       symlink("/data/user/0", path))
     return 0;
+  struct timespec link_ts[2];
+  offset_data_timestamp(base_ts, 5, link_ts);
+  stamp_path_ts(path, link_ts);
   chown_root(path);
+  populate_android_data_skeleton(data, base_ts, instrumented);
   DIR *apps = opendir("/home/art/apps");
   if (!apps) return 0;
+  struct stat apps_st;
+  struct timespec apps_ts[2];
+  if (fstat(dirfd(apps), &apps_st) == 0 && apps_st.st_mtim.tv_sec > 946684800L) {
+    apps_ts[0] = apps_st.st_mtim;
+    apps_ts[1] = apps_st.st_mtim;
+  } else {
+    apps_ts[0] = base_ts[0];
+    apps_ts[1] = base_ts[1];
+  }
   if (*scope) {
     bind_package_data(dirfd(apps), scope, user);
+    bind_package_de_data(dirfd(apps), scope, user_de);
+    bind_package_code(dirfd(apps), scope, data_app);
+    static const char *const kSharedCodePkgs[] = {
+        "com.google.android.gms",
+        "com.google.android.gsf",
+        "com.android.vending",
+    };
+    for (size_t i = 0; i < sizeof(kSharedCodePkgs) / sizeof(kSharedCodePkgs[0]); ++i) {
+      if (strcmp(scope, kSharedCodePkgs[i]) != 0)
+        bind_package_code(dirfd(apps), kSharedCodePkgs[i], data_app);
+    }
   } else {
     struct dirent *entry;
-    while ((entry = readdir(apps)))
+    while ((entry = readdir(apps))) {
       bind_package_data(dirfd(apps), entry->d_name, user);
+      bind_package_de_data(dirfd(apps), entry->d_name, user_de);
+      bind_package_code(dirfd(apps), entry->d_name, data_app);
+    }
   }
   closedir(apps);
+  struct timespec user_ts[2], user_parent_ts[2], user_de_ts[2], user_de_parent_ts[2];
+  offset_data_timestamp(base_ts, 4, user_ts);
+  offset_data_timestamp(base_ts, 3, user_parent_ts);
+  offset_data_timestamp(base_ts, 2, user_de_ts);
+  offset_data_timestamp(base_ts, 1, user_de_parent_ts);
+  finalize_data_dir(data_app, 0711, 0, 0, apps_ts);
+  finalize_data_dir(user, 0711, 0, 0, user_ts);
+  finalize_data_dir(user_parent, 0711, 0, 0, user_parent_ts);
+  finalize_data_dir(user_de, 0711, 0, 0, user_de_ts);
+  finalize_data_dir(user_de_parent, 0711, 0, 0, user_de_parent_ts);
+  finalize_data_dir(data, 0711, 0, 0, base_ts);
   return 1;
 }
 
@@ -786,6 +1315,7 @@ static void setup_android_namespace(const char *root, int need_layout, const cha
             if (mkdir(cdst, 0755) == 0) {
               chown_root(cdst);
               add_system_bin_overrides(cdst, root);
+              add_system_bin_posix_tools(cdst);
               DIR *bd = opendir(csrc);
               if (bd) {
                 struct dirent *be;
@@ -814,7 +1344,7 @@ static void setup_android_namespace(const char *root, int need_layout, const cha
             if (snprintf(jar, sizeof(jar), "%s/framework.jar", csrc) < (int)sizeof(jar) &&
                 stat(jar, &st) != 0 && populate_system_framework(mntroot, root)) {
               framework_populated = 1;
-              bind_framework_entries(csrc, cdst);
+              bind_framework_entries(csrc, cdst, 1);
               continue;
             }
           }
@@ -947,7 +1477,7 @@ static void setup_android_namespace(const char *root, int need_layout, const cha
         fprintf(stderr, "SDHOST=android_mount_ns|status=warning|step=sdcard|errno=%d\n", errno);
     }
   }
-  int data_ready = private_data && setup_app_data(mntroot, scope);
+  int data_ready = private_data && setup_app_data(mntroot, scope, g_bootstrap_instrumented);
   if (private_data && !data_ready)
     fprintf(stderr, "SDHOST=android_mount_ns|status=warning|step=data|errno=%d\n", errno);
   if (chdir(mntroot) != 0 || syscall(SYS_pivot_root, ".", ".") != 0) {
@@ -1167,8 +1697,10 @@ int main(int argc, char **argv) {
   char *root_sep = strrchr(root, '/');
   if (root_sep) {
     *root_sep = 0;
-    if (wants_android_mount_ns(argc, argv))
+    if (wants_android_mount_ns(argc, argv)) {
+      g_bootstrap_instrumented = has_cli_flag(argc, argv, "--instrument-request");
       setup_android_namespace(root, needs_non_halium_android_ns(), app_data_scope(argc, argv));
+    }
   }
   struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
   struct __user_cap_data_struct caps[2] = {{0}};

@@ -21,6 +21,7 @@
 - **Cross-App Intents**: `StartCrossAppIntent(...)`, `FetchCrossAppPayload(s)->(s)`, `DeliverCrossAppResult(...)`.
 - **Session Clipboard & Media Fallback**: `ClipboardPut(tsss)`, `ClipboardGet()->(tss)`, `ClipboardPutMedia(tssh)`, `ClipboardGetMedia()->(tsh)`.
 - **Media & Capabilities**: `UpdateMediaSession(...)` (MPRIS2 owner-instance tracking), `KernelCaps()->(s)`.
+- **Multi-API Policy & Runtime Slots**: `GetApiPolicy()->(s)`, `SetGlobalApiPolicy(si)->(bs)`, `SetAppApiOverride(ss)->(bs)`, `ControlRuntimeSlot(ss)->(bs)` (manager/CLI privileged; enforces host kernel eligibility, mutual exclusion across active container slots, and automatic force-stop of target apps on API override switch).
 - **Signals**: `StateChanged(s)`, `TimeZoneChanged(s)`.
 
 ## 3. Security & Identity Invariants

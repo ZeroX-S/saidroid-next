@@ -23,7 +23,9 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <string>
@@ -42,6 +44,45 @@ static void write_file(const std::string &path, const char *text) {
   ssize_t n = write(fd, text, strlen(text));
   require(n == (ssize_t)strlen(text), "write file");
   close(fd);
+}
+
+typedef int (*bind_fn_t)(int, const struct sockaddr *, socklen_t);
+
+static int try_unix_fs_bind(const std::string &sock_path, bind_fn_t fn) {
+  int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  require(s >= 0, "socket AF_UNIX");
+  struct sockaddr_un un;
+  memset(&un, 0, sizeof(un));
+  un.sun_family = AF_UNIX;
+  require(sock_path.size() < sizeof(un.sun_path), ("sun_path too long: " + sock_path).c_str());
+  memcpy(un.sun_path, sock_path.c_str(), sock_path.size() + 1);
+  (void)unlink(sock_path.c_str());
+  errno = 0;
+  int rc = fn(s, (const struct sockaddr *)&un,
+              (socklen_t)(offsetof(struct sockaddr_un, sun_path) + sock_path.size() + 1));
+  int saved = errno;
+  close(s);
+  if (rc == 0) (void)unlink(sock_path.c_str());
+  errno = saved;
+  return rc;
+}
+
+static int try_unix_abstract_bind(const std::string &name, bind_fn_t fn) {
+  int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  require(s >= 0, "socket AF_UNIX abstract");
+  struct sockaddr_un un;
+  memset(&un, 0, sizeof(un));
+  un.sun_family = AF_UNIX;
+  un.sun_path[0] = '\0';
+  require(name.size() + 1 < sizeof(un.sun_path), "abstract name too long");
+  memcpy(un.sun_path + 1, name.data(), name.size());
+  errno = 0;
+  int rc = fn(s, (const struct sockaddr *)&un,
+              (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name.size()));
+  int saved = errno;
+  close(s);
+  errno = saved;
+  return rc;
 }
 
 static int g_dtor_order[4];
@@ -146,6 +187,18 @@ int main(int argc, char **argv) {
       errno = 0;
       std::string hl = app_a_data + "/hl";
       require(link(own_file.c_str(), hl.c_str()) == -1 && errno == EACCES, "Tier1: hardlink must be EACCES");
+
+      // Shared storage (HOME/Pictures) forbids AF_UNIX socket nodes and FIFOs,
+      // while private app data and abstract AF_UNIX sockets remain allowed!
+      require(try_unix_fs_bind(pic_dir + "/probe.sock", ::bind) == -1 && errno == EACCES,
+              "Tier1: AF_UNIX bind on HOME/Pictures must fail with EACCES");
+      errno = 0;
+      require(mkfifo((pic_dir + "/probe.fifo").c_str(), 0600) == -1 && errno == EACCES,
+              "Tier1: mkfifo on HOME/Pictures must fail with EACCES");
+      require(try_unix_fs_bind(app_a_data + "/own.sock", ::bind) == 0,
+              "Tier1: AF_UNIX bind in own app data must succeed");
+      require(try_unix_abstract_bind("sd-tier1-abs-" + std::to_string(getpid()), ::bind) == 0,
+              "Tier1: abstract AF_UNIX bind must succeed");
       _exit(0);
     }
     int status = 0;
@@ -198,10 +251,13 @@ int main(int argc, char **argv) {
     auto mkdir_fn = (int (*)(const char *, mode_t))dlsym(compat, "bionic_mkdir");
     auto rmdir_fn = (int (*)(const char *))dlsym(compat, "bionic_rmdir");
     auto symlink_fn = (int (*)(const char *, const char *))dlsym(compat, "bionic_symlink");
+    auto bind_fn = (bind_fn_t)dlsym(compat, "bionic_bind");
+    auto mkfifo_fn = (int (*)(const char *, mode_t))dlsym(compat, "bionic_mkfifo");
     require(allowed_fn && check_fn && exec_allowed_fn && configure_fn && openat_fn &&
             access_fn && stat_fn && readlink_fn && bsyscall_fn && opendir_fn &&
             closedir_fn && readdir_fn && readdir64_fn && readdir_r_fn && readdir64_r_fn &&
-            scandir_fn && unlink_fn && rename_fn && mkdir_fn && rmdir_fn && symlink_fn,
+            scandir_fn && unlink_fn && rename_fn && mkdir_fn && rmdir_fn && symlink_fn &&
+            bind_fn && mkfifo_fn,
             "sandbox path symbols missing");
 
     // Simulate Zygote pre-fork probe caching enabled=0 before configure_fn is called
@@ -383,6 +439,45 @@ int main(int argc, char **argv) {
     require(check_fn("/data/data/com.example.other/files/x", 0) == 0,
             "Tier2: foreign /data/data/<other> denied");
 
+    // Shared storage forbids AF_UNIX filesystem bind() and mkfifo() in Tier 2
+    // (including via symlink from private data or via bionic_syscall), while
+    // private app data (direct or /data/data/<own> remapped) and abstract sockets succeed.
+    require(try_unix_fs_bind(pic_dir + "/t2.sock", bind_fn) == -1 && errno == EACCES,
+            "Tier2: bionic_bind on HOME/Pictures must fail with EACCES");
+    require(try_unix_fs_bind("/sdcard/Android/t2.sock", bind_fn) == -1 && errno == EACCES,
+            "Tier2: bionic_bind on /sdcard/Android must fail with EACCES");
+    std::string pic_link = app_a_data + "/escape_pic";
+    require(symlink_fn(pic_dir.c_str(), pic_link.c_str()) == 0, "Tier2: symlink escape_pic");
+    require(try_unix_fs_bind(pic_link + "/via_link.sock", bind_fn) == -1 && errno == EACCES,
+            "Tier2: bionic_bind via symlink into HOME/Pictures must fail with EACCES");
+    require(unlink_fn(pic_link.c_str()) == 0, "Tier2: unlink escape_pic");
+    errno = 0;
+    require(mkfifo_fn((pic_dir + "/t2.fifo").c_str(), 0600) == -1 && errno == EACCES,
+            "Tier2: bionic_mkfifo on HOME/Pictures must fail with EACCES");
+    {
+      int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      require(s >= 0, "Tier2: socket for bionic_syscall SYS_bind");
+      struct sockaddr_un un;
+      memset(&un, 0, sizeof(un));
+      un.sun_family = AF_UNIX;
+      std::string sp = pic_dir + "/sys.sock";
+      memcpy(un.sun_path, sp.c_str(), sp.size() + 1);
+      errno = 0;
+      long brc = bsyscall_fn(SYS_bind, (long)s, (long)(uintptr_t)&un,
+                             (long)(offsetof(struct sockaddr_un, sun_path) + sp.size() + 1));
+      int berr = errno;
+      close(s);
+      require(brc == -1 && berr == EACCES, "Tier2: bionic_syscall(SYS_bind) on Pictures must fail with EACCES");
+    }
+    require(try_unix_fs_bind(app_a_data + "/own_t2.sock", bind_fn) == 0,
+            "Tier2: bionic_bind in own app data must succeed");
+    require(try_unix_fs_bind("/data/data/com.example.a/remapped.sock", bind_fn) == 0,
+            "Tier2: bionic_bind on /data/data/<own>/... must remap and succeed");
+    require(try_unix_fs_bind("/data/data/com.example.b/foreign.sock", bind_fn) == -1 && errno == EACCES,
+            "Tier2: bionic_bind on foreign /data/data/<other>/... must fail with EACCES");
+    require(try_unix_abstract_bind("sd-tier2-abs-" + std::to_string(getpid()), bind_fn) == 0,
+            "Tier2: abstract AF_UNIX bionic_bind must succeed");
+
     // Shared accounts index: readable by all apps, writable ONLY by allowlisted GMS packages
     require(check_fn("/home/art/data/accounts/accounts.json", 0) == 1,
             "Tier2: normal app may read shared accounts index");
@@ -451,6 +546,7 @@ def main() -> None:
                 f'-I{java_home}/include', f'-I{java_home}/include/linux',
                 '-o', str(compat_so),
                 str(REPO / 'native/compat/runtime-host.c'),
+                str(REPO / 'native/compat/runtime-diagnostics.c'),
                 str(REPO / 'native/compat/runtime-vulkan-host.c'),
                 str(REPO / 'native/compat/runtime-sandbox-path.c'),
                 '-ldl', '-pthread',

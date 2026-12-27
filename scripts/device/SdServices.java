@@ -96,7 +96,7 @@ public final class SdServices {
         registerOptionalStub("gatekeeper", "android.service.gatekeeper.IGateKeeperService");
         registerOptionalStub("android.service.gatekeeper.IGateKeeperService", "android.service.gatekeeper.IGateKeeperService");
         register("fingerprint", SdFingerprintService.binder());
-        registerOptionalStub("accessibility", "android.view.accessibility.IAccessibilityManager");
+        registerAccessibilityService();
         registerOptionalStub("usb", "android.hardware.usb.IUsbManager");
         registerOptionalStub("device_policy", "android.app.admin.IDevicePolicyManager");
         registerOptionalStub("hardware_properties", "android.os.IHardwarePropertiesManager");
@@ -530,7 +530,7 @@ public final class SdServices {
                         public Object invoke(Object p, Method m, Object[] a) {
                             String n = m.getName();
                             if ("asBinder".equals(n)) return mgrBinder;
-                            if ("toString".equals(n)) return "SailDroidStub:media_session";
+                            if ("toString".equals(n)) return mgrIface.getName() + "$Stub$Proxy@" + Integer.toHexString(System.identityHashCode(p));
                             if ("hashCode".equals(n)) return Integer.valueOf(System.identityHashCode(p));
                             if ("equals".equals(n)) return Boolean.valueOf(a != null && a.length > 0 && p == a[0]);
                             if ("createSession".equals(n)) {
@@ -552,7 +552,7 @@ public final class SdServices {
                                             public Object invoke(Object cp, Method cm, Object[] ca) {
                                                 String cn = cm.getName();
                                                 if ("asBinder".equals(cn)) return ctrlBinder;
-                                                if ("toString".equals(cn)) return "SailDroidStub:ISessionController";
+                                                if ("toString".equals(cn)) return ctrlIface.getName() + "$Stub$Proxy@" + Integer.toHexString(System.identityHashCode(cp));
                                                 if ("hashCode".equals(cn)) return Integer.valueOf(System.identityHashCode(cp));
                                                 if ("equals".equals(cn)) return Boolean.valueOf(ca != null && ca.length > 0 && cp == ca[0]);
                                                 if ("getPackageName".equals(cn)) return pkg;
@@ -576,7 +576,7 @@ public final class SdServices {
                                             public Object invoke(Object sp, Method sm, Object[] sa) {
                                                 String sn = sm.getName();
                                                 if ("asBinder".equals(sn)) return sessBinder;
-                                                if ("toString".equals(sn)) return "SailDroidStub:ISession";
+                                                if ("toString".equals(sn)) return sessIface.getName() + "$Stub$Proxy@" + Integer.toHexString(System.identityHashCode(sp));
                                                 if ("hashCode".equals(sn)) return Integer.valueOf(System.identityHashCode(sp));
                                                 if ("equals".equals(sn)) return Boolean.valueOf(sa != null && sa.length > 0 && sp == sa[0]);
                                                 if ("getController".equals(sn)) return ctrlProxy;
@@ -647,6 +647,79 @@ public final class SdServices {
         }
     }
 
+    private static void registerAccessibilityService() {
+        try {
+            final String descriptor = "android.view.accessibility.IAccessibilityManager";
+            final boolean useBinderProxy = SdPackageManagerService.hasKernelBinderDriver();
+            final Binder[] holder = new Binder[1];
+            final android.view.accessibility.IAccessibilityManager.Stub stub =
+                    new android.view.accessibility.IAccessibilityManager.Stub() {
+                        @Override public IBinder asBinder() { return holder[0]; }
+                        @Override public void interrupt(int userId) {}
+                        @Override public void sendAccessibilityEvent(
+                                android.view.accessibility.AccessibilityEvent uiEvent, int userId) {}
+                        @Override public long addClient(
+                                android.view.accessibility.IAccessibilityManagerClient client, int userId) {
+                            return 0L;
+                        }
+                        @Override public List<android.accessibilityservice.AccessibilityServiceInfo>
+                                getInstalledAccessibilityServiceList(int userId) {
+                            return Collections.<android.accessibilityservice.AccessibilityServiceInfo>emptyList();
+                        }
+                        @Override public List<android.accessibilityservice.AccessibilityServiceInfo>
+                                getEnabledAccessibilityServiceList(int feedbackType, int userId) {
+                            return Collections.<android.accessibilityservice.AccessibilityServiceInfo>emptyList();
+                        }
+                        @Override public int addAccessibilityInteractionConnection(
+                                android.view.IWindow windowToken,
+                                android.view.accessibility.IAccessibilityInteractionConnection connection,
+                                String packageName, int userId) {
+                            return -1;
+                        }
+                        @Override public void removeAccessibilityInteractionConnection(
+                                android.view.IWindow windowToken) {}
+                        @Override public void setPictureInPictureActionReplacingConnection(
+                                android.view.accessibility.IAccessibilityInteractionConnection connection) {}
+                        @Override public void registerUiTestAutomationService(
+                                IBinder owner,
+                                android.accessibilityservice.IAccessibilityServiceClient client,
+                                android.accessibilityservice.AccessibilityServiceInfo info,
+                                int flags) {}
+                        @Override public void unregisterUiTestAutomationService(
+                                android.accessibilityservice.IAccessibilityServiceClient client) {}
+                        @Override public void temporaryEnableAccessibilityStateUntilKeyguardRemoved(
+                                android.content.ComponentName service, boolean touchExplorationEnabled) {}
+                        @Override public IBinder getWindowToken(int windowId, int userId) {
+                            return null;
+                        }
+                        @Override public void notifyAccessibilityButtonClicked() {}
+                        @Override public void notifyAccessibilityButtonVisibilityChanged(boolean available) {}
+                        @Override public void performAccessibilityShortcut() {}
+                        @Override public boolean sendFingerprintGesture(int fingerprintKeyCode) {
+                            return false;
+                        }
+                    };
+            Binder localBinder = new Binder() {
+                @Override public String getInterfaceDescriptor() { return descriptor; }
+                @Override public IInterface queryLocalInterface(String desc) {
+                    if (useBinderProxy) return null;
+                    return descriptor.equals(desc) ? stub : null;
+                }
+                @Override protected boolean onTransact(int code, android.os.Parcel data,
+                        android.os.Parcel reply, int flags) throws android.os.RemoteException {
+                    return stub.onTransact(code, data, reply, flags);
+                }
+            };
+            holder[0] = localBinder;
+            if (!useBinderProxy) {
+                localBinder.attachInterface(stub, descriptor);
+            }
+            register("accessibility", localBinder);
+        } catch (Throwable ignored) {
+            registerOptionalStub("accessibility", "android.view.accessibility.IAccessibilityManager");
+        }
+    }
+
     private static void registerOptionalStub(final String serviceName, final String aidlClassName) {
         try {
             final Class<?> iface = Class.forName(aidlClassName);
@@ -658,7 +731,7 @@ public final class SdServices {
                         public Object invoke(Object p, Method m, Object[] a) {
                             String n = m.getName();
                             if ("asBinder".equals(n)) return localBinder;
-                            if ("toString".equals(n)) return "SailDroidStub:" + serviceName;
+                            if ("toString".equals(n)) return aidlClassName + "$Stub$Proxy@" + Integer.toHexString(System.identityHashCode(p));
                             if ("hashCode".equals(n)) return Integer.valueOf(System.identityHashCode(p));
                             if ("equals".equals(n)) return Boolean.valueOf(a != null && a.length > 0 && p == a[0]);
                             if ("appops".equals(serviceName)) {

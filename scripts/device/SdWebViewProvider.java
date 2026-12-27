@@ -2247,8 +2247,7 @@ public final class SdWebViewProvider {
         ai.name = ai.className = "android.app.Application";
         ai.processName = "android";
         ai.uid = android.os.Process.SYSTEM_UID;
-        String root = System.getenv("ANDROID_ROOT");
-        ai.sourceDir = ai.publicSourceDir = (root != null ? root : "/system") + "/framework/framework-res.apk";
+        ai.sourceDir = ai.publicSourceDir = SdPackageManagerService.platformFrameworkApkPath();
         ai.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM | android.content.pm.ApplicationInfo.FLAG_INSTALLED;
         ai.targetSdkVersion = 28;
         ai.enabled = true;

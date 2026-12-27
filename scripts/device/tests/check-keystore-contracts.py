@@ -262,22 +262,44 @@ public final class KeystoreContractDriver {
             ecVer.update(plain);
             check(ecVer.verify(efr.output), "JCA verified ECDSA signature");
 
-            // 4b. Key Attestation v3 certificate chain for EC-256 key
+            // 4b. Default non-TEE production contract: is_hardware_backed == 0 and attestKey
+            // honestly returns KM_ERROR_UNIMPLEMENTED (-100); opt-in software attestation mode
+            // verifies the full Key Attestation v3 DER + AOSP 3-certificate chain.
+            check(ks.is_hardware_backed("EC") == 0, "software keystore must report is_hardware_backed=0");
             byte[] challenge = "saildroid-attest-challenge-2026".getBytes("UTF-8");
             KeymasterArguments attParams = new KeymasterArguments();
             attParams.addBytes(KeymasterDefs.KM_TAG_ATTESTATION_CHALLENGE, challenge);
+            check(ks.attestKey("USRPKEY_ec256", attParams, new KeymasterCertificateChain())
+                    == KeymasterDefs.KM_ERROR_UNIMPLEMENTED,
+                    "default non-TEE attestKey must return KM_ERROR_UNIMPLEMENTED (-100)");
+            check(ks.attestDeviceIds(attParams, new KeymasterCertificateChain())
+                    == KeyStore.CANNOT_ATTEST_IDS,
+                    "attestDeviceIds must return CANNOT_ATTEST_IDS");
+
+            System.setProperty("saildroid.keystore.software_attestation", "true");
             KeymasterCertificateChain chain = new KeymasterCertificateChain();
             int attRc = ks.attestKey("USRPKEY_ec256", attParams, chain);
-            check(attRc == KeyStore.NO_ERROR, "attestKey rc=" + attRc);
+            check(attRc == KeyStore.NO_ERROR, "opt-in software attestKey rc=" + attRc);
             List<byte[]> rawCerts = chain.getCertificates();
-            check(rawCerts != null && rawCerts.size() >= 2,
-                    "attestKey returned >=2 certs: " + (rawCerts == null ? 0 : rawCerts.size()));
+            check(rawCerts != null && rawCerts.size() == 3,
+                    "attestKey returned 3-cert AOSP chain: " + (rawCerts == null ? 0 : rawCerts.size()));
             CertificateFactory cf = CertificateFactory.getInstance("X.509");
             X509Certificate leafCert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(rawCerts.get(0)));
-            X509Certificate caCert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(rawCerts.get(1)));
-            leafCert.verify(caCert.getPublicKey());
+            X509Certificate interCert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(rawCerts.get(1)));
+            X509Certificate rootCert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(rawCerts.get(2)));
+            leafCert.verify(interCert.getPublicKey());
+            interCert.verify(rootCert.getPublicKey());
+            rootCert.verify(rootCert.getPublicKey());
+            check(interCert.getSubjectX500Principal().getName().contains("Android Keystore Software Attestation Intermediate"),
+                    "EC intermediate subject: " + interCert.getSubjectX500Principal());
+            check(rootCert.getSubjectX500Principal().getName().contains("Android Keystore Software Attestation Root"),
+                    "EC root subject: " + rootCert.getSubjectX500Principal());
             byte[] attExt = leafCert.getExtensionValue("1.3.6.1.4.1.11129.2.1.17");
             check(attExt != null && attExt.length > challenge.length, "Key Attestation v3 OID present on leaf cert");
+            check(leafCert.getKeyUsage() != null && leafCert.getKeyUsage()[0],
+                    "Attested signing leaf must carry digitalSignature KeyUsage");
+            check(containsSubarray(attExt, new byte[]{(byte) 0xaa, 0x03, 0x02, 0x01, 0x01}),
+                    "EC-256 attestation record must embed [10] ecCurve = P_256 (1)");
             boolean foundChallenge = false;
             for (int i = 0; i <= attExt.length - challenge.length; i++) {
                 boolean match = true;
@@ -287,6 +309,14 @@ public final class KeystoreContractDriver {
                 if (match) { foundChallenge = true; break; }
             }
             check(foundChallenge, "Attestation extension embeds exact KM_TAG_ATTESTATION_CHALLENGE");
+
+            // Device ID attestation must honestly return CANNOT_ATTEST_IDS (-66) on software Keymaster
+            KeymasterArguments idAttParams = new KeymasterArguments();
+            idAttParams.addBytes(KeymasterDefs.KM_TAG_ATTESTATION_CHALLENGE, challenge);
+            idAttParams.addBytes(KeymasterDefs.KM_BYTES | 710, "google".getBytes("UTF-8"));
+            check(ks.attestKey("USRPKEY_ec256", idAttParams, new KeymasterCertificateChain())
+                    == KeyStore.CANNOT_ATTEST_IDS,
+                    "Device ID attestation must return CANNOT_ATTEST_IDS");
 
             // 5. RSA-2048 sign + export pubkey + JCA verify
             KeymasterArguments rsaArgs = new KeymasterArguments();
@@ -319,6 +349,21 @@ public final class KeystoreContractDriver {
             rsaVer.update(plain);
             check(rsaVer.verify(rfr.output), "JCA verified RSA signature");
 
+            KeymasterCertificateChain rsaChain = new KeymasterCertificateChain();
+            check(ks.attestKey("USRPKEY_rsa2048", attParams, rsaChain) == KeyStore.NO_ERROR,
+                    "RSA attestKey rc");
+            check(rsaChain.getCertificates().size() == 3, "RSA attestKey 3-cert AOSP chain");
+            X509Certificate rsaLeaf = (X509Certificate) cf.generateCertificate(
+                    new ByteArrayInputStream(rsaChain.getCertificates().get(0)));
+            X509Certificate rsaInter = (X509Certificate) cf.generateCertificate(
+                    new ByteArrayInputStream(rsaChain.getCertificates().get(1)));
+            X509Certificate rsaRoot = (X509Certificate) cf.generateCertificate(
+                    new ByteArrayInputStream(rsaChain.getCertificates().get(2)));
+            rsaLeaf.verify(rsaInter.getPublicKey());
+            rsaInter.verify(rsaRoot.getPublicKey());
+            rsaRoot.verify(rsaRoot.getPublicKey());
+            System.clearProperty("saildroid.keystore.software_attestation");
+
             // Check list("USRPKEY_") contains all 4 keys stripped of prefix
             HashSet<String> keys = new HashSet<String>(Arrays.asList(ks.list("USRPKEY_", KeyStore.UID_SELF)));
             check(keys.contains("aes_gcm") && keys.contains("hmac") && keys.contains("ec256") && keys.contains("rsa2048"),
@@ -333,7 +378,42 @@ public final class KeystoreContractDriver {
             check(ks.del("USRCERT_alpha", KeyStore.UID_SELF) == KeyStore.NO_ERROR, "del cert");
             check(ks.exist("USRCERT_alpha", KeyStore.UID_SELF) == KeyStore.KEY_NOT_FOUND, "deleted cert gone");
             System.out.println("KEYSTORE_PHASE2=PASS");
+        } else if ("attest-pkg".equals(mode)) {
+            KeymasterArguments attParams = new KeymasterArguments();
+            attParams.addBytes(KeymasterDefs.KM_TAG_ATTESTATION_CHALLENGE, "pkg-attest".getBytes("UTF-8"));
+            KeymasterCertificateChain chain = new KeymasterCertificateChain();
+            int attRc = ks.attestKey("USRPKEY_ec256", attParams, chain);
+            check(attRc == KeyStore.NO_ERROR, "attestKey pkg rc=" + attRc);
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            X509Certificate leafCert = (X509Certificate) cf.generateCertificate(
+                    new ByteArrayInputStream(chain.getCertificates().get(0)));
+            byte[] attExt = leafCert.getExtensionValue("1.3.6.1.4.1.11129.2.1.17");
+            check(attExt != null && attExt.length > 64, "Attestation extension present");
+            byte[] expectedCert = "TEST-X509-SIGNING-CERTIFICATE-DER-PAYLOAD".getBytes("UTF-8");
+            byte[] expectedDigest = java.security.MessageDigest.getInstance("SHA-256").digest(expectedCert);
+            byte[] wrongPkgDigest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest("com.example.attested".getBytes("UTF-8"));
+            byte[] expectedVerTlv = new byte[]{0x02, 0x03, 0x01, 0x23, (byte) 0xec}; // INTEGER 74732
+            check(containsSubarray(attExt, expectedVerTlv),
+                    "AttestationApplicationId must embed real PackageInfo.versionCode (74732)");
+            check(containsSubarray(attExt, expectedDigest),
+                    "AttestationApplicationId must embed SHA-256(Signature.toByteArray())");
+            check(!containsSubarray(attExt, wrongPkgDigest),
+                    "AttestationApplicationId must NOT hash packageName string as signature digest");
+            System.out.println("KEYSTORE_PHASE3_PKG_ATTEST=PASS");
         }
+    }
+
+    private static boolean containsSubarray(byte[] haystack, byte[] needle) {
+        if (haystack == null || needle == null || haystack.length < needle.length) return false;
+        for (int i = 0; i <= haystack.length - needle.length; i++) {
+            boolean match = true;
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
     }
 }
 '''
@@ -424,7 +504,49 @@ def main() -> None:
                 'KeystoreContractDriver', mode,
             ], check=True)
 
-    print('KEYSTORE_CONTRACTS=PASS|aes_gcm=ok|hmac_sha256=ok|ec256=ok|attest_v3=ok|rsa2048=ok|persist=ok')
+        pkg_shim_src = work / 'pkg-shim'
+        pkg_shim_cls = work / 'pkg-shim-classes'
+        pkg_shim_src.mkdir()
+        pkg_shim_cls.mkdir()
+        (pkg_shim_src / 'SdApkPackage.java').write_text(
+            'import android.content.pm.PackageInfo;\n'
+            'import android.content.pm.PackageManager;\n'
+            'import android.content.pm.Signature;\n'
+            'public final class SdApkPackage {\n'
+            '    public static final String DATA = "/tmp";\n'
+            '    public static PackageInfo packageInfo(int flags) {\n'
+            '        PackageInfo pi = new PackageInfo();\n'
+            '        pi.packageName = "com.example.attested";\n'
+            '        pi.versionCode = 74732;\n'
+            '        if ((flags & PackageManager.GET_SIGNATURES) != 0) {\n'
+            '            try {\n'
+            '                pi.signatures = new Signature[]{\n'
+            '                    new Signature("TEST-X509-SIGNING-CERTIFICATE-DER-PAYLOAD".getBytes("UTF-8"))\n'
+            '                };\n'
+            '            } catch (Exception e) { throw new RuntimeException(e); }\n'
+            '        }\n'
+            '        return pi;\n'
+            '    }\n'
+            '}\n',
+            encoding='utf-8',
+        )
+        subprocess.run([
+            str(java_bin / 'javac'), '--release', '8', '-cp', str(args.framework),
+            '-d', str(pkg_shim_cls),
+            str(pkg_shim_src / 'SdApkPackage.java'),
+        ], check=True)
+        attest_cp = os.pathsep.join([str(test_cls), str(pkg_shim_cls), str(shim_cls), str(ks_cls), str(args.framework)])
+        subprocess.run([
+            str(java_bin / 'java'),
+            f'-Dsaidroid.keystore.library={so_path}',
+            f'-Dsaidroid.keystore.dir={ks_dir}',
+            '-Dsaidroid.package=com.example.attested',
+            '-Dsaildroid.keystore.software_attestation=true',
+            '-cp', attest_cp,
+            'KeystoreContractDriver', 'attest-pkg',
+        ], check=True)
+
+    print('KEYSTORE_CONTRACTS=PASS|aes_gcm=ok|hmac_sha256=ok|ec256=ok|attest_v3=ok|attest_pkg_sig=ok|rsa2048=ok|persist=ok')
 
 
 if __name__ == '__main__':

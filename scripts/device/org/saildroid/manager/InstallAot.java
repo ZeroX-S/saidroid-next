@@ -56,7 +56,15 @@ final class InstallAot {
         }
         JSONObject runtime = readJson(runtimeFile(root, "runtime.json"));
         JSONObject image = runtime.optJSONObject("boot_image");
-        if (runtime.getInt("api") != 28 || image == null) {
+        int runtimeApi = runtime.optInt("api", 28);
+        int effectiveApi = resolveEffectiveApiForPackage(pkg.packageName, runtimeApi);
+        if (effectiveApi != 28) {
+            return new JSONObject()
+                    .put("status", "container-managed")
+                    .put("apiLevel", effectiveApi)
+                    .put("reason", "container-artd");
+        }
+        if (runtimeApi != 28 || image == null) {
             return outcome(pkg.packageName, "skipped", "boot-image-unavailable");
         }
 
@@ -185,6 +193,7 @@ final class InstallAot {
             File vdex = new File(cache, "base.vdex");
             File log = new File(scratch, "compiler.log");
 
+            String guestDexLocation = "/data/app/" + pkg.packageName + "-1/base.apk";
             List<String> command = new ArrayList<String>();
             if (new File("/usr/bin/nice").canExecute()) {
                 command.addAll(Arrays.asList("/usr/bin/nice", "-n", "12"));
@@ -199,7 +208,7 @@ final class InstallAot {
                     "--runtime-arg", "-Xbootclasspath:" + String.join(":", boot),
                     "--runtime-arg", "-Xbootclasspath-locations:" + String.join(":", locations),
                     "--dex-file=" + apk.getPath(),
-                    "--dex-location=" + apk.getPath(),
+                    "--dex-location=" + guestDexLocation,
                     "--oat-file=" + odex.getPath(),
                     "--class-loader-context=" + context,
                     "--stored-class-loader-context=" + context));
@@ -299,6 +308,7 @@ final class InstallAot {
                     + "|heap_mb=" + heapMb + "|compiler=saildroid-installer");
             return new JSONObject()
                     .put("status", "ready")
+                    .put("apiLevel", 28)
                     .put("filter", filter)
                     .put("threads", threads)
                     .put("heapMb", heapMb)
@@ -326,6 +336,23 @@ final class InstallAot {
                     System.err.println("INSTALLER_AOT_CLEANUP=failed|package=" + pkg.packageName);
                 }
             }
+        }
+    }
+
+    private static int resolveEffectiveApiForPackage(String packageName, int fallbackApi) {
+        try {
+            String raw = NativeHost.apiPolicySafe();
+            if (raw == null || raw.isEmpty()) return fallbackApi;
+            JSONObject pol = new JSONObject(raw);
+            JSONObject perApp = pol.optJSONObject("per_app");
+            if (perApp != null && perApp.has(packageName)) {
+                int ov = perApp.optInt(packageName, fallbackApi);
+                if (ov == 28 || ov == 33 || ov == 35) return ov;
+            }
+            int eff = pol.optInt("effective_global_api", fallbackApi);
+            return (eff == 28 || eff == 33 || eff == 35) ? eff : fallbackApi;
+        } catch (Throwable ignored) {
+            return fallbackApi;
         }
     }
 
@@ -506,13 +533,14 @@ final class InstallAot {
         }
         String packageName = record.getString("package");
         String apkHash = record.getString("apkSha256");
+        String guestDexLocation = "/data/app/" + packageName + "-1/base.apk";
         String compilerBinRel = new File(root, "compiler/libexec/dex2oat").isFile()
                 ? "compiler/libexec/dex2oat" : "compiler/bin/dex2oat";
         JSONObject identity = new JSONObject()
                 .put("schema", "saildroid-app-aot-key-v1")
                 .put("package", packageName)
                 .put("apk_sha256", apkHash)
-                .put("dex_location", apk.getPath())
+                .put("dex_location", guestDexLocation)
                 .put("boot_order", new JSONArray(bootOrder))
                 .put("logical_boot_locations", new JSONArray(locations))
                 .put("inputs", hashes)

@@ -20,12 +20,13 @@ import org.json.JSONObject;
 
 /** Bridges external URLs, Android Settings, Sailfish Share, and cross-app Intents. */
 public final class SdExternalIntents {
-    public static final String PACKAGE = "org.saildroid.external";
-    public static final String URL_CLASS = SdExternalIntents.class.getName() + "$Browser";
-    public static final String SETTINGS_CLASS = SdExternalIntents.class.getName() + "$Settings";
-    public static final String SHARE_CLASS = SdExternalIntents.class.getName() + "$Share";
-    public static final String INSTALLER_CLASS = SdExternalIntents.class.getName() + "$PackageInstaller";
-    public static final String FILE_VIEW_CLASS = SdExternalIntents.class.getName() + "$FileViewer";
+    public static final String PACKAGE = "android";
+    public static final String URL_CLASS = "com.android.internal.app.IntentForwarderActivity$Browser";
+    public static final String SETTINGS_CLASS = "com.android.internal.app.IntentForwarderActivity$Settings";
+    public static final String SHARE_CLASS = "com.android.internal.app.ChooserActivity";
+    public static final String INSTALLER_CLASS = "com.android.internal.app.InstallPackageActivity";
+    public static final String FILE_VIEW_CLASS = "com.android.internal.app.IntentForwarderActivity$View";
+    public static final String HOME_CLASS = "com.android.internal.app.ResolverActivity";
     private static final String APK_MIME = "application/vnd.android.package-archive";
     private static final long MAX_STAGED_FILE_BYTES = 64L * 1024L * 1024L;
     private static final long MAX_STAGED_APK_BYTES = 2L * 1024L * 1024L * 1024L;
@@ -313,12 +314,35 @@ public final class SdExternalIntents {
                 || isViewLocalFileIntent(intent, intent != null ? intent.getType() : null);
     }
 
+    public static boolean isHomeIntent(Intent raw) {
+        if (raw == null || !Intent.ACTION_MAIN.equals(raw.getAction())) return false;
+        if (!raw.hasCategory(Intent.CATEGORY_HOME)) return false;
+        ComponentName cn = raw.getComponent();
+        if (cn != null) {
+            return PACKAGE.equals(cn.getPackageName()) && HOME_CLASS.equals(cn.getClassName());
+        }
+        String pkg = raw.getPackage();
+        return pkg == null || pkg.isEmpty() || PACKAGE.equals(pkg);
+    }
+
     public static ActivityInfo activityInfo(String className, String label) {
+        android.content.pm.ApplicationInfo sysApp = new android.content.pm.ApplicationInfo();
+        sysApp.packageName = PACKAGE;
+        sysApp.name = sysApp.className = "android.app.Application";
+        sysApp.processName = PACKAGE;
+        sysApp.uid = android.os.Process.SYSTEM_UID;
+        String root = System.getenv("ANDROID_ROOT");
+        sysApp.sourceDir = sysApp.publicSourceDir =
+                (root != null && !root.isEmpty() ? root : "/system") + "/framework/framework-res.apk";
+        sysApp.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM
+                | android.content.pm.ApplicationInfo.FLAG_INSTALLED;
+        sysApp.targetSdkVersion = 28;
+        sysApp.enabled = true;
         ActivityInfo info = new ActivityInfo();
         info.packageName = PACKAGE;
         info.name = className;
-        info.processName = SdApkPackage.processName();
-        info.applicationInfo = SdApkPackage.applicationInfo();
+        info.processName = PACKAGE;
+        info.applicationInfo = sysApp;
         info.nonLocalizedLabel = label;
         info.enabled = true;
         info.exported = true;
@@ -326,6 +350,13 @@ public final class SdExternalIntents {
     }
 
     public static ResolveInfo resolve(Intent intent, String type) {
+        if (isHomeIntent(intent)) {
+            ResolveInfo info = new ResolveInfo();
+            info.activityInfo = activityInfo(HOME_CLASS, "Android System");
+            info.isDefault = true;
+            info.match = IntentFilter.MATCH_CATEGORY_EMPTY;
+            return info;
+        }
         if (isInstallPackageIntent(intent, type)) {
             ResolveInfo info = new ResolveInfo();
             info.activityInfo = activityInfo(INSTALLER_CLASS, "SailDroid 应用安装器");

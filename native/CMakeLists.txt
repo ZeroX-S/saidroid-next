@@ -71,6 +71,7 @@ pkg_check_modules(GIO_UNIX REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
 pkg_check_modules(LIBPULSE REQUIRED IMPORTED_TARGET libpulse)
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
 pkg_check_modules(LIBCRYPTO REQUIRED IMPORTED_TARGET libcrypto)
+pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
 
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 pkg_get_variable(WAYLAND_PROTOCOLS_DATADIR wayland-protocols pkgdatadir)
@@ -639,8 +640,9 @@ if(SD_BUILD_QT_HELPERS)
     add_custom_command(
       OUTPUT "${SD_WEBVIEWD_MOC}"
       COMMAND "${QT5_MOC}" "${SD_WEBVIEWD_SRC}" -o "${SD_WEBVIEWD_MOC}"
+      COMMAND sed -i "s/^       8,       \\/\\/ revision/       7,       \\/\\/ revision/" "${SD_WEBVIEWD_MOC}"
       DEPENDS "${SD_WEBVIEWD_SRC}"
-      COMMENT "Generating sdwebviewd.moc"
+      COMMENT "Generating Qt 5.6-compatible sdwebviewd.moc"
       VERBATIM
     )
     add_executable(sdwebviewd
@@ -698,3 +700,71 @@ if(SD_BUILD_QT_HELPERS)
     message(STATUS "Skipping saildroid-permission-broker (Qt5DBus or moc not found)")
   endif()
 endif()
+
+# ---------------------------------------------------------------------------
+# 18-22. Zero-script native CLI, setup, binder, permissions & compiler wrapper
+# ---------------------------------------------------------------------------
+add_executable(dex2oat-wrapper
+  "${CMAKE_CURRENT_SOURCE_DIR}/commands/dex2oat-wrapper.c"
+)
+set_target_properties(dex2oat-wrapper PROPERTIES
+  C_STANDARD 11
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(dex2oat-wrapper PRIVATE -O2 -Wall -Wextra -Werror=return-type)
+
+add_executable(saildroid-binder-setup
+  "${CMAKE_CURRENT_SOURCE_DIR}/commands/saildroid-binder-setup.cpp"
+)
+set_target_properties(saildroid-binder-setup PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_compile_options(saildroid-binder-setup PRIVATE -O2 -Wall -Wextra -Werror=return-type)
+target_link_libraries(saildroid-binder-setup PRIVATE PkgConfig::GIO_UNIX)
+
+add_executable(saildroid-permissions
+  "${CMAKE_CURRENT_SOURCE_DIR}/permissions/saildroid-permissions-cli.cpp"
+)
+set_target_properties(saildroid-permissions PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_compile_options(saildroid-permissions PRIVATE -O2 -Wall -Wextra -Werror=return-type)
+target_link_libraries(saildroid-permissions PRIVATE PkgConfig::GIO_UNIX PkgConfig::LIBCRYPTO)
+
+add_executable(saildroid-setup
+  "${CMAKE_CURRENT_SOURCE_DIR}/commands/saildroid-setup.cpp"
+)
+set_target_properties(saildroid-setup PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_compile_options(saildroid-setup PRIVATE -O2 -Wall -Wextra -Werror=return-type)
+target_link_libraries(saildroid-setup PRIVATE PkgConfig::GIO_UNIX PkgConfig::LIBCRYPTO)
+
+add_executable(saildroidctl
+  "${CMAKE_CURRENT_SOURCE_DIR}/commands/saildroidctl.cpp"
+)
+set_target_properties(saildroidctl PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_compile_options(saildroidctl PRIVATE -O2 -Wall -Wextra -Werror=return-type)
+target_link_libraries(saildroidctl PRIVATE PkgConfig::GIO_UNIX PkgConfig::ZLIB)
+
+add_executable(saildroid-containerd
+  "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-containerd.cpp"
+)
+set_target_properties(saildroid-containerd PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_EXTENSIONS OFF
+)
+target_compile_options(saildroid-containerd PRIVATE -O2 -Wall -Wextra -Werror=return-type)
+target_link_libraries(saildroid-containerd PRIVATE Threads::Threads)

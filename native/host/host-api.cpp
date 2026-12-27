@@ -1,3 +1,4 @@
+#include "host-api-policy.hpp"
 #include "host-common.hpp"
 #include "kernel-caps.hpp"
 #include <atomic>
@@ -897,6 +898,93 @@ Java_org_saildroid_host_HostApi_kernelCaps(JNIEnv *e, jclass) {
     if (json.empty())
       json = sd_kernel_caps().to_json().dump();
     return e->NewStringUTF(json.c_str());
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_getApiPolicy(JNIEnv *e, jclass) {
+  try {
+    std::string json;
+    try {
+      auto c = session();
+      auto v = call(c, "GetApiPolicy", nullptr, G_VARIANT_TYPE("(s)"));
+      const char *s = "";
+      g_variant_get(v, "(&s)", &s);
+      json = s ? s : "";
+      g_variant_unref(v);
+      g_object_unref(c);
+    } catch (...) {
+      auto kc = saildroid::sfos::probe_kernel_caps();
+      auto slots = saildroid::policy::discover_slots(kc);
+      auto pol = saildroid::policy::load_api_policy();
+      json = saildroid::policy::build_policy_snapshot_json(kc, pol, slots).dump();
+    }
+    return e->NewStringUTF(json.c_str());
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_setGlobalApiPolicy(JNIEnv *e, jclass, jstring jmode, jint api) {
+  try {
+    std::string mode = text(e, jmode);
+    auto c = session();
+    auto v = call(c, "SetGlobalApiPolicy", g_variant_new("(si)", mode.c_str(), api),
+                  G_VARIANT_TYPE("(bs)"));
+    gboolean ok = FALSE;
+    const char *detail = "";
+    g_variant_get(v, "(b&s)", &ok, &detail);
+    Json res = {{"ok", ok == TRUE}, {"detail", detail ? detail : ""}};
+    g_variant_unref(v);
+    g_object_unref(c);
+    return e->NewStringUTF(res.dump().c_str());
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_setAppApiOverride(JNIEnv *e, jclass, jstring jpkg, jstring jov) {
+  try {
+    std::string pkg = text(e, jpkg);
+    std::string ov = text(e, jov);
+    auto c = session();
+    auto v = call(c, "SetAppApiOverride", g_variant_new("(ss)", pkg.c_str(), ov.c_str()),
+                  G_VARIANT_TYPE("(bs)"));
+    gboolean ok = FALSE;
+    const char *detail = "";
+    g_variant_get(v, "(b&s)", &ok, &detail);
+    Json res = {{"ok", ok == TRUE}, {"detail", detail ? detail : ""}};
+    g_variant_unref(v);
+    g_object_unref(c);
+    return e->NewStringUTF(res.dump().c_str());
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_controlRuntimeSlot(JNIEnv *e, jclass, jstring jslot, jstring jact) {
+  try {
+    std::string slot = text(e, jslot);
+    std::string act = text(e, jact);
+    auto c = session();
+    auto v = call(c, "ControlRuntimeSlot", g_variant_new("(ss)", slot.c_str(), act.c_str()),
+                  G_VARIANT_TYPE("(bs)"));
+    gboolean ok = FALSE;
+    const char *detail = "";
+    g_variant_get(v, "(b&s)", &ok, &detail);
+    Json res = {{"ok", ok == TRUE}, {"detail", detail ? detail : ""}};
+    g_variant_unref(v);
+    g_object_unref(c);
+    return e->NewStringUTF(res.dump().c_str());
   } catch (const std::exception &ex) {
     error(e, ex);
     return nullptr;

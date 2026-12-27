@@ -363,6 +363,147 @@ public final class SdRuntime {
         }
     }
 
+    private static long readPositiveSysfsLong(java.io.File file) {
+        if (file == null || !file.isFile() || !file.canRead()) return -1L;
+        try {
+            String raw = new String(java.nio.file.Files.readAllBytes(file.toPath()),
+                    java.nio.charset.StandardCharsets.US_ASCII).trim();
+            if (raw.isEmpty()) return -1L;
+            long val = Long.parseLong(raw);
+            return val > 0L ? val : -1L;
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    private static double detectHardwareBatteryCapacityMah() {
+        java.io.File root = new java.io.File("/sys/class/power_supply");
+        java.io.File[] entries = root.isDirectory() ? root.listFiles() : null;
+        if (entries == null) return -1.0;
+        double bestMah = -1.0;
+        for (java.io.File dir : entries) {
+            if (dir == null || !dir.isDirectory()) continue;
+            java.io.File typeFile = new java.io.File(dir, "type");
+            try {
+                if (!typeFile.isFile()) continue;
+                String type = new String(java.nio.file.Files.readAllBytes(typeFile.toPath()),
+                        java.nio.charset.StandardCharsets.US_ASCII).trim();
+                if (!"Battery".equalsIgnoreCase(type)) continue;
+            } catch (Throwable ignored) {
+                continue;
+            }
+            long charge = readPositiveSysfsLong(new java.io.File(dir, "charge_full_design"));
+            if (charge <= 0L) charge = readPositiveSysfsLong(new java.io.File(dir, "charge_full"));
+            double mah = -1.0;
+            if (charge >= 100_000L) {
+                mah = Math.round(charge / 1000.0);
+            } else if (charge > 1000L && charge <= 50_000L) {
+                mah = (double) charge;
+            } else {
+                long energy = readPositiveSysfsLong(new java.io.File(dir, "energy_full_design"));
+                if (energy <= 0L) energy = readPositiveSysfsLong(new java.io.File(dir, "energy_full"));
+                if (energy >= 1_000_000L) {
+                    long uv = readPositiveSysfsLong(new java.io.File(dir, "voltage_min_design"));
+                    if (uv <= 0L) uv = readPositiveSysfsLong(new java.io.File(dir, "voltage_now"));
+                    double volts = (uv >= 2_500_000L && uv <= 20_000_000L) ? (uv / 1_000_000.0) : 3.85;
+                    mah = Math.round((energy / 1000.0) / volts);
+                }
+            }
+            if (mah > 1000.0 && mah <= 50_000.0 && mah > bestMah) {
+                bestMah = mah;
+            }
+        }
+        return bestMah;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void seedHardwarePowerProfile(ActivityThread thread) {
+        try {
+            double mah = detectHardwareBatteryCapacityMah();
+            if (!(mah > 1000.0 && mah <= 50_000.0)) return;
+            android.content.Context sysCtx = thread.getSystemContext();
+            if (sysCtx == null) return;
+            Class<?> ppClass = Class.forName("com.android.internal.os.PowerProfile");
+            ppClass.getConstructor(android.content.Context.class).newInstance(sysCtx);
+            Field mapField = ppClass.getDeclaredField("sPowerItemMap");
+            mapField.setAccessible(true);
+            Object rawMap = mapField.get(null);
+            if (rawMap instanceof java.util.Map) {
+                ((java.util.Map<String, Double>) rawMap).put("battery.capacity", Double.valueOf(mah));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isHostPrivateLibDir(String p) {
+        if (p == null || p.isEmpty()) return true;
+        return p.startsWith("/opt/saildroid") || p.startsWith("/home/art");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void sanitizeJavaLibraryPath() {
+        if ("org.saildroid.manager".equals(SdApkPackage.NAME)) return;
+        final String[] stdDirs = {"/system/lib64", "/vendor/lib64", "/odm/lib64", "/product/lib64"};
+        System.setProperty("java.library.path", "/system/lib64:/vendor/lib64:/odm/lib64:/product/lib64");
+        try {
+            ClassLoader sysLoader = ClassLoader.getSystemClassLoader();
+            if (!(sysLoader instanceof dalvik.system.BaseDexClassLoader)) return;
+            Field pathListField = dalvik.system.BaseDexClassLoader.class.getDeclaredField("pathList");
+            pathListField.setAccessible(true);
+            Object pathList = pathListField.get(sysLoader);
+            if (pathList == null) return;
+            Class<?> plClass = pathList.getClass();
+            ArrayList<java.io.File> cleanSys = new ArrayList<java.io.File>(stdDirs.length);
+            for (String d : stdDirs) cleanSys.add(new java.io.File(d));
+            try {
+                Field sysField = plClass.getDeclaredField("systemNativeLibraryDirectories");
+                sysField.setAccessible(true);
+                sysField.set(pathList, cleanSys);
+            } catch (NoSuchFieldException ignored) {
+            }
+            try {
+                Field natField = plClass.getDeclaredField("nativeLibraryDirectories");
+                natField.setAccessible(true);
+                Object rawNat = natField.get(pathList);
+                if (rawNat instanceof java.util.List) {
+                    ArrayList<java.io.File> filtered = new ArrayList<java.io.File>();
+                    for (Object item : (java.util.List<?>) rawNat) {
+                        if (item instanceof java.io.File && !isHostPrivateLibDir(((java.io.File) item).getPath())) {
+                            filtered.add((java.io.File) item);
+                        }
+                    }
+                    natField.set(pathList, filtered);
+                }
+            } catch (NoSuchFieldException ignored) {
+            }
+            try {
+                Field elemField = plClass.getDeclaredField("nativeLibraryPathElements");
+                elemField.setAccessible(true);
+                Object rawElems = elemField.get(pathList);
+                if (rawElems instanceof Object[]) {
+                    Object[] arr = (Object[]) rawElems;
+                    ArrayList<Object> kept = new ArrayList<Object>(arr.length);
+                    Field pField = null;
+                    for (Object el : arr) {
+                        if (el == null) continue;
+                        if (pField == null) {
+                            pField = el.getClass().getDeclaredField("path");
+                            pField.setAccessible(true);
+                        }
+                        Object fObj = pField.get(el);
+                        String p = (fObj instanceof java.io.File) ? ((java.io.File) fObj).getPath() : null;
+                        if (p == null || !isHostPrivateLibDir(p)) kept.add(el);
+                    }
+                    Object newArr = java.lang.reflect.Array.newInstance(arr.getClass().getComponentType(), kept.size());
+                    for (int i = 0; i < kept.size(); i++) java.lang.reflect.Array.set(newArr, i, kept.get(i));
+                    elemField.set(pathList, newArr);
+                }
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void installJavaPathSandbox() {
         if (javaPathSandboxInstalled) return;
         if ("org.saildroid.manager".equals(SdApkPackage.NAME)) return;
@@ -423,7 +564,7 @@ public final class SdRuntime {
             SdStartup.phase("framework_start");initializeFramework(true,headlessBackground,true);SdStartup.phase("framework_ready");
             if(!headlessBackground)SdAudio.install();
             else SdAudio.installCore();
-            SdServices.installAll();SdKeystoreService.installProvider();Looper.prepareMainLooper();SdStartup.phase("services_ready");
+            SdServices.installAll();SdKeystoreService.installProvider();sanitizeJavaLibraryPath();Looper.prepareMainLooper();SdStartup.phase("services_ready");
             SdStartup.phase("apk_metadata_start");
             ApplicationInfo initialApp=SdApkPackage.applicationInfo();
             int targetSdk=initialApp.targetSdkVersion;
@@ -475,6 +616,7 @@ public final class SdRuntime {
             android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();metrics.setToDefaults();
             metrics.widthPixels=SdDisplayShim.WIDTH;metrics.heightPixels=SdDisplayShim.HEIGHT;metrics.densityDpi=SdDisplayShim.DENSITY;metrics.density=metrics.scaledDensity=SdDisplayShim.DENSITY/160f;metrics.xdpi=metrics.ydpi=SdDisplayShim.DENSITY;
             android.content.res.Resources.getSystem().updateConfiguration(hostConfiguration,metrics);
+            seedHardwarePowerProfile(thread);
             ApplicationInfo app=SdApkPackage.applicationInfo();SdServices.bindApplication(app);
             SdPackageCommand.publish();
             registerJitProfileIfAvailable(app);
@@ -507,14 +649,23 @@ public final class SdRuntime {
             if(serviceProcess||headlessMain){if(!SdKernelServices.enabled())throw new IllegalStateException("Secondary service process requires private Binder");SdRuntimeControl.start();}
             if(SdKernelServices.enabled())SdServiceEndpoint.publish();
             Field core=ActivityThread.class.getDeclaredField("mCoreSettings");core.setAccessible(true);core.set(thread,new Bundle());
+            boolean preQueueMainActivity=!serviceProcess&&!headlessMain&&!SdInstrumentation.requested();
+            if(preQueueMainActivity){
+                SdIntentRegistry.refreshIfStaleAsync();
+                if(!SdExternalIntents.consumeEarlyCrossAppIntents()){
+                    SdActivityHost.launchMainActivity(app.sourceDir);
+                }
+            }
             Method bind=ActivityThread.class.getDeclaredMethod("handleBindApplication",binding);bind.setAccessible(true);SdStartup.phase("application_bind_start");bind.invoke(thread,data);SdStartup.phase("application_bind_ready");
             SdWebViewProvider.installAfterApplicationBind();
             System.err.println("SDRUNTIME=application_ready|package="+app.packageName);
             if(serviceProcess||headlessMain){org.saildroid.host.HostApi.ready();System.err.println("SDRUNTIME=service_process_ready|process="+SdApkPackage.processName()+"|pid="+android.os.Process.myPid()+"|headless_main="+headlessMain);Looper.loop();return;}
             if(SdInstrumentation.requested()){org.saildroid.host.HostApi.ready();System.err.println("SDINSTRUMENTATION=running|target="+app.packageName);Looper.loop();return;}
-            SdIntentRegistry.refreshIfStaleAsync();
-            if(!SdExternalIntents.consumeEarlyCrossAppIntents()){
-                SdActivityHost.launchMainActivity(app.sourceDir);
+            if(!preQueueMainActivity){
+                SdIntentRegistry.refreshIfStaleAsync();
+                if(!SdExternalIntents.consumeEarlyCrossAppIntents()){
+                    SdActivityHost.launchMainActivity(app.sourceDir);
+                }
             }
             System.err.println("SDRUNTIME=activity_queued|package="+app.packageName);
             final String capture=System.getProperty("saidroid.capture.path");

@@ -383,6 +383,24 @@ with fixture() as host:
  check_identity(odm)
  reader({'vendor.': vendor[:-1], 'odm.': odm[:-2], '': product})
  check_identity(product)
+ # Post-API-28 vendor generation synthesizes an API-28 guest identity unless overridden.
+ post_props = {'ro.product.vendor.' + field: value for field, value in zip(fields, vendor)}
+ post_props['ro.product.first_api_level'] = '33'
+ cli.write_text('#!/usr/bin/python3\nimport sys\nprint(' + repr(post_props) + '.get(sys.argv[1], ""))\n')
+ cli.chmod(0o755)
+ soc.write_text('Board based on Chipset Vendor, Inc SOC9000\n')
+ check_identity(('Google', 'google', device[:1].upper() + device[1:], device, device))
+ assert 'ro.board.platform=soc9000' in sp.read_text() and 'ro.hardware=soc9000' in vp.read_text()
+ soc.write_text('SAMPLE\n')
+ override_tuple = (token(), token(), token(), token(), token())
+ id_prop = host.path('/opt/saildroid/device-props/identity.prop')
+ id_prop.write_text(''.join(f'{k}={v}\n' for k, v in zip(fields, override_tuple)))
+ id_prop.chmod(0o644); os.chown(id_prop, 0, 0)
+ check_identity(override_tuple)
+ # World-writable identity.prop is refused and falls back safely.
+ id_prop.chmod(0o666)
+ check_identity(('Google', 'google', device[:1].upper() + device[1:], device, device))
+ id_prop.unlink()
  record('guest-device-props-confirmed-android-group-priority')
  for index, invalid in ((4, token()), (4, device + ' '), (3, 'a b'), (3, 'a,b'), (3, 'a/b'),
                         (2, ''), (2, 'x' * 92), (2, 'x\nother=value'), (2, 'x\n'),

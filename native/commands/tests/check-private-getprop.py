@@ -71,7 +71,9 @@ def check(root):
         cli.write_text('#!/usr/bin/python3\nimport sys\nprint(' + repr(props) + '.get(sys.argv[1], ""))\n')
         cli.chmod(0o755)
         shutil.copyfile(root / 'build.prop', tree / 'component/build.prop')
-        host = runpy.run_path(str(root / 'bin/saildroid-setup'))['Platform']()
+        setup_bin = root / 'bin/saildroid-setup'
+        assert setup_bin.is_file() and setup_bin.open('rb').read(4) == b'\x7fELF', 'bin/saildroid-setup must be a native ELF'
+        host = runpy.run_path(str(Path(__file__).resolve().parents[3] / 'scripts/packaging/saildroid-setup.py'))['Platform']()
         host.prefix = tree
 
         def compare_overlays(values):
@@ -110,6 +112,21 @@ def check(root):
             assert values['ro.build.fingerprint'].startswith(fingerprint)
             assert values['ro.vendor.build.fingerprint'] == values['ro.build.fingerprint']
             compare_overlays(values)
+
+        # Root-owned identity.prop overrides post-API-28 host properties identically in C and setup.
+        override_id = {field: 'ov_' + os.urandom(3).hex() for field in fields}
+        override_file = tree / 'opt/saildroid/device-props/identity.prop'
+        override_file.parent.mkdir(parents=True, exist_ok=True)
+        override_file.write_text(
+            ''.join(f'ro.product.{k}={v}\n' for k, v in override_id.items()),
+            encoding='utf-8',
+        )
+        override_file.chmod(0o644)
+        ov_values = invoke(1)
+        for field, expected in override_id.items():
+            assert ov_values['ro.product.' + field] == ov_values['ro.product.vendor.' + field] == expected
+        compare_overlays(ov_values)
+        override_file.unlink()
 
         # A valid snapshot must prevent even the initial host-library load.
         snapshot.write_bytes(pack(**identity, hw_ready='false'))
