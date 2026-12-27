@@ -79,7 +79,7 @@ def main():
         '%global __os_install_post %{nil}',
         '%global debug_package %{nil}',
         '%global _build_id_links none',
-        '%global _binary_payload w9.gzdio',
+        '%global _binary_payload w2.gzdio',
         f'Name: {pkg_name}',
         f'Version: {a.version}',
         f'Release: {a.rpm_release}',

@@ -795,6 +795,48 @@ class SetupManager {
     }
   }
 
+  bool prepare_containerd(const fs::path &release) const {
+    fs::path bin = release / "libexec/saildroid-containerd";
+    if (!fs::is_regular_file(bin)) return false;
+    fs::path floor = fixture ? prefix : fs::path("/");
+    trusted(bin, floor, false);
+    fs::path sysd_dir = p("/etc/systemd/system");
+    if (!fs::is_directory(sysd_dir)) return false;
+    std::string unit =
+        "[Unit]\n"
+        "Description=SailDroid Native Container Supervisor (API 33 / API 35)\n"
+        "After=local-fs.target saildroid-binder.service\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "ExecStart=/home/art/current/libexec/saildroid-containerd --daemon\n"
+        "Restart=on-failure\n"
+        "RestartSec=2\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n";
+    atomic_write_file(sysd_dir / "saildroid-containerd.service", unit, 0644);
+    if (!fixture) {
+      dbus_systemd_call("Reload", nullptr);
+      const char *units[] = {"saildroid-containerd.service", nullptr};
+      dbus_systemd_call("EnableUnitFiles", g_variant_new("(^asbb)", units, FALSE, TRUE));
+      dbus_systemd_call("RestartUnit",
+                        g_variant_new("(ss)", "saildroid-containerd.service", "replace"));
+    }
+    return true;
+  }
+
+  void remove_containerd_service() const {
+    if (!fixture) {
+      dbus_systemd_call("StopUnit",
+                        g_variant_new("(ss)", "saildroid-containerd.service", "replace"));
+      const char *units[] = {"saildroid-containerd.service", nullptr};
+      dbus_systemd_call("DisableUnitFiles", g_variant_new("(^asb)", units, FALSE));
+    }
+    ::unlink(p("/etc/systemd/system/saildroid-containerd.service").c_str());
+    if (!fixture) {
+      dbus_systemd_call("Reload", nullptr);
+    }
+  }
+
   // Pure SFOS device-props synthesis: zero /usr/bin/getprop, zero /android/* reads.
   bool prepare_device_props(const fs::path &release, int api = 28) const {
     fs::path base_prop = release / "build.prop";
@@ -918,9 +960,9 @@ class SetupManager {
     return Json{{"data", base64_encode(text)}, {"mode", 0644}};
   }
 
-  Json session_service_entry() const {
-    std::string text = std::string("[D-BUS Service]\nName=org.saildroid.HostManager1\nExec=") +
-                       kStableRoot + "/libexec/saildroid-app --session\n";
+  Json session_service_entry(const std::string &bus_name = "org.saildroid.HostManager1") const {
+    std::string text = "[D-BUS Service]\nName=" + bus_name + "\nExec=" + kStableRoot +
+                       "/libexec/saildroid-app --session\n";
     return Json{{"data", base64_encode(text)}, {"mode", 0644}};
   }
 
@@ -974,7 +1016,9 @@ class SetupManager {
           {std::string(".local/share/applications/saildroid-") + kManagerPkg + ".desktop", nullptr},
           {std::string(".local/share/dbus-1/services/") + kManagerId + ".service", nullptr},
           {".local/share/dbus-1/services/org.saildroid.HostManager1.service",
-           session_service_entry()},
+           session_service_entry("org.saildroid.HostManager1")},
+          {".local/share/dbus-1/services/org.saildroid.HostManager.service",
+           session_service_entry("org.saildroid.HostManager")},
       };
       (void)user_files("restore", updates);
       (void)user_files("migrate", Json::object());
@@ -987,6 +1031,7 @@ class SetupManager {
     }
 
     bool perm_ok = prepare_permissions(release);
+    bool contd_ok = prepare_containerd(release);
     bool props_ok = prepare_device_props(release, api);
 
     Json hist = Json::array();
@@ -1006,6 +1051,7 @@ class SetupManager {
         {"release", target},
         {"refreshed_apps", records.size()},
         {"permissions_service", perm_ok},
+        {"containerd_service", contd_ok},
         {"device_props", props_ok},
     };
   }
@@ -1030,12 +1076,14 @@ class SetupManager {
       ::unlink(p("/home/art/bin/saildroid-open").c_str());
       ::unlink(p("/home/art/bin/saildroidctl").c_str());
       remove_permissions_service();
+      remove_containerd_service();
       if (!fixture) {
         Json cleanup = {
             {std::string(".local/share/applications/") + kManagerId + ".desktop", nullptr},
             {std::string(".local/share/applications/saildroid-") + kManagerPkg + ".desktop", nullptr},
             {std::string(".local/share/dbus-1/services/") + kManagerId + ".service", nullptr},
             {".local/share/dbus-1/services/org.saildroid.HostManager1.service", nullptr},
+            {".local/share/dbus-1/services/org.saildroid.HostManager.service", nullptr},
         };
         try {
           (void)user_files("restore", cleanup);

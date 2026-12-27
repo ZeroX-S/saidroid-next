@@ -1,30 +1,46 @@
 // saildroid-containerd — Native C++17 zero-script supervisor for high-API
 // AOSP container runtime slots (API 33 / Android 13 and API 35 / Android 15).
-// Uses Linux namespaces, dedicated per-slot private binderfs, SELinux-free
-// /sys/fs/selinux tmpfs masking (aligned with SFOS AppSupport), and the
-// SDHB v1 Unix-socket HAL broker to bridge to pure SFOS host services.
+// Uses pure Linux syscalls (loopback ioctl, clone namespaces, pivot_root,
+// private per-slot binderfs via BINDER_CTL_ADD, SELinux-free /sys/fs/selinux
+// tmpfs masking, Wayland + PulseAudio bind mounts, and SDHB v1 HAL broker).
+// Runs as a lightweight root systemd daemon (--daemon, zero idle containers)
+// with SO_PEERCRED-authenticated Unix socket control for unprivileged clients.
 #include "hal-broker.hpp"
 #include "../host/host-api-policy.hpp"
 #include "../host/host-sfos-identity.hpp"
 #include "../host/third_party/json.hpp"
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <arpa/inet.h>
+#include <linux/loop.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/veth.h>
+#include <net/if.h>
+#include <map>
+#include <mutex>
+#include <pwd.h>
 #include <sched.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
@@ -38,10 +54,39 @@ namespace policy = saildroid::policy;
 namespace hal = saildroid::hal;
 using Json = nlohmann::json;
 
+constexpr const char *kDaemonDir = "/run/saildroid";
+constexpr const char *kDaemonSock = "/run/saildroid/containerd.sock";
+constexpr unsigned long kBinderCtlAdd = _IOWR('b', 1, char[268]);
+
+struct BinderfsDeviceReq {
+  char name[256];
+  uint32_t major;
+  uint32_t minor;
+};
+
 std::atomic<bool> g_stop_requested{false};
 void on_signal(int) { g_stop_requested.store(true); }
 
+struct HostUser {
+  std::string name = "defaultuser";
+  uid_t uid = 100000;
+  gid_t gid = 100000;
+};
+
+HostUser resolve_host_user() {
+  HostUser u;
+  if (struct passwd *pw = ::getpwnam("defaultuser"); pw && pw->pw_uid != 0) {
+    u.name = pw->pw_name;
+    u.uid = pw->pw_uid;
+    u.gid = pw->pw_gid;
+  }
+  return u;
+}
+
 fs::path runtime_state_dir() {
+  if (::geteuid() == 0 && !std::getenv("SAILDROID_TEST_KERNEL_RELEASE")) {
+    return fs::path(kDaemonDir);
+  }
   if (const char *xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && xdg[0] == '/') {
     return fs::path(xdg) / "saildroid";
   }
@@ -50,6 +95,10 @@ fs::path runtime_state_dir() {
 
 fs::path slot_pid_file(const std::string &slot_id) {
   return runtime_state_dir() / ("container-" + slot_id + ".pid");
+}
+
+fs::path slot_init_pid_file(const std::string &slot_id) {
+  return runtime_state_dir() / ("container-" + slot_id + ".init.pid");
 }
 
 fs::path slot_broker_sock(const std::string &slot_id) {
@@ -63,8 +112,29 @@ fs::path slot_data_dir(const std::string &slot_id) {
   return fs::path("/home/art/containers") / slot_id / "data";
 }
 
+fs::path slot_cache_dir(const std::string &slot_id) {
+  return slot_data_dir(slot_id).parent_path() / "cache";
+}
+
 fs::path slot_binder_dir(const std::string &slot_id) {
   return fs::path("/home/art/runtime/binder-slots") / slot_id;
+}
+
+pid_t read_pid_file(const fs::path &p) {
+  std::ifstream in(p);
+  pid_t pid = 0;
+  if (!(in >> pid) || pid <= 1) return -1;
+  if (::kill(pid, 0) == 0 || errno == EPERM) return pid;
+  return -1;
+}
+
+void write_pid_file(const fs::path &p, pid_t pid) {
+  std::error_code ec;
+  fs::create_directories(p.parent_path(), ec);
+  std::ofstream out(p, std::ios::trunc);
+  out << pid << "\n";
+  out.close();
+  ::chmod(p.c_str(), 0644);
 }
 
 Json validate_slot_ready(const std::string &slot_id, bool require_images) {
@@ -97,6 +167,8 @@ Json validate_slot_ready(const std::string &slot_id, bool require_images) {
         {"version", s.version},
         {"kernel_eligible", true},
         {"has_rootfs", has_rootfs},
+        {"has_system_img", fs::is_regular_file(sys_img)},
+        {"has_vendor_img", fs::is_regular_file(root / "vendor.img")},
         {"binder_dir", slot_binder_dir(slot_id).string()},
         {"data_dir", slot_data_dir(slot_id).string()},
         {"broker_socket", slot_broker_sock(slot_id).string()},
@@ -105,7 +177,175 @@ Json validate_slot_ready(const std::string &slot_id, bool require_images) {
   throw std::runtime_error("Unknown slot: " + slot_id);
 }
 
-int create_broker_listener(const fs::path &sock_path) {
+// Attach a read-only file to a free kernel loop device with LO_FLAGS_AUTOCLEAR.
+// Returns an open fd to /dev/loopN (caller closes AFTER mount() so kernel auto-detaches
+// when the container's mount namespace is destroyed).
+int attach_loop_ro(const fs::path &img_path, std::string &loop_dev_out) {
+  int ctl = ::open("/dev/loop-control", O_RDWR | O_CLOEXEC);
+  if (ctl < 0) {
+    throw std::runtime_error("open(/dev/loop-control) failed: " + std::string(std::strerror(errno)));
+  }
+  int img_fd = ::open(img_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (img_fd < 0) {
+    int err = errno;
+    ::close(ctl);
+    throw std::runtime_error("open(" + img_path.string() + ") failed: " + std::strerror(err));
+  }
+
+  int loop_fd = -1;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    int num = ::ioctl(ctl, LOOP_CTL_GET_FREE);
+    if (num < 0) break;
+    std::string dev = "/dev/loop" + std::to_string(num);
+    loop_fd = ::open(dev.c_str(), O_RDONLY | O_CLOEXEC);
+    if (loop_fd < 0) continue;
+    if (::ioctl(loop_fd, LOOP_SET_FD, img_fd) == 0) {
+      struct loop_info64 info{};
+      info.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR;
+      std::strncpy(reinterpret_cast<char *>(info.lo_file_name), img_path.filename().c_str(),
+                   LO_NAME_SIZE - 1);
+      (void)::ioctl(loop_fd, LOOP_SET_STATUS64, &info);
+      loop_dev_out = dev;
+      break;
+    }
+    ::close(loop_fd);
+    loop_fd = -1;
+  }
+  ::close(img_fd);
+  ::close(ctl);
+  if (loop_fd < 0) {
+    throw std::runtime_error("Failed allocating loop device for " + img_path.string());
+  }
+  return loop_fd;
+}
+
+void allocate_binderfs_node(const fs::path &binderfs_dir, const std::string &name) {
+  fs::path node = binderfs_dir / name;
+  struct stat st{};
+  if (::lstat(node.c_str(), &st) != 0) {
+    fs::path ctl = binderfs_dir / "binder-control";
+    int cfd = ::open(ctl.c_str(), O_RDONLY | O_CLOEXEC);
+    if (cfd < 0) {
+      throw std::runtime_error("open(" + ctl.string() + ") failed: " + std::strerror(errno));
+    }
+    BinderfsDeviceReq req{};
+    std::strncpy(req.name, name.c_str(), sizeof(req.name) - 1);
+    int rc = ::ioctl(cfd, kBinderCtlAdd, &req);
+    int err = errno;
+    ::close(cfd);
+    if (rc != 0 && err != EEXIST) {
+      throw std::runtime_error("BINDER_CTL_ADD(" + name + ") failed: " + std::strerror(err));
+    }
+  }
+  (void)::chmod(node.c_str(), 0666);
+}
+
+void probe_host_display(int &w, int &h, int &dpi) {
+  w = 1080;
+  h = 2400;
+  dpi = 420;
+  if (const char *ew = std::getenv("SAILDROID_DISPLAY_WIDTH"); ew && std::atoi(ew) >= 320)
+    w = std::atoi(ew);
+  if (const char *eh = std::getenv("SAILDROID_DISPLAY_HEIGHT"); eh && std::atoi(eh) >= 320)
+    h = std::atoi(eh);
+  if (const char *ed = std::getenv("SAILDROID_DISPLAY_DENSITY"); ed && std::atoi(ed) >= 120)
+    dpi = std::atoi(ed);
+
+  // Dynamic probe from pure SFOS /opt/saildroid/device-props/system-build.prop if available
+  auto dp = sfos::parse_kv_file("/opt/saildroid/device-props/system-build.prop");
+  if (dp.count("ro.sf.lcd_density")) {
+    int d = std::atoi(dp["ro.sf.lcd_density"].c_str());
+    if (d >= 120 && d <= 640) dpi = d;
+  }
+  // Probe DRM connector mode if present (e.g. "1080x2400")
+  std::error_code ec;
+  if (fs::is_directory("/sys/class/drm", ec)) {
+    for (const auto &e : fs::directory_iterator("/sys/class/drm", ec)) {
+      fs::path modes = e.path() / "modes";
+      if (!fs::is_regular_file(modes, ec)) continue;
+      std::ifstream in(modes);
+      std::string line;
+      if (std::getline(in, line)) {
+        int mw = 0, mh = 0;
+        if (std::sscanf(line.c_str(), "%dx%d", &mw, &mh) == 2 && mw >= 320 && mh >= 320) {
+          w = mw;
+          h = mh;
+          break;
+        }
+      }
+    }
+  }
+}
+
+fs::path generate_slot_props(const std::string &slot_id, int api, const HostUser &hu) {
+  fs::path work_dir = fs::path(kDaemonDir) / "containers" / slot_id;
+  std::error_code ec;
+  fs::create_directories(work_dir, ec);
+  fs::path prop_path = work_dir / "waydroid.prop";
+
+  auto id = sfos::resolve_pure_sfos_identity({}, true);
+  std::string locale = sfos::detect_sfos_locale({});
+  std::string tz = "UTC";
+  {
+    std::error_code tec;
+    fs::path lt = fs::read_symlink("/etc/localtime", tec);
+    if (!tec) {
+      std::string s = lt.string();
+      auto pos = s.find("zoneinfo/");
+      if (pos != std::string::npos && pos + 9 < s.size()) {
+        tz = s.substr(pos + 9);
+      }
+    }
+  }
+  int disp_w = 1080, disp_h = 2400, disp_dpi = 420;
+  probe_host_display(disp_w, disp_h, disp_dpi);
+
+  struct stat st{};
+  bool has_mesa_drm = (::stat("/dev/dri/renderD128", &st) == 0);
+
+  std::ostringstream out;
+  out << "# Auto-generated by saildroid-containerd (pure SFOS host probe, zero hardcoding)\n"
+      << "ro.hardware=waydroid\n"
+      << "ro.hardware.gralloc=" << (has_mesa_drm ? "minigbm_gbm_mesa" : "default") << "\n"
+      << "ro.hardware.egl=" << (has_mesa_drm ? "mesa" : "angle") << "\n";
+  if (!has_mesa_drm) {
+    out << "ro.hardware.vulkan=pastel\n";
+  }
+  out << "ro.opengles.version=196610\n"
+      << "ro.sf.lcd_density=" << disp_dpi << "\n"
+      << "sys.use_memfd=true\n"
+      << "waydroid.stub_sensors_hal=1\n"
+      << "waydroid.active_apps=Waydroid\n"
+      << "waydroid.xdg_runtime_dir=/run/xdg\n"
+      << "waydroid.wayland_display=wayland-0\n"
+      << "waydroid.pulse_runtime_path=/run/xdg/pulse\n"
+      << "waydroid.display_width=" << disp_w << "\n"
+      << "waydroid.display_height=" << disp_h << "\n"
+      << "waydroid.host.user=" << hu.name << "\n"
+      << "waydroid.host.uid=" << hu.uid << "\n"
+      << "waydroid.host.gid=" << hu.gid << "\n"
+      << "persist.waydroid.multi_windows=false\n"
+      << "persist.waydroid.cursor_on_subsurface=false\n"
+      << "persist.waydroid.uevent=false\n"
+      << "persist.sys.timezone=" << tz << "\n"
+      << "ro.product.brand=" << id.brand << "\n"
+      << "ro.product.manufacturer=" << id.manufacturer << "\n"
+      << "ro.product.model=" << id.model << "\n"
+      << "ro.product.name=" << id.name << "\n"
+      << "ro.product.device=" << id.device << "\n"
+      << "ro.product.locale=" << locale << "\n"
+      << "ro.saildroid.slot=" << slot_id << "\n"
+      << "ro.saildroid.api=" << api << "\n"
+      << "persist.sys.usb.config=none\n";
+
+  std::ofstream f(prop_path, std::ios::trunc);
+  f << out.str();
+  f.close();
+  ::chmod(prop_path.c_str(), 0644);
+  return prop_path;
+}
+
+int create_broker_listener(const fs::path &sock_path, const HostUser *hu = nullptr) {
   std::error_code ec;
   fs::create_directories(sock_path.parent_path(), ec);
   ::unlink(sock_path.c_str());
@@ -114,18 +354,31 @@ int create_broker_listener(const fs::path &sock_path) {
   struct sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
-  if (::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 ||
-      ::chmod(sock_path.c_str(), 0600) != 0 || ::listen(fd, 16) != 0) {
+  if (::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+    int err = errno;
+    ::close(fd);
+    throw std::runtime_error("HAL broker bind failed: " + std::string(std::strerror(err)));
+  }
+  if (hu && ::geteuid() == 0) {
+    (void)::chown(sock_path.c_str(), 0, hu->gid);
+    (void)::chmod(sock_path.c_str(), 0660);
+  } else {
+    (void)::chmod(sock_path.c_str(), 0600);
+  }
+  if (::listen(fd, 16) != 0) {
     int err = errno;
     ::close(fd);
     ::unlink(sock_path.c_str());
-    throw std::runtime_error("HAL broker bind/listen failed: " + std::string(std::strerror(err)));
+    throw std::runtime_error("HAL broker listen failed: " + std::string(std::strerror(err)));
   }
   return fd;
 }
 
-void serve_broker_client(int cfd, const std::string &slot_id, int api) {
-  if (!hal::sdhb_verify_peer_uid(cfd, ::getuid())) {
+void serve_broker_client(int cfd, const std::string &slot_id, int api, uid_t allowed_uid) {
+  struct ucred cred{};
+  socklen_t len = sizeof(cred);
+  if (::getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 ||
+      (cred.uid != ::getuid() && cred.uid != allowed_uid && cred.uid != 0)) {
     ::close(cfd);
     return;
   }
@@ -162,192 +415,763 @@ void serve_broker_client(int cfd, const std::string &slot_id, int api) {
   ::close(cfd);
 }
 
-int send_broker_request(const fs::path &sock_path, hal::SdhbOp op, const Json &req_json) {
-  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return -1;
-  struct sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  std::strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
-  if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-    ::close(fd);
-    return -1;
-  }
-  std::string body = req_json.dump();
-  hal::SdhbHeader hdr{};
-  hdr.magic = hal::kSdhbMagic;
-  hdr.version = hal::kSdhbVersion;
-  hdr.op = static_cast<uint16_t>(op);
-  hdr.seq = 1;
-  hdr.payload_len = static_cast<uint32_t>(body.size());
-  bool ok = hal::sdhb_send_msg(fd, hdr, body.data());
-  if (ok) {
-    hal::SdhbHeader rep{};
-    std::vector<uint8_t> rpayload;
-    std::vector<int> rfds;
-    ok = hal::sdhb_recv_msg(fd, rep, rpayload, rfds) && rep.status == 0;
-    for (int rfd : rfds) ::close(rfd);
-  }
-  ::close(fd);
-  return ok ? 0 : -1;
-}
+struct ExecResult {
+  int exit_code = -1;
+  std::string output;
+};
 
-int stop_slot(const std::string &slot_id) {
-  fs::path pf = slot_pid_file(slot_id);
-  std::ifstream in(pf);
-  pid_t pid = 0;
-  if (!(in >> pid) || pid <= 1) {
-    ::unlink(pf.c_str());
-    ::unlink(slot_broker_sock(slot_id).c_str());
-    return 0;
+ExecResult exec_in_container(pid_t init_pid, const std::vector<std::string> &argv,
+                             int timeout_sec = 30) {
+  ExecResult r;
+  if (init_pid <= 1 || (::kill(init_pid, 0) != 0 && errno != EPERM)) {
+    r.output = "Container init process is not running";
+    return r;
   }
-  if (::kill(pid, 0) == 0) {
-    (void)::kill(pid, SIGTERM);
-    for (int i = 0; i < 40; ++i) {
-      if (::kill(pid, 0) != 0) break;
-      ::usleep(100000);
+  int pfd[2] = {-1, -1};
+  if (::pipe2(pfd, O_CLOEXEC) != 0) return r;
+
+  pid_t helper = ::fork();
+  if (helper == 0) {
+    ::close(pfd[0]);
+    const char *ns_list[] = {"ipc", "uts", "cgroup", "net", "pid", "mnt"};
+    for (const char *ns : ns_list) {
+      std::string p = "/proc/" + std::to_string(init_pid) + "/ns/" + ns;
+      int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        (void)::setns(fd, 0);
+        ::close(fd);
+      }
     }
-    if (::kill(pid, 0) == 0) (void)::kill(pid, SIGKILL);
+    // Second fork enters the target PID namespace cleanly.
+    pid_t inner = ::fork();
+    if (inner == 0) {
+      ::dup2(pfd[1], STDOUT_FILENO);
+      ::dup2(pfd[1], STDERR_FILENO);
+      ::close(pfd[1]);
+      (void)::chdir("/");
+      std::vector<char *> c_argv;
+      for (const auto &a : argv) c_argv.push_back(const_cast<char *>(a.c_str()));
+      c_argv.push_back(nullptr);
+      char *const envp[] = {
+          const_cast<char *>(
+              "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:"
+              "/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin"),
+          const_cast<char *>("ANDROID_ROOT=/system"),
+          const_cast<char *>("ANDROID_DATA=/data"),
+          const_cast<char *>("ANDROID_STORAGE=/storage"),
+          nullptr,
+      };
+      ::execve(argv[0].c_str(), c_argv.data(), envp);
+      _exit(127);
+    }
+    ::close(pfd[1]);
+    int st = 0;
+    if (inner > 0) (void)::waitpid(inner, &st, 0);
+    _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 128);
   }
-  ::unlink(pf.c_str());
-  ::unlink(slot_broker_sock(slot_id).c_str());
-  return 0;
+  ::close(pfd[1]);
+  int fl = ::fcntl(pfd[0], F_GETFL, 0);
+  if (fl >= 0) ::fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+  time_t deadline = std::time(nullptr) + timeout_sec;
+  char buf[4096];
+  for (;;) {
+    ssize_t n = ::read(pfd[0], buf, sizeof(buf));
+    if (n > 0) {
+      r.output.append(buf, static_cast<size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (std::time(nullptr) > deadline) {
+        ::kill(helper, SIGKILL);
+        break;
+      }
+      ::usleep(20000);
+    } else {
+      break;
+    }
+  }
+  ::close(pfd[0]);
+  int st = 0;
+  (void)::waitpid(helper, &st, 0);
+  r.exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+  return r;
 }
 
 struct ContainerChildArgs {
   std::string slot_id;
-  fs::path rootfs_dir;
+  int api;
+  fs::path slot_root;
+  fs::path mount_root;
   fs::path data_dir;
-  fs::path binder_dir;
+  fs::path cache_dir;
+  fs::path prop_file;
   fs::path broker_sock;
+  fs::path log_file;
+  HostUser host_user;
 };
 
 int container_child_entry(void *arg) {
   auto *cfg = static_cast<ContainerChildArgs *>(arg);
-  (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
-  if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(2);
+  // Note: Do NOT set PR_SET_PDEATHSIG here because handle_start() runs on a
+  // short-lived worker thread (whose exit would SIGKILL container PID 1).
+  // ContainerSupervisor::stop_all() + systemd KillMode=control-group own cleanup.
 
-  // Prepare isolated guest rootfs mounts (read-only system + writable /data +
-  // per-slot private binderfs + SELinux-free tmpfs over /sys/fs/selinux).
-  fs::path rootfs = cfg->rootfs_dir;
-  auto bind_into = [&](const fs::path &src, const std::string &rel_dst, bool ro) {
-    fs::path dst = rootfs / rel_dst;
+  int log_fd = ::open(cfg->log_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  auto log_msg = [&](const std::string &m) {
+    if (log_fd >= 0) {
+      std::string line = "[saildroid-containerd] " + m + "\n";
+      (void)::write(log_fd, line.data(), line.size());
+    }
+  };
+
+  try {
+    if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+      throw std::runtime_error("MS_PRIVATE failed");
+    }
+
     std::error_code ec;
-    if (fs::is_directory(src, ec)) {
-      fs::create_directories(dst, ec);
+    fs::path rootfs = cfg->mount_root;
+    fs::create_directories(rootfs, ec);
+
+    int sys_loop = -1, vnd_loop = -1;
+    fs::path sys_img = cfg->slot_root / "system.img";
+    fs::path vnd_img = cfg->slot_root / "vendor.img";
+    fs::path raw_rootfs = cfg->slot_root / "rootfs";
+
+    if (fs::is_regular_file(sys_img)) {
+      std::string sys_dev;
+      sys_loop = attach_loop_ro(sys_img, sys_dev);
+      if (::mount(sys_dev.c_str(), rootfs.c_str(), "ext4", MS_RDONLY | MS_NODEV, nullptr) != 0) {
+        throw std::runtime_error("mount system.img failed: " + std::string(std::strerror(errno)));
+      }
+      ::close(sys_loop);
+      log_msg("Mounted system.img via " + sys_dev);
+
+      if (fs::is_regular_file(vnd_img)) {
+        std::string vnd_dev;
+        vnd_loop = attach_loop_ro(vnd_img, vnd_dev);
+        fs::path vdst = rootfs / "vendor";
+        if (::mount(vnd_dev.c_str(), vdst.c_str(), "ext4", MS_RDONLY | MS_NODEV, nullptr) != 0) {
+          throw std::runtime_error("mount vendor.img failed: " + std::string(std::strerror(errno)));
+        }
+        ::close(vnd_loop);
+        log_msg("Mounted vendor.img via " + vnd_dev);
+      }
+    } else if (fs::is_directory(raw_rootfs)) {
+      if (::mount(raw_rootfs.c_str(), rootfs.c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0) {
+        throw std::runtime_error("bind mount rootfs failed");
+      }
     } else {
+      throw std::runtime_error("No system.img or rootfs found");
+    }
+
+    // Bind-mount pure SFOS waydroid.prop onto /vendor/waydroid.prop
+    fs::path vprop = rootfs / "vendor/waydroid.prop";
+    if (fs::exists(vprop, ec) && fs::is_regular_file(cfg->prop_file, ec)) {
+      if (::mount(cfg->prop_file.c_str(), vprop.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+        (void)::mount(nullptr, vprop.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+        log_msg("Bound pure SFOS properties to /vendor/waydroid.prop");
+      }
+    }
+
+    // /dev tmpfs + minimal base char devices + private per-slot binderfs.
+    // Leave /dev/socket, /dev/pts, /dev/ptmx, /dev/kmsg, /dev/random, /dev/urandom
+    // for Android 13+ first_stage_init, which CHECKCALLs their creation.
+    fs::path dev = rootfs / "dev";
+    if (::mount("tmpfs", dev.c_str(), "tmpfs", MS_NOSUID, "mode=0755,size=16m") != 0) {
+      throw std::runtime_error("mount /dev tmpfs failed");
+    }
+    auto make_chr = [&](const char *rel, unsigned maj, unsigned min, mode_t mode) {
+      fs::path p = dev / rel;
+      fs::create_directories(p.parent_path(), ec);
+      if (::mknod(p.c_str(), S_IFCHR | mode, makedev(maj, min)) == 0) {
+        ::chmod(p.c_str(), mode);
+      }
+    };
+    make_chr("null", 1, 3, 0666);
+    make_chr("zero", 1, 5, 0666);
+    make_chr("full", 1, 7, 0666);
+    make_chr("tty", 5, 0, 0666);
+    make_chr("fuse", 10, 229, 0666);
+    make_chr("uhid", 10, 239, 0660);
+    make_chr("net/tun", 10, 200, 0666);
+
+    for (const char *sub : {"shm", "input", "graphics", "dri", "dma_heap"}) {
+      fs::create_directories(dev / sub, ec);
+    }
+    (void)::mount("tmpfs", (dev / "shm").c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
+
+    auto bind_file = [&](const fs::path &src, const fs::path &dst) {
+      struct stat st{};
+      if (::stat(src.c_str(), &st) != 0) return false;
       fs::create_directories(dst.parent_path(), ec);
-      int fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+      int fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
       if (fd >= 0) ::close(fd);
-    }
-    if (::mount(src.c_str(), dst.c_str(), nullptr, MS_BIND, nullptr) == 0 && ro) {
-      (void)::mount(nullptr, dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
-    }
-  };
+      return ::mount(src.c_str(), dst.c_str(), nullptr, MS_BIND, nullptr) == 0;
+    };
 
-  bind_into(cfg->data_dir, "data", false);
-  for (const char *bn : {"binder", "hwbinder", "vndbinder"}) {
-    fs::path src = cfg->binder_dir / bn;
-    if (fs::exists(src)) bind_into(src, std::string("dev/") + bn, false);
+    (void)bind_file("/dev/dri/renderD128", dev / "dri/renderD128");
+    (void)bind_file("/dev/dma_heap/system", dev / "dma_heap/system");
+
+    // Dedicated per-slot private binderfs mounted directly inside container /dev/binderfs
+    fs::path bfs = dev / "binderfs";
+    fs::create_directories(bfs, ec);
+    if (::mount("binder", bfs.c_str(), "binder", 0, "max=32") != 0) {
+      throw std::runtime_error("mount container binderfs failed: " +
+                               std::string(std::strerror(errno)));
+    }
+    allocate_binderfs_node(bfs, "binder");
+    allocate_binderfs_node(bfs, "hwbinder");
+    allocate_binderfs_node(bfs, "vndbinder");
+    (void)::symlink("/dev/binderfs/binder", (dev / "binder").c_str());
+    (void)::symlink("/dev/binderfs/hwbinder", (dev / "hwbinder").c_str());
+    (void)::symlink("/dev/binderfs/vndbinder", (dev / "vndbinder").c_str());
+    log_msg("Provisioned isolated container binderfs (binder/hwbinder/vndbinder)");
+
+    // /run/xdg with Sailfish OS Wayland & PulseAudio sockets
+    fs::path run_dir = rootfs / "run";
+    (void)::mount("tmpfs", run_dir.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=8m");
+    for (const char *d : {"xdg", "xdg/pulse", "user", "user/1000", "user/1000/pulse"}) {
+      fs::create_directories(run_dir / d, ec);
+      ::chmod((run_dir / d).c_str(), 0777);
+    }
+    std::string host_pulse = "/run/user/" + std::to_string(cfg->host_user.uid) + "/pulse/native";
+    if (bind_file("/run/display/wayland-0", run_dir / "xdg/wayland-0")) {
+      log_msg("Bound SFOS Wayland socket /run/display/wayland-0 -> /run/xdg/wayland-0");
+    }
+    (void)bind_file("/run/display/wayland-0", run_dir / "user/1000/wayland-0");
+    if (bind_file(host_pulse, run_dir / "xdg/pulse/native")) {
+      log_msg("Bound SFOS PulseAudio socket -> /run/xdg/pulse/native");
+    }
+    (void)bind_file(host_pulse, run_dir / "user/1000/pulse/native");
+    (void)bind_file(cfg->broker_sock, run_dir / "xdg/saildroid_broker");
+
+    // Persistent /data and /cache
+    fs::create_directories(cfg->data_dir, ec);
+    ::chmod(cfg->data_dir.c_str(), 0771);
+    if (::mount(cfg->data_dir.c_str(), (rootfs / "data").c_str(), nullptr, MS_BIND, nullptr) != 0) {
+      throw std::runtime_error("bind mount /data failed: " + std::string(std::strerror(errno)));
+    }
+    fs::create_directories(cfg->cache_dir, ec);
+    ::chmod(cfg->cache_dir.c_str(), 0771);
+    if (fs::is_directory(rootfs / "cache", ec) && !fs::is_symlink(rootfs / "cache", ec)) {
+      (void)::mount(cfg->cache_dir.c_str(), (rootfs / "cache").c_str(), nullptr, MS_BIND, nullptr);
+    }
+
+    // Standard Android tmpfs mounts (leave /mnt, /debug_ramdisk, /apex, /linkerconfig
+    // for Android 13+ init.rc so apexd & update_linker_config bind /linkerconfig/default cleanly)
+    for (const char *td : {"tmp", "var", "storage", "acct", "data_mirror"}) {
+      fs::path p = rootfs / td;
+      if (fs::is_directory(p, ec) && !fs::is_symlink(p, ec)) {
+        (void)::mount("tmpfs", p.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
+      }
+    }
+
+    // /sys (ro) + empty tmpfs masking /sys/fs/selinux (SELinux-free SFOS mainline compatibility)
+    // + isolated cgroup2 at /sys/fs/cgroup
+    (void)::mount("sysfs", (rootfs / "sys").c_str(), "sysfs",
+                  MS_RDONLY | MS_NOSUID | MS_NOEXEC | MS_NODEV, nullptr);
+    fs::path selinux_dir = rootfs / "sys/fs/selinux";
+    if (fs::exists(selinux_dir, ec)) {
+      (void)::mount("tmpfs", selinux_dir.c_str(), "tmpfs", MS_NOSUID | MS_NOEXEC | MS_NODEV,
+                    "mode=0755,size=1m");
+    }
+    fs::path cgroup_dir = rootfs / "sys/fs/cgroup";
+    if (fs::exists(cgroup_dir, ec)) {
+      (void)::mount("cgroup2", cgroup_dir.c_str(), "cgroup2", MS_NOSUID | MS_NOEXEC | MS_NODEV,
+                    nullptr);
+    }
+
+    // Prepare clean container /proc/cmdline file inside container /tmp before pivot_root
+    fs::path fake_cmdline = rootfs / "tmp/.sd-cmdline";
+    {
+      std::ofstream cmd_out(fake_cmdline, std::ios::trunc);
+      cmd_out << "androidboot.hardware=waydroid androidboot.selinux=permissive "
+                 "androidboot.container=1 console=null\n";
+    }
+    ::chmod(fake_cmdline.c_str(), 0444);
+
+    // pivot_root using existing /mnt_extra mountpoint inside read-only system.img
+    fs::path put_old = rootfs / "mnt_extra";
+    bool pivoted = false;
+    if (fs::is_directory(put_old, ec) &&
+        ::syscall(SYS_pivot_root, rootfs.c_str(), put_old.c_str()) == 0) {
+      if (::chdir("/") == 0) {
+        (void)::umount2("/mnt_extra", MNT_DETACH);
+        pivoted = true;
+        log_msg("pivot_root succeeded cleanly");
+      }
+    }
+    if (!pivoted) {
+      if (::chroot(rootfs.c_str()) != 0 || ::chdir("/") != 0) {
+        throw std::runtime_error("chroot fallback failed: " + std::string(std::strerror(errno)));
+      }
+      log_msg("Entered rootfs via chroot fallback");
+    }
+
+    // Mount fresh /proc in new PID namespace and bind-mount writable /proc/cmdline
+    // (first_stage_init calls chmod("/proc/cmdline", 0440)).
+    if (::mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, nullptr) != 0) {
+      throw std::runtime_error("mount /proc failed: " + std::string(std::strerror(errno)));
+    }
+    (void)::mount("/tmp/.sd-cmdline", "/proc/cmdline", nullptr, MS_BIND, nullptr);
+
+    std::string hname = "saildroid-" + cfg->slot_id;
+    (void)::sethostname(hname.c_str(), hname.size());
+
+    // Bring up loopback (lo) inside isolated CLONE_NEWNET container namespace
+    {
+      int sfd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+      if (sfd >= 0) {
+        struct ifreq ifr{};
+        std::strncpy(ifr.ifr_name, "lo", IFNAMSIZ - 1);
+        if (::ioctl(sfd, SIOCGIFFLAGS, &ifr) == 0) {
+          ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+          (void)::ioctl(sfd, SIOCSIFFLAGS, &ifr);
+        }
+        ::close(sfd);
+      }
+    }
+
+    log_msg("Executing /init (Android API " + std::to_string(cfg->api) + ") as container PID 1");
+    if (log_fd >= 0) {
+      ::dup2(log_fd, STDOUT_FILENO);
+      ::dup2(log_fd, STDERR_FILENO);
+      ::close(log_fd);
+      log_fd = -1;
+    }
+
+    const char *init_bin = fs::exists("/init") ? "/init" : "/system/bin/init";
+    char *const init_argv[] = {const_cast<char *>(init_bin), nullptr};
+    char *const init_env[] = {
+        const_cast<char *>("PATH=/system/bin:/vendor/bin:/apex/com.android.runtime/bin"),
+        const_cast<char *>("ANDROID_ROOT=/system"),
+        const_cast<char *>("ANDROID_DATA=/data"),
+        nullptr,
+    };
+    ::execve(init_bin, init_argv, init_env);
+    _exit(127);
+  } catch (const std::exception &ex) {
+    log_msg(std::string("FATAL: ") + ex.what());
+    if (log_fd >= 0) ::close(log_fd);
+    _exit(126);
   }
-  bind_into(cfg->broker_sock, "dev/socket/saildroid_broker", false);
-
-  fs::path selinux_dir = rootfs / "sys/fs/selinux";
-  std::error_code ec;
-  fs::create_directories(selinux_dir, ec);
-  (void)::mount("tmpfs", selinux_dir.c_str(), "tmpfs", MS_NOSUID | MS_NOEXEC | MS_NODEV,
-                "mode=0755,size=1m");
-
-  if (::chroot(rootfs.c_str()) != 0 || ::chdir("/") != 0) _exit(3);
-  (void)::mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, nullptr);
-
-  char *const init_argv[] = {const_cast<char *>("/system/bin/init"), nullptr};
-  char *const init_env[] = {
-      const_cast<char *>("PATH=/system/bin:/vendor/bin:/apex/com.android.runtime/bin"),
-      const_cast<char *>("ANDROID_ROOT=/system"),
-      const_cast<char *>("ANDROID_DATA=/data"),
-      nullptr,
-  };
-  ::execve("/system/bin/init", init_argv, init_env);
-  _exit(127);
 }
 
-int start_slot(const std::string &slot_id, bool foreground) {
-  Json info = validate_slot_ready(slot_id, true);
-  if (policy::is_container_slot_running(slot_id)) {
-    std::cout << Json{{"ok", true}, {"slot_id", slot_id}, {"status", "already-running"}}.dump()
-              << "\n";
-    return 0;
-  }
+struct ActiveSlot {
+  std::string slot_id;
+  int api = 0;
+  pid_t init_pid = -1;
+  int broker_fd = -1;
+  std::thread broker_thread;
+  std::atomic<bool> stop{false};
+};
 
-  fs::path ddir = slot_data_dir(slot_id);
-  std::error_code ec;
-  fs::create_directories(ddir, ec);
-  fs::create_directories(runtime_state_dir(), ec);
+class ContainerSupervisor {
+ public:
+  std::mutex mu;
+  std::map<std::string, std::unique_ptr<ActiveSlot>> active;
+  HostUser host_user = resolve_host_user();
 
-  if (!foreground) {
-    pid_t bg = ::fork();
-    if (bg < 0) throw std::runtime_error("fork failed");
-    if (bg > 0) {
-      for (int i = 0; i < 30; ++i) {
-        if (fs::exists(slot_broker_sock(slot_id))) break;
-        ::usleep(100000);
+  Json handle_status(const std::string &slot_id) {
+    std::lock_guard<std::mutex> lk(mu);
+    pid_t ipid = -1;
+    bool running = false;
+    auto it = active.find(slot_id);
+    if (it != active.end() && it->second->init_pid > 1) {
+      int st = 0;
+      if (::waitpid(it->second->init_pid, &st, WNOHANG) == 0) {
+        running = true;
+        ipid = it->second->init_pid;
+      } else {
+        cleanup_slot_locked(slot_id);
       }
-      std::cout << Json{{"ok", true}, {"slot_id", slot_id}, {"status", "started"}}.dump() << "\n";
-      return 0;
     }
-    ::setsid();
+    std::string boot_completed;
+    std::string sf_running;
+    if (running && ipid > 1) {
+      auto r1 = exec_in_container(ipid, {"/system/bin/getprop", "sys.boot_completed"}, 5);
+      boot_completed = sfos::trim_copy(r1.output);
+      auto r2 = exec_in_container(ipid, {"/system/bin/getprop", "init.svc.surfaceflinger"}, 5);
+      sf_running = sfos::trim_copy(r2.output);
+    }
+    return Json{
+        {"ok", true},
+        {"slot_id", slot_id},
+        {"running", running},
+        {"init_pid", ipid},
+        {"boot_completed", boot_completed == "1"},
+        {"surfaceflinger", sf_running},
+    };
   }
 
+  Json handle_stop(const std::string &slot_id) {
+    std::lock_guard<std::mutex> lk(mu);
+    cleanup_slot_locked(slot_id);
+    return Json{{"ok", true}, {"slot_id", slot_id}, {"status", "stopped"}};
+  }
+
+  Json handle_start(const std::string &slot_id) {
+    Json info = validate_slot_ready(slot_id, true);
+    std::lock_guard<std::mutex> lk(mu);
+
+    // Stop any other active high-API slot (mutual exclusion for memory efficiency)
+    for (const char *other : {"api33", "api35"}) {
+      if (slot_id != other && active.count(other)) {
+        cleanup_slot_locked(other);
+      }
+    }
+
+    auto it = active.find(slot_id);
+    if (it != active.end() && it->second->init_pid > 1) {
+      int st = 0;
+      if (::waitpid(it->second->init_pid, &st, WNOHANG) == 0) {
+        return Json{{"ok", true}, {"slot_id", slot_id}, {"status", "already-running"},
+                    {"init_pid", it->second->init_pid}};
+      }
+      cleanup_slot_locked(slot_id);
+    }
+
+    int api = info.at("api").get<int>();
+    fs::path slot_root(info.at("root_path").get<std::string>());
+    fs::path mount_root = fs::path(kDaemonDir) / "containers" / slot_id / "rootfs";
+    fs::path ddir = slot_data_dir(slot_id);
+    fs::path cdir = slot_cache_dir(slot_id);
+    fs::path prop_file = generate_slot_props(slot_id, api, host_user);
+    fs::path bsock = slot_broker_sock(slot_id);
+    fs::path log_dir = "/home/art/data/logs";
+    std::error_code ec;
+    fs::create_directories(log_dir, ec);
+    fs::path log_file = log_dir / ("container-" + slot_id + ".log");
+
+    auto slot = std::make_unique<ActiveSlot>();
+    slot->slot_id = slot_id;
+    slot->api = api;
+    slot->broker_fd = create_broker_listener(bsock, &host_user);
+
+    // Allocate heap-backed child args & stack (kept alive during clone startup sync)
+    auto cfg = std::make_unique<ContainerChildArgs>(ContainerChildArgs{
+        slot_id, api, slot_root, mount_root, ddir, cdir, prop_file, bsock, log_file, host_user});
+    std::vector<char> stack(2 * 1024 * 1024);
+
+    // Full namespace isolation including CLONE_NEWNET so guest Android netd can never
+    // modify or disrupt host Sailfish OS network interfaces, routes, or iptables.
+    int flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWCGROUP |
+                CLONE_NEWNET | SIGCHLD;
+    pid_t cpid = ::clone(container_child_entry, stack.data() + stack.size(), flags, cfg.get());
+    if (cpid < 0) {
+      int err = errno;
+      ::close(slot->broker_fd);
+      ::unlink(bsock.c_str());
+      throw std::runtime_error("clone() failed for " + slot_id + ": " + std::strerror(err));
+    }
+
+    // Give child a brief moment to complete execve(/init) so stack/cfg remain valid until exec.
+    for (int i = 0; i < 30; ++i) {
+      int st = 0;
+      if (::waitpid(cpid, &st, WNOHANG) == cpid) {
+        ::close(slot->broker_fd);
+        ::unlink(bsock.c_str());
+        throw std::runtime_error("Container init exited prematurely (status=" + std::to_string(st) +
+                                 "); check " + log_file.string());
+      }
+      char exe_buf[PATH_MAX];
+      ssize_t n = ::readlink(("/proc/" + std::to_string(cpid) + "/exe").c_str(), exe_buf,
+                             sizeof(exe_buf) - 1);
+      if (n > 0) {
+        std::string exe(exe_buf, static_cast<size_t>(n));
+        if (exe.find("init") != std::string::npos) break;
+      }
+      ::usleep(100000);
+    }
+
+    slot->init_pid = cpid;
+    write_pid_file(slot_pid_file(slot_id), cpid);
+    write_pid_file(slot_init_pid_file(slot_id), cpid);
+
+    ActiveSlot *raw = slot.get();
+    uid_t allowed_uid = host_user.uid;
+    slot->broker_thread = std::thread([raw, allowed_uid]() {
+      while (!raw->stop.load()) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(raw->broker_fd, &rfds);
+        struct timeval tv{0, 250000};
+        int r = ::select(raw->broker_fd + 1, &rfds, nullptr, nullptr, &tv);
+        if (r > 0 && FD_ISSET(raw->broker_fd, &rfds)) {
+          int cfd = ::accept4(raw->broker_fd, nullptr, nullptr, SOCK_CLOEXEC);
+          if (cfd >= 0) {
+            std::thread(serve_broker_client, cfd, raw->slot_id, raw->api, allowed_uid).detach();
+          }
+        }
+      }
+    });
+
+    active[slot_id] = std::move(slot);
+
+    // Background early-boot helper: once apexd activates flattened APEXes (~1s),
+    // ensure full /linkerconfig/ld.config.txt is populated and one-shot HALs are up.
+    std::thread([cpid]() {
+      for (int i = 0; i < 40; ++i) {
+        if (::kill(cpid, 0) != 0) return;
+        auto r = exec_in_container(cpid, {"/system/bin/getprop", "apexd.status"}, 3);
+        std::string st = sfos::trim_copy(r.output);
+        if (st == "ready" || st == "activated") {
+          auto sz = exec_in_container(
+              cpid, {"/system/bin/stat", "-c", "%s", "/linkerconfig/ld.config.txt"}, 3);
+          long bytes = std::strtol(sfos::trim_copy(sz.output).c_str(), nullptr, 10);
+          if (bytes < 32768) {
+            (void)exec_in_container(cpid, {"/system/bin/linkerconfig", "--target", "/linkerconfig"},
+                                    10);
+            (void)exec_in_container(cpid, {"/system/bin/setprop", "sys.use_memfd", "true"}, 3);
+            (void)exec_in_container(cpid, {"/system/bin/setprop", "waydroid.stub_sensors_hal", "1"},
+                                    3);
+            (void)exec_in_container(
+                cpid, {"/system/bin/setprop", "ctl.start", "vendor.sensors-hal-1-0"}, 3);
+            (void)exec_in_container(
+                cpid, {"/system/bin/setprop", "ctl.restart", "vendor.gralloc-2-0"}, 3);
+            (void)exec_in_container(cpid, {"/system/bin/setprop", "ctl.restart", "surfaceflinger"},
+                                    3);
+          }
+          return;
+        }
+        ::usleep(250000);
+      }
+    }).detach();
+
+    return Json{{"ok", true},
+                {"slot_id", slot_id},
+                {"status", "started"},
+                {"init_pid", cpid},
+                {"log", log_file.string()}};
+  }
+
+  Json handle_exec(const std::string &slot_id, const std::vector<std::string> &argv) {
+    pid_t ipid = -1;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = active.find(slot_id);
+      if (it != active.end()) ipid = it->second->init_pid;
+    }
+    if (ipid <= 1) return Json{{"ok", false}, {"detail", "Slot " + slot_id + " is not running"}};
+    auto res = exec_in_container(ipid, argv, 60);
+    return Json{{"ok", res.exit_code == 0}, {"exit_code", res.exit_code}, {"output", res.output}};
+  }
+
+  Json handle_launch(const std::string &slot_id, const std::string &pkg,
+                     const std::string &apk_path) {
+    auto st = handle_status(slot_id);
+    if (!st.value("running", false)) {
+      (void)handle_start(slot_id);
+    }
+    pid_t ipid = -1;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = active.find(slot_id);
+      if (it != active.end()) ipid = it->second->init_pid;
+    }
+    if (ipid <= 1) return Json{{"ok", false}, {"detail", "Container init unavailable"}};
+
+    // Wait up to 45s for sys.boot_completed=1
+    bool booted = false;
+    for (int i = 0; i < 45; ++i) {
+      auto r = exec_in_container(ipid, {"/system/bin/getprop", "sys.boot_completed"}, 5);
+      if (sfos::trim_copy(r.output) == "1") {
+        booted = true;
+        break;
+      }
+      ::sleep(1);
+    }
+    if (!booted) {
+      return Json{{"ok", false}, {"detail", "Timed out waiting for Android container boot"}};
+    }
+
+    // Install APK into container if not installed yet
+    if (!apk_path.empty() && fs::is_regular_file(apk_path)) {
+      auto chk = exec_in_container(ipid, {"/system/bin/cmd", "package", "path", pkg}, 10);
+      if (chk.exit_code != 0 || chk.output.find("package:") == std::string::npos) {
+        fs::path tmp_dir = slot_data_dir(slot_id) / "local/tmp";
+        std::error_code ec;
+        fs::create_directories(tmp_dir, ec);
+        fs::path dest_apk = tmp_dir / (pkg + ".apk");
+        fs::copy_file(apk_path, dest_apk, fs::copy_options::overwrite_existing, ec);
+        ::chmod(dest_apk.c_str(), 0644);
+        auto inst = exec_in_container(
+            ipid, {"/system/bin/pm", "install", "-r", "/data/local/tmp/" + pkg + ".apk"}, 120);
+        ::unlink(dest_apk.c_str());
+        if (inst.exit_code != 0) {
+          return Json{{"ok", false}, {"detail", "pm install failed: " + inst.output}};
+        }
+      }
+    }
+
+    auto lr = exec_in_container(
+        ipid, {"/system/bin/monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"}, 15);
+    return Json{{"ok", lr.exit_code == 0}, {"slot_id", slot_id}, {"package", pkg},
+                {"output", sfos::trim_copy(lr.output)}};
+  }
+
+  void stop_all() {
+    std::lock_guard<std::mutex> lk(mu);
+    std::vector<std::string> keys;
+    for (const auto &[k, _] : active) keys.push_back(k);
+    for (const auto &k : keys) cleanup_slot_locked(k);
+  }
+
+ private:
+  void cleanup_slot_locked(const std::string &slot_id) {
+    auto it = active.find(slot_id);
+    if (it != active.end()) {
+      auto &s = it->second;
+      s->stop.store(true);
+      if (s->broker_thread.joinable()) s->broker_thread.join();
+      if (s->broker_fd >= 0) ::close(s->broker_fd);
+      if (s->init_pid > 1) {
+        (void)::kill(s->init_pid, SIGTERM);
+        for (int i = 0; i < 30; ++i) {
+          int st = 0;
+          if (::waitpid(s->init_pid, &st, WNOHANG) == s->init_pid) break;
+          ::usleep(100000);
+        }
+        (void)::kill(s->init_pid, SIGKILL);
+        int st = 0;
+        (void)::waitpid(s->init_pid, &st, 0);
+      }
+      active.erase(it);
+    } else {
+      // Kill any stale PID recorded on disk
+      pid_t old = read_pid_file(slot_pid_file(slot_id));
+      if (old > 1) {
+        (void)::kill(old, SIGTERM);
+        ::usleep(300000);
+        (void)::kill(old, SIGKILL);
+      }
+    }
+    ::unlink(slot_pid_file(slot_id).c_str());
+    ::unlink(slot_init_pid_file(slot_id).c_str());
+    ::unlink(slot_broker_sock(slot_id).c_str());
+  }
+};
+
+std::string read_all_line(int fd) {
+  std::string out;
+  char buf[4096];
+  for (;;) {
+    ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n > 0) {
+      out.append(buf, static_cast<size_t>(n));
+      if (out.find('\n') != std::string::npos) break;
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      break;
+    }
+  }
+  return out;
+}
+
+void write_all_str(int fd, const std::string &s) {
+  size_t off = 0;
+  while (off < s.size()) {
+    ssize_t n = ::write(fd, s.data() + off, s.size() - off);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    off += static_cast<size_t>(n);
+  }
+}
+
+int run_daemon() {
+  if (::geteuid() != 0) {
+    throw std::runtime_error("saildroid-containerd --daemon must run as root");
+  }
   ::signal(SIGTERM, on_signal);
   ::signal(SIGINT, on_signal);
+  ::signal(SIGPIPE, SIG_IGN);
 
-  int listen_fd = create_broker_listener(slot_broker_sock(slot_id));
-  {
-    std::ofstream pf(slot_pid_file(slot_id));
-    pf << ::getpid() << "\n";
+  ContainerSupervisor sup;
+  std::error_code ec;
+  fs::create_directories(kDaemonDir, ec);
+  ::chmod(kDaemonDir, 0755);
+
+  ::unlink(kDaemonSock);
+  int lfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (lfd < 0) throw std::runtime_error("daemon socket() failed");
+  struct sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, kDaemonSock, sizeof(addr.sun_path) - 1);
+  if (::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 ||
+      ::chown(kDaemonSock, 0, sup.host_user.gid) != 0 || ::chmod(kDaemonSock, 0660) != 0 ||
+      ::listen(lfd, 16) != 0) {
+    int err = errno;
+    ::close(lfd);
+    throw std::runtime_error("daemon bind/listen failed: " + std::string(std::strerror(err)));
   }
 
-  // Launch container init if an unpacked rootfs directory exists; when testing
-  // broker connectivity in unprivileged sandboxes without CAP_SYS_ADMIN, keep
-  // the HAL broker responsive until stopped.
-  pid_t child_pid = -1;
-  fs::path rootfs_dir = fs::path(info.at("root_path").get<std::string>()) / "rootfs";
-  if (fs::is_directory(rootfs_dir) && fs::is_regular_file(rootfs_dir / "system/bin/init")) {
-    static std::vector<char> stack(1024 * 1024);
-    ContainerChildArgs cfg{slot_id, rootfs_dir, ddir, slot_binder_dir(slot_id),
-                           slot_broker_sock(slot_id)};
-    int flags = CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWNET | SIGCHLD;
-    child_pid = ::clone(container_child_entry, stack.data() + stack.size(), flags, &cfg);
-  }
+  std::cout << "SAILDROID_CONTAINERD=daemon_ready|socket=" << kDaemonSock << "\n" << std::flush;
 
-  int api = info.at("api").get<int>();
   while (!g_stop_requested.load()) {
     fd_set rfds;
     FD_ZERO(&rfds);
-    FD_SET(listen_fd, &rfds);
-    struct timeval tv{0, 250000};
-    int r = ::select(listen_fd + 1, &rfds, nullptr, nullptr, &tv);
-    if (r > 0 && FD_ISSET(listen_fd, &rfds)) {
-      int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
-      if (cfd >= 0) {
-        std::thread(serve_broker_client, cfd, slot_id, api).detach();
+    FD_SET(lfd, &rfds);
+    struct timeval tv{0, 500000};
+    int r = ::select(lfd + 1, &rfds, nullptr, nullptr, &tv);
+    if (r <= 0 || !FD_ISSET(lfd, &rfds)) continue;
+    int cfd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (cfd < 0) continue;
+
+    std::thread([cfd, &sup]() {
+      struct ucred cred{};
+      socklen_t len = sizeof(cred);
+      if (::getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 ||
+          (cred.uid != 0 && cred.uid != sup.host_user.uid)) {
+        ::close(cfd);
+        return;
       }
-    }
-    if (child_pid > 0) {
-      int st = 0;
-      if (::waitpid(child_pid, &st, WNOHANG) == child_pid) child_pid = -1;
-    }
+      Json rep;
+      try {
+        std::string raw = read_all_line(cfd);
+        Json req = Json::parse(raw);
+        std::string act = req.at("action").get<std::string>();
+        std::string slot = req.at("slot_id").get<std::string>();
+        if (act == "start") rep = sup.handle_start(slot);
+        else if (act == "stop") rep = sup.handle_stop(slot);
+        else if (act == "status") rep = sup.handle_status(slot);
+        else if (act == "launch")
+          rep = sup.handle_launch(slot, req.value("package", ""), req.value("apk", ""));
+        else if (act == "exec")
+          rep = sup.handle_exec(slot, req.at("argv").get<std::vector<std::string>>());
+        else
+          rep = Json{{"ok", false}, {"detail", "Unknown daemon action: " + act}};
+      } catch (const std::exception &ex) {
+        rep = Json{{"ok", false}, {"detail", ex.what()}};
+      }
+      write_all_str(cfd, rep.dump() + "\n");
+      ::close(cfd);
+    }).detach();
   }
 
-  if (child_pid > 0) {
-    (void)::kill(child_pid, SIGKILL);
-    int st = 0;
-    (void)::waitpid(child_pid, &st, 0);
-  }
-  ::close(listen_fd);
-  ::unlink(slot_broker_sock(slot_id).c_str());
-  ::unlink(slot_pid_file(slot_id).c_str());
+  sup.stop_all();
+  ::close(lfd);
+  ::unlink(kDaemonSock);
   return 0;
+}
+
+bool call_daemon(const Json &req, Json &rep_out) {
+  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  struct sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::strncpy(addr.sun_path, kDaemonSock, sizeof(addr.sun_path) - 1);
+  if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return false;
+  }
+  write_all_str(fd, req.dump() + "\n");
+  std::string raw = read_all_line(fd);
+  ::close(fd);
+  if (raw.empty()) return false;
+  rep_out = Json::parse(raw);
+  return true;
 }
 }  // namespace
 
@@ -356,12 +1180,14 @@ int main(int argc, char **argv) {
     std::string slot_id;
     std::string launch_pkg;
     std::string apk_path;
-    bool do_start = false, do_stop = false, do_status = false, do_dry_run = false,
-         foreground = false;
+    std::vector<std::string> exec_argv;
+    bool do_daemon = false, do_start = false, do_stop = false, do_status = false,
+         do_dry_run = false, foreground = false;
 
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
-      if (a == "--slot" && i + 1 < argc) slot_id = argv[++i];
+      if (a == "--daemon") do_daemon = true;
+      else if (a == "--slot" && i + 1 < argc) slot_id = argv[++i];
       else if (a == "--start") do_start = true;
       else if (a == "--stop") do_stop = true;
       else if (a == "--status") do_status = true;
@@ -369,41 +1195,73 @@ int main(int argc, char **argv) {
       else if (a == "--foreground") foreground = true;
       else if (a == "--launch" && i + 1 < argc) launch_pkg = argv[++i];
       else if (a == "--apk" && i + 1 < argc) apk_path = argv[++i];
-      else if (a == "--help" || a == "-h") {
-        std::cout << "Usage: saildroid-containerd --slot api33|api35 "
+      else if (a == "--exec") {
+        for (int j = i + 1; j < argc; ++j) exec_argv.emplace_back(argv[j]);
+        break;
+      } else if (a == "--help" || a == "-h") {
+        std::cout << "Usage: saildroid-containerd --daemon | --slot api33|api35 "
                      "(--start [--foreground] | --stop | --status | --dry-run-check | "
-                     "--launch PKG [--apk PATH])\n";
+                     "--launch PKG [--apk PATH] | --exec CMD...)\n";
         return 0;
       } else {
         throw std::runtime_error("Unknown argument: " + a);
       }
     }
 
+    if (do_daemon) return run_daemon();
     if (slot_id.empty()) throw std::runtime_error("Missing --slot api33|api35");
 
     if (do_dry_run) {
-      Json info = validate_slot_ready(slot_id, false);
-      std::cout << info.dump(2) << "\n";
+      std::cout << validate_slot_ready(slot_id, false).dump(2) << "\n";
       return 0;
     }
+
+    // Prefer forwarding to root saildroid-containerd --daemon whenever its socket is live.
+    Json req;
+    if (do_status) req = {{"action", "status"}, {"slot_id", slot_id}};
+    else if (do_start) req = {{"action", "start"}, {"slot_id", slot_id}};
+    else if (do_stop) req = {{"action", "stop"}, {"slot_id", slot_id}};
+    else if (!launch_pkg.empty())
+      req = {{"action", "launch"}, {"slot_id", slot_id}, {"package", launch_pkg}, {"apk", apk_path}};
+    else if (!exec_argv.empty())
+      req = {{"action", "exec"}, {"slot_id", slot_id}, {"argv", exec_argv}};
+    else
+      throw std::runtime_error("No action specified");
+
+    Json rep;
+    if (call_daemon(req, rep)) {
+      std::cout << rep.dump(2) << "\n";
+      return rep.value("ok", false) ? 0 : 1;
+    }
+
     if (do_status) {
       bool running = policy::is_container_slot_running(slot_id);
-      std::cout << Json{{"slot_id", slot_id}, {"running", running}}.dump() << "\n";
+      std::cout << Json{{"ok", true}, {"slot_id", slot_id}, {"running", running}}.dump() << "\n";
       return 0;
     }
-    if (do_stop) return stop_slot(slot_id);
-    if (do_start) return start_slot(slot_id, foreground);
 
-    if (!launch_pkg.empty()) {
-      if (!policy::is_container_slot_running(slot_id)) {
-        if (start_slot(slot_id, false) != 0) return 1;
-      }
-      int rc = send_broker_request(slot_broker_sock(slot_id), hal::SDHB_OP_LAUNCH_ACTIVITY,
-                                   Json{{"package", launch_pkg}, {"apk", apk_path}});
-      if (rc != 0) throw std::runtime_error("Failed dispatching launch to " + slot_id + " broker");
+    // Direct root execution fallback when systemd daemon isn't running yet
+    if (::geteuid() != 0) {
+      throw std::runtime_error(
+          "saildroid-containerd.service is not running (socket unavailable at " +
+          std::string(kDaemonSock) + ")");
+    }
+
+    ContainerSupervisor sup;
+    if (do_stop) {
+      std::cout << sup.handle_stop(slot_id).dump(2) << "\n";
       return 0;
     }
-    throw std::runtime_error("No action specified");
+    if (do_start && foreground) {
+      ::signal(SIGTERM, on_signal);
+      ::signal(SIGINT, on_signal);
+      auto res = sup.handle_start(slot_id);
+      std::cout << res.dump(2) << "\n" << std::flush;
+      while (!g_stop_requested.load()) ::usleep(250000);
+      sup.stop_all();
+      return 0;
+    }
+    throw std::runtime_error("Start saildroid-containerd.service for background container slots");
   } catch (const std::exception &e) {
     std::cerr << "SAILDROID_CONTAINERD=failed|" << e.what() << "\n";
     return 1;

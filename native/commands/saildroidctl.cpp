@@ -793,33 +793,44 @@ int cmd_slot(const std::vector<std::string> &args) {
     std::cout << (as_json ? snap["slots"].dump(2) : snap["slots"].dump()) << "\n";
     return 0;
   }
-  if ((sub == "start" || sub == "stop") && args.size() >= 2) {
+  if ((sub == "start" || sub == "stop" || sub == "status") && args.size() >= 2) {
     std::string slot_id = args[1];
     if (policy::api_for_slot_id(slot_id) == 0) return 2;
-    GDBusConnection *bus = connect_session_bus();
-    if (!bus) {
-      std::cerr << "HostManager1 session bus unavailable\n";
+    if (sub != "status") {
+      if (GDBusConnection *bus = connect_session_bus()) {
+        GError *err = nullptr;
+        GVariant *r = g_dbus_connection_call_sync(
+            bus, kHostBus, kHostObj, kHostIface, "ControlRuntimeSlot",
+            g_variant_new("(ss)", slot_id.c_str(), sub.c_str()), G_VARIANT_TYPE("(bs)"),
+            G_DBUS_CALL_FLAGS_NONE, 30000, nullptr, &err);
+        if (r) {
+          gboolean ok = FALSE;
+          const char *detail = "";
+          g_variant_get(r, "(b&s)", &ok, &detail);
+          Json out = {{"ok", ok == TRUE}, {"slot_id", slot_id}, {"action", sub}, {"detail", detail}};
+          std::cout << (as_json ? out.dump(2) : out.dump()) << "\n";
+          g_variant_unref(r);
+          g_object_unref(bus);
+          return ok ? 0 : 1;
+        }
+        if (err) g_error_free(err);
+        g_object_unref(bus);
+      }
+    }
+    fs::path contd = runtime_root() / "libexec/saildroid-containerd";
+    if (!fs::is_regular_file(contd)) {
+      std::cerr << "saildroid-containerd binary not found: " << contd << "\n";
       return 1;
     }
-    GError *err = nullptr;
-    GVariant *r = g_dbus_connection_call_sync(
-        bus, kHostBus, kHostObj, kHostIface, "ControlRuntimeSlot",
-        g_variant_new("(ss)", slot_id.c_str(), sub.c_str()), G_VARIANT_TYPE("(bs)"),
-        G_DBUS_CALL_FLAGS_NONE, 15000, nullptr, &err);
-    if (!r) {
-      std::cerr << (err ? err->message : "ControlRuntimeSlot failed") << "\n";
-      if (err) g_error_free(err);
-      g_object_unref(bus);
-      return 1;
+    std::string flag = (sub == "start") ? "--start" : (sub == "stop" ? "--stop" : "--status");
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      ::execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(), flag.c_str(), nullptr);
+      _exit(127);
     }
-    gboolean ok = FALSE;
-    const char *detail = "";
-    g_variant_get(r, "(b&s)", &ok, &detail);
-    Json out = {{"ok", ok == TRUE}, {"slot_id", slot_id}, {"action", sub}, {"detail", detail}};
-    std::cout << (as_json ? out.dump(2) : out.dump()) << "\n";
-    g_variant_unref(r);
-    g_object_unref(bus);
-    return ok ? 0 : 1;
+    int st = 0;
+    if (pid > 0) ::waitpid(pid, &st, 0);
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
   }
   return 2;
 }

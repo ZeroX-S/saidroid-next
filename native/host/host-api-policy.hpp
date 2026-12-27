@@ -125,16 +125,20 @@ inline fs::path default_active_runtime_link() {
 }
 
 inline bool is_container_slot_running(const std::string &slot_id) {
+  auto check_pid_file = [](const std::string &pid_file) -> bool {
+    std::ifstream in(pid_file);
+    pid_t pid = 0;
+    if (!(in >> pid) || pid <= 1) return false;
+    return (::kill(pid, 0) == 0 || errno == EPERM);
+  };
+  if (check_pid_file("/run/saildroid/container-" + slot_id + ".pid")) return true;
   std::string pid_file;
   if (const char *xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && xdg[0] == '/') {
     pid_file = std::string(xdg) + "/saildroid/container-" + slot_id + ".pid";
   } else {
     pid_file = "/run/user/" + std::to_string(::getuid()) + "/saildroid/container-" + slot_id + ".pid";
   }
-  std::ifstream in(pid_file);
-  pid_t pid = 0;
-  if (!(in >> pid) || pid <= 1) return false;
-  return ::kill(pid, 0) == 0;
+  return check_pid_file(pid_file);
 }
 
 inline std::vector<TierEligibility> discover_slots(const sfos::KernelCaps &kc,
