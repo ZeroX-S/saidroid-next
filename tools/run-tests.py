@@ -332,6 +332,18 @@ def main() -> None:
                 'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-broker" '
                 'native/container/tests/test-container-broker.cpp && "$tmp/test-broker"',
             ]),
+            ('container-net-dhcp', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-cnet" '
+                'native/container/tests/test-container-net.cpp && "$tmp/test-cnet"',
+            ]),
+            ('container-wl-proxy', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-wlproxy" '
+                'native/container/tests/test-container-wl-proxy.cpp && "$tmp/test-wlproxy"',
+            ]),
             ('fs-sandbox-policy', fs_sandbox_cmd),
             ('codec-reliability', [sys.executable, 'native/media/codec-host/tests/check-codec-reliability.py']),
             ('mediacodec-contract', [sys.executable, 'native/media/codec-host/tests/check-mediacodec-contract.py']),

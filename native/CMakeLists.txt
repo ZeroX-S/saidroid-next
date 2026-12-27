@@ -768,3 +768,21 @@ set_target_properties(saildroid-containerd PROPERTIES
 )
 target_compile_options(saildroid-containerd PRIVATE -O2 -Wall -Wextra -Werror=return-type)
 target_link_libraries(saildroid-containerd PRIVATE Threads::Threads)
+
+if(SD_TARGET_ARCH STREQUAL "aarch64")
+  add_library(gralloc-dmaheap SHARED
+    "${CMAKE_CURRENT_SOURCE_DIR}/container/gralloc-dmaheap.c"
+  )
+  set_target_properties(gralloc-dmaheap PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    PREFIX ""
+    OUTPUT_NAME "gralloc.dmaheap"
+  )
+  target_compile_options(gralloc-dmaheap PRIVATE
+    -O2 -fPIC -Wall -Wextra -Werror=return-type -mno-outline-atomics
+  )
+  target_link_options(gralloc-dmaheap PRIVATE
+    -nostdlib -Wl,-soname,gralloc.dmaheap.so -Wl,--hash-style=gnu
+  )
+endif()

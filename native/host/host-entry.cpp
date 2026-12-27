@@ -1313,7 +1313,8 @@ int sd_host_post_fork_setup(
           std::string apk_path = app.value("apk", "");
           state("container-routed");
           execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
-                "--launch", package.c_str(), "--apk", apk_path.c_str(), nullptr);
+                "--launch", package.c_str(), "--apk", apk_path.c_str(),
+                "--desktop-id", id.c_str(), nullptr);
           std::cerr << "SDHOST=slot_route_fallback|slot=" << slot_id
                     << "|errno=" << errno << '\n';
         }
@@ -2086,7 +2087,8 @@ int main(int argc, char **argv) {
           std::string apk_path = app.value("apk", "");
           state("container-routed");
           execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
-                "--launch", package.c_str(), "--apk", apk_path.c_str(), nullptr);
+                "--launch", package.c_str(), "--apk", apk_path.c_str(),
+                "--desktop-id", id.c_str(), nullptr);
           std::cerr << "SDHOST=slot_route_fallback|slot=" << slot_id
                     << "|errno=" << errno << '\n';
         }

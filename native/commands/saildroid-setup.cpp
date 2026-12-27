@@ -87,20 +87,6 @@ std::string sha256_file(const fs::path &p) {
   return oss.str();
 }
 
-std::string sha256_bytes(const std::string &data) {
-  unsigned char md[EVP_MAX_MD_SIZE];
-  unsigned int md_len = 0;
-  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-  require(ctx != nullptr && EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1, "SHA256 init failed");
-  EVP_DigestUpdate(ctx, data.data(), data.size());
-  EVP_DigestFinal_ex(ctx, md, &md_len);
-  EVP_MD_CTX_free(ctx);
-  std::ostringstream oss;
-  oss << std::hex << std::setfill('0');
-  for (unsigned int i = 0; i < md_len; ++i) oss << std::setw(2) << static_cast<unsigned>(md[i]);
-  return oss.str();
-}
-
 std::string read_file_str(const fs::path &p) {
   std::ifstream in(p, std::ios::binary);
   require(static_cast<bool>(in), "Cannot read file: " + p.string());
@@ -257,11 +243,6 @@ void trusted(const fs::path &p, const fs::path &floor = "/", bool expect_dir = f
   require(::lstat(p.c_str(), &st) == 0, "Missing path: " + p.string());
   require(expect_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode),
           "Wrong trusted path type: " + p.string());
-}
-
-std::string desktop_id(const std::string &pkg) {
-  if (pkg == kManagerPkg) return kManagerId;
-  return "org.saildroid.app.p" + sha256_bytes(pkg).substr(0, 12);
 }
 
 std::string replace_all(std::string s, const std::string &from, const std::string &to) {
@@ -630,6 +611,69 @@ class SetupManager {
     dbus_systemd_call("StopUnit", g_variant_new("(ss)", "saildroid-permissions.service", "replace"));
   }
 
+  void stop_idle_daemons_for_switch() const {
+    if (fixture) return;
+    // Only stop idle background daemons (containerd, --session, --zygote, binder-broker)
+    // when NO foreground Android user app process is running.
+    std::vector<pid_t> idle_pids;
+    bool has_containerd = false;
+    for (const auto &entry : fs::directory_iterator("/proc")) {
+      std::string pid_s = entry.path().filename().string();
+      if (pid_s.empty() || pid_s.find_first_not_of("0123456789") != std::string::npos) continue;
+      int pid_i = std::atoi(pid_s.c_str());
+      if (pid_i == ::getpid()) continue;
+      try {
+        std::string st = read_file_str(entry.path() / "stat");
+        auto rp = st.rfind(") ");
+        if (rp != std::string::npos && rp + 2 < st.size()) {
+          char state = st[rp + 2];
+          if (state == 'Z' || state == 'X') continue;
+        }
+        char buf[PATH_MAX];
+        ssize_t n = ::readlink((entry.path() / "exe").c_str(), buf, sizeof(buf) - 1);
+        if (n <= 0) continue;
+        std::string exe(buf, static_cast<size_t>(n));
+        if (exe.size() > 10 && exe.compare(exe.size() - 10, 10, " (deleted)") == 0) {
+          exe.resize(exe.size() - 10);
+        }
+        if (exe.rfind(std::string(kReleasesDir) + "/", 0) != 0) continue;
+        std::string base = fs::path(exe).filename().string();
+        if (base == "saildroid-containerd") {
+          has_containerd = true;
+        } else if (base == "saildroid-binder-broker") {
+          idle_pids.push_back(static_cast<pid_t>(pid_i));
+        } else if (base == "saildroid-host") {
+          std::string cmd = read_file_str(entry.path() / "cmdline");
+          if (cmd.find("--session") != std::string::npos ||
+              cmd.find("--zygote") != std::string::npos) {
+            idle_pids.push_back(static_cast<pid_t>(pid_i));
+          } else {
+            // Active foreground Android app — do NOT touch anything; let busy check refuse.
+            return;
+          }
+        } else if (base == "saildroid-app" || base == "dalvikvm" || base == "dalvikvm-real" ||
+                   base == "sdwebviewd" || base == "sdwebview-host" || base == "sdcamera-helper" ||
+                   base == "WPEWebProcess" || base == "WPENetworkProcess") {
+          return;
+        }
+      } catch (...) {
+      }
+    }
+    if (has_containerd) {
+      dbus_systemd_call("StopUnit",
+                        g_variant_new("(ss)", "saildroid-containerd.service", "replace"));
+    }
+    for (pid_t pid : idle_pids) {
+      (void)::kill(pid, SIGTERM);
+    }
+    if (has_containerd || !idle_pids.empty()) {
+      for (int i = 0; i < 40; ++i) {
+        if (find_busy_processes().empty()) break;
+        ::usleep(100000);
+      }
+    }
+  }
+
   Json find_busy_processes() const {
     static const std::set<std::string> kManaged = {
         "saildroid-host", "saildroid-app", "saildroid-binder-broker", "saildroid-containerd",
@@ -972,6 +1016,7 @@ class SetupManager {
     Json target = verify_release(release);
     prepare_dirs(false);
     stop_permissions_if_idle();
+    stop_idle_daemons_for_switch();
     Json busy = find_busy_processes();
     require(busy.empty(), "Close SailDroid before switching runtimes: " + busy.dump());
 

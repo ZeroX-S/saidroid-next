@@ -3585,6 +3585,25 @@ static int32_t force_stop_package_on_host(const std::string &pkg) {
   cancel_all_host_notifications(pkg);
   clear_mpris_for_package(pkg);
   pending_host_events.erase(pkg);
+  // Also force-stop the package inside any active high-API container slot (api33/api35).
+  fs::path contd = component / "libexec/saildroid-containerd";
+  if (fs::is_regular_file(contd)) {
+    for (const char *slot : {"api33", "api35"}) {
+      if (saildroid::policy::is_container_slot_running(slot)) {
+        pid_t cp = fork();
+        if (cp == 0) {
+          execl(contd.c_str(), contd.c_str(), "--slot", slot, "--exec",
+                "/system/bin/am", "force-stop", pkg.c_str(), nullptr);
+          _exit(127);
+        }
+        if (cp > 0) {
+          int st = 0;
+          waitpid(cp, &st, 0);
+          stopped++;
+        }
+      }
+    }
+  }
   std::cerr << "SDHOST_MANAGER=force_stopped|package=" << pkg
             << "|entries=" << targets.size() << "|signaled=" << stopped << '\n';
   return static_cast<int32_t>(targets.size());
@@ -4848,7 +4867,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         } else if (m == "SetState") {
           std::string s = b;
           if (s != "window-ready" && s != "art-starting" &&
-              s != "art-running" && s != "closing" && s != "exited")
+              s != "art-running" && s != "container-routed" &&
+              s != "closing" && s != "exited")
             throw std::runtime_error("Invalid lifecycle state");
           host.record["state"] = s;
           publish(a, s == "art-running" || s == "closing" || s == "exited");
