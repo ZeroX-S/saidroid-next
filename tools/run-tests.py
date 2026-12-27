@@ -344,6 +344,36 @@ def main() -> None:
                 'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-wlproxy" '
                 'native/container/tests/test-container-wl-proxy.cpp && "$tmp/test-wlproxy"',
             ]),
+            ('container-mem-governor', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-cmem" '
+                'native/container/tests/test-container-mem.cpp && "$tmp/test-cmem"',
+            ]),
+            ('container-ime-maliit', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-cime" '
+                'native/container/tests/test-container-ime.cpp && "$tmp/test-cime"',
+            ]),
+            ('container-multi-cards', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-ccards" '
+                'native/container/tests/test-container-cards.cpp && "$tmp/test-ccards"',
+            ]),
+            ('container-identity', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -o "$tmp/test-cid" '
+                'native/container/tests/test-container-identity.cpp && "$tmp/test-cid"',
+            ]),
+            ('container-egl-gpu-norm', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'gcc -std=c11 -O2 -Wall -Wextra -Werror -o "$tmp/test-eglnorm" '
+                'native/container/tests/test-egl-gpu-norm.c && "$tmp/test-eglnorm"',
+            ]),
             ('fs-sandbox-policy', fs_sandbox_cmd),
             ('codec-reliability', [sys.executable, 'native/media/codec-host/tests/check-codec-reliability.py']),
             ('mediacodec-contract', [sys.executable, 'native/media/codec-host/tests/check-mediacodec-contract.py']),

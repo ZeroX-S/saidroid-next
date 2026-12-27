@@ -760,14 +760,25 @@ target_link_libraries(saildroidctl PRIVATE PkgConfig::GIO_UNIX PkgConfig::ZLIB)
 
 add_executable(saildroid-containerd
   "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-containerd.cpp"
+  "${SD_SURF_CODE}"
+  "${SD_SURF_HEADER}"
 )
 set_target_properties(saildroid-containerd PROPERTIES
   CXX_STANDARD 17
   CXX_STANDARD_REQUIRED ON
   CXX_EXTENSIONS OFF
 )
+target_include_directories(saildroid-containerd PRIVATE "${SD_GENERATED_DIR}")
+target_compile_definitions(saildroid-containerd PRIVATE
+  SAILDROID_ENABLE_MALIIT_GDBUS=1
+  SAILDROID_ENABLE_CARD_WAYLAND=1
+)
 target_compile_options(saildroid-containerd PRIVATE -O2 -Wall -Wextra -Werror=return-type)
-target_link_libraries(saildroid-containerd PRIVATE Threads::Threads)
+target_link_libraries(saildroid-containerd PRIVATE
+  PkgConfig::GIO_UNIX
+  PkgConfig::WAYLAND_CLIENT
+  Threads::Threads
+)
 
 if(SD_TARGET_ARCH STREQUAL "aarch64")
   add_library(gralloc-dmaheap SHARED
@@ -785,4 +796,45 @@ if(SD_TARGET_ARCH STREQUAL "aarch64")
   target_link_options(gralloc-dmaheap PRIVATE
     -nostdlib -Wl,-soname,gralloc.dmaheap.so -Wl,--hash-style=gnu
   )
+
+  # Freestanding Android Bionic EGL/GLES hardware GPU string normalizer shims.
+  # Zero glibc symbols; link via tiny build-time SONAME stubs so Bionic resolves
+  # all GLES calls directly from DT_NEEDED lib*_angle.so + libdl.so.
+  set(SD_EGL_STUB_DIR "${CMAKE_CURRENT_BINARY_DIR}/egl-stubs")
+  file(MAKE_DIRECTORY "${SD_EGL_STUB_DIR}")
+  file(WRITE "${SD_EGL_STUB_DIR}/stub_dl.c" "void *dlopen(const char *f, int fl){(void)f;(void)fl;return 0;}\nvoid *dlsym(void *h, const char *s){(void)h;(void)s;return 0;}\nint dladdr(const void *a, void *i){(void)a;(void)i;return 0;}\n")
+  file(WRITE "${SD_EGL_STUB_DIR}/stub_empty.c" "void _sd_stub_anchor(void){}\n")
+
+  set(SD_EGL_OUT_LIST
+    "${SD_OUTPUT_DIR}/libEGL_gpu.so"
+    "${SD_OUTPUT_DIR}/libGLESv2_gpu.so"
+    "${SD_OUTPUT_DIR}/libGLESv1_CM_gpu.so"
+  )
+  add_custom_command(
+    OUTPUT ${SD_EGL_OUT_LIST}
+    COMMAND "${CMAKE_C_COMPILER}" -shared -fPIC -nostdlib -Wl,-soname,libdl.so -Wl,--hash-style=gnu
+      "${SD_EGL_STUB_DIR}/stub_dl.c" -o "${SD_EGL_STUB_DIR}/libdl.so"
+    COMMAND "${CMAKE_C_COMPILER}" -shared -fPIC -nostdlib -Wl,-soname,libEGL_angle.so -Wl,--hash-style=gnu
+      "${SD_EGL_STUB_DIR}/stub_empty.c" -o "${SD_EGL_STUB_DIR}/libEGL_angle.so"
+    COMMAND "${CMAKE_C_COMPILER}" -shared -fPIC -nostdlib -Wl,-soname,libGLESv2_angle.so -Wl,--hash-style=gnu
+      "${SD_EGL_STUB_DIR}/stub_empty.c" -o "${SD_EGL_STUB_DIR}/libGLESv2_angle.so"
+    COMMAND "${CMAKE_C_COMPILER}" -shared -fPIC -nostdlib -Wl,-soname,libGLESv1_CM_angle.so -Wl,--hash-style=gnu
+      "${SD_EGL_STUB_DIR}/stub_empty.c" -o "${SD_EGL_STUB_DIR}/libGLESv1_CM_angle.so"
+    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
+      -DSD_EGL_ROLE_EGL -shared -nostdlib -Wl,-soname,libEGL_gpu.so -Wl,--hash-style=gnu
+      -Wl,--no-as-needed "${CMAKE_CURRENT_SOURCE_DIR}/container/egl-gpu-norm.c"
+      "-L${SD_EGL_STUB_DIR}" -lEGL_angle -ldl -o "${SD_OUTPUT_DIR}/libEGL_gpu.so"
+    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
+      -DSD_EGL_ROLE_GLES2 -shared -nostdlib -Wl,-soname,libGLESv2_gpu.so -Wl,--hash-style=gnu
+      -Wl,--no-as-needed "${CMAKE_CURRENT_SOURCE_DIR}/container/egl-gpu-norm.c"
+      "-L${SD_EGL_STUB_DIR}" -lGLESv2_angle -ldl -o "${SD_OUTPUT_DIR}/libGLESv2_gpu.so"
+    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
+      -DSD_EGL_ROLE_GLES1 -shared -nostdlib -Wl,-soname,libGLESv1_CM_gpu.so -Wl,--hash-style=gnu
+      -Wl,--no-as-needed "${CMAKE_CURRENT_SOURCE_DIR}/container/egl-gpu-norm.c"
+      "-L${SD_EGL_STUB_DIR}" -lGLESv1_CM_angle -ldl -o "${SD_OUTPUT_DIR}/libGLESv1_CM_gpu.so"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/container/egl-gpu-norm.c"
+    COMMENT "Building freestanding ARM64 EGL/GLES hardware string normalizer shims"
+    VERBATIM
+  )
+  add_custom_target(egl-gpu-norm ALL DEPENDS ${SD_EGL_OUT_LIST})
 endif()

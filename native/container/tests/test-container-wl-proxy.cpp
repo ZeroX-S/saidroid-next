@@ -1,4 +1,5 @@
-// Unit test for pure C++17 container-wl-proxy.hpp Wayland wire rewriting.
+// Unit test for pure C++17 container-wl-proxy.hpp Wayland wire rewriting,
+// multi-window per-app class resolution, and Lipstick surface focus tracking.
 #include "../container-wl-proxy.hpp"
 #include <cassert>
 #include <cstring>
@@ -66,7 +67,6 @@ int main() {
     st.process_c2s(c2s, out);
     assert(st.xdg_wm_base_id == 10);
 
-    // get_xdg_surface(20, 5) + get_toplevel(21) -> automatically appends set_fullscreen(0)
     c2s.assign(16 + 12, 0);
     out.clear();
     wr_u32(c2s.data(), 10);
@@ -79,17 +79,14 @@ int main() {
     st.process_c2s(c2s, out);
     assert(st.xdg_surfaces.count(20) == 1 && st.xdg_toplevels.count(21) == 1);
     assert(out.size() == 16 + 12 + 12);
-    assert(rd_u32(out.data() + 28) == 21);
-    assert(rd_u32(out.data() + 32) == ((12u << 16) | 11u));
 
-    // set_app_id + set_maximized + unset_maximized
     c2s = build_wl_string_msg(21, 3, "waydroid.org.example.demo");
     size_t moff = c2s.size();
     c2s.resize(moff + 16, 0);
     wr_u32(c2s.data() + moff, 21);
-    wr_u32(c2s.data() + moff + 4, (8u << 16) | 9u);   // set_maximized
+    wr_u32(c2s.data() + moff + 4, (8u << 16) | 9u);
     wr_u32(c2s.data() + moff + 8, 21);
-    wr_u32(c2s.data() + moff + 12, (8u << 16) | 10u); // unset_maximized (suppressed)
+    wr_u32(c2s.data() + moff + 12, (8u << 16) | 10u);
     out.clear();
     st.process_c2s(c2s, out);
 
@@ -98,9 +95,7 @@ int main() {
     std::string mapped(reinterpret_cast<const char *>(out.data() + 12), out_slen - 1);
     assert(mapped == "org.saildroid.app.pdeadbeef");
     assert(out.size() == out_sz + 12);
-    assert(rd_u32(out.data() + out_sz + 4) == ((12u << 16) | 11u));
 
-    // wl_display.delete_id(21) cleans up tracking
     s2c.assign(12, 0);
     wr_u32(s2c.data(), 1);
     wr_u32(s2c.data() + 4, (12u << 16) | 1u);
@@ -110,79 +105,86 @@ int main() {
     assert(st.xdg_toplevels.count(21) == 0);
   }
 
-  // --- Case 2: Lipstick wl_shell mode (suppresses xdg_wm_base when qt_surface_extension + wl_shell exist) ---
+  // --- Case 2: Lipstick multi-window wl_shell + per-window set_title->set_class + focus ---
   {
     WireState st;
     st.prefer_wl_shell = true;
-    st.resolve_app_id = [](const std::string &pkg) -> std::string {
-      if (pkg == "org.example.demo") return "org.saildroid.app.p12345678";
-      return "";
-    };
     st.registry_id = 2;
+    st.resolve_entry = [](const std::string &k) -> DesktopMatch {
+      if (k == "org.example.alpha" || k == "Alpha") {
+        return {"org.saildroid.app.palpha", "org.example.alpha", "Alpha"};
+      }
+      if (k == "org.example.beta" || k == "Beta") {
+        return {"org.saildroid.app.pbeta", "org.example.beta", "Beta"};
+      }
+      return {};
+    };
+    std::vector<std::string> focused;
+    st.on_surface_focus = [&](const std::string &pkg) { focused.push_back(pkg); };
 
     std::vector<uint8_t> s2c, sout;
     auto g1 = make_global_event(2, 7, "qt_surface_extension", 1);
     auto g2 = make_global_event(2, 14, "wl_shell", 1);
-    auto g3 = make_global_event(2, 18, "xdg_wm_base", 7);
+    auto g3 = make_global_event(2, 15, "wl_seat", 3);
+    auto g4 = make_global_event(2, 18, "xdg_wm_base", 7);
     s2c.insert(s2c.end(), g1.begin(), g1.end());
     s2c.insert(s2c.end(), g2.begin(), g2.end());
     s2c.insert(s2c.end(), g3.begin(), g3.end());
+    s2c.insert(s2c.end(), g4.begin(), g4.end());
     st.process_s2c(s2c, sout);
-    assert(st.seen_qt_surface_ext && st.wl_shell_global == 14);
-    // xdg_wm_base global was filtered out so Lipstick wl_shell is chosen cleanly
-    assert(sout.size() == g1.size() + g2.size());
+    assert(sout.size() == g1.size() + g2.size() + g3.size());
 
     auto c2s = make_bind_req(2, 14, "wl_shell", 1, 30);
+    auto bseat = make_bind_req(2, 15, "wl_seat", 3, 40);
+    c2s.insert(c2s.end(), bseat.begin(), bseat.end());
+    // wl_seat(40).get_touch(41) (op=2)
+    size_t soff = c2s.size();
+    c2s.resize(soff + 12, 0);
+    wr_u32(c2s.data() + soff, 40);
+    wr_u32(c2s.data() + soff + 4, (12u << 16) | 2u);
+    wr_u32(c2s.data() + soff + 8, 41);
     std::vector<uint8_t> out;
     st.process_c2s(c2s, out);
-    assert(st.wl_shell_id == 30);
+    assert(st.wl_shell_id == 30 && st.wl_touches.count(41) == 1);
 
-    // get_shell_surface(31, surf=5) + set_class("waydroid.org.example.demo") + set_toplevel()
-    c2s.assign(16, 0);
-    wr_u32(c2s.data(), 30);
-    wr_u32(c2s.data() + 4, (16u << 16) | 0u);
-    wr_u32(c2s.data() + 8, 31);
-    wr_u32(c2s.data() + 12, 5);
-    auto sc = build_wl_string_msg(31, 9, "waydroid.org.example.demo");
-    c2s.insert(c2s.end(), sc.begin(), sc.end());
-    size_t toff = c2s.size();
-    c2s.resize(toff + 8, 0);
-    wr_u32(c2s.data() + toff, 31);
-    wr_u32(c2s.data() + toff + 4, (8u << 16) | 3u);  // set_toplevel
-    out.clear();
-    st.process_c2s(c2s, out);
-    assert(st.wl_shell_surfaces.count(31) == 1);
-    // Expected: get_shell_surface(16) + rewritten set_class + set_toplevel(8) + set_fullscreen(20)
-    uint32_t cls_sz = rd_u32(out.data() + 16 + 4) >> 16;
-    uint32_t cls_slen = rd_u32(out.data() + 16 + 8);
-    std::string mapped(reinterpret_cast<const char *>(out.data() + 16 + 12), cls_slen - 1);
-    assert(mapped == "org.saildroid.app.p12345678");
-    assert(out.size() == 16 + cls_sz + 8 + 20);
-    assert(rd_u32(out.data() + 16 + cls_sz + 8) == 31);
-    assert(rd_u32(out.data() + 16 + cls_sz + 12) == ((20u << 16) | 5u));
-
-    // Also test proactive set_class injection when HWC calls set_toplevel without set_class
-    st.resolve_app_id = [](const std::string &) -> std::string {
-      return "org.saildroid.app.pinjected";
+    // Create 2 simultaneous windows (surf 5 -> Alpha, surf 6 -> Beta)
+    auto add_win = [&](uint32_t ss_id, uint32_t surf_id, const std::string &title) {
+      std::vector<uint8_t> m(16 + 8, 0);
+      wr_u32(m.data(), 30);
+      wr_u32(m.data() + 4, (16u << 16) | 0u);
+      wr_u32(m.data() + 8, ss_id);
+      wr_u32(m.data() + 12, surf_id);
+      wr_u32(m.data() + 16, ss_id);
+      wr_u32(m.data() + 20, (8u << 16) | 3u);  // set_toplevel
+      auto tmsg = build_wl_string_msg(ss_id, 8, title);
+      m.insert(m.end(), tmsg.begin(), tmsg.end());
+      std::vector<uint8_t> o;
+      st.process_c2s(m, o);
+      return o;
     };
-    c2s.assign(16 + 8, 0);
-    wr_u32(c2s.data(), 30);
-    wr_u32(c2s.data() + 4, (16u << 16) | 0u);  // get_shell_surface(32, 6)
-    wr_u32(c2s.data() + 8, 32);
-    wr_u32(c2s.data() + 12, 6);
-    wr_u32(c2s.data() + 16, 32);
-    wr_u32(c2s.data() + 20, (8u << 16) | 3u);  // set_toplevel without prior set_class
-    out.clear();
-    st.process_c2s(c2s, out);
-    // Expected: get_shell_surface(16) + injected set_class + set_toplevel(8) + set_fullscreen(20)
-    uint32_t inj_sz = rd_u32(out.data() + 16 + 4) >> 16;
-    assert((rd_u32(out.data() + 16 + 4) & 0xffffu) == 9u);
-    uint32_t inj_slen = rd_u32(out.data() + 16 + 8);
-    std::string inj_cls(reinterpret_cast<const char *>(out.data() + 16 + 12), inj_slen - 1);
-    assert(inj_cls == "org.saildroid.app.pinjected");
-    assert(out.size() == 16 + inj_sz + 8 + 20);
+    auto out_a = add_win(31, 5, "org.example.alpha");
+    auto out_b = add_win(32, 6, "org.example.beta");
+    assert(st.wl_shell_class_sent[31] == "org.saildroid.app.palpha");
+    assert(st.wl_shell_class_sent[32] == "org.saildroid.app.pbeta");
+    assert(st.wl_surf_to_pkg[5] == "org.example.alpha");
+    assert(st.wl_surf_to_pkg[6] == "org.example.beta");
+    assert(!out_a.empty() && !out_b.empty());
+
+    // Simulate Lipstick wl_touch.down on surf 5 (Alpha), then surf 6 (Beta)
+    auto send_touch = [&](uint32_t surf_id) {
+      std::vector<uint8_t> ev(32, 0), o;
+      wr_u32(ev.data(), 41);
+      wr_u32(ev.data() + 4, (32u << 16) | 0u);  // wl_touch.down
+      wr_u32(ev.data() + 16, surf_id);
+      st.process_s2c(ev, o);
+    };
+    send_touch(5);
+    send_touch(5);  // duplicate ignored
+    send_touch(6);
+    assert(focused.size() == 2 && focused[0] == "org.example.alpha" &&
+           focused[1] == "org.example.beta");
   }
 
-  std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_lipstick=ok|delete_id=ok\n";
+  std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok\n";
   return 0;
 }

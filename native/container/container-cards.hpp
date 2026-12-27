@@ -1,0 +1,500 @@
+#pragma once
+// Pure C++17 native Sailfish OS Switcher card manager for multi-app high-API slots.
+// Parks background Android apps as lightweight (~2.5 MB, 2x-scaled wl_shm) native
+// wl_shell + qt_extended_surface cards on Lipstick while the active foreground app
+// runs full-screen at 120Hz via SurfaceFlinger non-compositing mode (zero freeform
+// distortion, zero broken translucent scrims, zero duplicate cards).
+// Tapping a parked card fires qt_extended_surface.onscreen_visibility(FullScreen=5)
+// to resume that app live at 120Hz; closing a parked card fires qt_extended_surface.close()
+// to force-stop only that app.
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <poll.h>
+#include <string>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#ifdef SAILDROID_ENABLE_CARD_WAYLAND
+#include <wayland-client.h>
+#include "surface-extension-client-protocol.h"
+#endif
+
+namespace saildroid::ccards {
+
+struct SnapshotRgba {
+  int width = 0;
+  int height = 0;
+  std::vector<uint32_t> xrgb_pixels;  // 2x downsampled WL_SHM_FORMAT_XRGB8888
+  int buf_scale = 2;
+};
+
+// Parse Android raw `screencap` (16-byte LE header: w, h, fmt, colorSpace + RGBA8888)
+// and 2x2 box-downsample to XRGB8888 (~2.5 MB for 1080x2400 -> 540x1200 @ scale=2).
+inline bool parse_and_downsample_screencap(const uint8_t *raw, size_t len, SnapshotRgba &out) {
+  if (!raw || len < 16) return false;
+  uint32_t w = 0, h = 0, fmt = 0;
+  std::memcpy(&w, raw + 0, 4);
+  std::memcpy(&h, raw + 4, 4);
+  std::memcpy(&fmt, raw + 8, 4);
+  if (w < 64 || h < 64 || w > 4096 || h > 4096) return false;
+  size_t need = 16u + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+  if (len < need) return false;
+
+  const uint8_t *src = raw + 16;
+  int dw = static_cast<int>(w / 2);
+  int dh = static_cast<int>(h / 2);
+  out.width = dw;
+  out.height = dh;
+  out.buf_scale = 2;
+  out.xrgb_pixels.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh));
+
+  for (int y = 0; y < dh; ++y) {
+    const uint8_t *row0 = src + static_cast<size_t>(y * 2) * w * 4u;
+    const uint8_t *row1 = src + static_cast<size_t>(y * 2 + 1) * w * 4u;
+    uint32_t *dst = out.xrgb_pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(dw);
+    for (int x = 0; x < dw; ++x) {
+      size_t p0 = static_cast<size_t>(x * 2) * 4u;
+      size_t p1 = p0 + 4u;
+      uint32_t r = (uint32_t(row0[p0 + 0]) + row0[p1 + 0] + row1[p0 + 0] + row1[p1 + 0]) >> 2;
+      uint32_t g = (uint32_t(row0[p0 + 1]) + row0[p1 + 1] + row1[p0 + 1] + row1[p1 + 1]) >> 2;
+      uint32_t b = (uint32_t(row0[p0 + 2]) + row0[p1 + 2] + row1[p0 + 2] + row1[p1 + 2]) >> 2;
+      if (fmt == 5) std::swap(r, b);  // BGRA_8888 if ever emitted
+      dst[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+    }
+  }
+  return true;
+}
+
+inline bool load_screencap_file(const std::filesystem::path &path, SnapshotRgba &out) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return false;
+  auto sz = in.tellg();
+  if (sz < 16 || sz > 64 * 1024 * 1024) return false;
+  std::vector<uint8_t> buf(static_cast<size_t>(sz));
+  in.seekg(0);
+  if (!in.read(reinterpret_cast<char *>(buf.data()), sz)) return false;
+  return parse_and_downsample_screencap(buf.data(), buf.size(), out);
+}
+
+// Qt5 QWindow::Visibility sent via qt_extended_surface.onscreen_visibility:
+// Hidden=0 and Minimized=3 (Switcher cover) are background/non-foreground states;
+// AutomaticVisibility=1, Windowed=2, Maximized=4, FullScreen=5 are foreground states.
+inline bool is_switcher_background_visibility(int32_t visible) {
+  return visible == 0 || visible == 3;
+}
+
+#ifdef SAILDROID_ENABLE_CARD_WAYLAND
+
+class MultiCardManager {
+ public:
+  using PkgCallback = std::function<void(const std::string &pkg, const std::string &desktop_id)>;
+
+  struct Card {
+    MultiCardManager *mgr = nullptr;
+    std::string pkg;
+    std::string desktop_id;
+    std::string title;
+    wl_surface *surf = nullptr;
+    wl_shell_surface *shell_surf = nullptr;
+    qt_extended_surface *ext_surf = nullptr;
+    wl_buffer *buffer = nullptr;
+    std::chrono::steady_clock::time_point arm_after;
+    bool seen_hidden = false;
+    bool activation_fired = false;
+    bool lower_on_first_map = false;
+  };
+
+  PkgCallback on_activate;
+  PkgCallback on_close;
+
+  bool start(const std::string &wl_sock_path = "/run/display/wayland-0") {
+    shutdown();
+    sock_path_ = wl_sock_path;
+    stop_.store(false);
+    if (::pipe2(wake_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
+      wake_pipe_[0] = wake_pipe_[1] = -1;
+    }
+    thr_ = std::thread([this]() { run_loop(); });
+    return true;
+  }
+
+  void park_app(const std::string &pkg, const std::string &desktop_id, const std::string &title,
+                SnapshotRgba snap, bool lower_to_switcher = false) {
+    if (pkg.empty() || desktop_id.empty()) return;
+    if (snap.width <= 0 || snap.height <= 0 || snap.xrgb_pixels.empty()) {
+      // Fallback dark slate cover if screencap failed
+      snap.width = 540;
+      snap.height = 1200;
+      snap.buf_scale = 2;
+      snap.xrgb_pixels.assign(540u * 1200u, 0xff16181du);
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      PendingOp op;
+      op.kind = PendingOp::kPark;
+      op.pkg = pkg;
+      op.desktop_id = desktop_id;
+      op.title = title.empty() ? pkg : title;
+      op.snap = std::move(snap);
+      op.lower_to_switcher = lower_to_switcher;
+      queue_.push_back(std::move(op));
+    }
+    wake();
+  }
+
+  void remove_card(const std::string &pkg) {
+    if (pkg.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      PendingOp op;
+      op.kind = PendingOp::kRemove;
+      op.pkg = pkg;
+      queue_.push_back(std::move(op));
+    }
+    wake();
+  }
+
+  void clear_all() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      PendingOp op;
+      op.kind = PendingOp::kClearAll;
+      queue_.push_back(std::move(op));
+    }
+    wake();
+  }
+
+  std::vector<std::string> parked_packages() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::string> out;
+    for (const auto &p : parked_set_) out.push_back(p);
+    return out;
+  }
+
+  void shutdown() {
+    stop_.store(true);
+    wake();
+    if (thr_.joinable()) thr_.join();
+    if (wake_pipe_[0] >= 0) ::close(wake_pipe_[0]);
+    if (wake_pipe_[1] >= 0) ::close(wake_pipe_[1]);
+    wake_pipe_[0] = wake_pipe_[1] = -1;
+    std::lock_guard<std::mutex> lk(mu_);
+    queue_.clear();
+    parked_set_.clear();
+  }
+
+  ~MultiCardManager() { shutdown(); }
+
+ private:
+  struct PendingOp {
+    enum Kind { kPark, kRemove, kClearAll } kind = kRemove;
+    std::string pkg;
+    std::string desktop_id;
+    std::string title;
+    SnapshotRgba snap;
+    bool lower_to_switcher = false;
+  };
+
+  std::string sock_path_ = "/run/display/wayland-0";
+  std::atomic<bool> stop_{false};
+  int wake_pipe_[2] = {-1, -1};
+  std::thread thr_;
+  std::mutex mu_;
+  std::vector<PendingOp> queue_;
+  std::vector<std::string> parked_set_;
+
+  // Wayland objects (owned exclusively by thr_)
+  wl_display *dpy_ = nullptr;
+  wl_registry *reg_ = nullptr;
+  wl_compositor *comp_ = nullptr;
+  wl_shm *shm_ = nullptr;
+  wl_shell *shell_ = nullptr;
+  qt_surface_extension *surf_ext_ = nullptr;
+  std::map<std::string, std::unique_ptr<Card>> cards_;
+
+  void wake() {
+    if (wake_pipe_[1] >= 0) {
+      char b = 1;
+      ssize_t wn = ::write(wake_pipe_[1], &b, 1);
+      (void)wn;
+    }
+  }
+
+  static void on_global(void *data, wl_registry *reg, uint32_t name, const char *iface,
+                        uint32_t ver) {
+    auto *self = static_cast<MultiCardManager *>(data);
+    if (!std::strcmp(iface, "wl_compositor")) {
+      self->comp_ = static_cast<wl_compositor *>(
+          wl_registry_bind(reg, name, &wl_compositor_interface, std::min<uint32_t>(ver, 3)));
+    } else if (!std::strcmp(iface, "wl_shm")) {
+      self->shm_ = static_cast<wl_shm *>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+    } else if (!std::strcmp(iface, "wl_shell")) {
+      self->shell_ = static_cast<wl_shell *>(wl_registry_bind(reg, name, &wl_shell_interface, 1));
+    } else if (!std::strcmp(iface, "qt_surface_extension")) {
+      self->surf_ext_ = static_cast<qt_surface_extension *>(
+          wl_registry_bind(reg, name, &qt_surface_extension_interface, 1));
+    }
+  }
+
+  static void on_global_remove(void *, wl_registry *, uint32_t) {}
+
+  static void on_shell_ping(void *, wl_shell_surface *ss, uint32_t serial) {
+    wl_shell_surface_pong(ss, serial);
+  }
+  static void on_shell_configure(void *, wl_shell_surface *, uint32_t, int32_t, int32_t) {}
+  static void on_shell_popup_done(void *, wl_shell_surface *) {}
+
+  static void on_ext_visibility(void *data, qt_extended_surface *, int32_t visible) {
+    auto *card = static_cast<Card *>(data);
+    if (!card || !card->mgr) return;
+    if (is_switcher_background_visibility(visible)) {
+      card->seen_hidden = true;
+      card->activation_fired = false;
+      card->lower_on_first_map = false;
+      return;
+    }
+    if (card->lower_on_first_map && !card->seen_hidden) {
+      card->lower_on_first_map = false;
+      if (card->ext_surf && card->mgr->dpy_) {
+        qt_extended_surface_lower(card->ext_surf);
+        wl_display_flush(card->mgr->dpy_);
+      }
+      return;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (card->seen_hidden && now >= card->arm_after && !card->activation_fired) {
+      card->activation_fired = true;
+      std::string pkg = card->pkg;
+      std::string did = card->desktop_id;
+      auto cb = card->mgr->on_activate;
+      std::cerr << "SAILDROID_CARDS=activate|pkg=" << pkg << "|desktop_id=" << did
+                << "|vis=" << visible << "\n";
+      if (cb) {
+        std::thread([cb, pkg, did]() { cb(pkg, did); }).detach();
+      }
+    }
+  }
+
+  static void on_ext_prop(void *, qt_extended_surface *, const char *, wl_array *) {}
+
+  static void on_ext_close(void *data, qt_extended_surface *) {
+    auto *card = static_cast<Card *>(data);
+    if (!card || !card->mgr) return;
+    std::string pkg = card->pkg;
+    std::string did = card->desktop_id;
+    auto cb = card->mgr->on_close;
+    std::cerr << "SAILDROID_CARDS=close|pkg=" << pkg << "|desktop_id=" << did << "\n";
+    card->mgr->remove_card(pkg);
+    if (cb) {
+      std::thread([cb, pkg, did]() { cb(pkg, did); }).detach();
+    }
+  }
+
+  wl_buffer *create_shm_buffer(const SnapshotRgba &snap) {
+    if (!shm_) return nullptr;
+    size_t stride = static_cast<size_t>(snap.width) * 4u;
+    size_t bytes = stride * static_cast<size_t>(snap.height);
+    int fd = static_cast<int>(::syscall(SYS_memfd_create, "sd-card-shm", MFD_CLOEXEC));
+    if (fd < 0) return nullptr;
+    if (::ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
+      ::close(fd);
+      return nullptr;
+    }
+    void *map = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+      ::close(fd);
+      return nullptr;
+    }
+    std::memcpy(map, snap.xrgb_pixels.data(), bytes);
+    ::munmap(map, bytes);
+    wl_shm_pool *pool = wl_shm_create_pool(shm_, fd, static_cast<int32_t>(bytes));
+    ::close(fd);
+    if (!pool) return nullptr;
+    wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, snap.width, snap.height,
+                                               static_cast<int32_t>(stride),
+                                               WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    return buf;
+  }
+
+  void destroy_card_internal(const std::string &pkg) {
+    auto it = cards_.find(pkg);
+    if (it == cards_.end()) return;
+    auto &c = it->second;
+    if (c->ext_surf) qt_extended_surface_destroy(c->ext_surf);
+    if (c->shell_surf) wl_shell_surface_destroy(c->shell_surf);
+    if (c->surf) wl_surface_destroy(c->surf);
+    if (c->buffer) wl_buffer_destroy(c->buffer);
+    cards_.erase(it);
+    std::lock_guard<std::mutex> lk(mu_);
+    parked_set_.erase(std::remove(parked_set_.begin(), parked_set_.end(), pkg), parked_set_.end());
+  }
+
+  void create_card_internal(const PendingOp &op) {
+    if (!comp_ || !shm_ || !shell_) return;
+    destroy_card_internal(op.pkg);
+
+    static const wl_shell_surface_listener kShellL = {
+        on_shell_ping, on_shell_configure, on_shell_popup_done};
+    static const qt_extended_surface_listener kExtL = {
+        on_ext_visibility, on_ext_prop, on_ext_close};
+
+    auto card = std::make_unique<Card>();
+    card->mgr = this;
+    card->pkg = op.pkg;
+    card->desktop_id = op.desktop_id;
+    card->title = op.title;
+    card->arm_after = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+    card->lower_on_first_map = op.lower_to_switcher;
+
+    card->buffer = create_shm_buffer(op.snap);
+    if (!card->buffer) return;
+    card->surf = wl_compositor_create_surface(comp_);
+    if (!card->surf) {
+      wl_buffer_destroy(card->buffer);
+      return;
+    }
+    if (surf_ext_) {
+      card->ext_surf = qt_surface_extension_get_extended_surface(surf_ext_, card->surf);
+      if (card->ext_surf) {
+        qt_extended_surface_add_listener(card->ext_surf, &kExtL, card.get());
+        qt_extended_surface_set_content_orientation_mask(card->ext_surf, 1);
+      }
+    }
+    card->shell_surf = wl_shell_get_shell_surface(shell_, card->surf);
+    wl_shell_surface_add_listener(card->shell_surf, &kShellL, card.get());
+    wl_shell_surface_set_title(card->shell_surf, card->title.c_str());
+    wl_shell_surface_set_class(card->shell_surf, card->desktop_id.c_str());
+    wl_shell_surface_set_toplevel(card->shell_surf);
+    wl_shell_surface_set_fullscreen(card->shell_surf, WL_SHELL_SURFACE_FULLSCREEN_METHOD_DEFAULT, 0,
+                                    nullptr);
+
+    if (op.snap.buf_scale > 1) {
+      wl_surface_set_buffer_scale(card->surf, op.snap.buf_scale);
+    }
+    wl_surface_attach(card->surf, card->buffer, 0, 0);
+    wl_surface_damage(card->surf, 0, 0, op.snap.width * op.snap.buf_scale,
+                      op.snap.height * op.snap.buf_scale);
+    wl_surface_commit(card->surf);
+    if (op.lower_to_switcher && card->ext_surf) {
+      qt_extended_surface_lower(card->ext_surf);
+    }
+    wl_display_flush(dpy_);
+
+    std::cerr << "SAILDROID_CARDS=parked|pkg=" << op.pkg << "|class=" << op.desktop_id
+              << "|size=" << op.snap.width << "x" << op.snap.height << "@" << op.snap.buf_scale
+              << (op.lower_to_switcher ? "|lowered=1" : "") << "\n";
+    cards_[op.pkg] = std::move(card);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (std::find(parked_set_.begin(), parked_set_.end(), op.pkg) == parked_set_.end()) {
+      parked_set_.push_back(op.pkg);
+    }
+  }
+
+  void disconnect_wayland() {
+    std::vector<std::string> keys;
+    for (const auto &[k, _] : cards_) keys.push_back(k);
+    for (const auto &k : keys) destroy_card_internal(k);
+    if (surf_ext_) {
+      qt_surface_extension_destroy(surf_ext_);
+      surf_ext_ = nullptr;
+    }
+    if (shell_) {
+      wl_shell_destroy(shell_);
+      shell_ = nullptr;
+    }
+    if (shm_) {
+      wl_shm_destroy(shm_);
+      shm_ = nullptr;
+    }
+    if (comp_) {
+      wl_compositor_destroy(comp_);
+      comp_ = nullptr;
+    }
+    if (reg_) {
+      wl_registry_destroy(reg_);
+      reg_ = nullptr;
+    }
+    if (dpy_) {
+      wl_display_disconnect(dpy_);
+      dpy_ = nullptr;
+    }
+  }
+
+  void run_loop() {
+    static const wl_registry_listener kRegL = {on_global, on_global_remove};
+    while (!stop_.load()) {
+      dpy_ = wl_display_connect(sock_path_.c_str());
+      if (!dpy_) {
+        ::usleep(500000);
+        continue;
+      }
+      reg_ = wl_display_get_registry(dpy_);
+      wl_registry_add_listener(reg_, &kRegL, this);
+      wl_display_roundtrip(dpy_);
+      if (!comp_ || !shm_ || !shell_) {
+        disconnect_wayland();
+        ::usleep(500000);
+        continue;
+      }
+
+      int wl_fd = wl_display_get_fd(dpy_);
+      while (!stop_.load()) {
+        // Drain pending card ops
+        std::vector<PendingOp> ops;
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          ops.swap(queue_);
+        }
+        for (const auto &op : ops) {
+          if (op.kind == PendingOp::kPark) {
+            create_card_internal(op);
+          } else if (op.kind == PendingOp::kRemove) {
+            destroy_card_internal(op.pkg);
+          } else if (op.kind == PendingOp::kClearAll) {
+            std::vector<std::string> ks;
+            for (const auto &[k, _] : cards_) ks.push_back(k);
+            for (const auto &k : ks) destroy_card_internal(k);
+          }
+        }
+        if (wl_display_flush(dpy_) < 0 && errno != EAGAIN) break;
+
+        struct pollfd pfds[2] = {{wl_fd, POLLIN, 0}, {wake_pipe_[0], POLLIN, 0}};
+        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1, 250);
+        if (pr < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        if (wake_pipe_[0] >= 0 && (pfds[1].revents & POLLIN)) {
+          char drain[64];
+          while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
+        }
+        if (pfds[0].revents & (POLLERR | POLLHUP)) break;
+        if (pfds[0].revents & POLLIN) {
+          if (wl_display_dispatch(dpy_) < 0) break;
+        }
+      }
+      disconnect_wayland();
+      if (!stop_.load()) ::usleep(500000);
+    }
+  }
+};
+
+#endif  // SAILDROID_ENABLE_CARD_WAYLAND
+
+}  // namespace saildroid::ccards

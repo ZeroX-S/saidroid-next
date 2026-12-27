@@ -72,8 +72,10 @@ rpm_policy.audit_zero_scripts(root, expected['files'])
 if api == 28:
     subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'api28/prepare-core-linker.py'),
                     '--root', str(root), '--release-id', a.release_id, '--check'], check=True)
-allowed_apks = {'share/manager.apk', 'system/framework/framework-res.apk'}
-assert {s for s in expected['files'] if s.endswith('.apk')} == allowed_apks
+required_apks = {'share/manager.apk', 'system/framework/framework-res.apk'}
+optional_apks = {'share/saildroid-ime.apk'}
+actual_apks = {s for s in expected['files'] if s.endswith('.apk')}
+assert required_apks.issubset(actual_apks) and actual_apks.issubset(required_apks | optional_apks)
 assert not any(s.startswith(('data/', 'apps/', 'home/')) for s in expected['files'])
 assert not any(s.endswith(('.service', '.desktop')) for s in expected['files'])
 assert 'libexec/saildroid-app' in expected['files']
@@ -389,6 +391,6 @@ result = dict(passed=True, rpm=str(rpm), nevra=identity, sha256=digest(rpm), siz
               capabilities=cap_lines, scriptlets=scripts, extracted_manifest_matches=True,
               target_installed=False, target_tested=False, closure_certified=False,
               automatic_activation=auto_activate, app_caches_included=False,
-              system_apks=sorted(allowed_apks))
+              system_apks=sorted(actual_apks))
 (a.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result, indent=2))

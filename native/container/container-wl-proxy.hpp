@@ -1,14 +1,17 @@
 #pragma once
 // Pure C++17 zero-copy Wayland wire proxy for SailDroid high-API container slots.
 // Bridges container /run/display/wayland-0 <-> host /run/display/wayland-0 while:
-// 1. Rewriting xdg_toplevel.set_app_id / wl_shell_surface.set_class ("waydroid.<pkg>")
-//    to the matching SailDroid .desktop ID (org.saildroid.app.p<hash>) so Sailfish OS
-//    Lipstick dismisses the launcher splash immediately, opens the app fullscreen, and
-//    shows a single native Switcher card matching API 28 UX.
-// 2. Enforcing true fullscreen (xdg_toplevel.set_fullscreen(NULL) and
-//    wl_shell_surface.set_fullscreen(DEFAULT, 0, NULL)) so apps render edge-to-edge
-//    without a maximized top bar.
-// 3. Re-opening host /run/display/wayland-0 per client connection so Lipstick
+// 1. Suppressing xdg_wm_base on Sailfish OS Lipstick (where qt_surface_extension +
+//    wl_shell exist) so Waydroid HWC uses native wl_shell matching API 28 sdwindow.c
+//    (eliminating Lipstick's XdgWindowWrapper 96px top notch offset).
+// 2. Supporting true multi-window mode: per-window set_title("<pkg>" or "<Name>")
+//    resolves each window's exact SailDroid .desktop ID (org.saildroid.app.p<hash>)
+//    and emits wl_shell_surface.set_class() + set_fullscreen() so every concurrent
+//    Android app gets its own native fullscreen Switcher card.
+// 3. Observing wl_keyboard.enter / wl_touch.down surface focus events from Lipstick
+//    so tapping any background Android app card in the SFOS Switcher immediately
+//    notifies containerd to bring that package's Android task to front.
+// 4. Re-opening host /run/display/wayland-0 per client connection so Lipstick
 //    restarts never leave a stale socket inode inside the container.
 #include <atomic>
 #include <cerrno>
@@ -147,35 +150,56 @@ inline ssize_t recv_with_fds(int fd, std::vector<uint8_t> &buf, std::vector<int>
 
 }  // namespace detail
 
-// Resolve SailDroid desktop ID (e.g. "org.saildroid.app.pd528334379b8a71c1030") for a
-// given Android package name by scanning the user's .local/share/applications directory.
-inline std::string lookup_desktop_id_for_package(const std::string &pkg,
-                                                 const std::string &host_user = "defaultuser") {
+struct DesktopMatch {
+  std::string desktop_id;
+  std::string package;
+  std::string display_name;
+};
+
+// Scan SailDroid .desktop entries for a match by package name OR display Name=.
+inline DesktopMatch lookup_desktop_entry(const std::string &key,
+                                         const std::string &host_user = "defaultuser") {
   namespace fs = std::filesystem;
-  if (pkg.empty()) return "";
+  DesktopMatch dm;
+  if (key.empty()) return dm;
   std::error_code ec;
   fs::path apps_dir = fs::path("/home") / host_user / ".local/share/applications";
-  if (!fs::is_directory(apps_dir, ec)) return "";
-  std::string needle = "--package " + pkg;
+  if (!fs::is_directory(apps_dir, ec)) return dm;
+  std::string pkg_needle = "--package " + key;
+
   for (const auto &ent : fs::directory_iterator(apps_dir, ec)) {
     if (!ent.is_regular_file(ec)) continue;
     auto fname = ent.path().filename().string();
     if (fname.rfind("org.saildroid.app.", 0) != 0 || ent.path().extension() != ".desktop") continue;
     std::ifstream in(ent.path());
-    std::string line;
+    std::string line, name_val, pkg_val;
     while (std::getline(in, line)) {
-      if (line.rfind("Exec=", 0) == 0) {
-        auto pos = line.find(needle);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.rfind("Name=", 0) == 0 && name_val.empty()) {
+        name_val = line.substr(5);
+      } else if (line.rfind("Exec=", 0) == 0) {
+        auto pos = line.find("--package ");
         if (pos != std::string::npos) {
-          size_t end = pos + needle.size();
-          if (end == line.size() || line[end] == ' ' || line[end] == '\t' || line[end] == '\r') {
-            return ent.path().stem().string();
-          }
+          size_t start = pos + 10;
+          size_t end = line.find_first_of(" \t\r\n", start);
+          pkg_val = (end == std::string::npos) ? line.substr(start)
+                                               : line.substr(start, end - start);
         }
       }
     }
+    if (!pkg_val.empty() && (pkg_val == key || (!name_val.empty() && name_val == key))) {
+      dm.desktop_id = ent.path().stem().string();
+      dm.package = pkg_val;
+      dm.display_name = name_val;
+      return dm;
+    }
   }
-  return "";
+  return dm;
+}
+
+inline std::string lookup_desktop_id_for_package(const std::string &pkg,
+                                                 const std::string &host_user = "defaultuser") {
+  return lookup_desktop_entry(pkg, host_user).desktop_id;
 }
 
 struct WireState {
@@ -184,25 +208,59 @@ struct WireState {
   uint32_t xdg_wm_base_id = 0;
   uint32_t wl_shell_global = 0;
   uint32_t wl_shell_id = 0;
+  uint32_t wl_seat_global = 0;
+  uint32_t wl_seat_id = 0;
   bool seen_qt_surface_ext = false;
   bool prefer_wl_shell = false;
   std::set<uint32_t> xdg_surfaces;
+  std::map<uint32_t, uint32_t> xdg_surf_to_wl_surf;
   std::set<uint32_t> xdg_toplevels;
+  std::map<uint32_t, uint32_t> xdg_tl_to_wl_surf;
   std::set<uint32_t> wl_shell_surfaces;
-  std::set<uint32_t> wl_shell_has_class;
+  std::map<uint32_t, uint32_t> wl_shell_to_wl_surf;
+  std::map<uint32_t, std::string> wl_shell_class_sent;
+  std::map<uint32_t, std::string> wl_surf_to_pkg;
+  std::set<uint32_t> wl_keyboards;
+  std::set<uint32_t> wl_touches;
+  std::string last_focused_pkg;
 
-  // Map Android package name -> SailDroid desktop ID (optional override + directory fallback)
+  // Map Android package name or window title -> SailDroid desktop ID
   std::function<std::string(const std::string &)> resolve_app_id;
+  // Optional fuller lookup (returns desktop_id + canonical package + display_name)
+  std::function<DesktopMatch(const std::string &)> resolve_entry;
+  // Callback when Lipstick sends focus (wl_keyboard.enter / wl_touch.down) to a surface
+  std::function<void(const std::string &)> on_surface_focus;
   std::function<void(const std::string &)> log_event;
 
-  std::string map_raw_app_id(const std::string &raw_id) const {
-    std::string pkg = raw_id;
-    if (pkg.rfind("waydroid.", 0) == 0) pkg = pkg.substr(9);
-    return resolve_app_id ? resolve_app_id(pkg) : "";
+  std::string strip_prefix(const std::string &raw_id) const {
+    if (raw_id.rfind("waydroid.", 0) == 0) return raw_id.substr(9);
+    return raw_id;
+  }
+
+  DesktopMatch match_key(const std::string &raw_key) const {
+    std::string k = strip_prefix(raw_key);
+    if (resolve_entry) {
+      DesktopMatch m = resolve_entry(k);
+      if (!m.desktop_id.empty()) return m;
+    }
+    DesktopMatch m;
+    if (resolve_app_id) {
+      m.desktop_id = resolve_app_id(k);
+      if (!m.desktop_id.empty()) m.package = k;
+    }
+    return m;
+  }
+
+  void notify_focus_surface(uint32_t wl_surf_id) {
+    auto it = wl_surf_to_pkg.find(wl_surf_id);
+    if (it == wl_surf_to_pkg.end() || it->second.empty()) return;
+    if (it->second == last_focused_pkg) return;
+    last_focused_pkg = it->second;
+    if (log_event) log_event("surface_focus surf=" + std::to_string(wl_surf_id) + " pkg=" + it->second);
+    if (on_surface_focus) on_surface_focus(it->second);
   }
 
   // Process complete Wayland messages in `in_buf` from client -> server.
-  // Appends forwarded (possibly rewritten) bytes into `out_buf`.
   void process_c2s(std::vector<uint8_t> &in_buf, std::vector<uint8_t> &out_buf) {
     size_t off = 0;
     while (off + 8 <= in_buf.size()) {
@@ -216,16 +274,14 @@ struct WireState {
         off = in_buf.size();
         break;
       }
-      if (off + sz > in_buf.size()) break;  // incomplete message, wait for more bytes
+      if (off + sz > in_buf.size()) break;
 
       const uint8_t *msg = in_buf.data() + off;
       bool handled = false;
 
       if (oid == 1 && op == 1 && sz >= 12) {
-        // wl_display.get_registry(new_id)
         registry_id = detail::rd_u32(msg + 8);
       } else if (registry_id != 0 && oid == registry_id && op == 0 && sz >= 20) {
-        // wl_registry.bind(name:u32, interface:string, version:u32, id:new_id)
         uint32_t gname = detail::rd_u32(msg + 8);
         uint32_t slen = detail::rd_u32(msg + 12);
         uint32_t pad = (slen + 3u) & ~3u;
@@ -239,21 +295,33 @@ struct WireState {
           } else if (iface == "wl_shell" || (wl_shell_global != 0 && gname == wl_shell_global)) {
             wl_shell_id = new_id;
             if (log_event) log_event("bind wl_shell id=" + std::to_string(new_id));
+          } else if (iface == "wl_seat" || (wl_seat_global != 0 && gname == wl_seat_global)) {
+            wl_seat_id = new_id;
           }
         }
+      } else if (wl_seat_id != 0 && oid == wl_seat_id && sz >= 12) {
+        if (op == 1) wl_keyboards.insert(detail::rd_u32(msg + 8));  // get_keyboard
+        else if (op == 2) wl_touches.insert(detail::rd_u32(msg + 8));  // get_touch
       } else if (xdg_wm_base_id != 0 && oid == xdg_wm_base_id && op == 2 && sz >= 16) {
-        // xdg_wm_base.get_xdg_surface(id:new_id, surface:obj)
-        xdg_surfaces.insert(detail::rd_u32(msg + 8));
+        uint32_t xsurf = detail::rd_u32(msg + 8);
+        uint32_t wsurf = detail::rd_u32(msg + 12);
+        xdg_surfaces.insert(xsurf);
+        xdg_surf_to_wl_surf[xsurf] = wsurf;
       } else if (wl_shell_id != 0 && oid == wl_shell_id && op == 0 && sz >= 16) {
-        // wl_shell.get_shell_surface(id:new_id, surface:obj)
-        wl_shell_surfaces.insert(detail::rd_u32(msg + 8));
+        uint32_t ssurf = detail::rd_u32(msg + 8);
+        uint32_t wsurf = detail::rd_u32(msg + 12);
+        wl_shell_surfaces.insert(ssurf);
+        wl_shell_to_wl_surf[ssurf] = wsurf;
       } else if (xdg_surfaces.count(oid)) {
         if (op == 0) {
-          xdg_surfaces.erase(oid);  // destroy
+          xdg_surfaces.erase(oid);
+          xdg_surf_to_wl_surf.erase(oid);
         } else if (op == 1 && sz >= 12) {
-          // xdg_surface.get_toplevel(id:new_id) -> forward and proactively request fullscreen
           uint32_t tl_id = detail::rd_u32(msg + 8);
           xdg_toplevels.insert(tl_id);
+          if (auto it = xdg_surf_to_wl_surf.find(oid); it != xdg_surf_to_wl_surf.end()) {
+            xdg_tl_to_wl_surf[tl_id] = it->second;
+          }
           out_buf.insert(out_buf.end(), msg, msg + sz);
           auto fs_msg = detail::build_xdg_fullscreen_msg(tl_id);
           out_buf.insert(out_buf.end(), fs_msg.begin(), fs_msg.end());
@@ -262,43 +330,48 @@ struct WireState {
         }
       } else if (xdg_toplevels.count(oid)) {
         if (op == 0) {
-          xdg_toplevels.erase(oid);  // destroy
+          xdg_toplevels.erase(oid);
+          xdg_tl_to_wl_surf.erase(oid);
         } else if (op == 3 && sz >= 12) {
-          // xdg_toplevel.set_app_id(app_id:string)
           uint32_t slen = detail::rd_u32(msg + 8);
           if (slen > 0 && 12u + slen <= sz) {
             std::string raw_id(reinterpret_cast<const char *>(msg + 12), slen - 1);
-            std::string mapped = map_raw_app_id(raw_id);
-            if (!mapped.empty()) {
-              auto rew = detail::build_wl_string_msg(oid, 3, mapped);
+            DesktopMatch dm = match_key(raw_id);
+            if (!dm.package.empty()) {
+              if (auto it = xdg_tl_to_wl_surf.find(oid); it != xdg_tl_to_wl_surf.end()) {
+                wl_surf_to_pkg[it->second] = dm.package;
+              }
+            }
+            if (!dm.desktop_id.empty()) {
+              auto rew = detail::build_wl_string_msg(oid, 3, dm.desktop_id);
               out_buf.insert(out_buf.end(), rew.begin(), rew.end());
               handled = true;
-              if (log_event) log_event("xdg set_app_id " + raw_id + " -> " + mapped);
-            } else if (log_event) {
-              log_event("xdg set_app_id passthrough " + raw_id);
+              if (log_event) log_event("xdg set_app_id " + raw_id + " -> " + dm.desktop_id);
             }
           }
         } else if (op == 9 && sz == 8) {
-          // xdg_toplevel.set_maximized() -> xdg_toplevel.set_fullscreen(NULL)
           auto rew = detail::build_xdg_fullscreen_msg(oid);
           out_buf.insert(out_buf.end(), rew.begin(), rew.end());
           handled = true;
         } else if ((op == 10 || op == 12) && sz == 8) {
-          // Suppress unset_maximized / unset_fullscreen so Lipstick stays edge-to-edge fullscreen
           handled = true;
         }
       } else if (wl_shell_surfaces.count(oid)) {
         if (op == 3 && sz == 8) {
-          // wl_shell_surface.set_toplevel(): Waydroid HWC omits set_class() on wl_shell,
-          // so proactively inject set_class(desktop_id) before set_toplevel + set_fullscreen
-          // so Sailfish OS Lipstick matches the SailDroid .desktop card & auto-foregrounds.
-          if (!wl_shell_has_class.count(oid)) {
-            std::string mapped = map_raw_app_id("");
-            if (!mapped.empty()) {
-              auto cls_msg = detail::build_wl_string_msg(oid, 9, mapped);
+          // wl_shell_surface.set_toplevel(): inject fallback set_class before set_toplevel +
+          // set_fullscreen; set_title() right below refines set_class per-window in multi-app mode.
+          if (!wl_shell_class_sent.count(oid)) {
+            DesktopMatch dm = match_key("");
+            if (!dm.desktop_id.empty()) {
+              auto cls_msg = detail::build_wl_string_msg(oid, 9, dm.desktop_id);
               out_buf.insert(out_buf.end(), cls_msg.begin(), cls_msg.end());
-              wl_shell_has_class.insert(oid);
-              if (log_event) log_event("wl_shell inject set_class id=" + std::to_string(oid) + " -> " + mapped);
+              wl_shell_class_sent[oid] = dm.desktop_id;
+              if (!dm.package.empty()) {
+                if (auto it = wl_shell_to_wl_surf.find(oid); it != wl_shell_to_wl_surf.end()) {
+                  wl_surf_to_pkg[it->second] = dm.package;
+                }
+              }
+              if (log_event) log_event("wl_shell inject set_class id=" + std::to_string(oid) + " -> " + dm.desktop_id);
             }
           }
           out_buf.insert(out_buf.end(), msg, msg + sz);
@@ -307,31 +380,55 @@ struct WireState {
           handled = true;
           if (log_event) log_event("wl_shell set_toplevel id=" + std::to_string(oid) + " +fullscreen");
         } else if (op == 7 && sz >= 12) {
-          // wl_shell_surface.set_maximized(output) -> set_fullscreen(DEFAULT, 0, NULL)
           auto rew = detail::build_wl_shell_fullscreen_msg(oid);
           out_buf.insert(out_buf.end(), rew.begin(), rew.end());
           handled = true;
         } else if (op == 8 && sz >= 12) {
-          // wl_shell_surface.set_title(title:string)
+          // wl_shell_surface.set_title(title:string): in multi_window_mode Waydroid HWC
+          // sends the exact Android package name here (e.g. "com.example.app"), so resolve
+          // each window's own SailDroid .desktop ID and emit set_class() before commit!
           uint32_t slen = detail::rd_u32(msg + 8);
-          if (log_event && slen > 0 && 12u + slen <= sz) {
+          if (slen > 0 && 12u + slen <= sz) {
             std::string ttl(reinterpret_cast<const char *>(msg + 12), slen - 1);
-            log_event("wl_shell set_title id=" + std::to_string(oid) + " title=" + ttl);
+            DesktopMatch dm = match_key(ttl);
+            if (!dm.package.empty()) {
+              if (auto it = wl_shell_to_wl_surf.find(oid); it != wl_shell_to_wl_surf.end()) {
+                wl_surf_to_pkg[it->second] = dm.package;
+              }
+            }
+            if (!dm.desktop_id.empty() && wl_shell_class_sent[oid] != dm.desktop_id) {
+              auto cls_msg = detail::build_wl_string_msg(oid, 9, dm.desktop_id);
+              out_buf.insert(out_buf.end(), cls_msg.begin(), cls_msg.end());
+              wl_shell_class_sent[oid] = dm.desktop_id;
+              if (log_event) {
+                log_event("wl_shell set_title->set_class id=" + std::to_string(oid) +
+                          " title=" + ttl + " -> " + dm.desktop_id);
+              }
+            } else if (log_event) {
+              log_event("wl_shell set_title id=" + std::to_string(oid) + " title=" + ttl);
+            }
+            if (!dm.display_name.empty() && dm.display_name != ttl) {
+              auto rew_title = detail::build_wl_string_msg(oid, 8, dm.display_name);
+              out_buf.insert(out_buf.end(), rew_title.begin(), rew_title.end());
+              handled = true;
+            }
           }
         } else if (op == 9 && sz >= 12) {
-          // wl_shell_surface.set_class(class_:string)
-          wl_shell_has_class.insert(oid);
           uint32_t slen = detail::rd_u32(msg + 8);
           if (slen > 0 && 12u + slen <= sz) {
             std::string raw_id(reinterpret_cast<const char *>(msg + 12), slen - 1);
-            std::string mapped = map_raw_app_id(raw_id);
-            if (!mapped.empty()) {
-              auto rew = detail::build_wl_string_msg(oid, 9, mapped);
+            DesktopMatch dm = match_key(raw_id);
+            if (!dm.package.empty()) {
+              if (auto it = wl_shell_to_wl_surf.find(oid); it != wl_shell_to_wl_surf.end()) {
+                wl_surf_to_pkg[it->second] = dm.package;
+              }
+            }
+            if (!dm.desktop_id.empty()) {
+              auto rew = detail::build_wl_string_msg(oid, 9, dm.desktop_id);
               out_buf.insert(out_buf.end(), rew.begin(), rew.end());
+              wl_shell_class_sent[oid] = dm.desktop_id;
               handled = true;
-              if (log_event) log_event("wl_shell set_class " + raw_id + " -> " + mapped);
-            } else if (log_event) {
-              log_event("wl_shell set_class passthrough " + raw_id);
+              if (log_event) log_event("wl_shell set_class " + raw_id + " -> " + dm.desktop_id);
             }
           }
         }
@@ -347,10 +444,7 @@ struct WireState {
     }
   }
 
-  // Inspect server -> client messages to track globals & recycled IDs.
-  // When prefer_wl_shell is set and the compositor exposes both qt_surface_extension
-  // and wl_shell (Sailfish OS Lipstick), hide xdg_wm_base so Waydroid HWC natively
-  // selects wl_shell matching SailDroid's API 28 sdwindow.c Lipstick integration.
+  // Inspect server -> client messages: track globals, delete_id, and surface focus events.
   void process_s2c(std::vector<uint8_t> &in_buf, std::vector<uint8_t> &out_buf) {
     size_t off = 0;
     while (off + 8 <= in_buf.size()) {
@@ -372,11 +466,16 @@ struct WireState {
         // wl_display.delete_id(id:u32)
         uint32_t del_id = detail::rd_u32(msg + 8);
         xdg_surfaces.erase(del_id);
+        xdg_surf_to_wl_surf.erase(del_id);
         xdg_toplevels.erase(del_id);
+        xdg_tl_to_wl_surf.erase(del_id);
         wl_shell_surfaces.erase(del_id);
-        wl_shell_has_class.erase(del_id);
+        wl_shell_to_wl_surf.erase(del_id);
+        wl_shell_class_sent.erase(del_id);
+        wl_surf_to_pkg.erase(del_id);
+        wl_keyboards.erase(del_id);
+        wl_touches.erase(del_id);
       } else if (registry_id != 0 && oid == registry_id && op == 0 && sz >= 20) {
-        // wl_registry.global(name:u32, interface:string, version:u32)
         uint32_t gname = detail::rd_u32(msg + 8);
         uint32_t slen = detail::rd_u32(msg + 12);
         if (slen > 0 && 16u + slen <= sz) {
@@ -385,6 +484,8 @@ struct WireState {
             seen_qt_surface_ext = true;
           } else if (iface == "wl_shell") {
             wl_shell_global = gname;
+          } else if (iface == "wl_seat") {
+            wl_seat_global = gname;
           } else if (iface == "xdg_wm_base") {
             xdg_wm_base_global = gname;
             if (prefer_wl_shell && seen_qt_surface_ext && wl_shell_global != 0) {
@@ -393,7 +494,14 @@ struct WireState {
             }
           }
         }
+      } else if (wl_keyboards.count(oid) && op == 1 && sz >= 16) {
+        // wl_keyboard.enter(serial:u32, surface:obj, keys:array)
+        notify_focus_surface(detail::rd_u32(msg + 12));
+      } else if (wl_touches.count(oid) && op == 0 && sz >= 20) {
+        // wl_touch.down(serial:u32, time:u32, surface:obj, id:i32, x:fixed, y:fixed)
+        notify_focus_surface(detail::rd_u32(msg + 16));
       }
+
       if (!drop) {
         out_buf.insert(out_buf.end(), msg, msg + sz);
       }
@@ -413,34 +521,40 @@ class WaylandProxy {
     std::string host_user = "defaultuser";
     bool prefer_wl_shell = true;
     std::mutex map_mu;
-    std::map<std::string, std::string> pkg_to_desktop;
-    std::string last_desktop_id;
+    std::map<std::string, DesktopMatch> key_cache;
+    DesktopMatch last_match;
+    std::function<void(const std::string &)> on_surface_focus;
 
     void set_desktop_id(const std::string &pkg, const std::string &desktop_id) {
+      DesktopMatch m = lookup_desktop_entry(pkg, host_user);
+      if (!desktop_id.empty()) m.desktop_id = desktop_id;
+      if (!pkg.empty()) m.package = pkg;
       std::lock_guard<std::mutex> lk(map_mu);
-      if (!pkg.empty() && !desktop_id.empty()) {
-        pkg_to_desktop[pkg] = desktop_id;
-        last_desktop_id = desktop_id;
+      if (!m.desktop_id.empty()) {
+        if (!m.package.empty()) key_cache[m.package] = m;
+        if (!m.display_name.empty()) key_cache[m.display_name] = m;
+        last_match = m;
       }
     }
 
-    std::string resolve_desktop_id(const std::string &pkg) {
+    DesktopMatch resolve_entry(const std::string &key) {
+      if (key.empty() || key == "Waydroid" || key == "waydroid") {
+        std::lock_guard<std::mutex> lk(map_mu);
+        return last_match;
+      }
       {
         std::lock_guard<std::mutex> lk(map_mu);
-        auto it = pkg_to_desktop.find(pkg);
-        if (it != pkg_to_desktop.end()) return it->second;
+        auto it = key_cache.find(key);
+        if (it != key_cache.end() && !it->second.desktop_id.empty()) return it->second;
       }
-      std::string found = lookup_desktop_id_for_package(pkg, host_user);
-      if (!found.empty()) {
+      DesktopMatch found = lookup_desktop_entry(key, host_user);
+      if (!found.desktop_id.empty()) {
         std::lock_guard<std::mutex> lk(map_mu);
-        pkg_to_desktop[pkg] = found;
+        if (!found.package.empty()) key_cache[found.package] = found;
+        if (!found.display_name.empty()) key_cache[found.display_name] = found;
         return found;
       }
-      if (pkg.empty() || pkg == "Waydroid" || pkg == "waydroid") {
-        std::lock_guard<std::mutex> lk(map_mu);
-        return last_desktop_id;
-      }
-      return "";
+      return {};
     }
   };
 
@@ -450,12 +564,12 @@ class WaylandProxy {
   std::thread accept_thread;
 
   void set_desktop_id(const std::string &pkg, const std::string &desktop_id) {
-    if (!desktop_id.empty()) {
-      shared->set_desktop_id(pkg, desktop_id);
-      return;
-    }
-    std::string resolved = shared->resolve_desktop_id(pkg);
-    if (!resolved.empty()) shared->set_desktop_id(pkg, resolved);
+    shared->set_desktop_id(pkg, desktop_id);
+  }
+
+  void set_focus_callback(std::function<void(const std::string &)> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_surface_focus = std::move(cb);
   }
 
   bool start(const std::string &listen_sock_path, const std::string &host_wl_sock,
@@ -545,8 +659,14 @@ class WaylandProxy {
 
     WireState st;
     st.prefer_wl_shell = shared->prefer_wl_shell;
-    st.resolve_app_id = [shared](const std::string &pkg) {
-      return shared->resolve_desktop_id(pkg);
+    st.resolve_entry = [shared](const std::string &k) { return shared->resolve_entry(k); };
+    st.on_surface_focus = [shared](const std::string &pkg) {
+      std::function<void(const std::string &)> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_surface_focus;
+      }
+      if (cb) cb(pkg);
     };
     st.log_event = [](const std::string &msg) {
       std::cerr << "SAILDROID_WLPROXY=" << msg << "\n";
