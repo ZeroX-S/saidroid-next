@@ -36,7 +36,20 @@ final class InstallAot {
     static JSONObject build(PackageParser.Package pkg, File version, JSONObject record,
                             SdAppRegistry.Progress progress) throws Exception {
         long buildStartNs = System.nanoTime();
-        SdAppRegistry.emitProgress(progress, "aot", "正在准备本机 AOT 编译环境…",
+        File root = new File(System.getenv("ANDROID_ROOT")).getCanonicalFile();
+        JSONObject runtime = readJson(runtimeFile(root, "runtime.json"));
+        int runtimeApi = runtime.optInt("api", 28);
+        int effectiveApi = resolveEffectiveApiForPackage(pkg.packageName, runtimeApi);
+        if (effectiveApi != 28) {
+            SdAppRegistry.emitProgress(progress, "container", "由 Android " + (effectiveApi == 35 ? "15" : "13") + " 容器托管运行",
+                    "无需 API 28 本地 AOT", 100, false, 0);
+            return new JSONObject()
+                    .put("status", "container-managed")
+                    .put("apiLevel", effectiveApi)
+                    .put("reason", "container-artd");
+        }
+
+        SdAppRegistry.emitProgress(progress, "aot", "正在准备 API 28 本机 AOT 编译环境…",
                 "arm64 · 回收后台内存", 2, false, 0);
         NativeHost.reclaimBackgroundMemorySafe(320);
         System.gc();
@@ -48,22 +61,12 @@ final class InstallAot {
             return outcome(pkg.packageName, "skipped", "storage");
         }
 
-        File root = new File(System.getenv("ANDROID_ROOT")).getCanonicalFile();
         File compiler = new File(root, "compiler/bin/dex2oat").getCanonicalFile();
         runtimeRelative(root, compiler);
         if (!compiler.isFile() || !compiler.canExecute()) {
             return outcome(pkg.packageName, "skipped", "compiler-unavailable");
         }
-        JSONObject runtime = readJson(runtimeFile(root, "runtime.json"));
         JSONObject image = runtime.optJSONObject("boot_image");
-        int runtimeApi = runtime.optInt("api", 28);
-        int effectiveApi = resolveEffectiveApiForPackage(pkg.packageName, runtimeApi);
-        if (effectiveApi != 28) {
-            return new JSONObject()
-                    .put("status", "container-managed")
-                    .put("apiLevel", effectiveApi)
-                    .put("reason", "container-artd");
-        }
         if (runtimeApi != 28 || image == null) {
             return outcome(pkg.packageName, "skipped", "boot-image-unavailable");
         }

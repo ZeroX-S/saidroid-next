@@ -25,6 +25,7 @@ final class NativeHost {
     private static volatile Method mSetGlobalApiPolicy;
     private static volatile Method mSetAppApiOverride;
     private static volatile Method mControlRuntimeSlot;
+    private static volatile Method mContainerControl;
 
     private NativeHost() {}
 
@@ -264,6 +265,20 @@ final class NativeHost {
                 mControlRuntimeSlot = m;
             }
             Object res = m.invoke(null, slotId, action);
+            return res instanceof String ? (String) res : null;
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"detail\":\"" + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";
+        }
+    }
+
+    static String containerControlSafe(String slotId, String requestJson) {
+        try {
+            Method m = mContainerControl;
+            if (m == null) {
+                m = hostApiClass().getMethod("containerControl", String.class, String.class);
+                mContainerControl = m;
+            }
+            Object res = m.invoke(null, slotId, requestJson);
             return res instanceof String ? (String) res : null;
         } catch (Throwable t) {
             return "{\"ok\":false,\"detail\":\"" + String.valueOf(t.getMessage()).replace("\"", "'") + "\"}";

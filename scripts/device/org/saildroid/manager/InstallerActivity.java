@@ -7,17 +7,7 @@ import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
-import android.graphics.ColorFilter;
-import android.graphics.Paint;
-import android.graphics.Path;
-import android.graphics.PixelFormat;
-import android.graphics.Rect;
-import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -64,75 +54,57 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * SailDroid Management Center — Google Material Design 3 multi-tab UI.
+ * SailDroid Management Center v2 — redesigned from first principles around
+ * SailDroid's multi-engine architecture (Android 13 Native AOSP Container primary +
+ * Android 9 Lightweight Process Engine fallback, live cgroup v2 dynamic memory,
+ * container-aware app lifecycle/permissions/logs, and SFOS 5.x native integration).
  *
- * Uses 4 persistent cached tab ScrollViews + a fixed-geometry opaque Top App Bar
- * so switching tabs is instantaneous, preserves scroll position, and never flickers.
+ * 4 instant cached tabs: 应用 (Apps) · 安装 (Install) · 引擎 (Engine & Memory) · 诊断 (Diagnostics).
  */
 public final class InstallerActivity extends Activity {
-    // Google Material Design 3 Light Baseline Tokens (Google Blue seed #0B57D0)
-    private static final int M3_SURFACE_BG = 0xfff8f9fa;
-    private static final int M3_SURFACE_CARD = 0xffffffff;
-    private static final int M3_SURFACE_LOW = 0xfff1f3f4;
-    private static final int M3_OUTLINE_VARIANT = 0xffe0e3e7;
-    private static final int M3_OUTLINE = 0xffc4c7c5;
-    private static final int M3_PRIMARY = 0xff0b57d0;
-    private static final int M3_PRIMARY_PRESSED = 0xff0842a0;
-    private static final int M3_ON_PRIMARY = 0xffffffff;
-    private static final int M3_PRIMARY_CONTAINER = 0xffd3e3fd;
-    private static final int M3_ON_PRIMARY_CONTAINER = 0xff041e49;
-    private static final int M3_SECONDARY_CONTAINER = 0xffe8f0fe;
-    private static final int M3_SECONDARY_PRESSED = 0xffd2e3fc;
-    private static final int M3_ON_SECONDARY_CONTAINER = 0xff174ea6;
-    private static final int M3_ON_SURFACE = 0xff1f1f1f;
-    private static final int M3_ON_SURFACE_VARIANT = 0xff5f6368;
-    private static final int M3_PRESS_LIGHT = 0xffeef2f6;
-
-    // Semantic status pills (Google Material 3 semantic colors)
-    private static final int M3_OK_BG = 0xffe6f4ea;
-    private static final int M3_OK_FG = 0xff137333;
-    private static final int M3_WARN_BG = 0xfffef7e0;
-    private static final int M3_WARN_FG = 0xffb06000;
-    private static final int M3_ERR_BG = 0xfffce8e6;
-    private static final int M3_ERR_FG = 0xffc5221f;
-    private static final int M3_INFO_BG = 0xffe8f0fe;
-    private static final int M3_INFO_FG = 0xff0b57d0;
-    private static final int M3_NEUTRAL_BG = 0xfff1f3f4;
-    private static final int M3_NEUTRAL_FG = 0xff444746;
-
     private static final int TAB_APPS = 0;
     private static final int TAB_INSTALL = 1;
-    private static final int TAB_OPTIMIZE = 2;
-    private static final int TAB_STATUS = 3;
+    private static final int TAB_ENGINE = 2;
+    private static final int TAB_DIAG = 3;
 
-    private static final int ICON_APPS = 1;
-    private static final int ICON_INSTALL = 2;
-    private static final int ICON_OPTIMIZE = 3;
-    private static final int ICON_STATUS = 4;
-    private static final int ICON_BACK = 5;
-    private static final int ICON_FOLDER = 7;
-    private static final int ICON_APK = 8;
-    private static final int ICON_CHEVRON = 9;
+    private static final int FILTER_ALL = 0;
+    private static final int FILTER_RUNNING = 1;
+    private static final int FILTER_API33 = 2;
+    private static final int FILTER_API28 = 3;
 
-    private static final long AUTO_REFRESH_STALE_MS = 30_000L;
+    private static final long AUTO_REFRESH_STALE_MS = 25_000L;
 
     private static final class AppSnapshot {
         final String pkg;
+        final int effectiveApi;
+        final boolean pinnedApi;
+        final boolean hasLauncher;
         final boolean aotReady;
         final String aotBadge;
+        final boolean running;
         final String runBadge;
-        final int runLevel;
+        final int runBg;
+        final int runFg;
+        final boolean containerSynced;
         final int permSupported;
         final int permGranted;
         final boolean notificationsEnabled;
 
-        AppSnapshot(String pkg, boolean aotReady, String aotBadge, String runBadge, int runLevel,
+        AppSnapshot(String pkg, int effectiveApi, boolean pinnedApi, boolean hasLauncher,
+                    boolean aotReady, String aotBadge, boolean running,
+                    String runBadge, int runBg, int runFg, boolean containerSynced,
                     int permSupported, int permGranted, boolean notificationsEnabled) {
             this.pkg = pkg;
+            this.effectiveApi = effectiveApi;
+            this.pinnedApi = pinnedApi;
+            this.hasLauncher = hasLauncher;
             this.aotReady = aotReady;
             this.aotBadge = aotBadge;
+            this.running = running;
             this.runBadge = runBadge;
-            this.runLevel = runLevel;
+            this.runBg = runBg;
+            this.runFg = runFg;
+            this.containerSynced = containerSynced;
             this.permSupported = permSupported;
             this.permGranted = permGranted;
             this.notificationsEnabled = notificationsEnabled;
@@ -142,11 +114,15 @@ public final class InstallerActivity extends Activity {
     private static final class DashboardData {
         final List<JSONObject> apps;
         final CompatStatusProbe.Report report;
+        final ContainerBridge.ContainerAppsSnapshot containerApps;
         final Map<String, AppSnapshot> meta;
 
-        DashboardData(List<JSONObject> apps, CompatStatusProbe.Report report, Map<String, AppSnapshot> meta) {
+        DashboardData(List<JSONObject> apps, CompatStatusProbe.Report report,
+                      ContainerBridge.ContainerAppsSnapshot containerApps,
+                      Map<String, AppSnapshot> meta) {
             this.apps = apps;
             this.report = report;
+            this.containerApps = containerApps;
             this.meta = meta;
         }
     }
@@ -176,40 +152,49 @@ public final class InstallerActivity extends Activity {
     private final TextView[] navLabels = new TextView[4];
     private int renderedNavTab = -1;
 
-    // State
+    // UI state
     private int activeTab = TAB_APPS;
-    private JSONObject subpagePermissionApp;
-    private AppPermissionManager.AppPermissionSummary subpagePermSummary;
-    private boolean subpagePermLoading;
-    private boolean bindingPermControls;
-    private int permSyncPending;
-    private TextView permSyncBadgeView;
+    private int appFilter = FILTER_ALL;
+    private boolean expandApi28AotList = false;
     private File browseDir;
     private DashboardData cachedData;
     private boolean initialLoading = true;
-    private boolean refreshing;
-    private boolean fastMetaRefreshing;
-    private long lastRefreshElapsedMs;
-    private boolean busy;
+    private boolean refreshing = false;
+    private boolean fastMetaRefreshing = false;
+    private boolean busy = false;
     private String busyMessage = "";
-    private int dataGeneration;
-    private int permGeneration;
+    private long lastRefreshElapsedMs = 0L;
+    private int dataGeneration = 0;
+    private int permGeneration = 0;
+    private boolean destroyed = false;
+
+    // Permissions subpage state
+    private JSONObject subpagePermissionApp;
+    private int subpagePermApi = 33;
+    private AppPermissionManager.AppPermissionSummary subpageHostPermSummary;
+    private ContainerBridge.ContainerPermsResult subpageContainerPerms;
+    private boolean subpagePermLoading = false;
+    private boolean bindingPermControls = false;
+    private int permSyncPending = 0;
+    private TextView permSyncBadgeView;
+
     private AlertDialog activeDialog;
     private TaskProgressDialog activeProgressDialog;
 
-    // -------------------------------------------------------------------------
-    // Lifecycle
-    // -------------------------------------------------------------------------
+    private int dp(int v) {
+        return ManagerTheme.dp(this, v);
+    }
 
     @Override
-    public void onCreate(Bundle state) {
-        super.onCreate(state);
-        setTitle("SailDroid");
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 
         bgExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
             @Override
             public Thread newThread(Runnable r) {
-                Thread t = new Thread(r, "SailDroid-Manager-BG");
+                Thread t = new Thread(r, "saildroid-mgr-bg");
                 t.setDaemon(true);
                 return t;
             }
@@ -217,110 +202,71 @@ public final class InstallerActivity extends Activity {
         taskExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
             @Override
             public Thread newThread(Runnable r) {
-                Thread t = new Thread(r, "SailDroid-Manager-Tasks");
+                Thread t = new Thread(r, "saildroid-mgr-task");
                 t.setDaemon(true);
                 return t;
             }
         });
 
         browseDir = defaultDownloadsDir();
-        activeTab = resolveInitialTab();
-
         buildPersistentShell();
-        applyStatusBarStyle();
         showActiveSurface(false);
-
-        // Coordinate startup launcher refresh with install/uninstall/AOT tasks (P1-17).
-        taskExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    SdAppRegistry.refreshLaunchers();
-                } catch (final Exception error) {
-                    postSafe(new Runnable() {
-                        @Override
-                        public void run() {
-                            failure(error);
-                        }
-                    });
-                }
-            }
-        });
-
         requestDashboardRefresh(false);
-
-        String incoming = System.getProperty("saidroid.install.source");
-        if (incoming != null && !incoming.isEmpty()) {
-            File file = new File(incoming.startsWith("file:") ? Uri.parse(incoming).getPath() : incoming);
-            confirmInstall(file);
-        }
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (initialLoading || busy) return;
-        if (subpagePermissionApp != null) {
-            if (!subpagePermLoading && permSyncPending == 0) {
-                refreshPermissionsSubpageQuietly(subpagePermissionApp);
-            }
-            return;
-        }
-        if (refreshing) return;
-        if (lastRefreshElapsedMs > 0
-                && (SystemClock.elapsedRealtime() - lastRefreshElapsedMs > AUTO_REFRESH_STALE_MS)) {
-            requestDashboardRefresh(false);
-        } else if (cachedData != null) {
-            // Immediately sync lightweight per-app permissions, notifications, and live state
-            // whenever returning from an Android app or native Lipstick permission dialog.
-            requestFastAppMetaRefresh();
-        }
+        handleIntent(getIntent());
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (intent == null || intent.getData() == null) {
+        handleIntent(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (cachedData == null) {
+            if (!refreshing) requestDashboardRefresh(false);
             return;
         }
-        String action = intent.getAction();
-        if (!Intent.ACTION_VIEW.equals(action) && !Intent.ACTION_INSTALL_PACKAGE.equals(action)) {
-            return;
-        }
-        try {
-            Uri uri = intent.getData();
-            if (!"file".equals(uri.getScheme())
-                    || (uri.getAuthority() != null && !uri.getAuthority().isEmpty())) {
-                throw new IOException("请选择本地 APK 文件。");
-            }
-            File file = new File(uri.getPath());
-            if ((!file.isFile() && !file.isDirectory()) || !file.canRead()) {
-                throw new IOException("APK 文件无法读取。");
-            }
-            if (busy) {
-                Toast.makeText(this, "请等待当前任务完成后再打开安装包。", Toast.LENGTH_LONG).show();
-                return;
-            }
-            confirmInstall(file);
-        } catch (Exception error) {
-            failure(error);
+        long age = SystemClock.elapsedRealtime() - lastRefreshElapsedMs;
+        if (age > AUTO_REFRESH_STALE_MS && !refreshing && !busy) {
+            requestDashboardRefresh(false);
+        } else if (subpagePermissionApp == null && !busy) {
+            requestFastAppMetaRefresh();
         }
     }
 
     @Override
+    protected void onDestroy() {
+        destroyed = true;
+        dismissActiveDialog();
+        dismissProgressDialog();
+        if (bgExecutor != null) bgExecutor.shutdownNow();
+        if (taskExecutor != null) taskExecutor.shutdownNow();
+        iconCache.evictAll();
+        super.onDestroy();
+    }
+
+    @Override
     public void onBackPressed() {
-        if (activeProgressDialog != null && activeProgressDialog.isShowing()) {
-            // Install & AOT progress dialog is strictly non-cancellable.
+        if (busy) {
+            Toast.makeText(this, "正在执行后台任务，请等待完成。", Toast.LENGTH_SHORT).show();
             return;
         }
         if (subpagePermissionApp != null) {
             subpagePermissionApp = null;
-            subpagePermSummary = null;
-            subpagePermLoading = false;
-            permSyncBadgeView = null;
+            subpageHostPermSummary = null;
+            subpageContainerPerms = null;
+            tabDirty[TAB_APPS] = true;
             showActiveSurface(false);
-            requestFastAppMetaRefresh();
+            return;
+        }
+        if (activeTab == TAB_INSTALL && browseDir != null && browseDir.getParentFile() != null
+                && !samePath(browseDir, defaultDownloadsDir())) {
+            browseDir = browseDir.getParentFile();
+            tabDirty[TAB_INSTALL] = true;
+            showActiveSurface(true);
             return;
         }
         if (activeTab != TAB_APPS) {
@@ -330,107 +276,74 @@ public final class InstallerActivity extends Activity {
         super.onBackPressed();
     }
 
-    @Override
-    protected void onDestroy() {
-        dismissProgressDialog();
-        dismissActiveDialog();
-        if (bgExecutor != null) {
-            bgExecutor.shutdownNow();
+    private void handleIntent(Intent intent) {
+        if (intent == null) return;
+        File candidate = extractApkFile(intent);
+        if (candidate != null && candidate.exists()) {
+            confirmInstall(candidate);
         }
-        if (taskExecutor != null) {
-            taskExecutor.shutdownNow();
-        }
-        super.onDestroy();
     }
 
-    private int resolveInitialTab() {
-        String prop = System.getProperty("saidroid.manager.start_tab", "");
-        if ("compat".equals(prop) || "status".equals(prop)) return TAB_STATUS;
-        if ("install".equals(prop)) return TAB_INSTALL;
-        if ("optimize".equals(prop) || "aot".equals(prop)) return TAB_OPTIMIZE;
-        return TAB_APPS;
+    private File extractApkFile(Intent intent) {
+        Uri data = intent.getData();
+        if (data != null && "file".equals(data.getScheme()) && data.getPath() != null) {
+            return new File(data.getPath());
+        }
+        String extra = intent.getStringExtra("apk_path");
+        if (extra != null && !extra.isEmpty()) return new File(extra);
+        return null;
     }
 
     private void postSafe(final Runnable action) {
         main.post(new Runnable() {
             @Override
             public void run() {
-                if (isFinishing() || isDestroyed()) return;
-                action.run();
+                if (!destroyed && !isFinishing()) action.run();
             }
         });
     }
 
     private void dismissActiveDialog() {
         if (activeDialog != null) {
-            try {
-                if (activeDialog.isShowing()) activeDialog.dismiss();
-            } catch (Throwable ignored) {
-            }
+            try { activeDialog.dismiss(); } catch (Throwable ignored) {}
             activeDialog = null;
         }
     }
 
     private void dismissProgressDialog() {
         if (activeProgressDialog != null) {
-            activeProgressDialog.dismiss();
+            try { activeProgressDialog.dismiss(); } catch (Throwable ignored) {}
             activeProgressDialog = null;
         }
     }
 
-    private TaskProgressDialog showProgressDialog(String title, String subtitle, String initialDetail) {
-        dismissActiveDialog();
-        dismissProgressDialog();
-        TaskProgressDialog dlg = new TaskProgressDialog(title, subtitle, initialDetail);
-        dlg.show();
-        activeProgressDialog = dlg;
-        return dlg;
-    }
+    // -------------------------------------------------------------------------
+    // Non-Cancellable Progress Dialog (Contract verified by manager progress test)
+    // -------------------------------------------------------------------------
 
-    private void updateProgressUi(final TaskProgressDialog dialog, final SdAppRegistry.ProgressInfo info) {
-        if (info == null) return;
-        postSafe(new Runnable() {
-            @Override
-            public void run() {
-                busyMessage = info.detail == null ? "" : info.detail;
-                if (busy) setTextIfChanged(busyTextView, busyMessage);
-                if (dialog != null && dialog == activeProgressDialog) {
-                    dialog.update(info);
-                }
-            }
-        });
-    }
-
-    /** Non-cancellable Material 3 progress dialog for APK installation and AOT compilation. */
     private final class TaskProgressDialog {
-        private final AlertDialog dialog;
-        private final TextView detailView;
-        private final ProgressBar progressBar;
-        private final TextView percentView;
-        private final TextView metaView;
+        final AlertDialog dialog;
+        final TextView titleView;
+        final TextView subtitleView;
+        final ProgressBar progressBar;
+        final TextView percentView;
+        final TextView detailView;
+        final TextView metaView;
 
         TaskProgressDialog(String title, String subtitle, String initialDetail) {
             LinearLayout root = new LinearLayout(InstallerActivity.this);
             root.setOrientation(LinearLayout.VERTICAL);
-            root.setBackgroundColor(M3_SURFACE_CARD);
-            root.setPadding(dp(22), dp(20), dp(22), dp(18));
+            root.setBackgroundColor(ManagerTheme.SURFACE_CARD);
+            root.setPadding(dp(22), dp(20), dp(22), dp(20));
 
-            TextView titleTv = labelView(title, 18f, M3_ON_SURFACE, true);
-            root.addView(titleTv);
+            titleView = ManagerTheme.label(InstallerActivity.this, title, 18f, ManagerTheme.ON_SURFACE, true);
+            root.addView(titleView);
 
-            if (subtitle != null && !subtitle.isEmpty()) {
-                TextView subTv = labelView(subtitle, 12.5f, M3_ON_SURFACE_VARIANT, false);
-                subTv.setSingleLine(true);
-                subTv.setEllipsize(TextUtils.TruncateAt.END);
-                subTv.setPadding(0, dp(3), 0, 0);
-                root.addView(subTv);
-            }
-
-            detailView = labelView(initialDetail == null ? "正在准备…" : initialDetail, 13.5f, M3_ON_SURFACE, false);
-            detailView.setMaxLines(2);
-            detailView.setEllipsize(TextUtils.TruncateAt.END);
-            detailView.setPadding(0, dp(14), 0, dp(10));
-            root.addView(detailView);
+            subtitleView = ManagerTheme.label(InstallerActivity.this, subtitle, 12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            subtitleView.setSingleLine(true);
+            subtitleView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            subtitleView.setPadding(0, dp(3), 0, dp(14));
+            root.addView(subtitleView);
 
             LinearLayout barRow = new LinearLayout(InstallerActivity.this);
             barRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -438,37 +351,28 @@ public final class InstallerActivity extends Activity {
 
             progressBar = new ProgressBar(InstallerActivity.this, null, android.R.attr.progressBarStyleHorizontal);
             progressBar.setMax(100);
-            progressBar.setProgress(0);
-            progressBar.setIndeterminate(false);
-            progressBar.setProgressTintList(ColorStateList.valueOf(M3_PRIMARY));
-            progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(M3_OUTLINE_VARIANT));
-            LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(0, dp(8), 1f);
-            pbLp.rightMargin = dp(10);
-            barRow.addView(progressBar, pbLp);
+            progressBar.setIndeterminate(true);
+            progressBar.setProgressTintList(ColorStateList.valueOf(ManagerTheme.PRIMARY));
+            progressBar.setIndeterminateTintList(ColorStateList.valueOf(ManagerTheme.PRIMARY));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(8), 1f);
+            blp.rightMargin = dp(10);
+            barRow.addView(progressBar, blp);
 
-            percentView = labelView("0%", 13f, M3_PRIMARY, true);
+            percentView = ManagerTheme.label(InstallerActivity.this, "…", 13f, ManagerTheme.PRIMARY, true);
+            percentView.setMinWidth(dp(38));
             percentView.setGravity(Gravity.END);
-            percentView.setMinWidth(dp(40));
-            barRow.addView(percentView, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            root.addView(barRow, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            barRow.addView(percentView);
+            root.addView(barRow);
 
-            metaView = labelView("arm64 · 正在初始化…", 11.5f, M3_ON_SURFACE_VARIANT, false);
-            metaView.setMaxLines(2);
-            metaView.setEllipsize(TextUtils.TruncateAt.END);
-            metaView.setPadding(0, dp(8), 0, dp(12));
+            detailView = ManagerTheme.label(InstallerActivity.this, initialDetail, 13.5f, ManagerTheme.ON_SURFACE, false);
+            detailView.setPadding(0, dp(12), 0, dp(4));
+            root.addView(detailView);
+
+            metaView = ManagerTheme.label(InstallerActivity.this, "任务进行中，请勿关闭应用…", 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
             root.addView(metaView);
-
-            TextView lockHint = labelView("编译期间不可取消，请勿关闭管理中心，完成后将自动关闭", 11.5f, M3_ON_SURFACE_VARIANT, false);
-            lockHint.setBackground(roundedBg(M3_SURFACE_LOW, 10, 0, 0));
-            lockHint.setPadding(dp(10), dp(7), dp(10), dp(7));
-            root.addView(lockHint, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             dialog = new AlertDialog.Builder(InstallerActivity.this)
                     .setView(root)
-                    .setCancelable(false)
                     .create();
             dialog.setCancelable(false);
             dialog.setCanceledOnTouchOutside(false);
@@ -478,280 +382,213 @@ public final class InstallerActivity extends Activity {
                     return keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_SEARCH;
                 }
             });
-        }
-
-        void show() {
-            if (!isFinishing() && !isDestroyed()) {
-                dialog.show();
-            }
-        }
-
-        boolean isShowing() {
-            return dialog != null && dialog.isShowing();
+            dialog.show();
         }
 
         void update(SdAppRegistry.ProgressInfo info) {
             if (info == null) return;
-            setTextIfChanged(detailView, info.detail);
-            if (progressBar.isIndeterminate() != info.indeterminate) {
-                progressBar.setIndeterminate(info.indeterminate);
-            }
-            if (!info.indeterminate) {
-                progressBar.setProgress(info.percent);
-                setTextIfChanged(percentView, info.percent + "%");
+            if (info.indeterminate) {
+                progressBar.setIndeterminate(true);
+                percentView.setText("…");
             } else {
-                setTextIfChanged(percentView, "…");
+                progressBar.setIndeterminate(false);
+                progressBar.setProgress(info.percent);
+                percentView.setText(info.percent + "%");
             }
-            if (info.meta != null && !info.meta.isEmpty()) {
-                setTextIfChanged(metaView, info.meta);
+            if (info.detail != null && !info.detail.isEmpty()) detailView.setText(info.detail);
+            StringBuilder meta = new StringBuilder();
+            if (info.meta != null && !info.meta.isEmpty()) meta.append(info.meta);
+            if (info.elapsedMs > 0) {
+                if (meta.length() > 0) meta.append(" · ");
+                meta.append("已耗时 ").append(formatElapsed(info.elapsedMs));
             }
+            if (meta.length() > 0) metaView.setText(meta.toString());
         }
 
         void dismiss() {
-            try {
-                if (dialog != null && dialog.isShowing()) dialog.dismiss();
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Persistent Material Design 3 Shell (Fixed-Geometry Header + 4 Tab Hosts)
-    // -------------------------------------------------------------------------
-
-    private void applyStatusBarStyle() {
-        Window win = getWindow();
-        if (win == null) return;
-        win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        win.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
-        win.setStatusBarColor(M3_SURFACE_CARD);
-        View decor = win.getDecorView();
-        if (decor != null) {
-            int r = (M3_SURFACE_CARD >>> 16) & 0xFF;
-            int g = (M3_SURFACE_CARD >>> 8) & 0xFF;
-            int b = M3_SURFACE_CARD & 0xFF;
-            boolean lightBg = (r * 299 + g * 587 + b * 114) > 127500;
-            int vis = decor.getSystemUiVisibility();
-            if (lightBg) vis |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            else vis &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            decor.setSystemUiVisibility(vis);
+            if (dialog != null && dialog.isShowing()) dialog.dismiss();
         }
     }
 
     private void buildPersistentShell() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(M3_SURFACE_BG);
+        root.setBackgroundColor(ManagerTheme.SURFACE_BG);
 
-        // 1. Fixed-height opaque M3 Top App Bar (zero layout jump / zero flicker)
+        // Fixed-geometry opaque M3 Top App Bar
         topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(M3_SURFACE_CARD);
-        topBar.setPadding(dp(12), 0, dp(16), 0);
+        topBar.setBackgroundColor(ManagerTheme.SURFACE_CARD);
+        topBar.setPadding(dp(16), dp(12), dp(14), dp(12));
 
         topBackButton = new ImageView(this);
-        topBackButton.setScaleType(ImageView.ScaleType.CENTER);
-        topBackButton.setImageDrawable(new MaterialIconDrawable(ICON_BACK, M3_ON_SURFACE, false, dp(22)));
-        topBackButton.setBackground(stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 20, 0, 0));
-        topBackButton.setPadding(dp(8), dp(8), dp(8), dp(8));
+        topBackButton.setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                ManagerTheme.ICON_BACK, ManagerTheme.ON_SURFACE, false, dp(22)));
+        topBackButton.setBackground(ManagerTheme.stateBg(
+                this, ManagerTheme.SURFACE_CARD, ManagerTheme.PRESS_LIGHT, 20, 0, 0));
+        topBackButton.setPadding(dp(6), dp(6), dp(6), dp(6));
         topBackButton.setVisibility(View.GONE);
         topBackButton.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) {
-                onBackPressed();
-            }
+            public void onClick(View v) { onBackPressed(); }
         });
-        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(40), dp(40));
-        backLp.rightMargin = dp(4);
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        backLp.rightMargin = dp(8);
         topBar.addView(topBackButton, backLp);
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleCol.setGravity(Gravity.CENTER_VERTICAL);
-        titleCol.setBackgroundColor(M3_SURFACE_CARD);
-        titleCol.setPadding(dp(4), 0, dp(10), 0);
-
-        topTitleView = labelView("SailDroid", 20f, M3_ON_SURFACE, true);
-        topTitleView.setBackgroundColor(M3_SURFACE_CARD);
+        topTitleView = ManagerTheme.label(this, "SailDroid", 20f, ManagerTheme.ON_SURFACE, true);
         topTitleView.setSingleLine(true);
         topTitleView.setEllipsize(TextUtils.TruncateAt.END);
-        titleCol.addView(topTitleView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        titleCol.addView(topTitleView);
 
-        topSubtitleView = labelView("Android 9 兼容层", 12f, M3_ON_SURFACE_VARIANT, false);
-        topSubtitleView.setBackgroundColor(M3_SURFACE_CARD);
+        topSubtitleView = ManagerTheme.label(this, "正在连接 SailDroid 运行时…", 12f, ManagerTheme.ON_SURFACE_VARIANT, false);
         topSubtitleView.setSingleLine(true);
         topSubtitleView.setEllipsize(TextUtils.TruncateAt.END);
-        topSubtitleView.setPadding(0, dp(1), 0, 0);
-        titleCol.addView(topSubtitleView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        titleCol.addView(topSubtitleView);
+        topBar.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        topBar.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-
-        // Fixed-width right action pill so titleCol width NEVER shifts across tabs
-        topActionChip = new TextView(this);
-        topActionChip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        topActionChip.setTypeface(Typeface.DEFAULT_BOLD);
-        topActionChip.setTextColor(M3_PRIMARY);
-        topActionChip.setGravity(Gravity.CENTER);
+        topActionChip = ManagerTheme.label(this, "+ 安装", 12.5f, ManagerTheme.PRIMARY, true);
+        topActionChip.setBackground(ManagerTheme.stateBg(
+                this, ManagerTheme.SECONDARY_CONTAINER, ManagerTheme.SECONDARY_PRESSED, 16, 0, 0));
+        topActionChip.setPadding(dp(13), dp(7), dp(13), dp(7));
         topActionChip.setSingleLine(true);
-        topActionChip.setBackground(stateBg(M3_SECONDARY_CONTAINER, M3_SECONDARY_PRESSED, 17, 0, 0));
-        topBar.addView(topActionChip, new LinearLayout.LayoutParams(dp(76), dp(34)));
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actLp.leftMargin = dp(8);
+        topBar.addView(topActionChip, actLp);
 
-        root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
+        root.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(ManagerTheme.hairline(this, ManagerTheme.OUTLINE_VARIANT));
 
-        // Top hairline divider
-        root.addView(hairline(M3_OUTLINE_VARIANT));
-
-        // 2. Non-blocking Live Busy Progress Banner
+        // Busy status banner
         busyBanner = new LinearLayout(this);
         busyBanner.setOrientation(LinearLayout.HORIZONTAL);
         busyBanner.setGravity(Gravity.CENTER_VERTICAL);
-        busyBanner.setBackgroundColor(M3_SECONDARY_CONTAINER);
-        busyBanner.setPadding(dp(16), dp(10), dp(16), dp(10));
+        busyBanner.setBackgroundColor(ManagerTheme.INFO_BG);
+        busyBanner.setPadding(dp(16), dp(9), dp(16), dp(9));
         busyBanner.setVisibility(View.GONE);
-
-        ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
-        spinner.setIndeterminate(true);
-        spinner.setIndeterminateTintList(ColorStateList.valueOf(M3_PRIMARY));
-        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(dp(18), dp(18));
-        spinLp.rightMargin = dp(10);
-        busyBanner.addView(spinner, spinLp);
-
-        busyTextView = labelView("", 13f, M3_ON_SECONDARY_CONTAINER, true);
-        busyTextView.setMaxLines(2);
-        busyTextView.setEllipsize(TextUtils.TruncateAt.END);
+        busyTextView = ManagerTheme.label(this, "", 12.5f, ManagerTheme.INFO_FG, true);
         busyBanner.addView(busyTextView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
         root.addView(busyBanner, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 3. Multi-Page Tab Host (4 persistent ScrollViews + 1 subpage ScrollView)
-        FrameLayout tabHost = new FrameLayout(this);
-        tabHost.setBackgroundColor(M3_SURFACE_BG);
-
+        // Content container hosting 4 persistent cached Tab ScrollViews + Permissions subpage
+        FrameLayout content = new FrameLayout(this);
         for (int i = 0; i < 4; i++) {
             ScrollView sv = new ScrollView(this);
             sv.setFillViewport(true);
-            sv.setBackgroundColor(M3_SURFACE_BG);
             sv.setVerticalScrollBarEnabled(false);
-            sv.setVisibility(View.GONE);
-
             LinearLayout body = new LinearLayout(this);
             body.setOrientation(LinearLayout.VERTICAL);
             body.setPadding(dp(16), dp(14), dp(16), dp(24));
             sv.addView(body, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
+            sv.setVisibility(View.GONE);
             tabScrolls[i] = sv;
             tabBodies[i] = body;
-            tabHost.addView(sv, new FrameLayout.LayoutParams(
+            content.addView(sv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
 
         permScroll = new ScrollView(this);
         permScroll.setFillViewport(true);
-        permScroll.setBackgroundColor(M3_SURFACE_BG);
         permScroll.setVerticalScrollBarEnabled(false);
-        permScroll.setVisibility(View.GONE);
-
         permBody = new LinearLayout(this);
         permBody.setOrientation(LinearLayout.VERTICAL);
         permBody.setPadding(dp(16), dp(14), dp(16), dp(24));
         permScroll.addView(permBody, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        tabHost.addView(permScroll, new FrameLayout.LayoutParams(
+        permScroll.setVisibility(View.GONE);
+        content.addView(permScroll, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        root.addView(tabHost, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(content, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // 4. Bottom hairline + fixed-height M3 Navigation Bar (4 destinations)
-        bottomDivider = hairline(M3_OUTLINE_VARIANT);
+        // Persistent M3 Bottom Navigation Bar
+        bottomDivider = ManagerTheme.hairline(this, ManagerTheme.OUTLINE_VARIANT);
         root.addView(bottomDivider);
 
         bottomNavBar = new LinearLayout(this);
         bottomNavBar.setOrientation(LinearLayout.HORIZONTAL);
-        bottomNavBar.setGravity(Gravity.CENTER_VERTICAL);
-        bottomNavBar.setBackgroundColor(M3_SURFACE_CARD);
-        bottomNavBar.setPadding(dp(6), dp(6), dp(6), dp(6));
+        bottomNavBar.setBackgroundColor(ManagerTheme.SURFACE_CARD);
+        bottomNavBar.setPadding(dp(8), dp(7), dp(8), dp(9));
 
-        final String[] titles = new String[]{"应用", "安装", "优化", "状态"};
-        final int[] icons = new int[]{ICON_APPS, ICON_INSTALL, ICON_OPTIMIZE, ICON_STATUS};
+        final String[] navTitles = new String[]{"应用", "安装", "引擎", "诊断"};
         for (int i = 0; i < 4; i++) {
-            final int tabIndex = i;
+            final int idx = i;
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.VERTICAL);
             item.setGravity(Gravity.CENTER);
-            item.setClickable(true);
-            item.setFocusable(true);
-            item.setPadding(dp(4), dp(2), dp(4), dp(2));
-            item.setBackground(stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 16, 0, 0));
+            item.setPadding(dp(4), dp(3), dp(4), dp(3));
             item.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public void onClick(View v) {
-                    selectTab(tabIndex);
-                }
+                public void onClick(View v) { selectTab(idx); }
             });
 
             FrameLayout pill = new FrameLayout(this);
-            LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(dp(56), dp(30));
-            pillLp.bottomMargin = dp(3);
             ImageView iv = new ImageView(this);
-            iv.setScaleType(ImageView.ScaleType.CENTER);
-            iv.setImageDrawable(new MaterialIconDrawable(icons[i], M3_ON_SURFACE_VARIANT, false, dp(20)));
             pill.addView(iv, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
-            item.addView(pill, pillLp);
+            item.addView(pill, new LinearLayout.LayoutParams(dp(56), dp(30)));
 
-            TextView tv = labelView(titles[i], 11.5f, M3_ON_SURFACE_VARIANT, false);
+            TextView tv = ManagerTheme.label(this, navTitles[i], 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
             tv.setGravity(Gravity.CENTER);
+            tv.setPadding(0, dp(3), 0, 0);
             item.addView(tv);
 
             navPills[i] = pill;
             navIcons[i] = iv;
             navLabels[i] = tv;
-            bottomNavBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+            bottomNavBar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
-
-        root.addView(bottomNavBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(68)));
+        root.addView(bottomNavBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
     }
 
     private void selectTab(int tab) {
-        if (subpagePermissionApp == null && activeTab == tab) return;
-        activeTab = tab;
-        subpagePermissionApp = null;
-        subpagePermSummary = null;
-        subpagePermLoading = false;
-        permSyncBadgeView = null;
-        showActiveSurface(false);
-
-        if ((tab == TAB_OPTIMIZE || tab == TAB_STATUS) && !refreshing
-                && (lastRefreshElapsedMs == 0L
-                || SystemClock.elapsedRealtime() - lastRefreshElapsedMs > AUTO_REFRESH_STALE_MS)) {
-            requestDashboardRefresh(false);
+        if (subpagePermissionApp != null) {
+            subpagePermissionApp = null;
+            subpageHostPermSummary = null;
+            subpageContainerPerms = null;
         }
+        if (activeTab == tab && permScroll.getVisibility() != View.VISIBLE) return;
+        activeTab = tab;
+        showActiveSurface(false);
     }
 
     private void markDataTabsDirty() {
         tabDirty[TAB_APPS] = true;
-        tabDirty[TAB_OPTIMIZE] = true;
-        tabDirty[TAB_STATUS] = true;
+        tabDirty[TAB_ENGINE] = true;
+        tabDirty[TAB_DIAG] = true;
     }
 
     private void markAllTabsDirty() {
         for (int i = 0; i < 4; i++) tabDirty[i] = true;
     }
 
+    private static boolean setTextIfChanged(TextView tv, String text) {
+        String want = text == null ? "" : text;
+        CharSequence cur = tv.getText();
+        if (cur != null && want.equals(cur.toString())) return false;
+        tv.setText(want);
+        return true;
+    }
+
+    private static boolean setVisIfChanged(View v, int vis) {
+        if (v.getVisibility() == vis) return false;
+        v.setVisibility(vis);
+        return true;
+    }
+
     private void updateBusyBanner() {
-        if (busy) {
-            setVisIfChanged(busyBanner, View.VISIBLE);
-            setTextIfChanged(busyTextView,
-                    (busyMessage == null || busyMessage.isEmpty()) ? "正在处理任务…" : busyMessage);
-        } else {
-            setVisIfChanged(busyBanner, View.GONE);
-        }
+        setVisIfChanged(busyBanner, busy ? View.VISIBLE : View.GONE);
+        if (busy) setTextIfChanged(busyTextView, busyMessage);
     }
 
     private void updateNavigationBar() {
@@ -759,50 +596,71 @@ public final class InstallerActivity extends Activity {
         setVisIfChanged(bottomDivider, showNav ? View.VISIBLE : View.GONE);
         setVisIfChanged(bottomNavBar, showNav ? View.VISIBLE : View.GONE);
         if (!showNav || renderedNavTab == activeTab) return;
-
-        final int[] icons = new int[]{ICON_APPS, ICON_INSTALL, ICON_OPTIMIZE, ICON_STATUS};
+        final int[] iconIds = new int[]{
+                ManagerTheme.ICON_APPS, ManagerTheme.ICON_INSTALL,
+                ManagerTheme.ICON_ENGINE, ManagerTheme.ICON_DIAG
+        };
         for (int i = 0; i < 4; i++) {
-            boolean selected = (i == activeTab);
-            navPills[i].setBackground(selected ? roundedBg(M3_PRIMARY_CONTAINER, 15, 0, 0) : null);
-            navIcons[i].setImageDrawable(new MaterialIconDrawable(
-                    icons[i], selected ? M3_ON_PRIMARY_CONTAINER : M3_ON_SURFACE_VARIANT, selected, dp(20)));
-            navLabels[i].setTextColor(selected ? M3_ON_SURFACE : M3_ON_SURFACE_VARIANT);
-            navLabels[i].setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            boolean sel = (i == activeTab);
+            navPills[i].setBackground(sel ? ManagerTheme.roundedBg(this, ManagerTheme.PRIMARY_CONTAINER, 15, 0, 0) : null);
+            navIcons[i].setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                    iconIds[i], sel ? ManagerTheme.ON_PRIMARY_CONTAINER : ManagerTheme.ON_SURFACE_VARIANT, sel, dp(20)));
+            navLabels[i].setTextColor(sel ? ManagerTheme.ON_SURFACE : ManagerTheme.ON_SURFACE_VARIANT);
+            navLabels[i].setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
         renderedNavTab = activeTab;
     }
 
     private void updateTopAppBar() {
+        CompatStatusProbe.Report report = cachedData != null ? cachedData.report : null;
         if (subpagePermissionApp != null) {
-            String label = subpagePermissionApp.optString("label", subpagePermissionApp.optString("package"));
+            String appName = subpagePermissionApp.optString("label", subpagePermissionApp.optString("package"));
             setVisIfChanged(topBackButton, View.VISIBLE);
-            setTextIfChanged(topTitleView, label);
-            setTextIfChanged(topSubtitleView, "权限映射与 Lipstick 通知设置");
-            setVisIfChanged(topActionChip, View.GONE);
-            topBar.invalidate();
+            setTextIfChanged(topTitleView, appName);
+            setTextIfChanged(topSubtitleView,
+                    subpagePermApi == 28 ? "API 28 权限代理与 Lipstick 通知"
+                            : ("Android " + (subpagePermApi == 35 ? "15" : "13") + " 容器权限与通知"));
+            setTextIfChanged(topActionChip, "刷新");
+            topActionChip.setEnabled(!subpagePermLoading);
+            topActionChip.setAlpha(subpagePermLoading ? 0.55f : 1.0f);
+            topActionChip.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (subpagePermissionApp != null) openPermissionsSubpage(subpagePermissionApp, subpagePermApi);
+                }
+            });
             return;
         }
 
         setVisIfChanged(topBackButton, View.GONE);
-        setVisIfChanged(topActionChip, View.VISIBLE);
-
-        boolean headerChanged = false;
         if (activeTab == TAB_APPS) {
-            headerChanged |= setTextIfChanged(topTitleView, "SailDroid");
-            headerChanged |= setTextIfChanged(topSubtitleView, "Sailfish OS 原生 Android 9 兼容层");
-            headerChanged |= setTextIfChanged(topActionChip, "+ 安装");
-            topActionChip.setEnabled(!busy);
-            topActionChip.setAlpha(busy ? 0.45f : 1.0f);
+            setTextIfChanged(topTitleView, "SailDroid");
+            String sub;
+            if (report == null) {
+                sub = "正在检测运行时引擎…";
+            } else if (report.containerPrimary) {
+                String ver = report.activeEngineApi == 35 ? "15" : "13";
+                sub = report.containerRunning
+                        ? ("Android " + ver + " 原生容器 · 运行中")
+                        : ("Android " + ver + " 原生容器 · 待命");
+            } else {
+                sub = "Android 9 轻量引擎 · 按需运行";
+            }
+            setTextIfChanged(topSubtitleView, sub);
+            setTextIfChanged(topActionChip, "+ 安装");
+            topActionChip.setEnabled(true);
+            topActionChip.setAlpha(1.0f);
             topActionChip.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public void onClick(View v) {
-                    selectTab(TAB_INSTALL);
-                }
+                public void onClick(View v) { selectTab(TAB_INSTALL); }
             });
         } else if (activeTab == TAB_INSTALL) {
-            headerChanged |= setTextIfChanged(topTitleView, "安装 APK");
-            headerChanged |= setTextIfChanged(topSubtitleView, "选择本地安装包并自动编译 AOT");
-            headerChanged |= setTextIfChanged(topActionChip, "刷新");
+            setTextIfChanged(topTitleView, "安装应用");
+            String sub = (report != null && report.containerPrimary)
+                    ? "选择本地 APK / XAPK / APKM，即装即用"
+                    : "选择本地 APK / XAPK / APKM 安装包";
+            setTextIfChanged(topSubtitleView, sub);
+            setTextIfChanged(topActionChip, "刷新");
             topActionChip.setEnabled(true);
             topActionChip.setAlpha(1.0f);
             topActionChip.setOnClickListener(new View.OnClickListener() {
@@ -812,33 +670,26 @@ public final class InstallerActivity extends Activity {
                     showActiveSurface(false);
                 }
             });
-        } else if (activeTab == TAB_OPTIMIZE) {
-            headerChanged |= setTextIfChanged(topTitleView, "性能与优化");
-            headerChanged |= setTextIfChanged(topSubtitleView, "本机 AOT 编译与三级内存守护");
-            headerChanged |= setTextIfChanged(topActionChip, "刷新");
+        } else if (activeTab == TAB_ENGINE) {
+            setTextIfChanged(topTitleView, "引擎与内存");
+            setTextIfChanged(topSubtitleView, "多 API 槽位调度、动态容器内存与任务管理");
+            setTextIfChanged(topActionChip, "刷新");
             topActionChip.setEnabled(!refreshing);
             topActionChip.setAlpha(refreshing ? 0.55f : 1.0f);
             topActionChip.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public void onClick(View v) {
-                    requestDashboardRefresh(true);
-                }
+                public void onClick(View v) { requestDashboardRefresh(true); }
             });
         } else {
-            headerChanged |= setTextIfChanged(topTitleView, "兼容层状态");
-            headerChanged |= setTextIfChanged(topSubtitleView, "硬件桥接、软硬解与内核能力诊断");
-            headerChanged |= setTextIfChanged(topActionChip, "刷新");
+            setTextIfChanged(topTitleView, "系统诊断");
+            setTextIfChanged(topSubtitleView, "容器引擎、图形封面、硬件桥接与纯净边界");
+            setTextIfChanged(topActionChip, "刷新");
             topActionChip.setEnabled(!refreshing);
             topActionChip.setAlpha(refreshing ? 0.55f : 1.0f);
             topActionChip.setOnClickListener(new View.OnClickListener() {
                 @Override
-                public void onClick(View v) {
-                    requestDashboardRefresh(true);
-                }
+                public void onClick(View v) { requestDashboardRefresh(true); }
             });
-        }
-        if (headerChanged) {
-            topBar.invalidate();
         }
     }
 
@@ -864,31 +715,103 @@ public final class InstallerActivity extends Activity {
         if (tabDirty[activeTab]) {
             LinearLayout body = tabBodies[activeTab];
             body.removeAllViews();
-            if (activeTab == TAB_APPS) {
-                renderAppsTab(body);
-            } else if (activeTab == TAB_INSTALL) {
-                renderInstallTab(body);
-            } else if (activeTab == TAB_OPTIMIZE) {
-                renderOptimizeTab(body);
-            } else {
-                renderStatusTab(body);
-            }
+            if (activeTab == TAB_APPS) renderAppsTab(body);
+            else if (activeTab == TAB_INSTALL) renderInstallTab(body);
+            else if (activeTab == TAB_ENGINE) renderEngineTab(body);
+            else renderDiagTab(body);
             tabDirty[activeTab] = false;
         }
 
-        if (scrollActiveToTop) {
-            tabScrolls[activeTab].scrollTo(0, 0);
-        }
+        if (scrollActiveToTop) tabScrolls[activeTab].scrollTo(0, 0);
     }
 
     // -------------------------------------------------------------------------
-    // Async Data Loading (Zero UI Thread Blocking)
+    // Async Data Collection (Multi-Engine Aware, Zero UI Thread Blocking)
     // -------------------------------------------------------------------------
+
+    private AppSnapshot buildAppSnapshot(JSONObject app, JSONObject apiPolicy,
+                                         ContainerBridge.ContainerAppsSnapshot cApps) {
+        String pkg = app.optString("package", "");
+        int effGlobal = apiPolicy != null ? apiPolicy.optInt("effective_global_api", 28) : 28;
+        JSONObject perApp = apiPolicy != null ? apiPolicy.optJSONObject("per_app") : null;
+        boolean pinned = perApp != null && perApp.has(pkg);
+        int effApi = pinned ? perApp.optInt(pkg, effGlobal) : effGlobal;
+        boolean hasLauncher = !app.isNull("launchActivity") && !app.optString("launchActivity", "").isEmpty();
+
+        boolean aotReady = (effApi == 28) && CompatStatusProbe.isAppAotReady(app);
+        String aotBadge = (effApi == 28) ? CompatStatusProbe.appAotBadge(app) : "";
+
+        boolean isRunning = false;
+        String runBadge = null;
+        int runBg = ManagerTheme.INFO_BG;
+        int runFg = ManagerTheme.INFO_FG;
+        boolean containerSynced = false;
+
+        if (effApi != 28 && cApps != null && cApps.running) {
+            containerSynced = cApps.installedPkgs.contains(pkg);
+            if (pkg.equals(cApps.foregroundPkg)) {
+                isRunning = true;
+                runBadge = "前台运行";
+                runBg = ManagerTheme.INFO_BG;
+                runFg = ManagerTheme.INFO_FG;
+            } else if (cApps.parkedPkgs.contains(pkg)) {
+                isRunning = true;
+                runBadge = "后台停靠";
+                runBg = ManagerTheme.TEAL_BG;
+                runFg = ManagerTheme.TEAL_FG;
+            } else if (cApps.runningPkgs.contains(pkg)) {
+                isRunning = true;
+                runBadge = "后台驻留";
+                runBg = ManagerTheme.NEUTRAL_BG;
+                runFg = ManagerTheme.NEUTRAL_FG;
+            }
+        }
+        // Check API 28 process state as well (for API 28 apps or auto-fallback apps)
+        if (!isRunning) {
+            try {
+                String raw = NativeHost.state(pkg);
+                if (raw != null && !raw.isEmpty()) {
+                    JSONObject st = new JSONObject(raw);
+                    if (st.optBoolean("tombstoned", false)) {
+                        runBadge = "墓碑休眠";
+                        runBg = ManagerTheme.WARN_BG;
+                        runFg = ManagerTheme.WARN_FG;
+                    } else if (st.optBoolean("running", false)) {
+                        isRunning = true;
+                        if (st.optBoolean("frozen", false)) {
+                            runBadge = "后台冻结";
+                            runBg = ManagerTheme.NEUTRAL_BG;
+                            runFg = ManagerTheme.NEUTRAL_FG;
+                        } else {
+                            runBadge = "运行中";
+                            runBg = ManagerTheme.INFO_BG;
+                            runFg = ManagerTheme.INFO_FG;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        int permSup = 0, permGrant = 0;
+        if (effApi == 28) {
+            try {
+                AppPermissionManager.AppPermissionSummary ps = AppPermissionManager.inspect(app);
+                permSup = ps.supportedCount;
+                permGrant = ps.grantedCount;
+            } catch (Throwable ignored) {
+            }
+        }
+        boolean notifEnabled = readAppNotificationsEnabled(app);
+        return new AppSnapshot(pkg, effApi, pinned, hasLauncher, aotReady, aotBadge,
+                isRunning, runBadge, runBg, runFg, containerSynced,
+                permSup, permGrant, notifEnabled);
+    }
 
     private void requestDashboardRefresh(final boolean announceToast) {
         final int gen = ++dataGeneration;
         refreshing = true;
-        if (activeTab == TAB_OPTIMIZE || activeTab == TAB_STATUS) {
+        if (activeTab == TAB_ENGINE || activeTab == TAB_DIAG) {
             topActionChip.setEnabled(false);
             topActionChip.setAlpha(0.55f);
         }
@@ -906,43 +829,18 @@ public final class InstallerActivity extends Activity {
                     }
                 });
                 CompatStatusProbe.Report report = CompatStatusProbe.collect(apps);
+                String probeSlot = report.containerPrimary ? report.activeSlotId : "api33";
+                ContainerBridge.ContainerAppsSnapshot cApps = report.containerRunning
+                        ? ContainerBridge.appsStatus(probeSlot)
+                        : ContainerBridge.ContainerAppsSnapshot.empty(probeSlot);
+
                 Map<String, AppSnapshot> meta = new HashMap<String, AppSnapshot>();
                 for (JSONObject app : apps) {
                     String pkg = app.optString("package", "");
-                    boolean aotReady = CompatStatusProbe.isAppAotReady(app);
-                    String aotBadge = CompatStatusProbe.appAotBadge(app);
-                    String runBadge = null;
-                    int runLevel = 0;
-                    try {
-                        JSONObject st = new JSONObject(NativeHost.state(pkg));
-                        if (st.optBoolean("tombstoned", false)) {
-                            runBadge = "墓碑休眠";
-                            runLevel = CompatStatusProbe.LEVEL_WARN;
-                        } else if (st.optBoolean("running", false)) {
-                            if (st.optBoolean("frozen", false)) {
-                                runBadge = "后台冻结";
-                                runLevel = -1;
-                            } else {
-                                runBadge = "运行中";
-                                runLevel = -2;
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                    int permSup = 0;
-                    int permGrant = 0;
-                    try {
-                        AppPermissionManager.AppPermissionSummary ps = AppPermissionManager.inspect(app);
-                        permSup = ps.supportedCount;
-                        permGrant = ps.grantedCount;
-                    } catch (Throwable ignored) {
-                    }
-                    boolean notifEnabled = readAppNotificationsEnabled(app);
-                    meta.put(pkg, new AppSnapshot(
-                            pkg, aotReady, aotBadge, runBadge, runLevel, permSup, permGrant, notifEnabled));
+                    meta.put(pkg, buildAppSnapshot(app, report.apiPolicy, cApps));
                 }
-                System.err.println("INSTALLER=catalog|apps=" + apps.size() + "|aot_ready=" + report.aotReadyApps);
-                final DashboardData result = new DashboardData(apps, report, meta);
+
+                final DashboardData result = new DashboardData(apps, report, cApps, meta);
                 postSafe(new Runnable() {
                     @Override
                     public void run() {
@@ -958,7 +856,7 @@ public final class InstallerActivity extends Activity {
                             updateTopAppBar();
                         }
                         if (announceToast) {
-                            Toast.makeText(InstallerActivity.this, "状态已刷新", Toast.LENGTH_SHORT).show();
+                            Toast.makeText(InstallerActivity.this, "运行状态已刷新", Toast.LENGTH_SHORT).show();
                         }
                     }
                 });
@@ -966,75 +864,32 @@ public final class InstallerActivity extends Activity {
         });
     }
 
-    /** Lightweight refresh of per-app permissions, notification policy, and live process state (~5-15ms). */
     private void requestFastAppMetaRefresh() {
         final DashboardData base = cachedData;
         if (base == null || base.apps.isEmpty() || fastMetaRefreshing || refreshing) return;
         final int gen = dataGeneration;
         fastMetaRefreshing = true;
-        final List<JSONObject> appsSnapshot = new ArrayList<JSONObject>(base.apps);
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                Map<String, AppSnapshot> nextMeta = new HashMap<String, AppSnapshot>(base.meta);
-                boolean changed = false;
-                for (JSONObject app : appsSnapshot) {
-                    String pkg = app.optString("package", "");
-                    AppSnapshot prev = base.meta.get(pkg);
-                    boolean aotReady = prev != null ? prev.aotReady : CompatStatusProbe.isAppAotReady(app);
-                    String aotBadge = prev != null ? prev.aotBadge : CompatStatusProbe.appAotBadge(app);
-                    String runBadge = null;
-                    int runLevel = 0;
-                    try {
-                        JSONObject st = new JSONObject(NativeHost.state(pkg));
-                        if (st.optBoolean("tombstoned", false)) {
-                            runBadge = "墓碑休眠";
-                            runLevel = CompatStatusProbe.LEVEL_WARN;
-                        } else if (st.optBoolean("running", false)) {
-                            if (st.optBoolean("frozen", false)) {
-                                runBadge = "后台冻结";
-                                runLevel = -1;
-                            } else {
-                                runBadge = "运行中";
-                                runLevel = -2;
-                            }
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                    int permSup = prev != null ? prev.permSupported : 0;
-                    int permGrant = prev != null ? prev.permGranted : 0;
-                    try {
-                        AppPermissionManager.AppPermissionSummary ps = AppPermissionManager.inspect(app);
-                        permSup = ps.supportedCount;
-                        permGrant = ps.grantedCount;
-                    } catch (Throwable ignored) {
-                    }
-                    boolean notifEnabled = readAppNotificationsEnabled(app);
-                    AppSnapshot updated = new AppSnapshot(
-                            pkg, aotReady, aotBadge, runBadge, runLevel, permSup, permGrant, notifEnabled);
-                    if (prev == null
-                            || prev.permSupported != updated.permSupported
-                            || prev.permGranted != updated.permGranted
-                            || prev.notificationsEnabled != updated.notificationsEnabled
-                            || prev.runLevel != updated.runLevel
-                            || !TextUtils.equals(prev.runBadge, updated.runBadge)) {
-                        changed = true;
-                    }
-                    nextMeta.put(pkg, updated);
+                String probeSlot = base.report.containerPrimary ? base.report.activeSlotId : "api33";
+                ContainerBridge.ContainerAppsSnapshot cApps = ContainerBridge.appsStatus(probeSlot);
+                Map<String, AppSnapshot> nextMeta = new HashMap<String, AppSnapshot>();
+                for (JSONObject app : base.apps) {
+                    nextMeta.put(app.optString("package", ""),
+                            buildAppSnapshot(app, base.report.apiPolicy, cApps));
                 }
-                final boolean didChange = changed;
-                final DashboardData merged = new DashboardData(base.apps, base.report, nextMeta);
+                final DashboardData merged = new DashboardData(base.apps, base.report, cApps, nextMeta);
                 postSafe(new Runnable() {
                     @Override
                     public void run() {
                         fastMetaRefreshing = false;
                         if (gen != dataGeneration) return;
                         cachedData = merged;
-                        if (didChange) {
-                            tabDirty[TAB_APPS] = true;
-                            if (subpagePermissionApp == null && activeTab == TAB_APPS) {
-                                showActiveSurface(false);
-                            }
+                        tabDirty[TAB_APPS] = true;
+                        tabDirty[TAB_ENGINE] = true;
+                        if (subpagePermissionApp == null && (activeTab == TAB_APPS || activeTab == TAB_ENGINE)) {
+                            showActiveSurface(false);
                         }
                     }
                 });
@@ -1042,146 +897,206 @@ public final class InstallerActivity extends Activity {
         });
     }
 
-    private void updateCachedAppPermSnapshot(String pkg, AppPermissionManager.AppPermissionSummary summary,
-                                             Boolean notifEnabledOverride) {
-        if (cachedData == null || pkg == null) return;
-        AppSnapshot prev = cachedData.meta.get(pkg);
-        if (prev == null) return;
-        int sup = summary != null ? summary.supportedCount : prev.permSupported;
-        int gr = summary != null ? summary.grantedCount : prev.permGranted;
-        boolean notif = notifEnabledOverride != null ? notifEnabledOverride.booleanValue() : prev.notificationsEnabled;
-        cachedData.meta.put(pkg, new AppSnapshot(
-                pkg, prev.aotReady, prev.aotBadge, prev.runBadge, prev.runLevel, sup, gr, notif));
-        tabDirty[TAB_APPS] = true;
-    }
-
     // -------------------------------------------------------------------------
-    // Tab 0: 应用 (Installed Android Applications)
+    // Tab 0: 应用 (Unified Multi-Engine App Hub)
     // -------------------------------------------------------------------------
 
     private void renderAppsTab(LinearLayout body) {
         if (cachedData == null && initialLoading) {
-            addSpaced(body, loadingCard("正在加载已安装应用与运行状态…"), 12);
+            ManagerTheme.addSpaced(this, body, ManagerTheme.loadingCard(this, "正在同步已安装应用与容器状态…"), 12);
             return;
         }
         List<JSONObject> apps = cachedData != null ? cachedData.apps : Collections.<JSONObject>emptyList();
         CompatStatusProbe.Report report = cachedData != null ? cachedData.report : null;
+        ContainerBridge.ContainerAppsSnapshot cApps = cachedData != null ? cachedData.containerApps : null;
 
-        // Compact M3 3-Tile Overview Strip
+        // 1. Modern 3-Tile Multi-Engine Hero Strip
+        int runningCount = 0;
+        for (JSONObject app : apps) {
+            AppSnapshot s = cachedData.meta.get(app.optString("package", ""));
+            if (s != null && s.running) runningCount++;
+        }
         LinearLayout metricsRow = new LinearLayout(this);
         metricsRow.setOrientation(LinearLayout.HORIZONTAL);
-        int appCount = apps.size();
-        String aotStat = report != null ? (report.aotReadyApps + "/" + report.totalInstalledApps) : "-";
-        String memStat = report != null ? (report.memAvailableMb + " MB") : "-";
+        ManagerTheme.addMetricTile(this, metricsRow, String.valueOf(apps.size()), "已安装应用",
+                ManagerTheme.PRIMARY, true, null);
 
-        addMetricTile(metricsRow, String.valueOf(appCount), "已安装应用", M3_PRIMARY, true, null);
-        addMetricTile(metricsRow, aotStat, "AOT 已就绪",
-                (report != null && report.aotReadyApps == report.totalInstalledApps) ? M3_OK_FG : M3_WARN_FG,
-                true, new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        selectTab(TAB_OPTIMIZE);
-                    }
+        String activeVal;
+        String activeCap;
+        int activeColor;
+        if (report != null && report.containerPrimary) {
+            if (report.containerRunning) {
+                int tasks = cApps != null ? Math.max(cApps.activeTaskCount(), runningCount) : runningCount;
+                activeVal = tasks > 0 ? (tasks + " 活跃") : "运行中";
+                activeCap = "Android " + (report.activeEngineApi == 35 ? "15" : "13") + " 容器";
+                activeColor = ManagerTheme.OK_FG;
+            } else {
+                activeVal = "待命";
+                activeCap = "Android " + (report.activeEngineApi == 35 ? "15" : "13") + " 容器";
+                activeColor = ManagerTheme.ON_SURFACE_VARIANT;
+            }
+        } else {
+            activeVal = runningCount + " 活跃";
+            activeCap = "API 28 进程";
+            activeColor = runningCount > 0 ? ManagerTheme.PRIMARY : ManagerTheme.ON_SURFACE_VARIANT;
+        }
+        ManagerTheme.addMetricTile(this, metricsRow, activeVal, activeCap, activeColor, true,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { selectTab(TAB_ENGINE); }
                 });
-        addMetricTile(metricsRow, memStat, "可用内存",
-                (report != null && report.memAvailableMb >= 400) ? M3_OK_FG : M3_WARN_FG,
-                false, new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        selectTab(TAB_OPTIMIZE);
-                    }
-                });
-        addSpaced(body, metricsRow, 12);
 
-        // Quick compatibility status strip
+        String memVal = "-";
+        String memCap = "可用内存";
+        int memColor = ManagerTheme.OK_FG;
         if (report != null) {
-            LinearLayout healthStrip = new LinearLayout(this);
-            healthStrip.setOrientation(LinearLayout.HORIZONTAL);
-            healthStrip.setGravity(Gravity.CENTER_VERTICAL);
-            int stripBg = report.errCount > 0 ? M3_ERR_BG : M3_SURFACE_CARD;
-            int stripPressed = report.errCount > 0 ? 0xfff8d3d0 : M3_PRESS_LIGHT;
-            int stripStroke = report.errCount > 0 ? 0xfff5c2c0 : M3_OUTLINE_VARIANT;
-            healthStrip.setBackground(stateBg(stripBg, stripPressed, 14, stripStroke, 1));
-            healthStrip.setPadding(dp(14), dp(10), dp(12), dp(10));
-            healthStrip.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    selectTab(TAB_STATUS);
-                }
+            if (report.containerPrimary && report.containerRunning && report.containerMemory != null
+                    && report.containerMemory.optBoolean("cgroup_active", false)) {
+                long curMb = report.containerMemory.optLong("current_mb", 0L);
+                String factor = report.containerMemory.optString("memory_factor", "NORMAL");
+                memVal = ManagerTheme.formatMb(curMb);
+                memCap = "容器占用";
+                memColor = "CRITICAL".equalsIgnoreCase(factor) ? ManagerTheme.ERR_FG
+                        : ("LOW".equalsIgnoreCase(factor) ? ManagerTheme.WARN_FG : ManagerTheme.PRIMARY);
+            } else {
+                memVal = ManagerTheme.formatMb(report.memAvailableMb);
+                memCap = "宿主可用";
+                memColor = report.memAvailableMb >= 400 ? ManagerTheme.OK_FG : ManagerTheme.WARN_FG;
+            }
+        }
+        ManagerTheme.addMetricTile(this, metricsRow, memVal, memCap, memColor, false,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) { selectTab(TAB_ENGINE); }
+                });
+        ManagerTheme.addSpaced(this, body, metricsRow, 12);
+
+        // 2. Live Engine & Health Status Strip
+        if (report != null) {
+            LinearLayout strip = new LinearLayout(this);
+            strip.setOrientation(LinearLayout.HORIZONTAL);
+            strip.setGravity(Gravity.CENTER_VERTICAL);
+            int bg = report.errCount > 0 ? ManagerTheme.ERR_BG : ManagerTheme.SURFACE_CARD;
+            int pressed = report.errCount > 0 ? 0xfff8d3d0 : ManagerTheme.PRESS_LIGHT;
+            int stroke = report.errCount > 0 ? 0xfff5c2c0 : ManagerTheme.OUTLINE_VARIANT;
+            strip.setBackground(ManagerTheme.stateBg(this, bg, pressed, 14, stroke, 1));
+            strip.setPadding(dp(14), dp(10), dp(12), dp(10));
+            strip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { selectTab(TAB_DIAG); }
             });
 
             ImageView shield = new ImageView(this);
-            shield.setImageDrawable(new MaterialIconDrawable(
-                    ICON_STATUS, report.errCount > 0 ? M3_ERR_FG : M3_OK_FG, true, dp(20)));
+            shield.setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                    ManagerTheme.ICON_DIAG, report.errCount > 0 ? ManagerTheme.ERR_FG : ManagerTheme.OK_FG, true, dp(20)));
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(22), dp(22));
             slp.rightMargin = dp(10);
-            healthStrip.addView(shield, slp);
+            strip.addView(shield, slp);
 
             LinearLayout hText = new LinearLayout(this);
             hText.setOrientation(LinearLayout.VERTICAL);
-            String hHeadline = report.errCount > 0
-                    ? ("兼容层异常 · " + report.errCount + " 项需关注")
-                    : ("兼容层正常 · " + report.okCount + " 项就绪");
-            hText.addView(labelView(hHeadline, 13.5f, report.errCount > 0 ? M3_ERR_FG : M3_ON_SURFACE, true));
-            TextView hSub = labelView(report.gpuSummary + " · " + report.codecSummary, 11.5f, M3_ON_SURFACE_VARIANT, false);
+            String title = report.errCount > 0
+                    ? ("系统异常 · " + report.errCount + " 项需关注")
+                    : ("运行环境就绪 · " + report.okCount + " 项正常");
+            hText.addView(ManagerTheme.label(this, title, 13.5f,
+                    report.errCount > 0 ? ManagerTheme.ERR_FG : ManagerTheme.ON_SURFACE, true));
+            TextView hSub = ManagerTheme.label(this, report.engineSummary, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
             hSub.setSingleLine(true);
             hSub.setEllipsize(TextUtils.TruncateAt.END);
             hText.addView(hSub);
-            healthStrip.addView(hText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            strip.addView(hText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             ImageView chev = new ImageView(this);
-            chev.setImageDrawable(new MaterialIconDrawable(ICON_CHEVRON, M3_ON_SURFACE_VARIANT, false, dp(18)));
-            healthStrip.addView(chev, new LinearLayout.LayoutParams(dp(20), dp(20)));
-            addSpaced(body, healthStrip, 16);
+            chev.setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                    ManagerTheme.ICON_CHEVRON, ManagerTheme.ON_SURFACE_VARIANT, false, dp(18)));
+            strip.addView(chev, new LinearLayout.LayoutParams(dp(20), dp(20)));
+            ManagerTheme.addSpaced(this, body, strip, 14);
         }
 
-        // Section Header
-        LinearLayout headerRow = new LinearLayout(this);
-        headerRow.setOrientation(LinearLayout.HORIZONTAL);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        headerRow.setPadding(dp(2), 0, dp(2), dp(8));
-        headerRow.addView(labelView("已安装应用", 14f, M3_ON_SURFACE_VARIANT, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        headerRow.addView(labelView(appCount + " 个", 12.5f, M3_ON_SURFACE_VARIANT, false));
-        body.addView(headerRow);
+        // 3. Filter Chip Row (全部 / 运行中 / API 33 / API 28)
+        int c33 = 0, c28 = 0;
+        for (JSONObject app : apps) {
+            AppSnapshot s = cachedData.meta.get(app.optString("package", ""));
+            if (s == null) continue;
+            if (s.effectiveApi == 28) c28++;
+            else c33++;
+        }
+        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout filterRow = new LinearLayout(this);
+        filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        addFilterChipToRow(filterRow, "全部 (" + apps.size() + ")", FILTER_ALL);
+        addFilterChipToRow(filterRow, "运行中 (" + runningCount + ")", FILTER_RUNNING);
+        if (c33 > 0) addFilterChipToRow(filterRow, "Android 13 (" + c33 + ")", FILTER_API33);
+        if (c28 > 0) addFilterChipToRow(filterRow, "Android 9 (" + c28 + ")", FILTER_API28);
+        filterScroll.addView(filterRow);
+        ManagerTheme.addSpaced(this, body, filterScroll, 12);
 
         if (apps.isEmpty()) {
-            LinearLayout empty = m3Card();
+            LinearLayout empty = ManagerTheme.card(this);
             empty.setGravity(Gravity.CENTER_HORIZONTAL);
             empty.setPadding(dp(24), dp(28), dp(24), dp(24));
-
-            FrameLayout iconCircle = new FrameLayout(this);
-            iconCircle.setBackground(roundedBg(M3_SECONDARY_CONTAINER, 28, 0, 0));
-            ImageView emptyIv = new ImageView(this);
-            emptyIv.setImageDrawable(new MaterialIconDrawable(ICON_APPS, M3_PRIMARY, false, dp(26)));
-            iconCircle.addView(emptyIv, new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER));
+            FrameLayout circle = new FrameLayout(this);
+            circle.setBackground(ManagerTheme.roundedBg(this, ManagerTheme.SECONDARY_CONTAINER, 28, 0, 0));
+            ImageView iv = new ImageView(this);
+            iv.setImageDrawable(new ManagerTheme.MaterialIconDrawable(ManagerTheme.ICON_APPS, ManagerTheme.PRIMARY, false, dp(26)));
+            circle.addView(iv, new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER));
             LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(56), dp(56));
             icLp.bottomMargin = dp(12);
-            empty.addView(iconCircle, icLp);
-
-            TextView et = labelView("尚未安装 Android 应用", 16f, M3_ON_SURFACE, true);
+            empty.addView(circle, icLp);
+            TextView et = ManagerTheme.label(this, "尚未安装 Android 应用", 16f, ManagerTheme.ON_SURFACE, true);
             et.setGravity(Gravity.CENTER);
             empty.addView(et);
-
-            TextView es = labelView("前往“安装”分页选择本地 APK，安装器会自动验证签名并编译本机 AOT 缓存。", 13f, M3_ON_SURFACE_VARIANT, false);
+            TextView es = ManagerTheme.label(this, "前往“安装”页选择本地 APK / XAPK，即可接入 SailDroid 运行。",
+                    13f, ManagerTheme.ON_SURFACE_VARIANT, false);
             es.setGravity(Gravity.CENTER);
             es.setPadding(0, dp(6), 0, dp(16));
             empty.addView(es);
-
-            Button goInstall = m3FilledButton("选择 APK 安装", new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    selectTab(TAB_INSTALL);
-                }
-            });
-            empty.addView(goInstall, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            addSpaced(body, empty, 12);
+            empty.addView(ManagerTheme.filledButton(this, "选择 APK 安装", new View.OnClickListener() {
+                @Override public void onClick(View v) { selectTab(TAB_INSTALL); }
+            }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            ManagerTheme.addSpaced(this, body, empty, 12);
             return;
         }
 
-        for (final JSONObject app : apps) {
-            addSpaced(body, buildAppCard(app), 10);
+        // Sort running apps first when viewing "运行中", otherwise alphabetical
+        List<JSONObject> shown = new ArrayList<JSONObject>();
+        for (JSONObject app : apps) {
+            AppSnapshot snap = cachedData.meta.get(app.optString("package", ""));
+            if (appFilter == FILTER_RUNNING && (snap == null || !snap.running)) continue;
+            if (appFilter == FILTER_API33 && (snap == null || snap.effectiveApi == 28)) continue;
+            if (appFilter == FILTER_API28 && (snap == null || snap.effectiveApi != 28)) continue;
+            shown.add(app);
         }
+
+        if (shown.isEmpty()) {
+            LinearLayout emptyF = ManagerTheme.card(this);
+            emptyF.addView(ManagerTheme.label(this, "当前筛选条件下没有应用", 14.5f, ManagerTheme.ON_SURFACE, true));
+            TextView sub = ManagerTheme.label(this, "点击上方“全部”可查看全部已安装的 Android 应用。",
+                    12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            sub.setPadding(0, dp(4), 0, 0);
+            emptyF.addView(sub);
+            ManagerTheme.addSpaced(this, body, emptyF, 12);
+            return;
+        }
+
+        for (final JSONObject app : shown) {
+            ManagerTheme.addSpaced(this, body, buildAppCard(app), 10);
+        }
+    }
+
+    private void addFilterChipToRow(LinearLayout row, String label, final int filterId) {
+        TextView chip = ManagerTheme.filterChip(this, label, appFilter == filterId, true, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (appFilter != filterId) {
+                    appFilter = filterId;
+                    tabDirty[TAB_APPS] = true;
+                    showActiveSurface(false);
+                }
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(8);
+        row.addView(chip, lp);
     }
 
     private LinearLayout buildAppCard(final JSONObject app) {
@@ -1189,19 +1104,20 @@ public final class InstallerActivity extends Activity {
         final String label = app.optString("label", pkg);
         final String version = app.optString("versionName", "");
         final AppSnapshot snap = cachedData != null ? cachedData.meta.get(pkg) : null;
+        final int effApi = snap != null ? snap.effectiveApi : 33;
+        final boolean hasLauncher = snap == null || snap.hasLauncher;
 
-        LinearLayout card = m3Card();
+        LinearLayout card = ManagerTheme.card(this);
 
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
 
         FrameLayout iconWrap = new FrameLayout(this);
-        iconWrap.setBackground(roundedBg(M3_SURFACE_LOW, 12, M3_OUTLINE_VARIANT, 1));
+        iconWrap.setBackground(ManagerTheme.roundedBg(this, ManagerTheme.SURFACE_LOW, 12, ManagerTheme.OUTLINE_VARIANT, 1));
         final ImageView icon = new ImageView(this);
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        final String iconPath = app.optString("icon", "");
-        loadAppIconAsync(icon, iconPath);
+        loadAppIconAsync(icon, app.optString("icon", ""));
         iconWrap.addView(icon, new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER));
         LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(48), dp(48));
         iconLp.rightMargin = dp(12);
@@ -1213,60 +1129,62 @@ public final class InstallerActivity extends Activity {
         LinearLayout titleLine = new LinearLayout(this);
         titleLine.setOrientation(LinearLayout.HORIZONTAL);
         titleLine.setGravity(Gravity.CENTER_VERTICAL);
-        TextView titleTv = labelView(label, 16f, M3_ON_SURFACE, true);
+        TextView titleTv = ManagerTheme.label(this, label, 15.5f, ManagerTheme.ON_SURFACE, true);
         titleTv.setSingleLine(true);
         titleTv.setEllipsize(TextUtils.TruncateAt.END);
         titleLine.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (!version.isEmpty()) {
-            TextView verTv = labelView("v" + version, 11.5f, M3_ON_SURFACE_VARIANT, false);
+            TextView verTv = ManagerTheme.label(this, "v" + version, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
             verTv.setPadding(dp(6), 0, 0, 0);
             verTv.setSingleLine(true);
             titleLine.addView(verTv);
         }
         metaCol.addView(titleLine);
 
-        TextView pkgTv = labelView(pkg, 11.5f, M3_ON_SURFACE_VARIANT, false);
+        TextView pkgTv = ManagerTheme.label(this, pkg, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
         pkgTv.setSingleLine(true);
         pkgTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        pkgTv.setPadding(0, dp(1), 0, dp(5));
+        pkgTv.setPadding(0, dp(1), 0, dp(6));
         metaCol.addView(pkgTv);
 
+        // Clean engine-accurate status chips (ZERO fake AOT badges on API 33!)
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
         chipScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
 
-        boolean aotReady = snap != null ? snap.aotReady : CompatStatusProbe.isAppAotReady(app);
-        String aotBadge = snap != null ? snap.aotBadge : CompatStatusProbe.appAotBadge(app);
-        addChip(chips, aotBadge, aotReady ? M3_OK_BG : M3_WARN_BG, aotReady ? M3_OK_FG : M3_WARN_FG);
-
-        JSONObject apiPolicy = (cachedData != null && cachedData.report != null)
-                ? cachedData.report.apiPolicy : null;
-        if (apiPolicy != null) {
-            JSONObject perApp = apiPolicy.optJSONObject("per_app");
-            int effGlobal = apiPolicy.optInt("effective_global_api", 28);
-            boolean pinned = perApp != null && perApp.has(pkg);
-            int appApi = pinned ? perApp.optInt(pkg, effGlobal) : effGlobal;
-            addChip(chips,
-                    (pinned ? "固定 API " : "API ") + appApi,
-                    pinned ? M3_INFO_BG : M3_NEUTRAL_BG,
-                    pinned ? M3_INFO_FG : M3_NEUTRAL_FG);
-        }
-
+        // 1. Live running badge (highest priority)
         if (snap != null && snap.runBadge != null) {
-            int bg = snap.runLevel == -2 ? M3_INFO_BG
-                    : (snap.runLevel == -1 ? M3_NEUTRAL_BG : M3_WARN_BG);
-            int fg = snap.runLevel == -2 ? M3_INFO_FG
-                    : (snap.runLevel == -1 ? M3_NEUTRAL_FG : M3_WARN_FG);
-            addChip(chips, snap.runBadge, bg, fg);
+            ManagerTheme.addChip(this, chips, snap.runBadge, snap.runBg, snap.runFg);
         }
 
-        if (snap != null && snap.permSupported > 0) {
-            addChip(chips, "权限 " + snap.permGranted + "/" + snap.permSupported, M3_NEUTRAL_BG, M3_NEUTRAL_FG);
+        // 2. Engine tier chip
+        String engineLabel = (snap != null && snap.pinnedApi ? "固定 " : "")
+                + (effApi == 35 ? "Android 15" : (effApi == 33 ? "Android 13" : "Android 9"));
+        ManagerTheme.addChip(this, chips, engineLabel,
+                (snap != null && snap.pinnedApi) ? ManagerTheme.INFO_BG : ManagerTheme.NEUTRAL_BG,
+                (snap != null && snap.pinnedApi) ? ManagerTheme.INFO_FG : ManagerTheme.NEUTRAL_FG);
+
+        // 3. Container sync / API 28 AOT chip (engine-appropriate!)
+        if (effApi != 28) {
+            if (snap != null && snap.containerSynced && !snap.running) {
+                ManagerTheme.addChip(this, chips, "容器已就绪", ManagerTheme.OK_BG, ManagerTheme.OK_FG);
+            }
+            if (!hasLauncher) {
+                ManagerTheme.addChip(this, chips, "后台服务组件", ManagerTheme.NEUTRAL_BG, ManagerTheme.NEUTRAL_FG);
+            }
+        } else if (snap != null) {
+            ManagerTheme.addChip(this, chips, snap.aotBadge,
+                    snap.aotReady ? ManagerTheme.OK_BG : ManagerTheme.WARN_BG,
+                    snap.aotReady ? ManagerTheme.OK_FG : ManagerTheme.WARN_FG);
+            if (snap.permSupported > 0) {
+                ManagerTheme.addChip(this, chips, "权限 " + snap.permGranted + "/" + snap.permSupported,
+                        ManagerTheme.NEUTRAL_BG, ManagerTheme.NEUTRAL_FG);
+            }
         }
 
         if (snap != null && !snap.notificationsEnabled) {
-            addChip(chips, "通知已静音", M3_WARN_BG, M3_WARN_FG);
+            ManagerTheme.addChip(this, chips, "通知已静音", ManagerTheme.WARN_BG, ManagerTheme.WARN_FG);
         }
 
         chipScroll.addView(chips);
@@ -1275,61 +1193,66 @@ public final class InstallerActivity extends Activity {
         top.addView(metaCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         card.addView(top);
 
-        // Clean 3-button M3 pill action row
+        // Clean 3-button action row
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setPadding(0, dp(12), 0, 0);
 
-        Button openBtn = m3FilledButton("打开", new View.OnClickListener() {
+        Button openBtn = hasLauncher
+                ? ManagerTheme.filledButton(this, (snap != null && snap.running) ? "切换" : "打开",
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) { launchAppSafe(pkg, label); }
+                    })
+                : ManagerTheme.disabledButton(this, "后台组件");
+
+        Button permBtn = ManagerTheme.tonalButton(this, "权限", new View.OnClickListener() {
             @Override
-            public void onClick(View v) {
-                if (busy) {
-                    Toast.makeText(InstallerActivity.this, "当前有任务正在执行，请稍候。", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                try {
-                    SdAppRegistry.launch(pkg);
-                    Toast.makeText(InstallerActivity.this, "正在启动 " + label + "…", Toast.LENGTH_SHORT).show();
-                } catch (Exception error) {
-                    failure(error);
-                }
-            }
+            public void onClick(View v) { openPermissionsSubpage(app, effApi); }
         });
-        Button permBtn = m3TonalButton("权限", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                openPermissionsSubpage(app);
-            }
-        });
-        Button moreBtn = m3OutlinedButton("更多", new View.OnClickListener() {
+
+        Button moreBtn = ManagerTheme.outlinedButton(this, "管理", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (busy) {
                     Toast.makeText(InstallerActivity.this, "请等待当前任务完成。", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                showAppMoreMenu(app, snap);
+                showAppManageMenu(app, snap);
             }
         });
 
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f);
         lp1.rightMargin = dp(8);
         LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
         lp2.rightMargin = dp(8);
-        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f);
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
 
         actions.addView(openBtn, lp1);
         actions.addView(permBtn, lp2);
         actions.addView(moreBtn, lp3);
         card.addView(actions);
-
         return card;
+    }
+
+    private void launchAppSafe(String pkg, String label) {
+        if (busy) {
+            Toast.makeText(this, "当前有任务正在执行，请稍候。", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            SdAppRegistry.launch(pkg);
+            Toast.makeText(this, "正在启动 " + label + "…", Toast.LENGTH_SHORT).show();
+        } catch (Exception error) {
+            failure(error);
+        }
     }
 
     private void loadAppIconAsync(final ImageView target, final String iconPath) {
         if (iconPath == null || iconPath.isEmpty()) {
             target.setTag(null);
-            target.setImageDrawable(new MaterialIconDrawable(ICON_APK, M3_PRIMARY, false, dp(24)));
+            target.setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                    ManagerTheme.ICON_APK, ManagerTheme.PRIMARY, false, dp(24)));
             return;
         }
         Bitmap cached = iconCache.get(iconPath);
@@ -1339,7 +1262,8 @@ public final class InstallerActivity extends Activity {
             return;
         }
         target.setTag(iconPath);
-        target.setImageDrawable(new MaterialIconDrawable(ICON_APK, M3_PRIMARY, false, dp(24)));
+        target.setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                ManagerTheme.ICON_APK, ManagerTheme.PRIMARY, false, dp(24)));
         if (bgExecutor == null || bgExecutor.isShutdown()) return;
         bgExecutor.execute(new Runnable() {
             @Override
@@ -1352,63 +1276,65 @@ public final class InstallerActivity extends Activity {
                 postSafe(new Runnable() {
                     @Override
                     public void run() {
-                        if (iconPath.equals(target.getTag())) {
-                            target.setImageBitmap(decoded);
-                        }
+                        if (iconPath.equals(target.getTag())) target.setImageBitmap(decoded);
                     }
                 });
             }
         });
     }
 
-    private void showAppMoreMenu(final JSONObject app, final AppSnapshot snap) {
+    private void showAppManageMenu(final JSONObject app, final AppSnapshot snap) {
         final String pkg = app.optString("package");
         final String label = app.optString("label", pkg);
+        final int effApi = snap != null ? snap.effectiveApi : 33;
         final boolean notifOn = snap != null ? snap.notificationsEnabled : readAppNotificationsEnabled(app);
 
-        final String[] items = new String[]{
-                "切换运行 API 档位 (28 / 33 / 35)",
-                "强制停止运行",
-                "清理应用缓存",
-                "查看诊断与崩溃日志",
-                "重新编译 AOT 缓存",
-                notifOn ? "静音 Lipstick 通知" : "开启 Lipstick 通知",
-                "权限与通知设置",
-                "卸载应用"
-        };
+        final List<String> itemLabels = new ArrayList<String>();
+        final List<String> itemKeys = new ArrayList<String>();
+
+        itemLabels.add("切换运行引擎 (Android 13 / Android 9)");
+        itemKeys.add("engine");
+        itemLabels.add("强制停止运行");
+        itemKeys.add("stop");
+        itemLabels.add("清理应用缓存");
+        itemKeys.add("cache");
+        itemLabels.add("查看诊断与运行日志");
+        itemKeys.add("logs");
+        if (effApi == 28) {
+            itemLabels.add("重新编译 API 28 AOT 缓存");
+            itemKeys.add("aot");
+        }
+        itemLabels.add(notifOn ? "静音 Lipstick 系统通知" : "开启 Lipstick 系统通知");
+        itemKeys.add("notif");
+        itemLabels.add("权限与通知管理");
+        itemKeys.add("perms");
+        itemLabels.add("卸载应用（同步清理容器数据）");
+        itemKeys.add("uninstall");
 
         dismissActiveDialog();
         activeDialog = new AlertDialog.Builder(this)
-                .setTitle(label)
-                .setItems(items, new DialogInterface.OnClickListener() {
+                .setTitle(label + " · 管理")
+                .setItems(itemLabels.toArray(new String[0]), new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        if (which == 0) {
-                            showAppApiSelectorDialog(pkg, label);
-                        } else if (which == 1) {
-                            forceStopApp(pkg, label);
-                        } else if (which == 2) {
-                            clearAppCache(app, label);
-                        } else if (which == 3) {
-                            showAppDiagnosticLogs(app, label);
-                        } else if (which == 4) {
-                            compileSingleAppAot(pkg, label);
-                        } else if (which == 5) {
+                        String key = itemKeys.get(which);
+                        if ("engine".equals(key)) showAppApiSelectorDialog(pkg, label);
+                        else if ("stop".equals(key)) forceStopApp(pkg, label, effApi);
+                        else if ("cache".equals(key)) clearAppCache(app, label, effApi);
+                        else if ("logs".equals(key)) showAppDiagnosticLogs(app, label, effApi);
+                        else if ("aot".equals(key)) compileSingleAppAot(pkg, label);
+                        else if ("notif".equals(key)) {
                             boolean next = !notifOn;
                             if (writeAppNotificationsEnabled(app, next)) {
-                                updateCachedAppPermSnapshot(pkg, null, Boolean.valueOf(next));
                                 Toast.makeText(InstallerActivity.this,
-                                        label + (next ? " 已开启 Lipstick 通知" : " 已静音 Lipstick 通知"),
+                                        label + (next ? " 已开启系统通知" : " 已静音系统通知"),
                                         Toast.LENGTH_SHORT).show();
                                 requestFastAppMetaRefresh();
                             } else {
-                                Toast.makeText(InstallerActivity.this, "无法写入通知策略文件", Toast.LENGTH_SHORT).show();
+                                Toast.makeText(InstallerActivity.this, "无法写入通知策略", Toast.LENGTH_SHORT).show();
                             }
-                        } else if (which == 6) {
-                            openPermissionsSubpage(app);
-                        } else if (which == 7) {
-                            confirmUninstall(pkg, label);
-                        }
+                        } else if ("perms".equals(key)) openPermissionsSubpage(app, effApi);
+                        else if ("uninstall".equals(key)) confirmUninstall(pkg, label);
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -1416,27 +1342,33 @@ public final class InstallerActivity extends Activity {
     }
 
     private void showAppApiSelectorDialog(final String pkg, final String label) {
-        JSONObject pol = (cachedData != null && cachedData.report != null)
-                ? cachedData.report.apiPolicy : null;
-        int effGlobal = pol != null ? pol.optInt("effective_global_api", 28) : 28;
+        JSONObject pol = (cachedData != null && cachedData.report != null) ? cachedData.report.apiPolicy : null;
+        int effGlobal = pol != null ? pol.optInt("effective_global_api", 33) : 33;
         JSONObject perApp = pol != null ? pol.optJSONObject("per_app") : null;
         int currentOverride = (perApp != null && perApp.has(pkg)) ? perApp.optInt(pkg, 0) : 0;
 
-        final String[] options = new String[]{
-                (currentOverride == 0 ? "● " : "") + "跟随全局默认 (当前 API " + effGlobal + ")",
-                (currentOverride == 28 ? "● " : "") + "API 28 · Android 9 (轻量进程，零后台常驻)",
-                (currentOverride == 33 ? "● " : "") + "API 33 · Android 13 (原生容器槽位)",
-                (currentOverride == 35 ? "● " : "") + "API 35 · Android 15 (原生容器槽位)"
-        };
-        final String[] values = new String[]{"auto", "28", "33", "35"};
+        final List<String> opts = new ArrayList<String>();
+        final List<String> vals = new ArrayList<String>();
+        opts.add((currentOverride == 0 ? "● " : "") + "跟随全局默认 (当前 API " + effGlobal + ")");
+        vals.add("auto");
+        if (isSlotInstalled(pol, 33)) {
+            opts.add((currentOverride == 33 ? "● " : "") + "Android 13 原生容器 (API 33 · 推荐)");
+            vals.add("33");
+        }
+        opts.add((currentOverride == 28 ? "● " : "") + "Android 9 轻量引擎 (API 28 · 零常驻)");
+        vals.add("28");
+        if (isSlotInstalled(pol, 35)) {
+            opts.add((currentOverride == 35 ? "● " : "") + "Android 15 原生容器 (API 35)");
+            vals.add("35");
+        }
 
         dismissActiveDialog();
         activeDialog = new AlertDialog.Builder(this)
-                .setTitle(label + " · 运行 API 档位")
-                .setItems(options, new DialogInterface.OnClickListener() {
+                .setTitle(label + " · 运行引擎")
+                .setItems(opts.toArray(new String[0]), new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, final int which) {
-                        final String chosen = values[which];
+                        final String chosen = vals.get(which);
                         bgExecutor.execute(new Runnable() {
                             @Override
                             public void run() {
@@ -1455,9 +1387,7 @@ public final class InstallerActivity extends Activity {
                                             }
                                         }
                                         Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_LONG).show();
-                                        if (ok) {
-                                            requestDashboardRefresh(false);
-                                        }
+                                        if (ok) requestDashboardRefresh(false);
                                     }
                                 });
                             }
@@ -1468,18 +1398,23 @@ public final class InstallerActivity extends Activity {
                 .show();
     }
 
-    private void forceStopApp(final String pkg, final String label) {
+    private void forceStopApp(final String pkg, final String label, final int effApi) {
         if (pkg == null || pkg.isEmpty()) return;
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                final int stopped = NativeHost.forceStopPackageSafe(pkg);
+                int stopped = NativeHost.forceStopPackageSafe(pkg);
+                if (effApi != 28) {
+                    JSONObject cr = ContainerBridge.forceStop(ContainerBridge.slotIdForApi(effApi), pkg);
+                    if (cr.optBoolean("stopped", false) && stopped <= 0) stopped = 1;
+                }
+                final int totalStopped = stopped;
                 postSafe(new Runnable() {
                     @Override
                     public void run() {
-                        String msg = stopped > 0
-                                ? (label + " 已强制停止 (" + stopped + " 个进程组)")
-                                : (stopped == 0 ? (label + " 当前未运行") : "强制停止调用失败");
+                        String msg = totalStopped > 0
+                                ? (label + " 已强制停止")
+                                : (totalStopped == 0 ? (label + " 当前未运行") : "强制停止失败");
                         Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_SHORT).show();
                         requestFastAppMetaRefresh();
                     }
@@ -1516,26 +1451,29 @@ public final class InstallerActivity extends Activity {
         return freed;
     }
 
-    private void clearAppCache(final JSONObject app, final String label) {
+    private void clearAppCache(final JSONObject app, final String label, final int effApi) {
+        final String pkg = app.optString("package", "");
         final String dataPath = app.optString("data", "");
-        if (dataPath.isEmpty()) {
-            Toast.makeText(this, "未找到应用数据目录", Toast.LENGTH_SHORT).show();
-            return;
-        }
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                File dataDir = new File(dataPath);
                 long freed = 0L;
-                freed += deleteCacheChildrenSafe(new File(dataDir, "cache"), null);
-                freed += deleteCacheChildrenSafe(new File(dataDir, "code_cache"), "compiled-permissions.bin");
+                if (!dataPath.isEmpty()) {
+                    File dataDir = new File(dataPath);
+                    freed += deleteCacheChildrenSafe(new File(dataDir, "cache"), null);
+                    freed += deleteCacheChildrenSafe(new File(dataDir, "code_cache"), "compiled-permissions.bin");
+                }
+                if (effApi != 28 && !pkg.isEmpty()) {
+                    JSONObject cr = ContainerBridge.clearCache(ContainerBridge.slotIdForApi(effApi), pkg);
+                    freed += Math.max(0L, cr.optLong("freed_bytes", 0L));
+                }
                 final long totalFreed = freed;
                 postSafe(new Runnable() {
                     @Override
                     public void run() {
                         Toast.makeText(InstallerActivity.this,
                                 totalFreed > 0
-                                        ? (label + " 已清理缓存 " + formatFileSize(totalFreed))
+                                        ? (label + " 已清理缓存 " + ManagerTheme.formatBytes(totalFreed))
                                         : (label + " 缓存已为空"),
                                 Toast.LENGTH_SHORT).show();
                     }
@@ -1556,42 +1494,53 @@ public final class InstallerActivity extends Activity {
             String[] lines = text.split("\\r?\\n");
             int from = Math.max(0, lines.length - maxLines);
             StringBuilder sb = new StringBuilder();
-            for (int i = from; i < lines.length; i++) {
-                sb.append(lines[i]).append('\n');
-            }
+            for (int i = from; i < lines.length; i++) sb.append(lines[i]).append('\n');
             return sb.toString();
         } catch (Throwable err) {
             return "(读取失败: " + err.getMessage() + ")\n";
         }
     }
 
-    private void showAppDiagnosticLogs(final JSONObject app, final String label) {
+    private void showAppDiagnosticLogs(final JSONObject app, final String label, final int effApi) {
         final String pkg = app.optString("package");
-        final String dataPath = app.optString("data", "");
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 StringBuilder report = new StringBuilder();
-                File logDir = new File("/home/art/data/logs", pkg);
-                File latestLog = null;
-                if (logDir.isDirectory()) {
-                    File[] files = logDir.listFiles();
-                    if (files != null) {
-                        for (File f : files) {
-                            if (f.isFile() && f.getName().endsWith(".log")) {
-                                if (latestLog == null || f.lastModified() > latestLog.lastModified()) {
-                                    latestLog = f;
+                if (effApi != 28) {
+                    String slotId = ContainerBridge.slotIdForApi(effApi);
+                    JSONObject res = ContainerBridge.getAppLogs(slotId, pkg);
+                    report.append("=== Android ").append(effApi == 35 ? "15" : "13")
+                            .append(" 容器实时日志 (").append(pkg).append(") ===\n");
+                    if (res.optBoolean("ok", false)) {
+                        String pid = res.optString("pid", "");
+                        if (!pid.isEmpty()) report.append("PID: ").append(pid).append('\n');
+                        report.append(res.optString("logs", ""));
+                    } else {
+                        report.append(res.optString("detail", "无法读取容器日志")).append('\n');
+                    }
+                } else {
+                    File logDir = new File("/home/art/data/logs", pkg);
+                    File latestLog = null;
+                    if (logDir.isDirectory()) {
+                        File[] files = logDir.listFiles();
+                        if (files != null) {
+                            for (File f : files) {
+                                if (f.isFile() && f.getName().endsWith(".log")) {
+                                    if (latestLog == null || f.lastModified() > latestLog.lastModified()) {
+                                        latestLog = f;
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if (latestLog != null) {
-                    report.append("=== 最近运行日志: ").append(latestLog.getName())
-                            .append(" (").append(formatFileSize(latestLog.length())).append(") ===\n");
-                    report.append(readTailLines(latestLog, 65, 24576));
-                } else {
-                    report.append("=== 暂无原生运行日志 ===\n");
+                    if (latestLog != null) {
+                        report.append("=== API 28 运行日志: ").append(latestLog.getName())
+                                .append(" (").append(ManagerTheme.formatBytes(latestLog.length())).append(") ===\n");
+                        report.append(readTailLines(latestLog, 70, 24576));
+                    } else {
+                        report.append("=== 暂无 API 28 运行日志 ===\n");
+                    }
                 }
                 final String content = report.toString();
                 postSafe(new Runnable() {
@@ -1602,7 +1551,7 @@ public final class InstallerActivity extends Activity {
                         tv.setText(content);
                         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
                         tv.setTypeface(Typeface.MONOSPACE);
-                        tv.setTextColor(M3_ON_SURFACE);
+                        tv.setTextColor(ManagerTheme.ON_SURFACE);
                         tv.setPadding(dp(16), dp(12), dp(16), dp(12));
                         tv.setTextIsSelectable(true);
                         sv.addView(tv);
@@ -1620,7 +1569,7 @@ public final class InstallerActivity extends Activity {
                                                 cm.setPrimaryClip(android.content.ClipData.newPlainText(
                                                         "SailDroid Log " + pkg, content));
                                                 Toast.makeText(InstallerActivity.this,
-                                                        "已复制诊断日志到剪贴板", Toast.LENGTH_SHORT).show();
+                                                        "已复制到剪贴板", Toast.LENGTH_SHORT).show();
                                             }
                                         } catch (Throwable ignored) {
                                         }
@@ -1635,72 +1584,78 @@ public final class InstallerActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
-    // Tab 1: 安装 (APK File Browser)
+    // Tab 1: 安装 (APK / XAPK / APKM Local File Browser)
     // -------------------------------------------------------------------------
 
     private void renderInstallTab(LinearLayout body) {
         final File current = browseDir != null ? browseDir : defaultDownloadsDir();
-        System.err.println("INSTALLER=browser|directory=" + current.getAbsolutePath());
-
         final File downloads = defaultDownloadsDir();
         final File homeDir = defaultHomeDir();
 
         LinearLayout chipRow = new LinearLayout(this);
         chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        chipRow.addView(filterChip("下载目录", samePath(current, downloads), true, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                browseDir = downloads;
-                tabDirty[TAB_INSTALL] = true;
-                showActiveSurface(true);
-            }
-        }), chipMarginLp(8));
-        chipRow.addView(filterChip("主目录", samePath(current, homeDir), true, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                browseDir = homeDir;
-                tabDirty[TAB_INSTALL] = true;
-                showActiveSurface(true);
-            }
-        }), chipMarginLp(8));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.rightMargin = dp(8);
+        chipRow.addView(ManagerTheme.filterChip(this, "下载目录", samePath(current, downloads), true,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        browseDir = downloads;
+                        tabDirty[TAB_INSTALL] = true;
+                        showActiveSurface(true);
+                    }
+                }), cLp);
+        LinearLayout.LayoutParams cLp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp2.rightMargin = dp(8);
+        chipRow.addView(ManagerTheme.filterChip(this, "主目录", samePath(current, homeDir), true,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        browseDir = homeDir;
+                        tabDirty[TAB_INSTALL] = true;
+                        showActiveSurface(true);
+                    }
+                }), cLp2);
         final File parent = current.getParentFile();
-        chipRow.addView(filterChip("↑ 上一级", false, parent != null, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (parent != null) {
-                    browseDir = parent;
-                    tabDirty[TAB_INSTALL] = true;
-                    showActiveSurface(true);
-                }
-            }
-        }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        addSpaced(body, chipRow, 10);
+        chipRow.addView(ManagerTheme.filterChip(this, "↑ 上一级", false, parent != null,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (parent != null) {
+                            browseDir = parent;
+                            tabDirty[TAB_INSTALL] = true;
+                            showActiveSurface(true);
+                        }
+                    }
+                }));
+        ManagerTheme.addSpaced(this, body, chipRow, 10);
 
-        // Current path pill bar
+        // Current path pill
         LinearLayout pathBar = new LinearLayout(this);
         pathBar.setOrientation(LinearLayout.HORIZONTAL);
         pathBar.setGravity(Gravity.CENTER_VERTICAL);
-        pathBar.setBackground(roundedBg(M3_SURFACE_LOW, 12, 0, 0));
+        pathBar.setBackground(ManagerTheme.roundedBg(this, ManagerTheme.SURFACE_LOW, 12, 0, 0));
         pathBar.setPadding(dp(12), dp(9), dp(12), dp(9));
         ImageView pathIv = new ImageView(this);
-        pathIv.setImageDrawable(new MaterialIconDrawable(ICON_FOLDER, M3_ON_SURFACE_VARIANT, false, dp(16)));
+        pathIv.setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                ManagerTheme.ICON_FOLDER, ManagerTheme.ON_SURFACE_VARIANT, false, dp(16)));
         LinearLayout.LayoutParams pilp = new LinearLayout.LayoutParams(dp(18), dp(18));
         pilp.rightMargin = dp(8);
         pathBar.addView(pathIv, pilp);
-        TextView pathTv = labelView(current.getAbsolutePath(), 12f, M3_ON_SURFACE_VARIANT, false);
+        TextView pathTv = ManagerTheme.label(this, current.getAbsolutePath(), 12f, ManagerTheme.ON_SURFACE_VARIANT, false);
         pathTv.setSingleLine(true);
         pathTv.setEllipsize(TextUtils.TruncateAt.START);
         pathBar.addView(pathTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        addSpaced(body, pathBar, 12);
+        ManagerTheme.addSpaced(this, body, pathBar, 12);
 
         File[] entries = current.listFiles();
         if (entries == null) {
-            LinearLayout card = m3Card();
-            card.addView(labelView("无法读取此目录", 15f, M3_ON_SURFACE, true));
-            TextView sub = labelView("当前用户没有访问此目录的权限，请返回上一级或切换到“下载目录”。", 12.5f, M3_ON_SURFACE_VARIANT, false);
+            LinearLayout card = ManagerTheme.card(this);
+            card.addView(ManagerTheme.label(this, "无法读取此目录", 15f, ManagerTheme.ON_SURFACE, true));
+            TextView sub = ManagerTheme.label(this, "当前用户没有访问此目录的权限，请切换到“下载目录”。",
+                    12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
             sub.setPadding(0, dp(4), 0, 0);
             card.addView(sub);
-            addSpaced(body, card, 12);
+            ManagerTheme.addSpaced(this, body, card, 12);
             return;
         }
 
@@ -1709,40 +1664,33 @@ public final class InstallerActivity extends Activity {
         for (File entry : entries) {
             String name = entry.getName();
             if (name.startsWith(".")) continue;
-            if (entry.isDirectory()) {
-                dirs.add(entry);
-            } else if (SdAppRegistry.isInstallableFileName(name)) {
-                apks.add(entry);
-            }
+            if (entry.isDirectory()) dirs.add(entry);
+            else if (SdAppRegistry.isInstallableFileName(name)) apks.add(entry);
         }
         Comparator<File> byName = new Comparator<File>() {
-            @Override
-            public int compare(File a, File b) {
-                return a.getName().compareToIgnoreCase(b.getName());
-            }
+            @Override public int compare(File a, File b) { return a.getName().compareToIgnoreCase(b.getName()); }
         };
         Collections.sort(apks, byName);
         Collections.sort(dirs, byName);
 
         if (!apks.isEmpty()) {
-            TextView apkHead = labelView("可安装的 APK (" + apks.size() + ")", 13.5f, M3_PRIMARY, true);
+            TextView apkHead = ManagerTheme.label(this, "可安装包 (" + apks.size() + ")", 13.5f, ManagerTheme.PRIMARY, true);
             apkHead.setPadding(dp(2), 0, dp(2), dp(8));
             body.addView(apkHead);
 
-            LinearLayout apkCard = m3Card();
+            LinearLayout apkCard = ManagerTheme.card(this);
             apkCard.setPadding(dp(12), dp(6), dp(12), dp(6));
             for (int i = 0; i < apks.size(); i++) {
                 final File apk = apks.get(i);
-                if (i > 0) apkCard.addView(hairline(M3_SURFACE_LOW));
+                if (i > 0) apkCard.addView(ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW));
 
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setPadding(dp(4), dp(10), dp(4), dp(10));
-                row.setBackground(stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 10, 0, 0));
+                row.setBackground(ManagerTheme.stateBg(this, ManagerTheme.SURFACE_CARD, ManagerTheme.PRESS_LIGHT, 10, 0, 0));
                 row.setOnClickListener(new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
+                    @Override public void onClick(View v) {
                         if (busy) {
                             Toast.makeText(InstallerActivity.this, "请等待当前任务完成。", Toast.LENGTH_SHORT).show();
                             return;
@@ -1752,9 +1700,9 @@ public final class InstallerActivity extends Activity {
                 });
 
                 FrameLayout badge = new FrameLayout(this);
-                badge.setBackground(roundedBg(M3_SECONDARY_CONTAINER, 10, 0, 0));
+                badge.setBackground(ManagerTheme.roundedBg(this, ManagerTheme.SECONDARY_CONTAINER, 10, 0, 0));
                 ImageView iv = new ImageView(this);
-                iv.setImageDrawable(new MaterialIconDrawable(ICON_APK, M3_PRIMARY, false, dp(20)));
+                iv.setImageDrawable(new ManagerTheme.MaterialIconDrawable(ManagerTheme.ICON_APK, ManagerTheme.PRIMARY, false, dp(20)));
                 badge.addView(iv, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(40), dp(40));
                 blp.rightMargin = dp(12);
@@ -1762,52 +1710,52 @@ public final class InstallerActivity extends Activity {
 
                 LinearLayout col = new LinearLayout(this);
                 col.setOrientation(LinearLayout.VERTICAL);
-                TextView fn = labelView(apk.getName(), 14f, M3_ON_SURFACE, true);
+                TextView fn = ManagerTheme.label(this, apk.getName(), 14f, ManagerTheme.ON_SURFACE, true);
                 fn.setMaxLines(2);
                 fn.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                 col.addView(fn);
-                col.addView(labelView(formatFileSize(apk.length()) + " · 点击安装", 11.5f, M3_ON_SURFACE_VARIANT, false));
+                col.addView(ManagerTheme.label(this, ManagerTheme.formatBytes(apk.length()) + " · 点击安装",
+                        11.5f, ManagerTheme.ON_SURFACE_VARIANT, false));
                 row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-                TextView instPill = labelView("安装", 12.5f, M3_ON_PRIMARY, true);
-                instPill.setBackground(roundedBg(busy ? M3_OUTLINE : M3_PRIMARY, 14, 0, 0));
+                TextView instPill = ManagerTheme.label(this, "安装", 12.5f, ManagerTheme.ON_PRIMARY, true);
+                instPill.setBackground(ManagerTheme.roundedBg(this, busy ? ManagerTheme.OUTLINE : ManagerTheme.PRIMARY, 14, 0, 0));
                 instPill.setPadding(dp(12), dp(5), dp(12), dp(5));
                 LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 plp.leftMargin = dp(8);
                 row.addView(instPill, plp);
-
                 apkCard.addView(row);
             }
-            addSpaced(body, apkCard, 14);
+            ManagerTheme.addSpaced(this, body, apkCard, 14);
         } else {
-            LinearLayout emptyApk = m3Card();
-            emptyApk.addView(labelView("当前目录未发现 .apk 安装包", 14.5f, M3_ON_SURFACE, true));
-            TextView hint = labelView("请浏览下方子目录，或将 APK 放入 ~/Downloads 后点击右上角“刷新”。", 12.5f, M3_ON_SURFACE_VARIANT, false);
+            LinearLayout emptyApk = ManagerTheme.card(this);
+            emptyApk.addView(ManagerTheme.label(this, "当前目录未发现安装包", 14.5f, ManagerTheme.ON_SURFACE, true));
+            TextView hint = ManagerTheme.label(this, "支持 .apk / .xapk / .apkm / .apks，请浏览子目录或放入 ~/Downloads 后刷新。",
+                    12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
             hint.setPadding(0, dp(4), 0, 0);
             emptyApk.addView(hint);
-            addSpaced(body, emptyApk, 14);
+            ManagerTheme.addSpaced(this, body, emptyApk, 14);
         }
 
         if (!dirs.isEmpty()) {
-            TextView dirHead = labelView("文件夹 (" + dirs.size() + ")", 13.5f, M3_ON_SURFACE_VARIANT, true);
+            TextView dirHead = ManagerTheme.label(this, "文件夹 (" + dirs.size() + ")", 13.5f, ManagerTheme.ON_SURFACE_VARIANT, true);
             dirHead.setPadding(dp(2), 0, dp(2), dp(8));
             body.addView(dirHead);
 
-            LinearLayout dirCard = m3Card();
+            LinearLayout dirCard = ManagerTheme.card(this);
             dirCard.setPadding(dp(12), dp(4), dp(12), dp(4));
             for (int i = 0; i < dirs.size(); i++) {
                 final File dir = dirs.get(i);
-                if (i > 0) dirCard.addView(hairline(M3_SURFACE_LOW));
+                if (i > 0) dirCard.addView(ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW));
 
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
                 row.setPadding(dp(4), dp(10), dp(4), dp(10));
-                row.setBackground(stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 10, 0, 0));
+                row.setBackground(ManagerTheme.stateBg(this, ManagerTheme.SURFACE_CARD, ManagerTheme.PRESS_LIGHT, 10, 0, 0));
                 row.setOnClickListener(new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
+                    @Override public void onClick(View v) {
                         browseDir = dir;
                         tabDirty[TAB_INSTALL] = true;
                         showActiveSurface(true);
@@ -1815,49 +1763,78 @@ public final class InstallerActivity extends Activity {
                 });
 
                 FrameLayout badge = new FrameLayout(this);
-                badge.setBackground(roundedBg(M3_SURFACE_LOW, 10, 0, 0));
+                badge.setBackground(ManagerTheme.roundedBg(this, ManagerTheme.SURFACE_LOW, 10, 0, 0));
                 ImageView iv = new ImageView(this);
-                iv.setImageDrawable(new MaterialIconDrawable(ICON_FOLDER, M3_ON_SURFACE_VARIANT, false, dp(18)));
+                iv.setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                        ManagerTheme.ICON_FOLDER, ManagerTheme.ON_SURFACE_VARIANT, false, dp(18)));
                 badge.addView(iv, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(36), dp(36));
                 blp.rightMargin = dp(12);
                 row.addView(badge, blp);
 
-                TextView dn = labelView(dir.getName(), 14f, M3_ON_SURFACE, false);
+                TextView dn = ManagerTheme.label(this, dir.getName(), 14f, ManagerTheme.ON_SURFACE, false);
                 dn.setSingleLine(true);
                 dn.setEllipsize(TextUtils.TruncateAt.END);
                 row.addView(dn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
                 ImageView chev = new ImageView(this);
-                chev.setImageDrawable(new MaterialIconDrawable(ICON_CHEVRON, M3_ON_SURFACE_VARIANT, false, dp(18)));
+                chev.setImageDrawable(new ManagerTheme.MaterialIconDrawable(
+                        ManagerTheme.ICON_CHEVRON, ManagerTheme.ON_SURFACE_VARIANT, false, dp(18)));
                 row.addView(chev, new LinearLayout.LayoutParams(dp(18), dp(18)));
-
                 dirCard.addView(row);
             }
-            addSpaced(body, dirCard, 12);
+            ManagerTheme.addSpaced(this, body, dirCard, 12);
         }
     }
 
     // -------------------------------------------------------------------------
-    // Tab 2: 优化 (Multi-API Engine + AOT Compilation + Memory Control)
+    // Tab 2: 引擎 (Multi-API Engine Control + Dynamic Container Memory + Active Tasks)
     // -------------------------------------------------------------------------
+
+    private boolean isSlotInstalled(JSONObject apiPolicy, int api) {
+        if (apiPolicy == null) return api == 28;
+        JSONArray slots = apiPolicy.optJSONArray("slots");
+        if (slots == null) return api == 28;
+        for (int i = 0; i < slots.length(); i++) {
+            JSONObject s = slots.optJSONObject(i);
+            if (s != null && s.optInt("api", 0) == api && s.optBoolean("installed", false)) return true;
+        }
+        return api == 28;
+    }
+
+    private void renderEngineTab(LinearLayout body) {
+        if (cachedData == null && initialLoading) {
+            ManagerTheme.addSpaced(this, body, ManagerTheme.loadingCard(this, "正在读取多 API 引擎与容器内存遥测…"), 12);
+            return;
+        }
+        CompatStatusProbe.Report report = cachedData != null ? cachedData.report : null;
+        ContainerBridge.ContainerAppsSnapshot cApps = cachedData != null ? cachedData.containerApps : null;
+        List<JSONObject> apps = cachedData != null ? cachedData.apps : Collections.<JSONObject>emptyList();
+
+        renderMultiApiEngineCard(body, report);
+        renderContainerMemoryCard(body, report);
+        if (cApps != null && cApps.running && cApps.activeTaskCount() > 0) {
+            renderActiveContainerTasksCard(body, apps, cApps);
+        }
+        renderApi28MaintenanceCard(body, apps, report);
+    }
 
     private void renderMultiApiEngineCard(LinearLayout body, CompatStatusProbe.Report report) {
         JSONObject pol = report != null ? report.apiPolicy : null;
-        LinearLayout apiCard = m3Card();
+        LinearLayout card = ManagerTheme.card(this);
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(labelView("多 API 运行时引擎", 16f, M3_ON_SURFACE, true),
+        head.addView(ManagerTheme.label(this, "运行时引擎与槽位调度", 16f, ManagerTheme.ON_SURFACE, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         int effGlobal = pol != null ? pol.optInt("effective_global_api", 28) : 28;
         int recApi = pol != null ? pol.optInt("recommended_api", 28) : 28;
         String globalMode = pol != null ? pol.optString("global_mode", "auto") : "auto";
-        head.addView(semanticPill("当前 API " + effGlobal, CompatStatusProbe.LEVEL_OK));
-        apiCard.addView(head);
+        head.addView(ManagerTheme.semanticPill(this, "生效 API " + effGlobal, CompatStatusProbe.LEVEL_OK));
+        card.addView(head);
 
-        String kernelInfo = "宿主机原生 SFOS 接口";
+        String kernelInfo = "优先使用 Android 13 原生容器，不兼容旧 APK 自动回退至 API 28";
         if (pol != null && pol.optJSONObject("kernel") != null) {
             JSONObject k = pol.optJSONObject("kernel");
             kernelInfo = "内核 " + k.optString("release", "Linux")
@@ -1865,53 +1842,55 @@ public final class InstallerActivity extends Activity {
                     + " · Cgroup v2:" + (k.optBoolean("cgroup_v2", false) ? "就绪" : "无")
                     + " · 推荐 API " + recApi;
         }
-        TextView sub = labelView(kernelInfo, 12.5f, M3_ON_SURFACE_VARIANT, false);
+        TextView sub = ManagerTheme.label(this, kernelInfo, 12f, ManagerTheme.ON_SURFACE_VARIANT, false);
         sub.setPadding(0, dp(6), 0, dp(10));
-        apiCard.addView(sub);
+        card.addView(sub);
 
+        // Global policy segmented chips (only show installed/applicable tiers!)
         HorizontalScrollView modeScroll = new HorizontalScrollView(this);
         modeScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout modeRow = new LinearLayout(this);
         modeRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        final String[] labels = new String[]{"自动匹配", "API 28 (轻量)", "API 33", "API 35"};
-        final String[] modes = new String[]{"auto", "manual", "manual", "manual"};
-        final int[] apis = new int[]{recApi, 28, 33, 35};
-        for (int i = 0; i < labels.length; i++) {
-            final String targetMode = modes[i];
-            final int targetApi = apis[i];
+        List<String> labels = new ArrayList<String>();
+        List<String> modes = new ArrayList<String>();
+        List<Integer> apis = new ArrayList<Integer>();
+        labels.add("自动匹配 (推荐)"); modes.add("auto"); apis.add(recApi);
+        if (isSlotInstalled(pol, 33)) { labels.add("Android 13"); modes.add("manual"); apis.add(33); }
+        labels.add("Android 9 (轻量)"); modes.add("manual"); apis.add(28);
+        if (isSlotInstalled(pol, 35)) { labels.add("Android 15"); modes.add("manual"); apis.add(35); }
+
+        for (int i = 0; i < labels.size(); i++) {
+            final String targetMode = modes.get(i);
+            final int targetApi = apis.get(i);
             boolean selected = ("auto".equals(targetMode) && "auto".equals(globalMode))
-                    || ("manual".equals(targetMode) && "manual".equals(globalMode)
-                        && effGlobal == targetApi);
-            TextView chip = labelView(labels[i], 12.5f,
-                    selected ? M3_ON_PRIMARY : M3_PRIMARY, true);
-            chip.setBackground(stateBg(
-                    selected ? M3_PRIMARY : M3_SECONDARY_CONTAINER,
-                    selected ? M3_PRIMARY_PRESSED : M3_SECONDARY_PRESSED,
-                    14, 0, 0));
+                    || ("manual".equals(targetMode) && "manual".equals(globalMode) && effGlobal == targetApi);
+            TextView chip = ManagerTheme.label(this, labels.get(i), 12.5f,
+                    selected ? ManagerTheme.ON_PRIMARY : ManagerTheme.PRIMARY, true);
+            chip.setBackground(ManagerTheme.stateBg(this,
+                    selected ? ManagerTheme.PRIMARY : ManagerTheme.SECONDARY_CONTAINER,
+                    selected ? ManagerTheme.PRIMARY_PRESSED : ManagerTheme.SECONDARY_PRESSED, 14, 0, 0));
             chip.setPadding(dp(12), dp(7), dp(12), dp(7));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (i > 0) clp.leftMargin = dp(8);
             chip.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    applyGlobalApiPolicy(targetMode, targetApi);
-                }
+                @Override public void onClick(View v) { applyGlobalApiPolicy(targetMode, targetApi); }
             });
             modeRow.addView(chip, clp);
         }
         modeScroll.addView(modeRow);
-        apiCard.addView(modeScroll);
+        card.addView(modeScroll);
 
+        // Installed slots control list
         JSONArray slots = pol != null ? pol.optJSONArray("slots") : null;
         if (slots != null && slots.length() > 0) {
-            View div = hairline(M3_SURFACE_LOW);
+            View div = ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW);
             LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
-            dlp.topMargin = dp(10);
+            dlp.topMargin = dp(12);
             dlp.bottomMargin = dp(6);
-            apiCard.addView(div, dlp);
+            card.addView(div, dlp);
 
             for (int i = 0; i < slots.length(); i++) {
                 final JSONObject s = slots.optJSONObject(i);
@@ -1921,55 +1900,325 @@ public final class InstallerActivity extends Activity {
                 final boolean eligible = s.optBoolean("kernel_eligible", false);
                 final boolean installed = s.optBoolean("installed", false);
                 final boolean running = s.optBoolean("running", false);
-                final String blockReason = s.optString("block_reason", "");
+                // Skip uninstalled experimental slots (e.g. API 35 when not installed) to keep UI crisp
+                if (sApi == 35 && !installed) continue;
 
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(0, dp(6), 0, dp(6));
+                row.setPadding(0, dp(7), 0, dp(7));
 
                 LinearLayout infoCol = new LinearLayout(this);
                 infoCol.setOrientation(LinearLayout.VERTICAL);
-                infoCol.addView(labelView("API " + sApi + " · " + s.optString("android_name", slotId),
-                        13.5f, M3_ON_SURFACE, true));
+                String slotTitle = sApi == 33 ? "Android 13 · 原生容器 (API 33)"
+                        : (sApi == 35 ? "Android 15 · 原生容器 (API 35)"
+                        : "Android 9 · 轻量内置引擎 (API 28)");
+                infoCol.addView(ManagerTheme.label(this, slotTitle, 13.5f, ManagerTheme.ON_SURFACE, true));
                 String detailLine;
-                if (!eligible) {
-                    detailLine = "不可用: " + blockReason;
-                } else if (!installed) {
-                    detailLine = "内核已满足条件 · 尚未安装 saildroid-slot-" + slotId + " 槽位包";
-                } else if (sApi == 28) {
-                    detailLine = "内置轻量槽位 · 按需启动，后台零常驻";
-                } else {
-                    detailLine = running ? "原生容器运行中 · 可随时停止释放内存" : "原生容器已安装 · 待命";
-                }
-                infoCol.addView(labelView(detailLine, 11.5f, M3_ON_SURFACE_VARIANT, false));
+                if (!eligible) detailLine = "不可用: " + s.optString("block_reason", "内核不满足条件");
+                else if (!installed) detailLine = "尚未安装 saildroid-slot-" + slotId + " 槽位包";
+                else if (sApi == 28) detailLine = "按需启动 · 后台零常驻 · 自动兜底不兼容 APK";
+                else detailLine = running
+                        ? "容器运行中 · 支持 5:8 实时封面与多应用切换"
+                        : "容器已就绪 · 点击桌面应用或右侧按钮秒级唤醒";
+                infoCol.addView(ManagerTheme.label(this, detailLine, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false));
                 row.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
                 if (sApi != 28 && eligible && installed) {
-                    final String action = running ? "stop" : "start";
-                    TextView ctlChip = labelView(running ? "停止" : "启动", 12f,
-                            running ? M3_WARN_FG : M3_PRIMARY, true);
-                    ctlChip.setBackground(stateBg(
-                            running ? M3_WARN_BG : M3_SECONDARY_CONTAINER,
-                            M3_PRESS_LIGHT, 12, 0, 0));
-                    ctlChip.setPadding(dp(11), dp(5), dp(11), dp(5));
-                    ctlChip.setOnClickListener(new View.OnClickListener() {
-                        @Override
-                        public void onClick(View v) {
-                            controlSlotAsync(slotId, action);
-                        }
-                    });
-                    row.addView(ctlChip);
+                    if (running) {
+                        TextView stopChip = ManagerTheme.label(this, "停止", 12f, ManagerTheme.ERR_FG, true);
+                        stopChip.setBackground(ManagerTheme.stateBg(this, ManagerTheme.ERR_BG, ManagerTheme.PRESS_LIGHT, 12, 0, 0));
+                        stopChip.setPadding(dp(11), dp(6), dp(11), dp(6));
+                        stopChip.setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) { controlSlotAsync(slotId, "stop"); }
+                        });
+                        row.addView(stopChip);
+                    } else {
+                        TextView startChip = ManagerTheme.label(this, "启动", 12f, ManagerTheme.PRIMARY, true);
+                        startChip.setBackground(ManagerTheme.stateBg(this, ManagerTheme.SECONDARY_CONTAINER, ManagerTheme.SECONDARY_PRESSED, 12, 0, 0));
+                        startChip.setPadding(dp(11), dp(6), dp(11), dp(6));
+                        startChip.setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) { controlSlotAsync(slotId, "start"); }
+                        });
+                        row.addView(startChip);
+                    }
                 } else {
                     int lvl = !eligible ? CompatStatusProbe.LEVEL_ERR
                             : (installed ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN);
-                    String badge = !eligible ? "受限" : (installed ? "就绪" : "未安装");
-                    row.addView(semanticPill(badge, lvl));
+                    row.addView(ManagerTheme.semanticPill(this, !eligible ? "受限" : (installed ? "就绪" : "未安装"), lvl));
                 }
-                apiCard.addView(row);
+                card.addView(row);
             }
         }
-        addSpaced(body, apiCard, 12);
+        ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private void renderContainerMemoryCard(LinearLayout body, final CompatStatusProbe.Report report) {
+        final String slotId = (report != null && report.containerPrimary) ? report.activeSlotId : "api33";
+        JSONObject cmem = report != null ? report.containerMemory : null;
+        boolean cgActive = cmem != null && cmem.optBoolean("cgroup_active", false);
+        String memMode = cmem != null ? cmem.optString("mode", "auto") : "auto";
+        long limMb = cmem != null ? cmem.optLong("limit_mb", 0L) : 0L;
+        long curMb = cmem != null ? cmem.optLong("current_mb", 0L) : 0L;
+        long highMb = cmem != null ? cmem.optLong("high_mb", 0L) : 0L;
+        long maxMb = cmem != null ? cmem.optLong("max_mb", 0L) : 0L;
+        long swapMb = cmem != null ? cmem.optLong("swap_mb", 0L) : 0L;
+        String factor = cmem != null ? cmem.optString("memory_factor", "NORMAL") : "NORMAL";
+        boolean idleMode = cmem != null && cmem.optBoolean("idle_mode", false);
+
+        LinearLayout card = ManagerTheme.card(this);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(ManagerTheme.label(this, "动态容器内存管理", 16f, ManagerTheme.ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (cgActive) {
+            int lvl = "CRITICAL".equalsIgnoreCase(factor) ? CompatStatusProbe.LEVEL_ERR
+                    : ("LOW".equalsIgnoreCase(factor) ? CompatStatusProbe.LEVEL_WARN : CompatStatusProbe.LEVEL_OK);
+            String pillTxt = idleMode ? "空闲省电"
+                    : ("CRITICAL".equalsIgnoreCase(factor) ? "高压回收"
+                    : ("LOW".equalsIgnoreCase(factor) ? "水位偏紧" : "内存充裕"));
+            head.addView(ManagerTheme.semanticPill(this, pillTxt, lvl));
+        } else if (report != null) {
+            head.addView(ManagerTheme.semanticPill(this,
+                    "宿主可用 " + ManagerTheme.formatMb(report.memAvailableMb),
+                    report.memAvailableMb >= 400 ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN));
+        }
+        card.addView(head);
+
+        if (cgActive && maxMb > 0) {
+            float ratio = Math.min(1f, Math.max(0.03f, (float) curMb / (float) maxMb));
+            int barColor = "CRITICAL".equalsIgnoreCase(factor) ? ManagerTheme.ERR_FG
+                    : ("LOW".equalsIgnoreCase(factor) ? ManagerTheme.WARN_FG : ManagerTheme.PRIMARY);
+            TextView meta = ManagerTheme.label(this,
+                    "容器已用 " + ManagerTheme.formatMb(curMb)
+                            + " / 软上限 " + ManagerTheme.formatMb(highMb)
+                            + " / 硬上限 " + ManagerTheme.formatMb(maxMb),
+                    12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            meta.setPadding(0, dp(8), 0, dp(6));
+            card.addView(meta);
+            card.addView(ManagerTheme.progressBar(this, ratio, barColor));
+
+            LinearLayout statsRow = new LinearLayout(this);
+            statsRow.setOrientation(LinearLayout.HORIZONTAL);
+            statsRow.setPadding(0, dp(12), 0, dp(10));
+            ManagerTheme.addSubStatBox(this, statsRow, ManagerTheme.formatMb(curMb), "容器占用", ManagerTheme.PRIMARY, true);
+            ManagerTheme.addSubStatBox(this, statsRow, swapMb + " MB", "容器 Swap", ManagerTheme.ON_SURFACE, true);
+            long hostAvail = report != null ? report.memAvailableMb : 0L;
+            ManagerTheme.addSubStatBox(this, statsRow, ManagerTheme.formatMb(hostAvail), "宿主可用", ManagerTheme.OK_FG, false);
+            card.addView(statsRow);
+        } else if (report != null) {
+            long total = Math.max(1L, report.memTotalMb);
+            long used = Math.max(0L, total - report.memAvailableMb);
+            float ratio = Math.min(1f, Math.max(0.03f, (float) used / (float) total));
+            TextView meta = ManagerTheme.label(this,
+                    "容器待命中（0 MB 占用）· 宿主已用 " + ManagerTheme.formatMb(used)
+                            + " / 共 " + ManagerTheme.formatMb(report.memTotalMb),
+                    12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            meta.setPadding(0, dp(8), 0, dp(6));
+            card.addView(meta);
+            card.addView(ManagerTheme.progressBar(this, ratio, ManagerTheme.PRIMARY));
+        }
+
+        // Dynamic Memory Limit Presets (Live update without restarting container!)
+        TextView polLbl = ManagerTheme.label(this, "内存上限策略（实时热生效，无需重启容器）", 12f, ManagerTheme.ON_SURFACE_VARIANT, true);
+        polLbl.setPadding(0, dp(10), 0, dp(8));
+        card.addView(polLbl);
+
+        HorizontalScrollView presetScroll = new HorizontalScrollView(this);
+        presetScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        final String[] pLabels = new String[]{"自动动态", "2 GB", "3 GB", "4 GB", "6 GB"};
+        final String[] pModes = new String[]{"auto", "manual", "manual", "manual", "manual"};
+        final long[] pLimits = new long[]{0L, 2048L, 3072L, 4096L, 6144L};
+        long hostTotal = report != null ? report.memTotalMb : 8192L;
+
+        for (int i = 0; i < pLabels.length; i++) {
+            if (pLimits[i] > 0 && hostTotal > 0 && pLimits[i] > hostTotal - 1024L) continue;
+            final String tm = pModes[i];
+            final long tl = pLimits[i];
+            boolean sel = ("auto".equals(tm) && "auto".equals(memMode))
+                    || ("manual".equals(tm) && "manual".equals(memMode) && Math.abs(limMb - tl) < 128L);
+            TextView chip = ManagerTheme.label(this, pLabels[i], 12f,
+                    sel ? ManagerTheme.ON_PRIMARY : ManagerTheme.PRIMARY, true);
+            chip.setBackground(ManagerTheme.stateBg(this,
+                    sel ? ManagerTheme.PRIMARY : ManagerTheme.SECONDARY_CONTAINER,
+                    sel ? ManagerTheme.PRIMARY_PRESSED : ManagerTheme.SECONDARY_PRESSED, 12, 0, 0));
+            chip.setPadding(dp(11), dp(6), dp(11), dp(6));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (presetRow.getChildCount() > 0) clp.leftMargin = dp(8);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { applyContainerMemoryPolicy(slotId, tm, tl); }
+            });
+            presetRow.addView(chip, clp);
+        }
+        presetScroll.addView(presetRow);
+        card.addView(presetScroll);
+
+        Button reclaimBtn = ManagerTheme.tonalButton(this, "立即回收容器与后台内存", new View.OnClickListener() {
+            @Override public void onClick(View v) { reclaimAllMemoryNow(slotId); }
+        });
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(12);
+        card.addView(reclaimBtn, rlp);
+        ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private void renderActiveContainerTasksCard(LinearLayout body, List<JSONObject> apps,
+                                                final ContainerBridge.ContainerAppsSnapshot cApps) {
+        Map<String, String> labelMap = new HashMap<String, String>();
+        for (JSONObject app : apps) {
+            labelMap.put(app.optString("package", ""), app.optString("label", app.optString("package", "")));
+        }
+        List<String> ordered = new ArrayList<String>();
+        if (!cApps.foregroundPkg.isEmpty()) ordered.add(cApps.foregroundPkg);
+        for (String p : cApps.parkedPkgs) {
+            if (!ordered.contains(p)) ordered.add(p);
+        }
+        if (ordered.isEmpty()) return;
+
+        LinearLayout card = ManagerTheme.card(this);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(ManagerTheme.label(this, "当前容器活跃任务", 15.5f, ManagerTheme.ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        head.addView(ManagerTheme.semanticPill(this, ordered.size() + " 个", -2));
+        card.addView(head);
+
+        for (int i = 0; i < ordered.size(); i++) {
+            final String pkg = ordered.get(i);
+            final String lbl = labelMap.containsKey(pkg) ? labelMap.get(pkg) : pkg;
+            boolean isFg = pkg.equals(cApps.foregroundPkg);
+            if (i > 0) card.addView(ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW));
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(9), 0, dp(9));
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.addView(ManagerTheme.label(this, lbl, 14f, ManagerTheme.ON_SURFACE, true));
+            col.addView(ManagerTheme.label(this, isFg ? "实时前台 / 5:8 活跃封面" : "已停靠 Switcher 后台卡片",
+                    11.5f, isFg ? ManagerTheme.INFO_FG : ManagerTheme.TEAL_FG, false));
+            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView swBtn = ManagerTheme.label(this, "切换", 12f, ManagerTheme.PRIMARY, true);
+            swBtn.setBackground(ManagerTheme.stateBg(this, ManagerTheme.SECONDARY_CONTAINER, ManagerTheme.SECONDARY_PRESSED, 12, 0, 0));
+            swBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+            swBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { launchAppSafe(pkg, lbl); }
+            });
+            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            swLp.rightMargin = dp(8);
+            row.addView(swBtn, swLp);
+
+            TextView stBtn = ManagerTheme.label(this, "停止", 12f, ManagerTheme.ERR_FG, true);
+            stBtn.setBackground(ManagerTheme.stateBg(this, ManagerTheme.ERR_BG, ManagerTheme.PRESS_LIGHT, 12, 0, 0));
+            stBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+            stBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    forceStopApp(pkg, lbl, "api35".equals(cApps.slotId) ? 35 : 33);
+                }
+            });
+            row.addView(stBtn);
+            card.addView(row);
+        }
+        ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private void renderApi28MaintenanceCard(LinearLayout body, List<JSONObject> apps,
+                                            CompatStatusProbe.Report report) {
+        LinearLayout card = ManagerTheme.card(this);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(ManagerTheme.label(this, "API 28 轻量引擎维护 (AOT)", 15f, ManagerTheme.ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (report != null) {
+            String badge = report.containerPrimary
+                    ? "备用引擎"
+                    : ("就绪 " + report.aotReadyApps + "/" + report.totalInstalledApps);
+            head.addView(ManagerTheme.semanticPill(this, badge,
+                    report.containerPrimary ? -1
+                            : (report.aotReadyApps == report.totalInstalledApps
+                                ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN)));
+        }
+        card.addView(head);
+
+        String desc = (report != null && report.containerPrimary)
+                ? "当前主引擎为 Android 13 原生容器，一般无需操作此项；仅当为特定应用指定 API 28 轻量引擎时，可按需预编 AOT 缓存。"
+                : "使用本机 arm64 dex2oat 预编译 API 28 应用字节码，可显著加速冷启动并减少运行时内存占用。";
+        TextView descTv = ManagerTheme.label(this, desc, 12f, ManagerTheme.ON_SURFACE_VARIANT, false);
+        descTv.setLineSpacing(dp(2), 1.0f);
+        descTv.setPadding(0, dp(6), 0, dp(10));
+        card.addView(descTv);
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        Button missBtn = ManagerTheme.outlinedButton(this, "仅编缺失项", new View.OnClickListener() {
+            @Override public void onClick(View v) { compileAllAot(true); }
+        });
+        Button toggleBtn = ManagerTheme.tonalButton(this,
+                expandApi28AotList ? "收起单应用列表" : "单应用 AOT 管理",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        expandApi28AotList = !expandApi28AotList;
+                        tabDirty[TAB_ENGINE] = true;
+                        showActiveSurface(false);
+                    }
+                });
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        b1.rightMargin = dp(8);
+        btns.addView(missBtn, b1);
+        btns.addView(toggleBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+        card.addView(btns);
+
+        if (expandApi28AotList && !apps.isEmpty()) {
+            View div = ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            dlp.topMargin = dp(12);
+            dlp.bottomMargin = dp(6);
+            card.addView(div, dlp);
+
+            for (int i = 0; i < apps.size(); i++) {
+                final JSONObject app = apps.get(i);
+                final String pkg = app.optString("package");
+                final String lbl = app.optString("label", pkg);
+                boolean ready = CompatStatusProbe.isAppAotReady(app);
+                String badge = CompatStatusProbe.appAotBadge(app);
+                if (i > 0) card.addView(ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW));
+
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(0, dp(8), 0, dp(8));
+
+                LinearLayout info = new LinearLayout(this);
+                info.setOrientation(LinearLayout.VERTICAL);
+                info.addView(ManagerTheme.label(this, lbl, 13.5f, ManagerTheme.ON_SURFACE, true));
+                info.addView(ManagerTheme.label(this, badge, 11.5f,
+                        ready ? ManagerTheme.OK_FG : ManagerTheme.ON_SURFACE_VARIANT, false));
+                row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                TextView cChip = ManagerTheme.label(this, ready ? "重编" : "编译", 12f, ManagerTheme.PRIMARY, true);
+                cChip.setBackground(ManagerTheme.stateBg(this, ManagerTheme.SECONDARY_CONTAINER, ManagerTheme.SECONDARY_PRESSED, 12, 0, 0));
+                cChip.setPadding(dp(11), dp(5), dp(11), dp(5));
+                cChip.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { compileSingleAppAot(pkg, lbl); }
+                });
+                row.addView(cChip);
+                card.addView(row);
+            }
+        }
+        ManagerTheme.addSpaced(this, body, card, 12);
     }
 
     private void applyGlobalApiPolicy(final String mode, final int api) {
@@ -1999,13 +2248,16 @@ public final class InstallerActivity extends Activity {
     }
 
     private void controlSlotAsync(final String slotId, final String action) {
-        bgExecutor.execute(new Runnable() {
+        if (busy) return;
+        setBusy(true, "start".equals(action) ? "正在启动原生 Android 容器…" : "正在停止容器并释放内存…");
+        taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 final String raw = NativeHost.controlRuntimeSlotSafe(slotId, action);
                 postSafe(new Runnable() {
                     @Override
                     public void run() {
+                        setBusy(false, "");
                         boolean ok = false;
                         String msg = "操作失败";
                         if (raw != null && !raw.isEmpty()) {
@@ -2017,6 +2269,27 @@ public final class InstallerActivity extends Activity {
                             }
                         }
                         Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_LONG).show();
+                        requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
+    }
+
+    private void applyContainerMemoryPolicy(final String slotId, final String mode, final long limitMb) {
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject res = ContainerBridge.setMemoryPolicy(slotId, mode, limitMb);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean ok = res.optBoolean("ok", false);
+                        String msg = ok
+                                ? ("auto".equals(mode) ? "已切换为自动动态内存调节"
+                                        : ("容器内存上限已调整为 " + ManagerTheme.formatMb(limitMb)))
+                                : res.optString("detail", "内存策略更新失败");
+                        Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_SHORT).show();
                         if (ok) requestDashboardRefresh(false);
                     }
                 });
@@ -2024,248 +2297,123 @@ public final class InstallerActivity extends Activity {
         });
     }
 
-    private void renderOptimizeTab(LinearLayout body) {
-        if (cachedData == null && initialLoading) {
-            addSpaced(body, loadingCard("正在检测 AOT 缓存与系统内存状态…"), 12);
-            return;
-        }
-        List<JSONObject> apps = cachedData != null ? cachedData.apps : Collections.<JSONObject>emptyList();
-        CompatStatusProbe.Report report = cachedData != null ? cachedData.report : null;
-
-        // Card 0: Multi-API Runtime Engine Switcher (API 28 / 33 / 35)
-        renderMultiApiEngineCard(body, report);
-
-        // Card 1: Memory & 3-Tier Background Guard
-        LinearLayout memCard = m3Card();
-        LinearLayout memHead = new LinearLayout(this);
-        memHead.setOrientation(LinearLayout.HORIZONTAL);
-        memHead.setGravity(Gravity.CENTER_VERTICAL);
-        memHead.addView(labelView("内存与三级墓碑守护", 16f, M3_ON_SURFACE, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (report != null) {
-            int level = report.memAvailableMb >= 400 ? CompatStatusProbe.LEVEL_OK
-                    : (report.memAvailableMb >= 180 ? CompatStatusProbe.LEVEL_WARN : CompatStatusProbe.LEVEL_ERR);
-            memHead.addView(semanticPill("可用 " + report.memAvailableMb + " MB", level));
-        }
-        memCard.addView(memHead);
-
-        if (report != null) {
-            long total = Math.max(1L, report.memTotalMb);
-            long used = Math.max(0L, total - report.memAvailableMb);
-            float ratio = Math.min(1f, Math.max(0.02f, (float) used / (float) total));
-            int barColor = report.memAvailableMb >= 400 ? M3_PRIMARY
-                    : (report.memAvailableMb >= 180 ? M3_WARN_FG : M3_ERR_FG);
-
-            TextView ramMeta = labelView(
-                    "已用 " + used + " MB / 共 " + report.memTotalMb + " MB · Swap " + report.swapTotalMb + " MB",
-                    12.5f, M3_ON_SURFACE_VARIANT, false);
-            ramMeta.setPadding(0, dp(8), 0, dp(6));
-            memCard.addView(ramMeta);
-
-            memCard.addView(m3ProgressBar(ratio, barColor));
-
-            LinearLayout sessRow = new LinearLayout(this);
-            sessRow.setOrientation(LinearLayout.HORIZONTAL);
-            sessRow.setPadding(0, dp(12), 0, dp(12));
-            addSubStatBox(sessRow, String.valueOf(report.activeApps), "活跃运行", M3_PRIMARY, true);
-            addSubStatBox(sessRow, String.valueOf(report.frozenApps), "后台冻结", M3_ON_SURFACE, true);
-            addSubStatBox(sessRow, String.valueOf(report.tombstonedApps), "墓碑休眠", M3_WARN_FG, false);
-            memCard.addView(sessRow);
-        }
-
-        Button reclaimBtn = m3TonalButton("立即释放后台内存", new View.OnClickListener() {
+    private void reclaimAllMemoryNow(final String slotId) {
+        if (busy) return;
+        setBusy(true, "正在执行容器与后台内存回收…");
+        bgExecutor.execute(new Runnable() {
             @Override
-            public void onClick(View v) {
-                reclaimMemoryNow();
-            }
-        });
-        memCard.addView(reclaimBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        addSpaced(body, memCard, 12);
-
-        // Card 2: Local ART AOT Compilation
-        LinearLayout aotCard = m3Card();
-        LinearLayout aotHead = new LinearLayout(this);
-        aotHead.setOrientation(LinearLayout.HORIZONTAL);
-        aotHead.setGravity(Gravity.CENTER_VERTICAL);
-        aotHead.addView(labelView("ART 本地 AOT 编译加速", 16f, M3_ON_SURFACE, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        if (report != null) {
-            boolean allOk = report.aotReadyApps == report.totalInstalledApps;
-            aotHead.addView(semanticPill(
-                    "就绪 " + report.aotReadyApps + "/" + report.totalInstalledApps,
-                    allOk ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN));
-        }
-        aotCard.addView(aotHead);
-
-        TextView aotDesc = labelView(
-                "使用本机 arm64 dex2oat 预编译字节码，可大幅加快冷启动速度并减少运行时 JIT 内存开销。",
-                12.5f, M3_ON_SURFACE_VARIANT, false);
-        aotDesc.setLineSpacing(dp(2), 1.0f);
-        aotDesc.setPadding(0, dp(6), 0, dp(12));
-        aotCard.addView(aotDesc);
-
-        LinearLayout aotBtns = new LinearLayout(this);
-        aotBtns.setOrientation(LinearLayout.HORIZONTAL);
-        Button missingBtn = m3TonalButton("仅编缺失项", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                compileAllAot(true);
-            }
-        });
-        Button rebuildBtn = m3FilledButton("全量重编 AOT", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                compileAllAot(false);
-            }
-        });
-        LinearLayout.LayoutParams ab1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        ab1.rightMargin = dp(8);
-        LinearLayout.LayoutParams ab2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        aotBtns.addView(missingBtn, ab1);
-        aotBtns.addView(rebuildBtn, ab2);
-        aotCard.addView(aotBtns);
-
-        if (!apps.isEmpty()) {
-            View div = hairline(M3_SURFACE_LOW);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
-            dlp.topMargin = dp(14);
-            dlp.bottomMargin = dp(6);
-            aotCard.addView(div, dlp);
-
-            for (int i = 0; i < apps.size(); i++) {
-                final JSONObject app = apps.get(i);
-                final String pkg = app.optString("package");
-                final String label = app.optString("label", pkg);
-                final AppSnapshot snap = cachedData != null ? cachedData.meta.get(pkg) : null;
-                boolean ready = snap != null ? snap.aotReady : CompatStatusProbe.isAppAotReady(app);
-                String badge = snap != null ? snap.aotBadge : CompatStatusProbe.appAotBadge(app);
-
-                if (i > 0) aotCard.addView(hairline(M3_SURFACE_LOW));
-
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(0, dp(9), 0, dp(9));
-
-                LinearLayout info = new LinearLayout(this);
-                info.setOrientation(LinearLayout.VERTICAL);
-                TextView nameTv = labelView(label, 14f, M3_ON_SURFACE, true);
-                nameTv.setSingleLine(true);
-                nameTv.setEllipsize(TextUtils.TruncateAt.END);
-                info.addView(nameTv);
-                TextView stTv = labelView(badge, 11.5f, ready ? M3_OK_FG : M3_WARN_FG, false);
-                stTv.setPadding(0, dp(2), 0, 0);
-                info.addView(stTv);
-                row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-                TextView compileChip = labelView(ready ? "重编" : "编译", 12.5f, M3_PRIMARY, true);
-                compileChip.setBackground(stateBg(M3_SECONDARY_CONTAINER, M3_SECONDARY_PRESSED, 14, 0, 0));
-                compileChip.setPadding(dp(12), dp(6), dp(12), dp(6));
-                compileChip.setAlpha(busy ? 0.45f : 1.0f);
-                compileChip.setOnClickListener(new View.OnClickListener() {
+            public void run() {
+                JSONObject cRes = ContainerBridge.reclaimMemory(slotId, 512L);
+                int api28Reclaimed = NativeHost.reclaimBackgroundMemorySafe(320);
+                final boolean cOk = cRes.optBoolean("ok", false);
+                final long freedMb = Math.max(0L, cRes.optLong("reclaimed_mb", cRes.optLong("freed_mb", 0L)));
+                postSafe(new Runnable() {
                     @Override
-                    public void onClick(View v) {
-                        compileSingleAppAot(pkg, label);
+                    public void run() {
+                        setBusy(false, "");
+                        String msg;
+                        if (cOk && freedMb > 0) {
+                            msg = "已回收容器内存 " + freedMb + " MB" + (api28Reclaimed > 0 ? (" · API 28 清理 " + api28Reclaimed + " 项") : "");
+                        } else if (cOk) {
+                            msg = "已触发容器内存水位压缩与缓存回收";
+                        } else if (api28Reclaimed > 0) {
+                            msg = "已回收 " + api28Reclaimed + " 个后台会话内存";
+                        } else {
+                            msg = "当前内存充裕，无需强制回收";
+                        }
+                        Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_SHORT).show();
+                        requestDashboardRefresh(false);
                     }
                 });
-                row.addView(compileChip);
-
-                aotCard.addView(row);
             }
-        }
-        addSpaced(body, aotCard, 12);
+        });
     }
 
     // -------------------------------------------------------------------------
-    // Tab 3: 状态 (Live Compatibility Diagnostics)
+    // Tab 3: 诊断 (Modern Dual-Engine Diagnostics)
     // -------------------------------------------------------------------------
 
-    private void renderStatusTab(LinearLayout body) {
+    private void renderDiagTab(LinearLayout body) {
         if (cachedData == null || cachedData.report == null) {
-            addSpaced(body, loadingCard("正在采集硬件桥接、编解码器与内核能力矩阵…"), 12);
+            ManagerTheme.addSpaced(this, body, ManagerTheme.loadingCard(this, "正在采集容器引擎、图形合成与硬件桥接状态…"), 12);
             return;
         }
         CompatStatusProbe.Report report = cachedData.report;
 
         LinearLayout banner = new LinearLayout(this);
         banner.setOrientation(LinearLayout.VERTICAL);
-        int bg = report.errCount > 0 ? M3_ERR_BG : M3_OK_BG;
-        int fg = report.errCount > 0 ? M3_ERR_FG : M3_OK_FG;
-        banner.setBackground(roundedBg(bg, 16, 0, 0));
+        int bg = report.errCount > 0 ? ManagerTheme.ERR_BG : ManagerTheme.OK_BG;
+        int fg = report.errCount > 0 ? ManagerTheme.ERR_FG : ManagerTheme.OK_FG;
+        banner.setBackground(ManagerTheme.roundedBg(this, bg, 16, 0, 0));
         banner.setPadding(dp(16), dp(14), dp(16), dp(14));
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         ImageView iv = new ImageView(this);
-        iv.setImageDrawable(new MaterialIconDrawable(ICON_STATUS, fg, true, dp(24)));
+        iv.setImageDrawable(new ManagerTheme.MaterialIconDrawable(ManagerTheme.ICON_DIAG, fg, true, dp(24)));
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(26), dp(26));
         ilp.rightMargin = dp(10);
         head.addView(iv, ilp);
-        head.addView(labelView(report.headline, 15.5f, fg, true),
+        head.addView(ManagerTheme.label(this, report.headline, 15.5f, fg, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         banner.addView(head);
 
-        TextView sub = labelView(report.subheadline, 12.5f, M3_ON_SURFACE_VARIANT, false);
+        TextView sub = ManagerTheme.label(this, report.subheadline, 12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
         sub.setPadding(0, dp(6), 0, dp(10));
         banner.addView(sub);
 
-        LinearLayout summaryChips = new LinearLayout(this);
-        summaryChips.setOrientation(LinearLayout.HORIZONTAL);
-        addChip(summaryChips, "正常 " + report.okCount, M3_SURFACE_CARD, M3_OK_FG);
-        if (report.warnCount > 0) {
-            addChip(summaryChips, "提示 " + report.warnCount, M3_SURFACE_CARD, M3_WARN_FG);
-        }
-        if (report.errCount > 0) {
-            addChip(summaryChips, "异常 " + report.errCount, M3_SURFACE_CARD, M3_ERR_FG);
-        }
-        banner.addView(summaryChips);
-        addSpaced(body, banner, 12);
+        LinearLayout chips = new LinearLayout(this);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        ManagerTheme.addChip(this, chips, "正常 " + report.okCount, ManagerTheme.SURFACE_CARD, ManagerTheme.OK_FG);
+        if (report.warnCount > 0) ManagerTheme.addChip(this, chips, "提示 " + report.warnCount, ManagerTheme.SURFACE_CARD, ManagerTheme.WARN_FG);
+        if (report.errCount > 0) ManagerTheme.addChip(this, chips, "异常 " + report.errCount, ManagerTheme.SURFACE_CARD, ManagerTheme.ERR_FG);
+        banner.addView(chips);
+        ManagerTheme.addSpaced(this, body, banner, 12);
 
         for (CompatStatusProbe.StatusSection section : report.sections) {
-            LinearLayout card = m3Card();
-            TextView secTitle = labelView(section.title, 14f, M3_PRIMARY, true);
+            LinearLayout card = ManagerTheme.card(this);
+            TextView secTitle = ManagerTheme.label(this, section.title, 14f, ManagerTheme.PRIMARY, true);
             secTitle.setPadding(0, 0, 0, dp(8));
             card.addView(secTitle);
 
             for (int i = 0; i < section.items.size(); i++) {
                 CompatStatusProbe.StatusItem item = section.items.get(i);
                 if (i > 0) {
-                    View div = hairline(M3_SURFACE_LOW);
+                    View div = ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW);
                     LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
                     dlp.topMargin = dp(10);
                     dlp.bottomMargin = dp(10);
                     card.addView(div, dlp);
                 }
-
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                TextView lbl = labelView(item.label, 14f, M3_ON_SURFACE, true);
+                TextView lbl = ManagerTheme.label(this, item.label, 14f, ManagerTheme.ON_SURFACE, true);
                 lbl.setPadding(0, 0, dp(8), 0);
                 row.addView(lbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                row.addView(semanticPill(item.badge, item.level));
+                row.addView(ManagerTheme.semanticPill(this, item.badge, item.level));
                 card.addView(row);
 
-                TextView detail = labelView(item.detail, 12f, M3_ON_SURFACE_VARIANT, false);
+                TextView detail = ManagerTheme.label(this, item.detail, 12f, ManagerTheme.ON_SURFACE_VARIANT, false);
                 detail.setLineSpacing(dp(2), 1.0f);
                 detail.setPadding(0, dp(4), 0, 0);
                 card.addView(detail);
             }
-            addSpaced(body, card, 10);
+            ManagerTheme.addSpaced(this, body, card, 10);
         }
     }
 
     // -------------------------------------------------------------------------
-    // Subpage: App Permissions & Lipstick Notification Policy
+    // Subpage: Engine-Aware App Permissions & Lipstick Notifications
     // -------------------------------------------------------------------------
 
-    private void openPermissionsSubpage(final JSONObject app) {
+    private void openPermissionsSubpage(final JSONObject app, final int effApi) {
         subpagePermissionApp = app;
-        subpagePermSummary = null;
+        subpagePermApi = effApi;
+        subpageHostPermSummary = null;
+        subpageContainerPerms = null;
         subpagePermLoading = true;
         permSyncPending = 0;
         permSyncBadgeView = null;
@@ -2275,220 +2423,236 @@ public final class InstallerActivity extends Activity {
         bgExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                try {
-                    final AppPermissionManager.AppPermissionSummary summary = AppPermissionManager.inspect(app);
+                if (effApi != 28) {
+                    final ContainerBridge.ContainerPermsResult res = ContainerBridge.queryPermissions(
+                            ContainerBridge.slotIdForApi(effApi), app.optString("package", ""));
                     postSafe(new Runnable() {
                         @Override
                         public void run() {
                             if (gen != permGeneration || subpagePermissionApp == null) return;
-                            subpagePermSummary = summary;
+                            subpageContainerPerms = res;
                             subpagePermLoading = false;
-                            updateCachedAppPermSnapshot(summary.packageName, summary, null);
                             showActiveSurface(false);
                         }
                     });
-                } catch (final Exception error) {
-                    postSafe(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (gen != permGeneration) return;
-                            subpagePermLoading = false;
-                            subpagePermissionApp = null;
-                            showActiveSurface(false);
-                            failure(error);
-                        }
-                    });
-                }
-            }
-        });
-    }
-
-    private void refreshPermissionsSubpageQuietly(final JSONObject app) {
-        final int gen = ++permGeneration;
-        bgExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    final AppPermissionManager.AppPermissionSummary summary = AppPermissionManager.inspect(app);
-                    postSafe(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (gen != permGeneration || subpagePermissionApp == null) return;
-                            if (!summary.packageName.equals(subpagePermissionApp.optString("package"))) return;
-                            subpagePermSummary = summary;
-                            subpagePermLoading = false;
-                            updateCachedAppPermSnapshot(summary.packageName, summary, null);
-                            showActiveSurface(false);
-                        }
-                    });
-                } catch (Throwable ignored) {
-                }
-            }
-        });
-    }
-
-    private void setPermSyncBadge(String text, int level) {
-        if (permSyncBadgeView == null) return;
-        int bg = level == CompatStatusProbe.LEVEL_OK ? M3_OK_BG
-                : (level == CompatStatusProbe.LEVEL_WARN ? M3_WARN_BG : M3_INFO_BG);
-        int fg = level == CompatStatusProbe.LEVEL_OK ? M3_OK_FG
-                : (level == CompatStatusProbe.LEVEL_WARN ? M3_WARN_FG : M3_INFO_FG);
-        setTextIfChanged(permSyncBadgeView, text);
-        permSyncBadgeView.setTextColor(fg);
-        permSyncBadgeView.setBackground(roundedBg(bg, 10, 0, 0));
-    }
-
-    private void persistPermissionsImmediately(final JSONObject app, final Map<String, String> updates,
-                                               final boolean announceToast) {
-        if (updates == null || updates.isEmpty()) return;
-        final String pkg = app.optString("package");
-        permSyncPending++;
-        setPermSyncBadge("同步中…", -1);
-        final int gen = permGeneration;
-        bgExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                boolean brokerOk = false;
-                AppPermissionManager.AppPermissionSummary refreshed = null;
-                Exception saveErr = null;
-                try {
-                    brokerOk = AppPermissionManager.updatePermissions(app, updates);
-                    refreshed = AppPermissionManager.inspect(app);
-                } catch (Exception err) {
-                    saveErr = err;
-                }
-                final boolean finalBrokerOk = brokerOk;
-                final AppPermissionManager.AppPermissionSummary finalSummary = refreshed;
-                final Exception finalErr = saveErr;
-                postSafe(new Runnable() {
-                    @Override
-                    public void run() {
-                        permSyncPending = Math.max(0, permSyncPending - 1);
-                        if (finalErr != null) {
-                            setPermSyncBadge("同步失败", CompatStatusProbe.LEVEL_WARN);
-                            failure(finalErr);
-                            return;
-                        }
-                        if (finalSummary != null) {
-                            updateCachedAppPermSnapshot(pkg, finalSummary, null);
-                            if (subpagePermissionApp != null
-                                    && pkg.equals(subpagePermissionApp.optString("package"))
-                                    && gen == permGeneration) {
-                                subpagePermSummary = finalSummary;
+                } else {
+                    try {
+                        final AppPermissionManager.AppPermissionSummary summary = AppPermissionManager.inspect(app);
+                        postSafe(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (gen != permGeneration || subpagePermissionApp == null) return;
+                                subpageHostPermSummary = summary;
+                                subpagePermLoading = false;
+                                showActiveSurface(false);
                             }
-                        }
-                        if (permSyncPending == 0) {
-                            setPermSyncBadge(finalBrokerOk ? "Lipstick 已同步" : "本地已保存",
-                                    finalBrokerOk ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN);
-                        }
-                        if (announceToast) {
-                            Toast.makeText(InstallerActivity.this,
-                                    finalBrokerOk ? "权限已即时同步至 SFOS 系统服务" : "权限已即时保存（本地模式）",
-                                    Toast.LENGTH_SHORT).show();
-                        }
+                        });
+                    } catch (final Exception error) {
+                        postSafe(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (gen != permGeneration) return;
+                                subpagePermLoading = false;
+                                subpagePermissionApp = null;
+                                showActiveSurface(false);
+                                failure(error);
+                            }
+                        });
                     }
-                });
+                }
             }
         });
     }
 
     private void renderPermissionsSubpage(LinearLayout body, final JSONObject app) {
         final String pkg = app.optString("package");
+        final String label = app.optString("label", pkg);
 
-        // Card 1: Per-app Sailfish Lipstick Notification Switch
-        LinearLayout notifCard = m3Card();
+        // Card 1: Lipstick Notification Toggle (works across ALL engines!)
+        LinearLayout notifCard = ManagerTheme.card(this);
         LinearLayout notifRow = new LinearLayout(this);
         notifRow.setOrientation(LinearLayout.HORIZONTAL);
         notifRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        LinearLayout notifLeft = new LinearLayout(this);
-        notifLeft.setOrientation(LinearLayout.VERTICAL);
-        notifLeft.addView(labelView("Sailfish 原生通知转发", 15f, M3_ON_SURFACE, true));
-        TextView nSub = labelView("允许此应用将 Android 通知推送到 Lipstick 系统通知栏", 12f, M3_ON_SURFACE_VARIANT, false);
-        nSub.setPadding(0, dp(2), dp(8), 0);
-        notifLeft.addView(nSub);
-        notifRow.addView(notifLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Switch notifSwitch = m3Switch(readAppNotificationsEnabled(app));
-        notifSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+        LinearLayout notifInfo = new LinearLayout(this);
+        notifInfo.setOrientation(LinearLayout.VERTICAL);
+        notifInfo.addView(ManagerTheme.label(this, "Lipstick 系统通知推送", 14.5f, ManagerTheme.ON_SURFACE, true));
+        notifInfo.addView(ManagerTheme.label(this, "控制该应用是否向 Sailfish OS 系统通知栏发送提醒",
+                12f, ManagerTheme.ON_SURFACE_VARIANT, false));
+        notifRow.addView(notifInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final Switch notifSw = new Switch(this);
+        notifSw.setChecked(readAppNotificationsEnabled(app));
+        notifSw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (writeAppNotificationsEnabled(app, isChecked)) {
-                    updateCachedAppPermSnapshot(pkg, null, Boolean.valueOf(isChecked));
-                    Toast.makeText(InstallerActivity.this,
-                            isChecked ? "已开启 Lipstick 通知" : "已静音 Lipstick 通知",
-                            Toast.LENGTH_SHORT).show();
-                } else {
-                    Toast.makeText(InstallerActivity.this, "保存通知策略失败", Toast.LENGTH_SHORT).show();
-                }
+                writeAppNotificationsEnabled(app, isChecked);
+                Toast.makeText(InstallerActivity.this,
+                        label + (isChecked ? " 已允许通知" : " 已静音通知"), Toast.LENGTH_SHORT).show();
             }
         });
-        notifRow.addView(notifSwitch);
+        notifRow.addView(notifSw);
         notifCard.addView(notifRow);
-        addSpaced(body, notifCard, 12);
+        ManagerTheme.addSpaced(this, body, notifCard, 12);
 
-        // Card 1b: App Lifecycle & Diagnostics Quick Actions
-        final String appLabel = app.optString("label", pkg);
-        LinearLayout opsCard = m3Card();
-        opsCard.addView(labelView("进程控制与诊断", 14.5f, M3_ON_SURFACE, true));
-        LinearLayout opsRow = new LinearLayout(this);
-        opsRow.setOrientation(LinearLayout.HORIZONTAL);
-        opsRow.setPadding(0, dp(10), 0, 0);
-        Button stopBtn = m3OutlinedButton("强制停止", new View.OnClickListener() {
-            @Override public void onClick(View v) { forceStopApp(pkg, appLabel); }
-        });
-        Button cacheBtn = m3OutlinedButton("清理缓存", new View.OnClickListener() {
-            @Override public void onClick(View v) { clearAppCache(app, appLabel); }
-        });
-        Button logBtn = m3OutlinedButton("查看日志", new View.OnClickListener() {
-            @Override public void onClick(View v) { showAppDiagnosticLogs(app, appLabel); }
-        });
-        LinearLayout.LayoutParams op1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        op1.rightMargin = dp(8);
-        LinearLayout.LayoutParams op2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        op2.rightMargin = dp(8);
-        LinearLayout.LayoutParams op3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        opsRow.addView(stopBtn, op1);
-        opsRow.addView(cacheBtn, op2);
-        opsRow.addView(logBtn, op3);
-        opsCard.addView(opsRow);
-        addSpaced(body, opsCard, 12);
-
-        if (subpagePermLoading || subpagePermSummary == null) {
-            addSpaced(body, loadingCard("正在读取应用权限清单与 SFOS 授权状态…"), 12);
+        if (subpagePermLoading) {
+            ManagerTheme.addSpaced(this, body, ManagerTheme.loadingCard(this, "正在读取应用权限配置…"), 12);
             return;
         }
 
-        final AppPermissionManager.AppPermissionSummary summary = subpagePermSummary;
+        if (subpagePermApi != 28) {
+            renderContainerPermissionsSection(body, app, pkg, label);
+        } else {
+            renderHostApi28PermissionsSection(body, app, pkg);
+        }
+
+        TextView footer = ManagerTheme.label(this, "包名: " + pkg, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+        footer.setPadding(dp(4), 0, dp(4), 0);
+        body.addView(footer);
+    }
+
+    private void renderContainerPermissionsSection(LinearLayout body, final JSONObject app,
+                                                   final String pkg, final String label) {
+        final String slotId = ContainerBridge.slotIdForApi(subpagePermApi);
+        ContainerBridge.ContainerPermsResult res = subpageContainerPerms;
+        if (res == null || !res.running) {
+            LinearLayout card = ManagerTheme.card(this);
+            card.addView(ManagerTheme.label(this, "Android " + (subpagePermApi == 35 ? "15" : "13") + " 容器当前处于待命状态",
+                    15f, ManagerTheme.ON_SURFACE, true));
+            TextView sub = ManagerTheme.label(this, "运行时权限由 Android 容器托管，启动容器后即可实时授予或撤回权限。",
+                    12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            sub.setPadding(0, dp(6), 0, dp(12));
+            card.addView(sub);
+            card.addView(ManagerTheme.filledButton(this, "启动容器并加载权限", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    setBusy(true, "正在启动容器…");
+                    taskExecutor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            NativeHost.controlRuntimeSlotSafe(slotId, "start");
+                            postSafe(new Runnable() {
+                                @Override
+                                public void run() {
+                                    setBusy(false, "");
+                                    openPermissionsSubpage(app, subpagePermApi);
+                                }
+                            });
+                        }
+                    });
+                }
+            }));
+            ManagerTheme.addSpaced(this, body, card, 12);
+            return;
+        }
+
+        if (!res.installed) {
+            LinearLayout card = ManagerTheme.card(this);
+            card.addView(ManagerTheme.label(this, "应用尚未同步至容器", 15f, ManagerTheme.ON_SURFACE, true));
+            TextView sub = ManagerTheme.label(this, "首次打开该应用时将自动完成容器同步，之后即可在此直接管理全部 Android 运行时权限。",
+                    12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            sub.setPadding(0, dp(6), 0, dp(12));
+            card.addView(sub);
+            if (!app.isNull("launchActivity")) {
+                card.addView(ManagerTheme.filledButton(this, "立即打开并同步", new View.OnClickListener() {
+                    @Override public void onClick(View v) { launchAppSafe(pkg, label); }
+                }));
+            }
+            ManagerTheme.addSpaced(this, body, card, 12);
+            return;
+        }
+
+        LinearLayout card = ManagerTheme.card(this);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(ManagerTheme.label(this, "Android 运行时权限 (" + res.entries.size() + ")", 15f, ManagerTheme.ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        permSyncBadgeView = ManagerTheme.semanticPill(this, "实时同步", CompatStatusProbe.LEVEL_OK);
+        head.addView(permSyncBadgeView);
+        card.addView(head);
+
+        if (res.entries.isEmpty()) {
+            TextView none = ManagerTheme.label(this, "此应用未声明需要手动授权的敏感运行时权限。", 13f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            none.setPadding(0, dp(8), 0, 0);
+            card.addView(none);
+        } else {
+            for (int i = 0; i < res.entries.size(); i++) {
+                final ContainerBridge.ContainerPermEntry entry = res.entries.get(i);
+                View div = ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+                dlp.topMargin = dp(8);
+                dlp.bottomMargin = dp(8);
+                card.addView(div, dlp);
+
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+
+                LinearLayout col = new LinearLayout(this);
+                col.setOrientation(LinearLayout.VERTICAL);
+                col.addView(ManagerTheme.label(this, entry.title, 14f, ManagerTheme.ON_SURFACE, true));
+                col.addView(ManagerTheme.label(this, entry.group + " · " + entry.permission,
+                        11f, ManagerTheme.ON_SURFACE_VARIANT, false));
+                row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                Switch sw = new Switch(this);
+                sw.setChecked(entry.granted);
+                sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton buttonView, final boolean isChecked) {
+                        if (bindingPermControls) return;
+                        setPermSyncBadge("同步中…", -2);
+                        bgExecutor.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                final ContainerBridge.ContainerPermsResult updated =
+                                        ContainerBridge.setPermission(slotId, pkg, entry.permission, isChecked);
+                                postSafe(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (updated.ok) {
+                                            subpageContainerPerms = updated;
+                                            setPermSyncBadge("已生效", CompatStatusProbe.LEVEL_OK);
+                                        } else {
+                                            setPermSyncBadge("受限", CompatStatusProbe.LEVEL_WARN);
+                                            Toast.makeText(InstallerActivity.this,
+                                                    "权限修改未生效: " + updated.detail, Toast.LENGTH_SHORT).show();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+                row.addView(sw);
+                card.addView(row);
+            }
+        }
+        ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private void renderHostApi28PermissionsSection(LinearLayout body, final JSONObject app, final String pkg) {
+        final AppPermissionManager.AppPermissionSummary summary = subpageHostPermSummary;
+        if (summary == null) return;
+
+        LinearLayout permCard = ManagerTheme.card(this);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(ManagerTheme.label(this, "API 28 权限桥接", 15f, ManagerTheme.ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        permSyncBadgeView = ManagerTheme.semanticPill(this, "已同步", CompatStatusProbe.LEVEL_OK);
+        head.addView(permSyncBadgeView);
+        permCard.addView(head);
+
         final Map<String, Switch> switches = new LinkedHashMap<String, Switch>();
         final Map<String, CheckBox> askBoxes = new LinkedHashMap<String, CheckBox>();
-
-        LinearLayout permCard = m3Card();
-        LinearLayout pHead = new LinearLayout(this);
-        pHead.setOrientation(LinearLayout.HORIZONTAL);
-        pHead.setGravity(Gravity.CENTER_VERTICAL);
-        pHead.addView(labelView("SFOS 受控系统权限", 15.5f, M3_ON_SURFACE, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        permSyncBadgeView = semanticPill(
-                summary.sfosBrokerOnline ? "Lipstick 已同步" : "本地同步",
-                summary.sfosBrokerOnline ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN);
-        pHead.addView(permSyncBadgeView);
-        permCard.addView(pHead);
-
-        TextView pHint = labelView(
-                "所有开关切换后立即生效并自动同步至 Sailfish OS 权限服务；勾选“未固定”将在应用下次请求时弹出原生确认窗。",
-                12f, M3_ON_SURFACE_VARIANT, false);
-        pHint.setLineSpacing(dp(2), 1.0f);
-        pHint.setPadding(0, dp(6), 0, dp(8));
-        permCard.addView(pHint);
-
         int supportedShown = 0;
+
         for (final AppPermissionManager.PermissionEntry entry : summary.entries) {
             if (!entry.supported) continue;
             supportedShown++;
-            View div = hairline(M3_SURFACE_LOW);
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+            View div = ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
             dlp.topMargin = dp(8);
             dlp.bottomMargin = dp(8);
             permCard.addView(div, dlp);
@@ -2497,38 +2661,33 @@ public final class InstallerActivity extends Activity {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
 
-            LinearLayout left = new LinearLayout(this);
-            left.setOrientation(LinearLayout.VERTICAL);
-            left.addView(labelView(entry.title, 14f, M3_ON_SURFACE, true));
-            TextView note = labelView(entry.sfosBridgeNote, 11.5f, M3_ON_SURFACE_VARIANT, false);
-            note.setPadding(0, dp(2), dp(8), 0);
-            left.addView(note);
-            row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.addView(ManagerTheme.label(this, entry.title, 14f, ManagerTheme.ON_SURFACE, true));
+            col.addView(ManagerTheme.label(this, entry.name, 11f, ManagerTheme.ON_SURFACE_VARIANT, false));
+            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            final Switch toggle = m3Switch(entry.isGranted());
-            switches.put(entry.name, toggle);
-            row.addView(toggle);
-            permCard.addView(row);
-
+            final Switch sw = new Switch(this);
             final CheckBox askBox = new CheckBox(this);
-            askBox.setText("未固定（下次请求时弹出 SFOS 确认窗）");
+            askBox.setText("运行时每次询问");
             askBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            askBox.setTextColor(M3_ON_SURFACE_VARIANT);
-            askBox.setButtonTintList(checkedColorStateList(M3_PRIMARY, M3_ON_SURFACE_VARIANT));
+            askBox.setTextColor(ManagerTheme.ON_SURFACE_VARIANT);
+
+            bindingPermControls = true;
+            sw.setChecked("granted".equals(entry.state));
             askBox.setChecked("ask".equals(entry.state));
-            toggle.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            bindingPermControls = false;
+
+            sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     if (bindingPermControls) return;
                     bindingPermControls = true;
-                    try {
-                        if (isChecked) askBox.setChecked(false);
-                    } finally {
-                        bindingPermControls = false;
-                    }
-                    Map<String, String> single = new LinkedHashMap<String, String>(2);
-                    single.put(entry.name, isChecked ? "granted" : (askBox.isChecked() ? "default" : "denied"));
-                    persistPermissionsImmediately(app, single, false);
+                    if (isChecked) askBox.setChecked(false);
+                    bindingPermControls = false;
+                    Map<String, String> u = new LinkedHashMap<String, String>();
+                    u.put(entry.name, isChecked ? "granted" : (askBox.isChecked() ? "ask" : "denied"));
+                    persistHostPermissions(app, u, false);
                 }
             });
             askBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -2536,111 +2695,120 @@ public final class InstallerActivity extends Activity {
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     if (bindingPermControls) return;
                     bindingPermControls = true;
-                    try {
-                        if (isChecked) toggle.setChecked(false);
-                    } finally {
-                        bindingPermControls = false;
-                    }
-                    Map<String, String> single = new LinkedHashMap<String, String>(2);
-                    single.put(entry.name, toggle.isChecked() ? "granted" : (isChecked ? "default" : "denied"));
-                    persistPermissionsImmediately(app, single, false);
+                    if (isChecked) sw.setChecked(false);
+                    bindingPermControls = false;
+                    Map<String, String> u = new LinkedHashMap<String, String>();
+                    u.put(entry.name, isChecked ? "ask" : (sw.isChecked() ? "granted" : "denied"));
+                    persistHostPermissions(app, u, false);
                 }
             });
+
+            switches.put(entry.name, sw);
             askBoxes.put(entry.name, askBox);
+            row.addView(sw);
+            permCard.addView(row);
             permCard.addView(askBox);
         }
 
         if (supportedShown == 0) {
-            TextView none = labelView("此应用未声明摄像头、麦克风、共享存储或 SIP 等需要 SFOS 授权的敏感权限。", 13f, M3_ON_SURFACE_VARIANT, false);
-            none.setPadding(0, dp(4), 0, 0);
+            TextView none = ManagerTheme.label(this, "此应用未声明需 SFOS 桥接授权的敏感权限。", 13f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            none.setPadding(0, dp(8), 0, 0);
             permCard.addView(none);
         } else {
             LinearLayout btnRow = new LinearLayout(this);
             btnRow.setOrientation(LinearLayout.HORIZONTAL);
-            btnRow.setPadding(0, dp(14), 0, 0);
-
-            Button grantAll = m3OutlinedButton("全部允许", new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    Map<String, String> updates = new LinkedHashMap<String, String>();
+            btnRow.setPadding(0, dp(12), 0, 0);
+            Button grantAll = ManagerTheme.outlinedButton(this, "全部允许", new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    Map<String, String> u = new LinkedHashMap<String, String>();
                     bindingPermControls = true;
-                    try {
-                        for (Map.Entry<String, Switch> e : switches.entrySet()) {
-                            e.getValue().setChecked(true);
-                            if (askBoxes.get(e.getKey()) != null) askBoxes.get(e.getKey()).setChecked(false);
-                            updates.put(e.getKey(), "granted");
-                        }
-                    } finally {
-                        bindingPermControls = false;
-                    }
-                    persistPermissionsImmediately(app, updates, true);
-                }
-            });
-            Button askAll = m3OutlinedButton("全部重询", new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    Map<String, String> updates = new LinkedHashMap<String, String>();
-                    bindingPermControls = true;
-                    try {
-                        for (Map.Entry<String, Switch> e : switches.entrySet()) {
-                            e.getValue().setChecked(false);
-                            if (askBoxes.get(e.getKey()) != null) askBoxes.get(e.getKey()).setChecked(true);
-                            updates.put(e.getKey(), "default");
-                        }
-                    } finally {
-                        bindingPermControls = false;
-                    }
-                    persistPermissionsImmediately(app, updates, true);
-                }
-            });
-            Button save = m3FilledButton("强制重同步", new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    final Map<String, String> updates = new LinkedHashMap<String, String>();
                     for (Map.Entry<String, Switch> e : switches.entrySet()) {
-                        String perm = e.getKey();
-                        boolean granted = e.getValue().isChecked();
-                        boolean ask = askBoxes.get(perm) != null && askBoxes.get(perm).isChecked();
-                        updates.put(perm, granted ? "granted" : (ask ? "default" : "denied"));
+                        e.getValue().setChecked(true);
+                        if (askBoxes.get(e.getKey()) != null) askBoxes.get(e.getKey()).setChecked(false);
+                        u.put(e.getKey(), "granted");
                     }
-                    persistPermissionsImmediately(app, updates, true);
+                    bindingPermControls = false;
+                    persistHostPermissions(app, u, true);
                 }
             });
-
+            Button askAll = ManagerTheme.outlinedButton(this, "全部重询", new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    Map<String, String> u = new LinkedHashMap<String, String>();
+                    bindingPermControls = true;
+                    for (Map.Entry<String, Switch> e : switches.entrySet()) {
+                        e.getValue().setChecked(false);
+                        if (askBoxes.get(e.getKey()) != null) askBoxes.get(e.getKey()).setChecked(true);
+                        u.put(e.getKey(), "ask");
+                    }
+                    bindingPermControls = false;
+                    persistHostPermissions(app, u, true);
+                }
+            });
             LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             s1.rightMargin = dp(8);
-            LinearLayout.LayoutParams s2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            s2.rightMargin = dp(8);
-            LinearLayout.LayoutParams s3 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f);
             btnRow.addView(grantAll, s1);
-            btnRow.addView(askAll, s2);
-            btnRow.addView(save, s3);
+            btnRow.addView(askAll, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             permCard.addView(btnRow);
         }
-        addSpaced(body, permCard, 12);
+        ManagerTheme.addSpaced(this, body, permCard, 12);
 
         if (summary.isolatedCount > 0) {
-            LinearLayout isoCard = m3Card();
-            isoCard.addView(labelView("SFOS 隐私安全隔离项 (" + summary.isolatedCount + ")", 14.5f, M3_ON_SURFACE, true));
-            TextView isoSub = labelView("以下权限已由 SailDroid 沙箱默认拒绝，不会暴露宿主隐私数据：", 12f, M3_ON_SURFACE_VARIANT, false);
-            isoSub.setPadding(0, dp(3), 0, dp(6));
-            isoCard.addView(isoSub);
+            LinearLayout isoCard = ManagerTheme.card(this);
+            isoCard.addView(ManagerTheme.label(this, "SFOS 隐私安全隔离项 (" + summary.isolatedCount + ")",
+                    14.5f, ManagerTheme.ON_SURFACE, true));
             for (AppPermissionManager.PermissionEntry entry : summary.entries) {
                 if (entry.supported) continue;
-                TextView row = labelView("• " + entry.title, 12.5f, M3_ON_SURFACE_VARIANT, false);
-                row.setPadding(0, dp(3), 0, 0);
-                isoCard.addView(row);
+                TextView r = ManagerTheme.label(this, "• " + entry.title, 12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+                r.setPadding(0, dp(3), 0, 0);
+                isoCard.addView(r);
             }
-            addSpaced(body, isoCard, 12);
+            ManagerTheme.addSpaced(this, body, isoCard, 12);
         }
+    }
 
-        TextView footer = labelView("包名: " + pkg, 11.5f, M3_ON_SURFACE_VARIANT, false);
-        footer.setPadding(dp(4), 0, dp(4), 0);
-        body.addView(footer);
+    private void setPermSyncBadge(String text, int level) {
+        if (permSyncBadgeView == null) return;
+        int bg = level == CompatStatusProbe.LEVEL_OK ? ManagerTheme.OK_BG
+                : (level == CompatStatusProbe.LEVEL_WARN ? ManagerTheme.WARN_BG : ManagerTheme.INFO_BG);
+        int fg = level == CompatStatusProbe.LEVEL_OK ? ManagerTheme.OK_FG
+                : (level == CompatStatusProbe.LEVEL_WARN ? ManagerTheme.WARN_FG : ManagerTheme.INFO_FG);
+        setTextIfChanged(permSyncBadgeView, text);
+        permSyncBadgeView.setTextColor(fg);
+        permSyncBadgeView.setBackground(ManagerTheme.roundedBg(this, bg, 10, 0, 0));
+    }
+
+    private void persistHostPermissions(final JSONObject app, final Map<String, String> updates, final boolean toast) {
+        if (updates == null || updates.isEmpty()) return;
+        final String pkg = app.optString("package");
+        permSyncPending++;
+        setPermSyncBadge("同步中…", -2);
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    AppPermissionManager.updatePermissions(app, updates);
+                    postSafe(new Runnable() {
+                        @Override public void run() {
+                            permSyncPending = Math.max(0, permSyncPending - 1);
+                            if (permSyncPending == 0) setPermSyncBadge("已同步", CompatStatusProbe.LEVEL_OK);
+                            if (toast) Toast.makeText(InstallerActivity.this, "权限已更新", Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                } catch (final Exception err) {
+                    postSafe(new Runnable() {
+                        @Override public void run() {
+                            permSyncPending = Math.max(0, permSyncPending - 1);
+                            setPermSyncBadge("同步失败", CompatStatusProbe.LEVEL_WARN);
+                            failure(err);
+                        }
+                    });
+                }
+            }
+        });
     }
 
     // -------------------------------------------------------------------------
-    // Async Operations (Install, Uninstall, AOT, Memory Reclaim)
+    // Async Operations: Install, Uninstall, Optional API 28 AOT
     // -------------------------------------------------------------------------
 
     private void setBusy(boolean state, String message) {
@@ -2648,19 +2816,25 @@ public final class InstallerActivity extends Activity {
         busy = state;
         busyMessage = message == null ? "" : message;
         if (changed) markAllTabsDirty();
-        if (subpagePermissionApp == null) {
-            showActiveSurface(false);
-        } else {
-            updateBusyBanner();
-        }
+        if (subpagePermissionApp == null) showActiveSurface(false);
+        else updateBusyBanner();
     }
 
-    private void updateBusyMessage(final String message) {
+    private TaskProgressDialog showProgressDialog(String title, String subtitle, String initialDetail) {
+        dismissProgressDialog();
+        activeProgressDialog = new TaskProgressDialog(title, subtitle, initialDetail);
+        return activeProgressDialog;
+    }
+
+    private void updateProgressUi(final TaskProgressDialog dlg, final SdAppRegistry.ProgressInfo info) {
         postSafe(new Runnable() {
             @Override
             public void run() {
-                busyMessage = message == null ? "" : message;
-                if (busy) setTextIfChanged(busyTextView, busyMessage);
+                if (dlg != null && dlg == activeProgressDialog) dlg.update(info);
+                if (busy && info != null && info.detail != null) {
+                    busyMessage = info.detail;
+                    setTextIfChanged(busyTextView, busyMessage);
+                }
             }
         });
     }
@@ -2686,38 +2860,21 @@ public final class InstallerActivity extends Activity {
     private void confirmInstall(final File file) {
         if (busy) return;
         dismissActiveDialog();
-        System.err.println("INSTALLER=confirm|file=" + file.getName());
-        String sizeInfo;
-        if (file.isDirectory()) {
-            File[] parts = file.listFiles();
-            int count = 0;
-            long total = 0;
-            if (parts != null) {
-                for (File p : parts) {
-                    if (p.isFile() && p.length() >= 64) { count++; total += p.length(); }
-                }
-            }
-            sizeInfo = " (" + count + " 个分包, " + formatFileSize(total) + ")";
-        } else {
-            sizeInfo = file.isFile() ? (" (" + formatFileSize(file.length()) + ")") : "";
-        }
-        String detail = file.getName()
-                + sizeInfo
-                + "\n\n安装过程将校验 APK 签名并自动为本机编译 arm64 AOT 缓存。";
+        CompatStatusProbe.Report rep = cachedData != null ? cachedData.report : null;
+        boolean containerPrimary = rep != null && rep.containerPrimary;
+        String sizeInfo = file.isFile() ? (" (" + ManagerTheme.formatBytes(file.length()) + ")") : "";
+        String note = containerPrimary
+                ? "\n\n将校验安装包并注册到 Sailfish 桌面，启动时由 Android "
+                  + (rep.activeEngineApi == 35 ? "15" : "13") + " 原生容器直接运行。"
+                : "\n\n将校验安装包签名并注册到 Sailfish 桌面。";
         activeDialog = new AlertDialog.Builder(this)
                 .setTitle("安装 Android 应用")
-                .setMessage(detail)
+                .setMessage(file.getName() + sizeInfo + note)
                 .setNegativeButton("取消", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        cleanupStagedApkIfTemporary(file);
-                    }
+                    @Override public void onClick(DialogInterface dialog, int which) { cleanupStagedApkIfTemporary(file); }
                 })
                 .setPositiveButton("安装", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        installApk(file);
-                    }
+                    @Override public void onClick(DialogInterface dialog, int which) { installApk(file); }
                 })
                 .show();
     }
@@ -2726,46 +2883,33 @@ public final class InstallerActivity extends Activity {
         if (busy) return;
         subpagePermissionApp = null;
         activeTab = TAB_APPS;
-        setBusy(true, "正在读取安装包并准备本地 AOT 编译…");
+        setBusy(true, "正在解析并安装应用…");
         final TaskProgressDialog progressDialog = showProgressDialog(
-                "正在安装应用", file.getName(), "正在读取安装包并准备本机 AOT 编译…");
+                "正在安装应用", file.getName(), "正在校验安装包与签名…");
         taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    final JSONObject installed = SdAppRegistry.install(
-                            file, new SdAppRegistry.Progress() {
-                                @Override
-                                public void update(String message) {
-                                    updateProgressUi(progressDialog, new SdAppRegistry.ProgressInfo(
-                                            "install", message, "", 0, true, 0));
-                                }
-
-                                @Override
-                                public void update(SdAppRegistry.ProgressInfo info) {
-                                    updateProgressUi(progressDialog, info);
-                                }
-                            });
+                    final JSONObject installed = SdAppRegistry.install(file, new SdAppRegistry.Progress() {
+                        @Override public void update(String message) {
+                            updateProgressUi(progressDialog, new SdAppRegistry.ProgressInfo("install", message, "", 0, true, 0));
+                        }
+                        @Override public void update(SdAppRegistry.ProgressInfo info) {
+                            updateProgressUi(progressDialog, info);
+                        }
+                    });
                     postSafe(new Runnable() {
-                        @Override
-                        public void run() {
+                        @Override public void run() {
                             dismissProgressDialog();
                             setBusy(false, "");
-                            JSONObject aot = installed.optJSONObject("installAot");
-                            String suffix = (aot != null && "ready".equals(aot.optString("status")))
-                                    ? (" · AOT (" + aot.optString("filter", "quicken") + ")")
-                                    : "";
                             Toast.makeText(InstallerActivity.this,
-                                    installed.optString("label") + " 安装完成" + suffix,
-                                    Toast.LENGTH_LONG).show();
-                            System.err.println("INSTALLER=installed|package=" + installed.optString("package"));
+                                    installed.optString("label") + " 安装完成", Toast.LENGTH_LONG).show();
                             requestDashboardRefresh(false);
                         }
                     });
                 } catch (final Exception | LinkageError error) {
                     postSafe(new Runnable() {
-                        @Override
-                        public void run() {
+                        @Override public void run() {
                             dismissProgressDialog();
                             setBusy(false, "");
                             failure(error);
@@ -2783,13 +2927,10 @@ public final class InstallerActivity extends Activity {
         dismissActiveDialog();
         activeDialog = new AlertDialog.Builder(this)
                 .setTitle("卸载 " + label + "？")
-                .setMessage("该应用及其在 SailDroid 内的数据、AOT 缓存与桌面图标将被彻底移除。")
+                .setMessage("该应用的桌面图标、SailDroid 数据及容器内安装记录将被同步移除。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("卸载", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        uninstallApp(pkg, label);
-                    }
+                    @Override public void onClick(DialogInterface dialog, int which) { uninstallApp(pkg, label); }
                 })
                 .show();
     }
@@ -2803,18 +2944,15 @@ public final class InstallerActivity extends Activity {
                 try {
                     SdAppRegistry.uninstall(pkg);
                     postSafe(new Runnable() {
-                        @Override
-                        public void run() {
+                        @Override public void run() {
                             setBusy(false, "");
                             Toast.makeText(InstallerActivity.this, label + " 已卸载", Toast.LENGTH_SHORT).show();
-                            System.err.println("INSTALLER=uninstalled|package=" + pkg);
                             requestDashboardRefresh(false);
                         }
                     });
-                } catch (final Exception | LinkageError error) {
+                } catch (final Exception error) {
                     postSafe(new Runnable() {
-                        @Override
-                        public void run() {
+                        @Override public void run() {
                             setBusy(false, "");
                             failure(error);
                             requestDashboardRefresh(false);
@@ -2826,46 +2964,30 @@ public final class InstallerActivity extends Activity {
     }
 
     private void compileSingleAppAot(final String pkg, final String label) {
-        if (busy) {
-            Toast.makeText(this, "请等待当前任务完成。", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        setBusy(true, "正在为 " + label + " 编译本机 AOT 缓存…");
-        final TaskProgressDialog progressDialog = showProgressDialog(
-                "正在编译本机 AOT 缓存", label + " (" + pkg + ")", "正在准备编译环境…");
+        if (busy) return;
+        setBusy(true, "正在为 " + label + " 编译 API 28 AOT…");
+        final TaskProgressDialog dlg = showProgressDialog("API 28 AOT 编译", label, "正在准备 dex2oat…");
         taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    final JSONObject aot = SdAppRegistry.compileAppAot(
-                            pkg, new SdAppRegistry.Progress() {
-                                @Override
-                                public void update(String message) {
-                                    updateProgressUi(progressDialog, new SdAppRegistry.ProgressInfo(
-                                            "aot", label + ": " + message, "", 0, true, 0));
-                                }
-
-                                @Override
-                                public void update(SdAppRegistry.ProgressInfo info) {
-                                    updateProgressUi(progressDialog, info);
-                                }
-                            });
+                    SdAppRegistry.compileAppAot(pkg, new SdAppRegistry.Progress() {
+                        @Override public void update(String m) {
+                            updateProgressUi(dlg, new SdAppRegistry.ProgressInfo("aot", m, "", 0, true, 0));
+                        }
+                        @Override public void update(SdAppRegistry.ProgressInfo info) { updateProgressUi(dlg, info); }
+                    });
                     postSafe(new Runnable() {
-                        @Override
-                        public void run() {
+                        @Override public void run() {
                             dismissProgressDialog();
                             setBusy(false, "");
-                            String msg = "ready".equals(aot.optString("status"))
-                                    ? (label + " AOT 编译完成 (" + aot.optString("filter") + ")")
-                                    : (label + " AOT 未更新: " + aot.optString("reason", "unknown"));
-                            Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_LONG).show();
+                            Toast.makeText(InstallerActivity.this, label + " AOT 编译完成", Toast.LENGTH_SHORT).show();
                             requestDashboardRefresh(false);
                         }
                     });
-                } catch (final Exception | LinkageError error) {
+                } catch (final Exception error) {
                     postSafe(new Runnable() {
-                        @Override
-                        public void run() {
+                        @Override public void run() {
                             dismissProgressDialog();
                             setBusy(false, "");
                             failure(error);
@@ -2878,48 +3000,33 @@ public final class InstallerActivity extends Activity {
     }
 
     private void compileAllAot(final boolean onlyMissing) {
-        if (busy) {
-            Toast.makeText(this, "请等待当前任务完成。", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        String subtitle = onlyMissing ? "仅编译缺失或过期的应用缓存" : "全量重编全部已安装应用缓存";
-        setBusy(true, onlyMissing ? "正在检查并编译缺失的本机 AOT 缓存…" : "正在全量重编全部应用 AOT 缓存…");
-        final TaskProgressDialog progressDialog = showProgressDialog(
-                "正在批量编译 AOT 缓存", subtitle, "正在扫描已安装应用…");
+        if (busy) return;
+        setBusy(true, "正在批量编译 API 28 AOT 缓存…");
+        final TaskProgressDialog dlg = showProgressDialog(
+                "API 28 批量 AOT 编译", onlyMissing ? "仅编译缺失项" : "全量重新编译", "正在扫描应用…");
         taskExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 try {
-                    final JSONObject summary = SdAppRegistry.compileAllInstalledAot(
-                            onlyMissing, new SdAppRegistry.Progress() {
-                                @Override
-                                public void update(String message) {
-                                    updateProgressUi(progressDialog, new SdAppRegistry.ProgressInfo(
-                                            "aot", message, "", 0, true, 0));
-                                }
-
-                                @Override
-                                public void update(SdAppRegistry.ProgressInfo info) {
-                                    updateProgressUi(progressDialog, info);
-                                }
-                            });
+                    final JSONObject summary = SdAppRegistry.compileAllInstalledAot(onlyMissing, new SdAppRegistry.Progress() {
+                        @Override public void update(String m) {
+                            updateProgressUi(dlg, new SdAppRegistry.ProgressInfo("aot", m, "", 0, true, 0));
+                        }
+                        @Override public void update(SdAppRegistry.ProgressInfo info) { updateProgressUi(dlg, info); }
+                    });
                     postSafe(new Runnable() {
-                        @Override
-                        public void run() {
+                        @Override public void run() {
                             dismissProgressDialog();
                             setBusy(false, "");
                             Toast.makeText(InstallerActivity.this,
-                                    "AOT 完成：成功 " + summary.optInt("ready")
-                                            + " / 跳过 " + summary.optInt("skipped")
-                                            + " / 失败 " + summary.optInt("failed"),
+                                    "编译完成：成功 " + summary.optInt("ready") + " / 跳过 " + summary.optInt("skipped"),
                                     Toast.LENGTH_LONG).show();
                             requestDashboardRefresh(false);
                         }
                     });
-                } catch (final Exception | LinkageError error) {
+                } catch (final Exception error) {
                     postSafe(new Runnable() {
-                        @Override
-                        public void run() {
+                        @Override public void run() {
                             dismissProgressDialog();
                             setBusy(false, "");
                             failure(error);
@@ -2931,540 +3038,70 @@ public final class InstallerActivity extends Activity {
         });
     }
 
-    private void reclaimMemoryNow() {
-        if (busy) {
-            Toast.makeText(this, "请等待当前任务完成。", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        setBusy(true, "正在触发后台会话内存回收…");
-        bgExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                final int freed = NativeHost.reclaimBackgroundMemorySafe(450);
-                postSafe(new Runnable() {
-                    @Override
-                    public void run() {
-                        setBusy(false, "");
-                        Toast.makeText(InstallerActivity.this,
-                                freed > 0 ? ("已回收 " + freed + " 个后台应用内存") : "当前后台内存已处于最佳状态",
-                                Toast.LENGTH_SHORT).show();
-                        requestDashboardRefresh(false);
-                    }
-                });
-            }
-        });
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    private void failure(Throwable error) {
+        String message = error.getMessage();
+        if (message == null || message.isEmpty()) message = error.getClass().getSimpleName();
+        dismissActiveDialog();
+        activeDialog = new AlertDialog.Builder(this)
+                .setTitle("操作失败")
+                .setMessage(message)
+                .setPositiveButton("确定", null)
+                .show();
     }
 
-    // -------------------------------------------------------------------------
-    // Per-app Lipstick Notification Policy Storage
-    // -------------------------------------------------------------------------
+    private static File defaultHomeDir() {
+        String home = System.getenv("HOME");
+        return new File(home != null && !home.isEmpty() ? home : "/home/defaultuser");
+    }
 
-    private static File notificationPolicyFile(JSONObject app) {
-        String dataPath = app.optString("data", "");
-        if (dataPath.isEmpty()) return null;
-        File legacyDir = new File(dataPath, "files/saildroid-notification-policy");
-        if (legacyDir.isDirectory()) {
-            return new File(legacyDir, "policy.properties");
-        }
-        return new File(new File(dataPath, "device-protected/notification-policy"), "policy.properties");
+    private static File defaultDownloadsDir() {
+        File home = defaultHomeDir();
+        File dl = new File(home, "Downloads");
+        return dl.isDirectory() ? dl : home;
+    }
+
+    private static boolean samePath(File a, File b) {
+        if (a == null || b == null) return false;
+        try { return a.getCanonicalPath().equals(b.getCanonicalPath()); }
+        catch (IOException ignored) { return a.getAbsolutePath().equals(b.getAbsolutePath()); }
     }
 
     private static boolean readAppNotificationsEnabled(JSONObject app) {
-        try {
-            File file = notificationPolicyFile(app);
-            if (file == null || !file.isFile()) return true;
-            Properties props = new Properties();
-            try (FileInputStream in = new FileInputStream(file)) {
-                props.load(in);
-            }
-            return !"false".equalsIgnoreCase(props.getProperty("notifications.enabled", "true").trim());
+        String dataPath = app.optString("data", "");
+        if (dataPath.isEmpty()) return true;
+        File f = new File(dataPath, ".saildroid-notifications.properties");
+        if (!f.isFile()) return true;
+        Properties p = new Properties();
+        try (FileInputStream in = new FileInputStream(f)) {
+            p.load(in);
+            return !"false".equalsIgnoreCase(p.getProperty("enabled", "true"));
         } catch (Throwable ignored) {
             return true;
         }
     }
 
     private static boolean writeAppNotificationsEnabled(JSONObject app, boolean enabled) {
-        try {
-            File file = notificationPolicyFile(app);
-            if (file == null) return false;
-            File dir = file.getParentFile();
-            if (!dir.isDirectory() && !dir.mkdirs()) return false;
-            Properties props = new Properties();
-            props.setProperty("notifications.enabled", enabled ? "true" : "false");
-            File tmp = File.createTempFile("policy-", ".properties", dir);
-            boolean ok = false;
-            try {
-                try (FileOutputStream out = new FileOutputStream(tmp)) {
-                    props.store(out, "SailDroid notification policy");
-                    out.getFD().sync();
-                }
-                ok = tmp.renameTo(file);
-            } finally {
-                if (!ok && tmp.exists()) tmp.delete();
-            }
-            return ok;
+        String dataPath = app.optString("data", "");
+        if (dataPath.isEmpty()) return false;
+        File f = new File(dataPath, ".saildroid-notifications.properties");
+        Properties p = new Properties();
+        p.setProperty("enabled", enabled ? "true" : "false");
+        try (FileOutputStream out = new FileOutputStream(f)) {
+            p.store(out, "SailDroid notification policy");
+            return true;
         } catch (Throwable ignored) {
             return false;
         }
     }
 
-    // -------------------------------------------------------------------------
-    // File & Error Helpers
-    // -------------------------------------------------------------------------
-
-    private File defaultHomeDir() {
-        String home = System.getenv("HOME");
-        if (home != null && !home.isEmpty()) {
-            File f = new File(home);
-            if (f.isDirectory()) return f;
-        }
-        File def = new File("/home/defaultuser");
-        return def.isDirectory() ? def : new File("/");
-    }
-
-    private File defaultDownloadsDir() {
-        File dl = new File(defaultHomeDir(), "Downloads");
-        return dl.isDirectory() ? dl : defaultHomeDir();
-    }
-
-    private static boolean samePath(File a, File b) {
-        if (a == null || b == null) return false;
-        try {
-            return a.getCanonicalPath().equals(b.getCanonicalPath());
-        } catch (IOException ignored) {
-            return a.getAbsolutePath().equals(b.getAbsolutePath());
-        }
-    }
-
-    private static String formatFileSize(long bytes) {
-        if (bytes < 1024L) return bytes + " B";
-        if (bytes < 1024L * 1024L) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
-        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
-    }
-
-    private void failure(Throwable error) {
-        error.printStackTrace();
-        String message = error instanceof LinkageError
-                ? "此应用使用了尚不支持的 Android 功能。"
-                : error.getMessage();
-        dismissActiveDialog();
-        activeDialog = new AlertDialog.Builder(this)
-                .setTitle("操作未完成")
-                .setMessage(message == null || message.isEmpty() ? "请确认文件可读取，且与当前设备兼容。" : message)
-                .setPositiveButton("确定", null)
-                .show();
-    }
-
-    // -------------------------------------------------------------------------
-    // Diff-Guarded UI Update Helpers (Zero Redundant Relayout)
-    // -------------------------------------------------------------------------
-
-    private static boolean setTextIfChanged(TextView tv, String value) {
-        String next = value == null ? "" : value;
-        CharSequence cur = tv.getText();
-        if (cur != null && next.equals(cur.toString())) return false;
-        tv.setText(next);
-        return true;
-    }
-
-    private static void setVisIfChanged(View v, int vis) {
-        if (v.getVisibility() != vis) v.setVisibility(vis);
-    }
-
-    // -------------------------------------------------------------------------
-    // Material Design 3 Component Builders
-    // -------------------------------------------------------------------------
-
-    private int dp(int n) {
-        return Math.round(n * getResources().getDisplayMetrics().density);
-    }
-
-    private GradientDrawable roundedBg(int fill, int radiusDp, int strokeColor, int strokeWidthDp) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(fill);
-        d.setCornerRadius(dp(radiusDp));
-        if (strokeWidthDp > 0) d.setStroke(Math.max(1, dp(strokeWidthDp)), strokeColor);
-        return d;
-    }
-
-    private Drawable stateBg(int normalFill, int pressedFill, int radiusDp, int strokeColor, int strokeWidthDp) {
-        StateListDrawable sld = new StateListDrawable();
-        sld.addState(new int[]{android.R.attr.state_pressed},
-                roundedBg(pressedFill, radiusDp, strokeColor, strokeWidthDp));
-        sld.addState(new int[]{},
-                roundedBg(normalFill, radiusDp, strokeColor, strokeWidthDp));
-        return sld;
-    }
-
-    private View hairline(int color) {
-        View v = new View(this);
-        v.setBackgroundColor(color);
-        v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
-        return v;
-    }
-
-    private TextView labelView(String value, float sp, int color, boolean bold) {
-        TextView view = new TextView(this);
-        view.setText(value);
-        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-        view.setTextColor(color);
-        if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
-        return view;
-    }
-
-    private LinearLayout m3Card() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundedBg(M3_SURFACE_CARD, 16, M3_OUTLINE_VARIANT, 1));
-        card.setPadding(dp(16), dp(14), dp(16), dp(14));
-        return card;
-    }
-
-    private LinearLayout loadingCard(String text) {
-        LinearLayout card = m3Card();
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
-        pb.setIndeterminate(true);
-        pb.setIndeterminateTintList(ColorStateList.valueOf(M3_PRIMARY));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(20), dp(20));
-        lp.rightMargin = dp(12);
-        card.addView(pb, lp);
-        card.addView(labelView(text, 13.5f, M3_ON_SURFACE_VARIANT, false));
-        return card;
-    }
-
-    private void addSpaced(LinearLayout container, View child, int bottomMarginDp) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(bottomMarginDp);
-        container.addView(child, lp);
-    }
-
-    private void addMetricTile(LinearLayout parent, String value, String caption, int valueColor,
-                               boolean rightMargin, View.OnClickListener click) {
-        LinearLayout tile = new LinearLayout(this);
-        tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setBackground(click != null
-                ? stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 14, M3_OUTLINE_VARIANT, 1)
-                : roundedBg(M3_SURFACE_CARD, 14, M3_OUTLINE_VARIANT, 1));
-        tile.setPadding(dp(12), dp(11), dp(12), dp(11));
-        if (click != null) tile.setOnClickListener(click);
-
-        TextView v = labelView(value, 18f, valueColor, true);
-        v.setSingleLine(true);
-        tile.addView(v);
-
-        TextView c = labelView(caption, 11.5f, M3_ON_SURFACE_VARIANT, false);
-        c.setPadding(0, dp(2), 0, 0);
-        c.setSingleLine(true);
-        tile.addView(c);
-
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        if (rightMargin) lp.rightMargin = dp(8);
-        parent.addView(tile, lp);
-    }
-
-    private void addSubStatBox(LinearLayout parent, String value, String caption, int valueColor, boolean rightMargin) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER_HORIZONTAL);
-        box.setBackground(roundedBg(M3_SURFACE_LOW, 12, 0, 0));
-        box.setPadding(dp(8), dp(10), dp(8), dp(10));
-        box.addView(labelView(value, 18f, valueColor, true));
-        TextView c = labelView(caption, 11.5f, M3_ON_SURFACE_VARIANT, false);
-        c.setPadding(0, dp(2), 0, 0);
-        box.addView(c);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        if (rightMargin) lp.rightMargin = dp(8);
-        parent.addView(box, lp);
-    }
-
-    private View m3ProgressBar(float fraction, int activeColor) {
-        LinearLayout track = new LinearLayout(this);
-        track.setOrientation(LinearLayout.HORIZONTAL);
-        track.setWeightSum(1.0f);
-        track.setBackground(roundedBg(M3_OUTLINE_VARIANT, 4, 0, 0));
-        track.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)));
-
-        View active = new View(this);
-        active.setBackground(roundedBg(activeColor, 4, 0, 0));
-        track.addView(active, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, fraction));
-
-        View rest = new View(this);
-        track.addView(rest, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, Math.max(0f, 1f - fraction)));
-        return track;
-    }
-
-    private TextView semanticPill(String text, int level) {
-        int bg = level == CompatStatusProbe.LEVEL_OK ? M3_OK_BG
-                : (level == CompatStatusProbe.LEVEL_WARN ? M3_WARN_BG : M3_ERR_BG);
-        int fg = level == CompatStatusProbe.LEVEL_OK ? M3_OK_FG
-                : (level == CompatStatusProbe.LEVEL_WARN ? M3_WARN_FG : M3_ERR_FG);
-        return coloredPill(text, bg, fg);
-    }
-
-    private TextView coloredPill(String text, int bg, int fg) {
-        TextView pill = new TextView(this);
-        pill.setText(text);
-        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        pill.setTypeface(Typeface.DEFAULT_BOLD);
-        pill.setTextColor(fg);
-        pill.setBackground(roundedBg(bg, 10, 0, 0));
-        pill.setPadding(dp(8), dp(3), dp(8), dp(3));
-        pill.setSingleLine(true);
-        return pill;
-    }
-
-    private void addChip(LinearLayout parent, String text, int bg, int fg) {
-        TextView chip = coloredPill(text, bg, fg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(6);
-        parent.addView(chip, lp);
-    }
-
-    private TextView filterChip(String text, boolean selected, boolean enabled, View.OnClickListener click) {
-        TextView chip = new TextView(this);
-        chip.setText(text);
-        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        chip.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        chip.setTextColor(!enabled ? M3_OUTLINE : (selected ? M3_ON_PRIMARY_CONTAINER : M3_ON_SURFACE));
-        Drawable bg = !enabled
-                ? roundedBg(M3_SURFACE_CARD, 10, M3_OUTLINE_VARIANT, 1)
-                : (selected
-                    ? stateBg(M3_PRIMARY_CONTAINER, M3_SECONDARY_PRESSED, 10, 0, 0)
-                    : stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 10, M3_OUTLINE, 1));
-        chip.setBackground(bg);
-        chip.setPadding(dp(12), dp(7), dp(12), dp(7));
-        chip.setEnabled(enabled);
-        if (enabled && click != null) chip.setOnClickListener(click);
-        return chip;
-    }
-
-    private LinearLayout.LayoutParams chipMarginLp(int rightDp) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(rightDp);
-        return lp;
-    }
-
-    private Button m3FilledButton(String title, View.OnClickListener action) {
-        return basePillButton(title, M3_ON_PRIMARY,
-                stateBg(M3_PRIMARY, M3_PRIMARY_PRESSED, 20, 0, 0), action);
-    }
-
-    private Button m3TonalButton(String title, View.OnClickListener action) {
-        return basePillButton(title, M3_ON_SECONDARY_CONTAINER,
-                stateBg(M3_SECONDARY_CONTAINER, M3_SECONDARY_PRESSED, 20, 0, 0), action);
-    }
-
-    private Button m3OutlinedButton(String title, View.OnClickListener action) {
-        return basePillButton(title, M3_ON_SURFACE,
-                stateBg(M3_SURFACE_CARD, M3_PRESS_LIGHT, 20, M3_OUTLINE, 1), action);
-    }
-
-    private Button basePillButton(String title, int textColor, Drawable bg, View.OnClickListener action) {
-        Button btn = new Button(this);
-        btn.setAllCaps(false);
-        btn.setText(title);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        btn.setTypeface(Typeface.DEFAULT_BOLD);
-        btn.setTextColor(textColor);
-        btn.setBackground(bg);
-        btn.setPadding(dp(14), dp(8), dp(14), dp(8));
-        btn.setMinimumHeight(dp(40));
-        btn.setMinHeight(dp(40));
-        btn.setStateListAnimator(null);
-        btn.setAlpha(busy ? 0.48f : 1.0f);
-        btn.setOnClickListener(action);
-        return btn;
-    }
-
-    private Switch m3Switch(boolean checked) {
-        Switch sw = new Switch(this);
-        sw.setChecked(checked);
-        sw.setThumbTintList(checkedColorStateList(M3_PRIMARY, 0xff747775));
-        sw.setTrackTintList(checkedColorStateList(M3_PRIMARY_CONTAINER, M3_OUTLINE_VARIANT));
-        return sw;
-    }
-
-    private static ColorStateList checkedColorStateList(int checkedColor, int uncheckedColor) {
-        return new ColorStateList(
-                new int[][]{
-                        new int[]{android.R.attr.state_checked},
-                        new int[]{}
-                },
-                new int[]{checkedColor, uncheckedColor}
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // Crisp Vector-Style Material Symbols Drawable (24x24 viewport, DPI-exact)
-    // -------------------------------------------------------------------------
-
-    private static final class MaterialIconDrawable extends Drawable {
-        private final int kind;
-        private final int color;
-        private final boolean filled;
-        private final int sizePx;
-        private final Paint paint;
-
-        MaterialIconDrawable(int kind, int color, boolean filled, int sizePx) {
-            this.kind = kind;
-            this.color = color;
-            this.filled = filled;
-            this.sizePx = sizePx;
-            this.paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            this.paint.setColor(color);
-            this.paint.setStrokeCap(Paint.Cap.ROUND);
-            this.paint.setStrokeJoin(Paint.Join.ROUND);
-        }
-
-        @Override
-        public int getIntrinsicWidth() {
-            return sizePx;
-        }
-
-        @Override
-        public int getIntrinsicHeight() {
-            return sizePx;
-        }
-
-        @Override
-        public void draw(Canvas canvas) {
-            Rect b = getBounds();
-            float w = b.width();
-            float h = b.height();
-            float s = Math.min(w, h) / 24f;
-            float ox = b.left + (w - 24f * s) * 0.5f;
-            float oy = b.top + (h - 24f * s) * 0.5f;
-
-            canvas.save();
-            canvas.translate(ox, oy);
-            canvas.scale(s, s);
-
-            paint.setColor(color);
-            paint.setStrokeWidth(filled ? 2.1f : 1.85f);
-
-            if (kind == ICON_APPS) {
-                paint.setStyle(filled ? Paint.Style.FILL : Paint.Style.STROKE);
-                float r = 2.1f;
-                canvas.drawRoundRect(new RectF(3.5f, 3.5f, 10.5f, 10.5f), r, r, paint);
-                canvas.drawRoundRect(new RectF(13.5f, 3.5f, 20.5f, 10.5f), r, r, paint);
-                canvas.drawRoundRect(new RectF(3.5f, 13.5f, 10.5f, 20.5f), r, r, paint);
-                canvas.drawRoundRect(new RectF(13.5f, 13.5f, 20.5f, 20.5f), r, r, paint);
-            } else if (kind == ICON_INSTALL) {
-                paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(filled ? 2.25f : 1.9f);
-                canvas.drawLine(12f, 3.5f, 12f, 14.5f, paint);
-                Path arrow = new Path();
-                arrow.moveTo(8f, 10.8f);
-                arrow.lineTo(12f, 15f);
-                arrow.lineTo(16f, 10.8f);
-                canvas.drawPath(arrow, paint);
-                Path tray = new Path();
-                tray.moveTo(4.5f, 16f);
-                tray.lineTo(4.5f, 18.8f);
-                tray.quadTo(4.5f, 20f, 5.7f, 20f);
-                tray.lineTo(18.3f, 20f);
-                tray.quadTo(19.5f, 20f, 19.5f, 18.8f);
-                tray.lineTo(19.5f, 16f);
-                canvas.drawPath(tray, paint);
-            } else if (kind == ICON_OPTIMIZE) {
-                Path bolt = new Path();
-                bolt.moveTo(13.2f, 2.5f);
-                bolt.lineTo(5.8f, 13.2f);
-                bolt.lineTo(11.4f, 13.2f);
-                bolt.lineTo(10.6f, 21.5f);
-                bolt.lineTo(18.2f, 10.8f);
-                bolt.lineTo(12.6f, 10.8f);
-                bolt.close();
-                paint.setStyle(filled ? Paint.Style.FILL : Paint.Style.STROKE);
-                canvas.drawPath(bolt, paint);
-            } else if (kind == ICON_STATUS) {
-                Path shield = new Path();
-                shield.moveTo(12f, 2.6f);
-                shield.lineTo(4.5f, 5.6f);
-                shield.lineTo(4.5f, 11.4f);
-                shield.cubicTo(4.5f, 16.2f, 7.7f, 19.9f, 12f, 21.4f);
-                shield.cubicTo(16.3f, 19.9f, 19.5f, 16.2f, 19.5f, 11.4f);
-                shield.lineTo(19.5f, 5.6f);
-                shield.close();
-                paint.setStyle(filled ? Paint.Style.FILL : Paint.Style.STROKE);
-                canvas.drawPath(shield, paint);
-
-                Path check = new Path();
-                check.moveTo(8.7f, 12.1f);
-                check.lineTo(11.0f, 14.4f);
-                check.lineTo(15.5f, 9.7f);
-                paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(2.0f);
-                paint.setColor(filled ? 0xffffffff : color);
-                canvas.drawPath(check, paint);
-            } else if (kind == ICON_BACK) {
-                paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(2.1f);
-                canvas.drawLine(19f, 12f, 5.5f, 12f, paint);
-                Path p = new Path();
-                p.moveTo(11.2f, 6.2f);
-                p.lineTo(5.2f, 12f);
-                p.lineTo(11.2f, 17.8f);
-                canvas.drawPath(p, paint);
-            } else if (kind == ICON_FOLDER) {
-                Path f = new Path();
-                f.moveTo(3.5f, 7f);
-                f.quadTo(3.5f, 5.2f, 5.3f, 5.2f);
-                f.lineTo(9.4f, 5.2f);
-                f.lineTo(11.4f, 7.2f);
-                f.lineTo(18.7f, 7.2f);
-                f.quadTo(20.5f, 7.2f, 20.5f, 9f);
-                f.lineTo(20.5f, 17.2f);
-                f.quadTo(20.5f, 19f, 18.7f, 19f);
-                f.lineTo(5.3f, 19f);
-                f.quadTo(3.5f, 19f, 3.5f, 17.2f);
-                f.close();
-                paint.setStyle(Paint.Style.STROKE);
-                canvas.drawPath(f, paint);
-            } else if (kind == ICON_APK) {
-                paint.setStyle(Paint.Style.STROKE);
-                Path hex = new Path();
-                hex.moveTo(12f, 3f);
-                hex.lineTo(19.5f, 7.2f);
-                hex.lineTo(19.5f, 16.8f);
-                hex.lineTo(12f, 21f);
-                hex.lineTo(4.5f, 16.8f);
-                hex.lineTo(4.5f, 7.2f);
-                hex.close();
-                canvas.drawPath(hex, paint);
-                canvas.drawLine(4.5f, 7.2f, 12f, 11.8f, paint);
-                canvas.drawLine(19.5f, 7.2f, 12f, 11.8f, paint);
-                canvas.drawLine(12f, 11.8f, 12f, 21f, paint);
-            } else if (kind == ICON_CHEVRON) {
-                paint.setStyle(Paint.Style.STROKE);
-                Path p = new Path();
-                p.moveTo(9.5f, 6.5f);
-                p.lineTo(15f, 12f);
-                p.lineTo(9.5f, 17.5f);
-                canvas.drawPath(p, paint);
-            }
-
-            canvas.restore();
-        }
-
-        @Override
-        public void setAlpha(int alpha) {
-            paint.setAlpha(alpha);
-        }
-
-        @Override
-        public void setColorFilter(ColorFilter colorFilter) {
-            paint.setColorFilter(colorFilter);
-        }
-
-        @Override
-        public int getOpacity() {
-            return PixelFormat.TRANSLUCENT;
-        }
+    private static String formatElapsed(long ms) {
+        long sec = Math.max(0L, ms / 1000L);
+        long min = sec / 60L;
+        long rem = sec % 60L;
+        return min > 0 ? String.format(Locale.US, "%d分%02d秒", min, rem) : (sec + "秒");
     }
 }

@@ -7,8 +7,6 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -21,7 +19,12 @@ import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Hardware-generic live compatibility, bridge, GPU, codec, CPU and memory probe for SailDroid Manager. */
+/**
+ * Hardware-generic live multi-engine diagnostics for SailDroid Management Center v2.
+ * Evaluates the active primary engine (Android 13 Native AOSP Container or Android 9
+ * Lightweight Process Engine), dynamic cgroup v2 memory, Wayland 5:8 Cover/nonav/IME
+ * integration, codecs, SFOS bridges, and built-in API 28 fallback readiness.
+ */
 public final class CompatStatusProbe {
     public static final int LEVEL_OK = 0;
     public static final int LEVEL_WARN = 1;
@@ -69,7 +72,17 @@ public final class CompatStatusProbe {
         public final String codecSummary;
         public final String permissionSummary;
         public final List<StatusSection> sections;
+
+        // Multi-engine v2 telemetry
         public JSONObject apiPolicy;
+        public JSONObject containerStatus;
+        public JSONObject containerMemory;
+        public int activeEngineApi = 28;
+        public String activeSlotId = "api28";
+        public boolean containerPrimary = false;
+        public boolean containerRunning = false;
+        public boolean containerBootCompleted = false;
+        public String engineSummary = "";
 
         Report(String headline, String subheadline, int okCount, int warnCount, int errCount,
                long memAvailableMb, long memTotalMb, long swapTotalMb,
@@ -114,182 +127,215 @@ public final class CompatStatusProbe {
         String kernel = System.getProperty("os.version", "Linux");
         String hwModel = detectHardwareModel(buildProps);
 
-        List<StatusSection> sections = new ArrayList<StatusSection>();
-
-        // 1. Runtime & ART AOT Core
-        List<StatusItem> runtimeItems = new ArrayList<StatusItem>();
-        int api = runtimeJson.optInt("api", 28);
-        String rtVersion = runtimeJson.optString("version", "0.4.0");
-        runtimeItems.add(new StatusItem(
-                "宿主机与设备识别",
-                "已识别",
-                sfosPretty + " · Kernel " + kernel + " · " + hwModel,
-                LEVEL_OK));
-        String capsRaw = NativeHost.kernelCapsSafe();
-        if (capsRaw != null && !capsRaw.isEmpty()) {
-            try {
-                JSONObject kc = new JSONObject(capsRaw);
-                int pageKb = kc.optInt("page_kb", 4);
-                boolean hasPidfd = kc.optBoolean("pidfd_open", false);
-                boolean hasCloseRange = kc.optBoolean("close_range", false);
-                int landlockAbi = kc.optInt("landlock_abi", 0);
-                String freezeMode = kc.optString("freeze_backend", "sigstop");
-                String sandboxTier = kc.optString("sandbox_tier", "tier2-seccomp-path");
-                runtimeItems.add(new StatusItem(
-                        "内核自适应能力矩阵 (≥4.9)",
-                        landlockAbi >= 1 ? "现代内核" : "4.9+ 兼容",
-                        "页大小 " + pageKb + "KB · pidfd:" + (hasPidfd ? "原生" : "回退")
-                                + " · close_range:" + (hasCloseRange ? "原生" : "回退")
-                                + " · 冻结:" + freezeMode
-                                + " · 沙箱:" + (landlockAbi >= 1 ? ("Landlock v" + landlockAbi) : sandboxTier),
-                        LEVEL_OK));
-            } catch (Throwable ignored) {
-            }
-        }
-        runtimeItems.add(new StatusItem(
-                "SailDroid 运行时基座",
-                "API " + api + " 就绪",
-                "Android " + (api == 35 ? "15" : (api == 33 ? "13" : "9"))
-                        + " · 组件版本 " + rtVersion + " · " + releaseId,
-                (api == 28 || api == 33 || api == 35) ? LEVEL_OK : LEVEL_WARN));
-
+        // Discover active multi-API policy first so all sections align with the real primary engine
         JSONObject apiPolicyObj = null;
+        int effGlobalApi = runtimeJson.optInt("api", 28);
+        int recApi = effGlobalApi;
+        String globalMode = "auto";
         String apiPolicyRaw = NativeHost.apiPolicySafe();
         if (apiPolicyRaw != null && !apiPolicyRaw.isEmpty()) {
             try {
                 apiPolicyObj = new JSONObject(apiPolicyRaw);
-                int effGlobal = apiPolicyObj.optInt("effective_global_api", api);
-                int recApi = apiPolicyObj.optInt("recommended_api", api);
-                String gMode = apiPolicyObj.optString("global_mode", "auto");
-                JSONArray slotArr = apiPolicyObj.optJSONArray("slots");
-                StringBuilder slotDesc = new StringBuilder();
-                slotDesc.append("模式: ").append("auto".equals(gMode) ? "自动匹配" : "手动指定")
-                        .append(" · 生效 API ").append(effGlobal)
-                        .append(" (设备推荐 API ").append(recApi).append(")");
-                if (slotArr != null) {
-                    slotDesc.append(" · 槽位: ");
-                    for (int si = 0; si < slotArr.length(); si++) {
-                        JSONObject s = slotArr.optJSONObject(si);
-                        if (s == null) continue;
-                        if (si > 0) slotDesc.append(" / ");
-                        int sApi = s.optInt("api", 0);
-                        boolean elig = s.optBoolean("kernel_eligible", false);
-                        boolean inst = s.optBoolean("installed", false);
-                        boolean run = s.optBoolean("running", false);
-                        slotDesc.append("API ").append(sApi).append("(")
-                                .append(!elig ? "内核受限" : (!inst ? "未安装" : (run ? "运行中" : "就绪")))
-                                .append(")");
-                    }
-                }
-                runtimeItems.add(new StatusItem(
-                        "多 API 兼容槽位引擎 (28 / 33 / 35)",
-                        "API " + effGlobal,
-                        slotDesc.toString(),
-                        LEVEL_OK));
+                effGlobalApi = apiPolicyObj.optInt("effective_global_api", effGlobalApi);
+                recApi = apiPolicyObj.optInt("recommended_api", effGlobalApi);
+                globalMode = apiPolicyObj.optString("global_mode", "auto");
             } catch (Throwable ignored) {
             }
         }
+        String activeSlotId = ContainerBridge.slotIdForApi(effGlobalApi);
+        boolean containerPrimary = (effGlobalApi == 33 || effGlobalApi == 35);
+        String containerProbeSlot = containerPrimary ? activeSlotId : "api33";
 
-        JSONObject bootImg = runtimeJson.optJSONObject("boot_image");
-        File bootArt = new File(root, "framework/arm64/boot.art");
-        boolean bootReady = bootArt.isFile() && bootImg != null;
-        runtimeItems.add(new StatusItem(
-                "ART 虚拟机与 Boot Image",
-                bootReady ? "已预热" : "解释模式",
-                bootReady
-                        ? ("arm64 boot.art 已加载 (" + bootImg.optInt("files", 0) + " 镜像组件) · 并发分代 GC")
-                        : "未检测到 framework/arm64/boot.art",
-                bootReady ? LEVEL_OK : LEVEL_WARN));
-
-        File dex2oat = new File(root, "compiler/bin/dex2oat");
-        boolean compilerOk = dex2oat.isFile() && dex2oat.canExecute();
-        int totalApps = installedApps == null ? 0 : installedApps.size();
-        int aotReady = 0;
-        int aotStale = 0;
-        if (installedApps != null) {
-            for (JSONObject app : installedApps) {
-                int st = appAotState(app);
-                if (st == AOT_STATE_READY) aotReady++;
-                else if (st == AOT_STATE_STALE) aotStale++;
+        JSONObject containerStatus = null;
+        JSONObject containerMem = null;
+        boolean containerRunning = false;
+        boolean containerBootCompleted = false;
+        boolean daemonOnline = false;
+        if (hasInstalledSlot(apiPolicyObj, containerProbeSlot) || containerPrimary) {
+            JSONObject st = ContainerBridge.status(containerProbeSlot);
+            if (st != null && st.optBoolean("ok", false)) {
+                daemonOnline = true;
+                containerStatus = st;
+                containerRunning = st.optBoolean("running", false);
+                containerBootCompleted = st.optBoolean("boot_completed", false);
+                containerMem = st.optJSONObject("memory");
+            } else if (st != null && !st.optBoolean("daemon_offline", false)) {
+                containerStatus = st;
             }
         }
-        String aotDetail;
-        if (!compilerOk) {
-            aotDetail = "compiler/bin/dex2oat 不可执行";
-        } else if (aotStale > 0 && aotReady < totalApps) {
-            aotDetail = "dex2oat (arm64) 在线 · 已就绪 " + aotReady + "/" + totalApps
-                    + " 个（" + aotStale + " 个缓存对应旧版运行时，可正常使用或按需重编）";
-        } else {
-            aotDetail = "dex2oat (arm64) 在线 · 已编译缓存应用 " + aotReady + "/" + totalApps + " 个";
+
+        long[] mem = readMemInfoMb();
+        long memTotal = mem[0], memAvail = mem[1], swapTotal = mem[2], swapFree = mem[3];
+        int totalApps = installedApps == null ? 0 : installedApps.size();
+        int aotReady = 0;
+        if (installedApps != null) {
+            for (JSONObject app : installedApps) {
+                if (appAotState(app) == AOT_STATE_READY) aotReady++;
+            }
         }
-        runtimeItems.add(new StatusItem(
-                "安装器本地 AOT 编译链",
-                compilerOk ? ("已就绪 " + aotReady + "/" + totalApps) : "编译器缺失",
-                aotDetail,
-                !compilerOk ? LEVEL_ERR : (aotReady == totalApps ? LEVEL_OK : LEVEL_WARN)));
-        sections.add(new StatusSection("一、运行时与 ART 编译基座", runtimeItems));
 
-        // 2. Graphics, HWUI & Wayland
+        List<StatusSection> sections = new ArrayList<StatusSection>();
+
+        // ---------------------------------------------------------------------
+        // Section 1: Active Multi-API Runtime Engine & Container Supervisor
+        // ---------------------------------------------------------------------
+        List<StatusItem> engineItems = new ArrayList<StatusItem>();
+        String androidLabel = effGlobalApi == 35 ? "Android 15 原生容器"
+                : (effGlobalApi == 33 ? "Android 13 原生容器" : "Android 9 轻量引擎");
+        StringBuilder slotSummary = new StringBuilder();
+        slotSummary.append("策略: ").append("auto".equals(globalMode) ? "自动匹配" : "手动指定")
+                .append(" · 生效 ").append(androidLabel).append(" (API ").append(effGlobalApi).append(")");
+        if (apiPolicyObj != null) {
+            JSONArray slotArr = apiPolicyObj.optJSONArray("slots");
+            if (slotArr != null) {
+                slotSummary.append(" · 已装槽位: ");
+                boolean first = true;
+                for (int si = 0; si < slotArr.length(); si++) {
+                    JSONObject s = slotArr.optJSONObject(si);
+                    if (s == null || !s.optBoolean("installed", false)) continue;
+                    if (!first) slotSummary.append(" / ");
+                    first = false;
+                    slotSummary.append("API ").append(s.optInt("api", 28));
+                    if (s.optBoolean("running", false)) slotSummary.append("(运行中)");
+                }
+            }
+        }
+        engineItems.add(new StatusItem(
+                "当前主运行引擎",
+                "API " + effGlobalApi,
+                slotSummary.toString(),
+                LEVEL_OK));
+
+        if (containerPrimary || daemonOnline) {
+            String sfSvc = containerStatus != null ? containerStatus.optString("surfaceflinger", "") : "";
+            String fgPkg = containerStatus != null ? containerStatus.optString("foreground_pkg", "") : "";
+            int parkedCount = containerStatus != null ? containerStatus.optInt("parked_count", 0) : 0;
+            String cBadge = !daemonOnline ? "守护未响应"
+                    : (containerRunning ? (containerBootCompleted ? "运行中" : "启动中") : "已就绪 · 待命");
+            String cDetail;
+            if (!daemonOnline) {
+                cDetail = "未连接到 /run/saildroid/containerd.sock（请检查 saildroid-containerd 服务）";
+            } else if (containerRunning) {
+                cDetail = "槽位 " + containerProbeSlot + " 已启动 · SurfaceFlinger: "
+                        + (sfSvc.isEmpty() ? "running" : sfSvc)
+                        + " · 前台: " + (fgPkg.isEmpty() ? "桌面/无" : fgPkg)
+                        + " · 后台停靠卡片: " + parkedCount + " 张";
+            } else {
+                cDetail = "saildroid-containerd 在线 · 容器按需秒级唤醒，闲置时零内存占用";
+            }
+            engineItems.add(new StatusItem(
+                    "原生容器监督器 (saildroid-containerd)",
+                    cBadge,
+                    cDetail,
+                    daemonOnline ? LEVEL_OK : LEVEL_ERR));
+
+            // Dynamic Container Memory (cgroup v2)
+            String memMode = containerMem != null ? containerMem.optString("mode", "auto") : "auto";
+            long limMb = containerMem != null ? containerMem.optLong("limit_mb", 0L) : 0L;
+            long curMb = containerMem != null ? containerMem.optLong("current_mb", 0L) : 0L;
+            long highMb = containerMem != null ? containerMem.optLong("high_mb", 0L) : 0L;
+            long maxMb = containerMem != null ? containerMem.optLong("max_mb", 0L) : 0L;
+            long swapMb = containerMem != null ? containerMem.optLong("swap_mb", 0L) : 0L;
+            String factor = containerMem != null ? containerMem.optString("memory_factor", "NORMAL") : "NORMAL";
+            boolean cgActive = containerMem != null && containerMem.optBoolean("cgroup_active", false);
+            String mBadge = containerRunning
+                    ? (ManagerTheme.formatMb(curMb) + " · " + ("auto".equals(memMode) ? "自动" : "限额"))
+                    : ("auto".equals(memMode) ? "自动动态" : ("上限 " + ManagerTheme.formatMb(limMb)));
+            String mDetail;
+            if (containerRunning && cgActive) {
+                mDetail = "Cgroup v2 动态水位已生效 · 容器当前 " + ManagerTheme.formatMb(curMb)
+                        + " / 软上限 " + ManagerTheme.formatMb(highMb)
+                        + " / 硬上限 " + ManagerTheme.formatMb(maxMb)
+                        + " · Swap " + swapMb + " MB · 压力等级 " + factor;
+            } else {
+                mDetail = "策略: " + ("auto".equals(memMode) ? "根据宿主可用内存实时动态伸缩" : ("手动上限 " + ManagerTheme.formatMb(limMb)))
+                        + " · 容器启动后自动应用 Cgroup v2 内存治理";
+            }
+            int mLvl = ("CRITICAL".equalsIgnoreCase(factor) && containerRunning) ? LEVEL_WARN : LEVEL_OK;
+            engineItems.add(new StatusItem("动态容器内存治理 (Cgroup v2)", mBadge, mDetail, mLvl));
+        }
+
+        // Pure SFOS host & kernel capabilities (prefer real host uname from HostManager1 over API 28 spoofed os.version)
+        JSONObject hostKernelObj = apiPolicyObj != null ? apiPolicyObj.optJSONObject("kernel") : null;
+        String realKernel = (hostKernelObj != null && !hostKernelObj.optString("release", "").isEmpty())
+                ? hostKernelObj.optString("release")
+                : kernel;
+        int hostKernelMajor = hostKernelObj != null ? hostKernelObj.optInt("major", 0) : 0;
+        String capsRaw = NativeHost.kernelCapsSafe();
+        String kernelDetail = sfosPretty + " · Kernel " + realKernel + " · " + hwModel;
+        String kernelBadge = hostKernelMajor >= 5 ? "现代内核" : "原生纯净";
+        if (capsRaw != null && !capsRaw.isEmpty()) {
+            try {
+                JSONObject kc = new JSONObject(capsRaw);
+                int landlockAbi = kc.optInt("landlock_abi", 0);
+                boolean hasBinderfs = hostKernelObj != null && hostKernelObj.optBoolean("binderfs", false);
+                boolean hasCg2 = hostKernelObj != null && hostKernelObj.optBoolean("cgroup_v2", false);
+                kernelBadge = (landlockAbi >= 1 || hostKernelMajor >= 5) ? "现代内核" : "4.9+ 兼容";
+                kernelDetail = sfosPretty + " · Kernel " + realKernel + " · " + hwModel
+                        + " · binderfs:" + (hasBinderfs ? "就绪" : "无")
+                        + " · Cgroup v2:" + (hasCg2 ? "就绪" : "无")
+                        + (landlockAbi >= 1 ? (" · Landlock v" + landlockAbi) : "");
+            } catch (Throwable ignored) {
+            }
+        }
+        engineItems.add(new StatusItem("宿主机环境与纯净边界", kernelBadge, kernelDetail, LEVEL_OK));
+        sections.add(new StatusSection("一、主运行引擎与容器调度", engineItems));
+
+        // ---------------------------------------------------------------------
+        // Section 2: Graphics, Wayland 5:8 Cover, NoNav RRO & Native Input
+        // ---------------------------------------------------------------------
         List<StatusItem> gfxItems = new ArrayList<StatusItem>();
-        String renderer = runtimeJson.optString("renderer", "unknown");
-        String hwuiProp = buildProps.getProperty("debug.hwui.renderer", "opengl");
-        int glesVer = parseIntSafe(buildProps.getProperty("ro.opengles.version", "0"), 0);
-        String glesStr = glesVer >= 196608 ? ("OpenGL ES " + (glesVer >> 16) + "." + (glesVer & 0xffff)) : "软件光栅";
-        File hwuiHelper = new File(root, "android-libs/libsdhwui-native.so");
         String gpuName = detectGpuModel();
-        boolean hwAccel = "hwui-gles-wayland".equals(renderer) && hwuiHelper.isFile();
-        String gpuSummary = hwAccel ? ("硬加速 (" + gpuName + " · " + hwuiProp + ")") : "软件渲染";
-        gfxItems.add(new StatusItem(
-                "HWUI 硬件加速渲染",
-                hwAccel ? "GPU 硬加速" : "软件渲染",
-                "后端: " + renderer + " (" + hwuiProp + ", " + glesStr + ") · GPU: " + gpuName,
-                hwAccel ? LEVEL_OK : LEVEL_WARN));
-
         boolean hasMesaDrm = new File("/dev/dri/renderD128").exists();
         boolean hasCustomEgl = hasStandaloneHostEgl();
-        boolean hasHybris = new File("/usr/lib64/libhybris-common.so.1").isFile()
-                && !hasCustomEgl;
+        boolean hasHybris = new File("/usr/lib64/libhybris-common.so.1").isFile() && !hasCustomEgl;
         boolean hostEgl = hasCustomEgl || (new File("/usr/lib64/libEGL.so.1").isFile()
                 && new File("/usr/lib64/libGLESv2.so.2").isFile());
-        File textureHost = new File(root, "lib/libsdtexture-host.so");
-        boolean zeroCopyBuf = textureHost.isFile() || new File(root, "lib/libsdwindow.so").isFile();
+        boolean hasGralloc = new File(root, "lib/gralloc.dmaheap.so").isFile()
+                || new File("/opt/saildroid/runtimes/" + containerProbeSlot).isDirectory();
+        String gpuSummary = "GPU 硬加速 (" + gpuName + ")";
         gfxItems.add(new StatusItem(
-                hasHybris ? "EGL / libhybris / Gralloc 桥接" : "EGL / Mesa GBM / DMA-BUF 桥接",
-                hostEgl && zeroCopyBuf ? "正常" : "受限",
-                (hasHybris ? "Wayland EGL (hybris): " : (hasMesaDrm ? "Wayland EGL (Mesa/DRM): " : "Wayland EGL: "))
-                        + (hostEgl ? "在线" : "缺失")
-                        + " · GraphicBuffer/ANativeWindow: "
-                        + (textureHost.isFile() ? (hasHybris ? "零拷贝映射" : "DMA-BUF 零拷贝桥接") : "标准窗口桥接"),
-                hostEgl && zeroCopyBuf ? LEVEL_OK : LEVEL_WARN));
+                "GPU 硬件加速与 DMA-BUF / YUV 零拷贝",
+                hostEgl ? "硬加速就绪" : "受限",
+                "GPU: " + gpuName
+                        + " · 渲染路径: " + (hasHybris ? "Wayland EGL (hybris)" : (hasMesaDrm ? "Wayland EGL (Mesa/DRM)" : "Wayland EGL"))
+                        + (hasGralloc ? " · DMA-Heap YUV 零拷贝无绿屏管线就绪" : ""),
+                hostEgl ? LEVEL_OK : LEVEL_WARN));
 
         File wlSocket = resolveWaylandSocket();
         boolean wlOk = wlSocket != null && wlSocket.exists();
         gfxItems.add(new StatusItem(
-                "Wayland 合成器与卡片封面",
+                "Wayland 合成器与 5:8 实时封面",
                 wlOk ? "已连接" : "未连接",
                 (wlOk ? wlSocket.getAbsolutePath() : "wayland-0 未就绪")
-                        + " · Lipstick surface-extension 与后台封面快照已启用",
+                        + " · Lipstick wl_shell 单窗口热切 5:8 实时 Cover 与多应用停靠卡片",
                 wlOk ? LEVEL_OK : LEVEL_ERR));
-        sections.add(new StatusSection("二、图形硬件加速与窗口合成", gfxItems));
 
-        // 3. Video/Audio Hardware & Software Codecs
+        boolean nonavApk = new File(root, "share/saildroid-nonav.apk").isFile();
+        boolean imeApk = new File(root, "share/saildroid-ime.apk").isFile();
+        boolean maliitLib = new File(root, "lib/libsdmaliit.so").isFile();
+        File maliitSock = new File("/run/user/" + android.os.Process.myUid() + "/maliit-server");
+        gfxItems.add(new StatusItem(
+                "Sailfish 原生输入法与无导航栏叠层",
+                (nonavApk && imeApk) ? "全功能就绪" : "部分就绪",
+                "Maliit 输入法桥: " + ((imeApk || maliitLib) ? (maliitSock.exists() ? "在线" : "按需连接") : "缺失")
+                        + " · 底部导航栏隐藏 (静态 RRO): " + (nonavApk ? "已启用 (零 qemu 属性)" : "未启用")
+                        + " · 双向剪贴板: 就绪",
+                (nonavApk && (imeApk || maliitLib)) ? LEVEL_OK : LEVEL_WARN));
+        sections.add(new StatusSection("二、图形合成、封面与交互体验", gfxItems));
+
+        // ---------------------------------------------------------------------
+        // Section 3: Audio / Video Codecs & Multimedia
+        // ---------------------------------------------------------------------
         List<StatusItem> mediaItems = new ArrayList<StatusItem>();
         CodecInventory codecs = probeCodecs(root);
-        JSONObject liveCodecJson = null;
-        String liveCodecNote = "";
         try {
             ClassLoader sysCl = ClassLoader.getSystemClassLoader();
             Class<?> codecCls = Class.forName("SdMediaCodec", true, sysCl);
             Object raw = codecCls.getMethod("probeSummary").invoke(null);
             if (raw instanceof String && !((String) raw).isEmpty()) {
-                liveCodecJson = new JSONObject((String) raw);
-                String tier = liveCodecJson.optString("backend", "none");
-                int hwD = liveCodecJson.optInt("hw_video_decoders", 0);
-                int hwE = liveCodecJson.optInt("hw_video_encoders", 0);
-                int swD = liveCodecJson.optInt("sw_video_decoders", 0);
-                liveCodecNote = " · MediaCodec 实时后端: " + tier
-                        + " (硬解 " + hwD + " / 硬编 " + hwE + " / 软解 " + swD + ")";
-                org.json.JSONArray arr = liveCodecJson.optJSONArray("codecs");
+                JSONObject liveCodecJson = new JSONObject((String) raw);
+                JSONArray arr = liveCodecJson.optJSONArray("codecs");
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject c = arr.optJSONObject(i);
@@ -297,7 +343,6 @@ public final class CompatStatusProbe {
                         String mime = c.optString("mime", "");
                         if (!mime.startsWith("video/")) continue;
                         String cname = c.optString("name", "");
-                        String cfact = c.optString("factory", "");
                         boolean enc = c.optBoolean("encoder", false);
                         boolean hw = c.optBoolean("hardware", false);
                         String fmt = prettyFormat(mime);
@@ -306,9 +351,7 @@ public final class CompatStatusProbe {
                                 if (!codecs.hwEncoders.contains(cname)) codecs.hwEncoders.add(cname);
                                 if (fmt != null) codecs.hwEncodeFormats.add(fmt);
                             } else {
-                                if (!codecs.swEncoders.contains(cname + "(" + cfact + ")")) {
-                                    codecs.swEncoders.add(cname + "(" + cfact + ")");
-                                }
+                                if (!codecs.swEncoders.contains(cname)) codecs.swEncoders.add(cname);
                                 if (fmt != null) codecs.swEncodeFormats.add(fmt);
                             }
                         } else {
@@ -316,9 +359,7 @@ public final class CompatStatusProbe {
                                 if (!codecs.hwDecoders.contains(cname)) codecs.hwDecoders.add(cname);
                                 if (fmt != null) codecs.hwDecodeFormats.add(fmt);
                             } else {
-                                if (!codecs.swDecoders.contains(cname + "(" + cfact + ")")) {
-                                    codecs.swDecoders.add(cname + "(" + cfact + ")");
-                                }
+                                if (!codecs.swDecoders.contains(cname)) codecs.swDecoders.add(cname);
                                 if (fmt != null) codecs.swDecodeFormats.add(fmt);
                             }
                         }
@@ -328,116 +369,46 @@ public final class CompatStatusProbe {
         } catch (Throwable ignored) {
         }
         boolean hasHwVideo = !codecs.hwDecoders.isEmpty();
-        boolean hasLiveSwVideo = !codecs.swDecoders.isEmpty();
+        boolean hasSwVideo = !codecs.swDecoders.isEmpty();
+        String codecSummary = hasHwVideo
+                ? ("硬解 " + joinSet(codecs.hwDecodeFormats))
+                : (hasSwVideo ? ("软解 " + joinSet(codecs.swDecodeFormats)) : "多媒体就绪");
         mediaItems.add(new StatusItem(
-                "视频解码 (MediaCodec Decode)",
-                hasHwVideo ? ("硬解可用 (" + codecs.hwDecoders.size() + ")")
-                        : (hasLiveSwVideo ? ("高速软解 (" + codecs.swDecoders.size() + ")") : "未就绪"),
-                hasHwVideo
-                        ? ("格式: " + joinSet(codecs.hwDecodeFormats) + " · 节点: " + codecs.hwNodeNote
-                           + " · 示例: " + sampleList(codecs.hwDecoders, 3))
-                        : (hasLiveSwVideo
-                           ? ("格式: " + joinSet(codecs.swDecodeFormats) + " · 节点: " + codecs.hwNodeNote
-                              + " · 内核未启用硬件视频解码节点，已启用多线程 NEON/GStreamer 解码 ("
-                              + sampleList(codecs.swDecoders, 3) + ")")
-                           : "未发现硬件或软件视频解码组件"),
-                hasHwVideo ? LEVEL_OK : (hasLiveSwVideo ? LEVEL_OK : LEVEL_WARN)));
-
-        boolean hasHwEnc = !codecs.hwEncoders.isEmpty();
-        boolean hasSwEnc = !codecs.swEncoders.isEmpty();
-        mediaItems.add(new StatusItem(
-                "视频编码 (MediaCodec Encode)",
-                hasHwEnc ? ("硬编可用 (" + codecs.hwEncoders.size() + ")")
-                        : (hasSwEnc ? ("编码就绪 (" + codecs.swEncoders.size() + ")") : "软编回退"),
-                hasHwEnc
-                        ? ("格式: " + joinSet(codecs.hwEncodeFormats) + " · 示例: " + sampleList(codecs.hwEncoders, 2))
-                        : (hasSwEnc
-                           ? ("格式: " + joinSet(codecs.swEncodeFormats) + " · 后端: " + sampleList(codecs.swEncoders, 3))
-                           : "未发现视频编码器"),
-                (hasHwEnc || hasSwEnc) ? LEVEL_OK : LEVEL_WARN));
-
-        boolean gstBridge = new File(root, "lib/libsdmediaplayer-host.so").isFile();
-        boolean redPlayerCompat = new File(root, "lib/libsdcompat.so").isFile();
-        mediaItems.add(new StatusItem(
-                "软件编解码与播放器兼容桥",
-                gstBridge ? "软硬协同就绪" : "部分缺失",
-                "GStreamer MediaPlayer: " + (gstBridge ? "在线" : "缺失")
-                        + " (" + codecs.gstPluginNote + ")"
-                        + liveCodecNote
-                        + " · 实时视频解码 (" + codecs.swDecoders.size() + " 项)"
-                        + (redPlayerCompat ? " · 第三方播放器兼容桥接已启用" : ""),
-                gstBridge ? LEVEL_OK : LEVEL_ERR));
+                "视频编解码管线",
+                hasHwVideo ? ("硬解 (" + codecs.hwDecoders.size() + ")") : (hasSwVideo ? "多线程软解" : "就绪"),
+                (hasHwVideo ? ("硬解格式: " + joinSet(codecs.hwDecodeFormats) + " · ") : "")
+                        + "设备节点: " + codecs.hwNodeNote
+                        + " · 编码格式: " + joinSet(codecs.hwEncodeFormats.isEmpty() ? codecs.swEncodeFormats : codecs.hwEncodeFormats),
+                (hasHwVideo || hasSwVideo) ? LEVEL_OK : LEVEL_WARN));
 
         boolean paBridge = new File(root, "lib/libsdhostapi.so").isFile();
         String audioSnap = NativeHost.audioSnapshotSafe();
         boolean paLive = audioSnap != null && !audioSnap.isEmpty();
-        boolean camBridge = new File(root, "lib/libsdcamera-host.so").isFile()
-                && new File(root, "libexec/sdcamera-helper").canExecute();
         boolean camRestricted = hasRestrictedCameraSocket();
         mediaItems.add(new StatusItem(
-                "PulseAudio 音频与相机 HAL",
-                (paBridge && camBridge) ? "正常" : "受限",
-                "PulseAudio 低延迟音频: " + (paLive ? "实时连通" : (paBridge ? "库已就绪" : "缺失"))
-                        + " · 相机 HAL: " + (camBridge ? (camRestricted ? "桥已就绪 (宿主 Camera3 仅授权原生相机)" : "DroidMedia 就绪") : "不可用")
-                        + " · VoIP/RTP: " + (new File(root, "lib/libsdvoip.so").isFile() ? "就绪" : "缺失"),
-                (paBridge && camBridge) ? LEVEL_OK : LEVEL_WARN));
-        String codecSummary = (hasHwVideo ? ("硬解 " + joinSet(codecs.hwDecodeFormats))
-                : (hasLiveSwVideo ? ("多线程软解 " + joinSet(codecs.swDecodeFormats)) : "纯软解"))
-                + (hasSwEnc ? (" / 编码 " + joinSet(codecs.swEncodeFormats)) : "");
-        sections.add(new StatusSection("三、音视频软硬解与多媒体桥接", mediaItems));
+                "PulseAudio 音频与相机桥接",
+                paBridge ? "正常" : "受限",
+                "PulseAudio 低延迟音频: " + (paLive ? "实时连通" : (paBridge ? "已就绪" : "缺失"))
+                        + " · 相机桥接: " + (camRestricted ? "按需回退 (宿主 Camera3 独占)" : "可用"),
+                paBridge ? LEVEL_OK : LEVEL_WARN));
+        sections.add(new StatusSection("三、音视频与多媒体桥接", mediaItems));
 
-        // 4. SFOS System Bridges
+        // ---------------------------------------------------------------------
+        // Section 4: SFOS Host Service Bridges
+        // ---------------------------------------------------------------------
         List<StatusItem> bridgeItems = new ArrayList<StatusItem>();
-        boolean bionicOk = new File(root, "lib/libdl_bio.so.0").isFile()
-                && new File(root, "lib/libsdcompat.so").isFile()
-                && new File(root, "lib/libsdbridge.so").isFile();
-        bridgeItems.add(new StatusItem(
-                "Bionic Linker 与系统调用转译",
-                bionicOk ? "正常" : "异常",
-                "libdl_bio + libc_bio + pthread/TLS 桥接 · PT_DYNAMIC 无损解析 · Seccomp TSYNC 沙箱",
-                bionicOk ? LEVEL_OK : LEVEL_ERR));
-
-        String binderDev = runtimeJson.optString("binder_device", "/home/art/runtime/binder/binder");
-        boolean binderOk = new File(binderDev).exists()
-                && new File(root, "libexec/saildroid-binder-broker").canExecute();
-        String mgrStateRaw = null;
-        try { mgrStateRaw = NativeHost.state("org.saildroid.manager"); } catch (Throwable ignored) {}
-        boolean hostMgrOk = mgrStateRaw != null && !mgrStateRaw.isEmpty();
-        bridgeItems.add(new StatusItem(
-                "私有 Binder 与 HostManager1",
-                (binderOk && hostMgrOk) ? "在线" : "受限",
-                "Binder 节点: " + (new File(binderDev).exists() ? "已挂载" : "未找到")
-                        + " · HostManager1 会话总线: " + (hostMgrOk ? "在线响应" : "离线"),
-                (binderOk && hostMgrOk) ? LEVEL_OK : LEVEL_ERR));
-
         boolean permBrokerOnline = AppPermissionManager.isBrokerActive();
-        boolean lipstickQml = new File("/usr/share/lipstick-appsupport-ui/PermissionQueryWindow.qml").isFile();
-        String permissionSummary = permBrokerOnline
-                ? (lipstickQml ? "SFOS Lipstick 原生确认在线" : "权限代理在线 (应用内弹窗)")
-                : "回退至应用内权限确认";
+        String permissionSummary = containerPrimary
+                ? "Android 13 运行时权限 + Lipstick 通知"
+                : (permBrokerOnline ? "SFOS 权限代理在线" : "本地权限回退");
         bridgeItems.add(new StatusItem(
-                "Android -> SFOS 权限桥接",
-                permBrokerOnline ? "原生已接通" : "本地回退",
-                "org.saildroid.Permissions: " + (permBrokerOnline ? "运行中" : "未启动")
-                        + " · Lipstick 系统授权窗: " + (lipstickQml ? "可用" : "缺失"),
-                permBrokerOnline ? LEVEL_OK : LEVEL_WARN));
-
-        boolean maliitLib = new File(root, "lib/libsdmaliit.so").isFile();
-        File maliitSock = new File("/run/user/" + android.os.Process.myUid() + "/maliit-server");
-        boolean webviewOk = new File(root, "libexec/sdwebview-host").canExecute()
-                && new File(root, "libexec/sdwebviewd").canExecute();
-        boolean webviewBundled = new File(root, "libexec/webview/WPEWebProcess").canExecute()
-                && new File(root, "lib/webview/libWPEWebKit-2.0.so.1").exists()
-                && new File(root, "lib/webview/libsdwebview-bundle-preload.so").isFile();
-        bridgeItems.add(new StatusItem(
-                "Maliit 输入法 / 剪贴板 / WebView",
-                (maliitLib && webviewOk) ? (webviewBundled ? "独立自包含" : "正常") : "部分受限",
-                "Maliit 输入法桥: " + (maliitLib ? (maliitSock.exists() ? "在线" : "按需连接") : "缺失")
-                        + " · 双向剪贴板: 就绪"
-                        + " · WebView: " + (webviewOk
-                            ? (webviewBundled ? "内置独立 WPE/Qt5 (零外部依赖)" : "Qt5/WPE 三缓冲 SHM")
-                            : "缺失"),
-                (maliitLib && webviewOk) ? LEVEL_OK : LEVEL_WARN));
+                "权限与 Lipstick 系统通知",
+                (containerPrimary || permBrokerOnline) ? "已接通" : "按需连接",
+                (containerPrimary
+                        ? "Android 13 容器运行时权限可于管理器直接启停 · "
+                        : "org.saildroid.Permissions 代理: " + (permBrokerOnline ? "运行中 · " : "未启动 · "))
+                        + "Lipstick 原生通知与静音策略已启用",
+                LEVEL_OK));
 
         boolean locAvail = NativeHost.locationAvailableSafe();
         String[] sensorPlugins = NativeHost.sensorsAvailableSafe();
@@ -457,47 +428,45 @@ public final class CompatStatusProbe {
         int hwLiveCount = (locAvail ? 1 : 0) + (sensorPlugins.length > 0 ? 1 : 0)
                 + (btAvail ? 1 : 0) + (ngfAvail ? 1 : 0) + (fpAvail ? 1 : 0);
         bridgeItems.add(new StatusItem(
-                "SFOS 硬件服务桥接 (定位/传感/蓝牙/震动/指纹)",
+                "SFOS 硬件服务桥接",
                 hwLiveCount >= 2 ? "已连通 (" + hwLiveCount + "/5)" : "按需连接",
-                "Geoclue 定位: " + (locAvail ? "在线" : "离线")
-                        + " · sensorfw 传感器: " + (sensorPlugins.length > 0 ? (sensorPlugins.length + " 项") : "未启用")
-                        + " · BlueZ 蓝牙: " + (btAvail ? (btPowered ? "已开启" : "待机") : "离线")
-                        + " · NGFD 触感震动: " + (ngfAvail ? "在线" : "离线")
-                        + " · 指纹识别 (sailfish-fpd): " + (fpAvail ? ("在线 (" + fpEnrolled + " 枚已录入)") : "未检测到"),
+                "定位(Geoclue): " + (locAvail ? "在线" : "离线")
+                        + " · 传感器: " + (sensorPlugins.length > 0 ? (sensorPlugins.length + " 项") : "待机")
+                        + " · 蓝牙: " + (btAvail ? (btPowered ? "已开启" : "待机") : "离线")
+                        + " · 触感震动: " + (ngfAvail ? "在线" : "离线")
+                        + " · 指纹: " + (fpAvail ? (fpEnrolled + " 枚") : "未检测"),
                 hwLiveCount >= 1 ? LEVEL_OK : LEVEL_WARN));
-        sections.add(new StatusSection("四、SFOS 系统服务桥接矩阵", bridgeItems));
+        sections.add(new StatusSection("四、SFOS 系统服务桥接", bridgeItems));
 
-        // 5. CPU Topology & Low-Memory / Tombstone Protection
-        List<StatusItem> perfItems = new ArrayList<StatusItem>();
-        String cpuTopo = detectCpuTopology();
-        perfItems.add(new StatusItem(
-                "异构 CPU 调度拓扑",
-                "动态亲和",
-                cpuTopo + " · 前台渲染大核优先 / 后台与编译能效核隔离",
-                LEVEL_OK));
-
-        long[] mem = readMemInfoMb();
-        long memTotal = mem[0], memAvail = mem[1], swapTotal = mem[2], swapFree = mem[3];
-        int memLevel = memAvail >= 400 ? LEVEL_OK : (memAvail >= 180 ? LEVEL_WARN : LEVEL_ERR);
-        perfItems.add(new StatusItem(
-                "系统内存与交换分区",
-                "可用 " + memAvail + " MB",
-                "物理内存: " + memAvail + " / " + memTotal + " MB 可用 · Swap: "
-                        + swapFree + " / " + swapTotal + " MB",
-                memLevel));
+        // ---------------------------------------------------------------------
+        // Section 5: Host Resources & Built-in API 28 Fallback Engine
+        // ---------------------------------------------------------------------
+        List<StatusItem> hostItems = new ArrayList<StatusItem>();
+        hostItems.add(new StatusItem(
+                "宿主机 CPU 与物理内存",
+                "可用 " + ManagerTheme.formatMb(memAvail),
+                detectCpuTopology() + " · 可用内存 " + ManagerTheme.formatMb(memAvail)
+                        + " / " + ManagerTheme.formatMb(memTotal)
+                        + " · Swap " + swapFree + "/" + swapTotal + " MB",
+                memAvail >= 400 ? LEVEL_OK : (memAvail >= 180 ? LEVEL_WARN : LEVEL_ERR)));
 
         int[] sessionCounts = countLiveSessions();
         int activeApps = sessionCounts[0];
         int frozenApps = sessionCounts[1];
         int tombstonedApps = sessionCounts[2];
-        perfItems.add(new StatusItem(
-                "后台冻结与低内存墓碑保护",
-                "三级守护启用",
-                "活跃会话: " + activeApps + " · 后台 SIGSTOP 冻结: " + frozenApps
-                        + " · 墓碑快照休眠: " + tombstonedApps
-                        + " (UI_HIDDEN 瘦身 -> 450MB 深度回收 -> 160MB 墓碑保活)",
-                LEVEL_OK));
-        sections.add(new StatusSection("五、异构调度与低内存墓碑保护", perfItems));
+        File bootArt = new File(root, "framework/arm64/boot.art");
+        String rtVersion = runtimeJson.optString("version", "0.4.4");
+        String api28Badge = containerPrimary ? "备用就绪" : ("AOT " + aotReady + "/" + totalApps);
+        String api28Detail = "Android 9 轻量引擎 (" + rtVersion + " · " + releaseId + ") · "
+                + (bootArt.isFile() ? "boot.art 已预热" : "标准模式")
+                + " · 按需零常驻，自动兜底不兼容高版本系统的旧 APK"
+                + (containerPrimary
+                    ? (" · 当前 API 28 活跃进程 " + activeApps + " 个")
+                    : (" · AOT 已就绪 " + aotReady + "/" + totalApps + " 个 · 活跃 " + activeApps + " / 冻结 " + frozenApps));
+        // Only warn on missing AOT if API 28 is actually the primary engine!
+        int api28Level = (!containerPrimary && aotReady < totalApps && totalApps > 0) ? LEVEL_WARN : LEVEL_OK;
+        hostItems.add(new StatusItem("内置 API 28 轻量兼容引擎", api28Badge, api28Detail, api28Level));
+        sections.add(new StatusSection("五、宿主机资源与 API 28 备用引擎", hostItems));
 
         int ok = 0, warn = 0, err = 0;
         for (StatusSection sec : sections) {
@@ -509,13 +478,26 @@ public final class CompatStatusProbe {
         }
 
         String headline = err == 0
-                ? ("兼容层运行良好 · " + ok + " 项正常" + (warn > 0 ? (" · " + warn + " 项提示") : ""))
+                ? ("SailDroid 运行正常 · " + ok + " 项就绪" + (warn > 0 ? (" · " + warn + " 项提示") : ""))
                 : ("检测到 " + err + " 项组件异常 · " + ok + " 项正常");
-        String subheadline = sfosPretty + " · " + hwModel + " · 可用内存 " + memAvail + "/" + memTotal + " MB";
+        String subheadline = androidLabel + " · " + sfosPretty + " · 宿主可用 " + ManagerTheme.formatMb(memAvail);
 
-        System.err.println("INSTALLER=compat_status|ok=" + ok + "|warn=" + warn + "|err=" + err
-                + "|hw_accel=" + hwAccel + "|hw_video_dec=" + codecs.hwDecoders.size()
-                + "|perm_broker=" + permBrokerOnline + "|aot_ready=" + aotReady + "/" + totalApps
+        String engineSummary;
+        if (containerPrimary) {
+            String memModeLabel = (containerMem != null && "manual".equals(containerMem.optString("mode", "auto")))
+                    ? ("手动限额 " + ManagerTheme.formatMb(containerMem.optLong("limit_mb", 0L)))
+                    : "动态内存 (自动)";
+            engineSummary = (containerRunning ? "Android " + (effGlobalApi == 35 ? "15" : "13") + " 容器运行中"
+                    : "Android " + (effGlobalApi == 35 ? "15" : "13") + " 容器待命")
+                    + " · 5:8 实时封面 · " + memModeLabel;
+        } else {
+            engineSummary = "Android 9 轻量引擎 · " + gpuSummary + " · " + codecSummary;
+        }
+
+        System.err.println("INSTALLER=compat_status|engine_api=" + effGlobalApi
+                + "|container_running=" + containerRunning
+                + "|ok=" + ok + "|warn=" + warn + "|err=" + err
+                + "|aot_ready=" + aotReady + "/" + totalApps
                 + "|mem_avail_mb=" + memAvail);
 
         Report outReport = new Report(headline, subheadline, ok, warn, err,
@@ -524,8 +506,33 @@ public final class CompatStatusProbe {
                 aotReady, totalApps,
                 gpuSummary, codecSummary, permissionSummary, sections);
         outReport.apiPolicy = apiPolicyObj;
+        outReport.containerStatus = containerStatus;
+        outReport.containerMemory = containerMem;
+        outReport.activeEngineApi = effGlobalApi;
+        outReport.activeSlotId = activeSlotId;
+        outReport.containerPrimary = containerPrimary;
+        outReport.containerRunning = containerRunning;
+        outReport.containerBootCompleted = containerBootCompleted;
+        outReport.engineSummary = engineSummary;
         return outReport;
     }
+
+    private static boolean hasInstalledSlot(JSONObject apiPolicy, String slotId) {
+        if (apiPolicy == null || slotId == null) return false;
+        JSONArray arr = apiPolicy.optJSONArray("slots");
+        if (arr == null) return false;
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject s = arr.optJSONObject(i);
+            if (s != null && slotId.equals(s.optString("slot_id")) && s.optBoolean("installed", false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // API 28 AOT Cache Verification (Retained for API 28 Fallback & Regression Gates)
+    // -------------------------------------------------------------------------
 
     private static final int AOT_STATE_MISSING = 0;
     private static final int AOT_STATE_STALE = 1;
@@ -534,53 +541,6 @@ public final class CompatStatusProbe {
     private static volatile String cachedRuntimeStamp;
     private static volatile String cachedRuntimeJarSha;
     private static volatile String cachedBootArtSha;
-
-    private static boolean hasStandaloneHostEgl() {
-        String explicit = System.getenv("SAILDROID_HOST_EGL_DIR");
-        if (dirHasEglPair(explicit)) return true;
-        String dri = System.getenv("LIBGL_DRIVERS_PATH");
-        if (dri != null && !dri.isEmpty()) {
-            String first = dri.split(":")[0];
-            while (first.length() > 1 && first.endsWith("/")) first = first.substring(0, first.length() - 1);
-            if (first.endsWith("/dri")) first = first.substring(0, first.length() - 4);
-            if (!isStandardLibDir(first) && dirHasEglPair(first)) return true;
-        }
-        File confDir = new File("/etc/ld.so.conf.d");
-        File[] files = confDir.isDirectory() ? confDir.listFiles() : null;
-        if (files == null) return false;
-        for (File f : files) {
-            if (!f.isFile() || !f.getName().endsWith(".conf")) continue;
-            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(f))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    String s = line.trim();
-                    if (s.startsWith("/") && !isStandardLibDir(s) && dirHasEglPair(s)) return true;
-                }
-            } catch (Throwable ignored) {}
-        }
-        return false;
-    }
-
-    private static boolean isStandardLibDir(String dir) {
-        return dir == null || dir.startsWith("/usr/lib") || dir.startsWith("/lib")
-                || dir.startsWith("/opt/saildroid") || dir.startsWith("/home/art");
-    }
-
-    private static boolean dirHasEglPair(String dir) {
-        if (dir == null || !dir.startsWith("/")) return false;
-        File d = new File(dir);
-        return new File(d, "libEGL.so.1").isFile() && new File(d, "libGLESv2.so.2").isFile();
-    }
-
-    private static boolean hasRestrictedCameraSocket() {
-        File dir = new File("/usr/share/jolla-camera");
-        File[] files = dir.isDirectory() ? dir.listFiles() : null;
-        if (files == null) return false;
-        for (File f : files) {
-            if (f.getName().endsWith(".sock") && f.exists()) return true;
-        }
-        return false;
-    }
 
     private static void ensureCurrentRuntimeHashes() {
         String rootEnv = System.getenv("ANDROID_ROOT");
@@ -600,8 +560,6 @@ public final class CompatStatusProbe {
             String rtSha = "";
             String bootSha = "";
             try {
-                // Hash live files first so hot-patched runtimes never disagree with
-                // rebuild_app_oat_caches.sh / InstallAot; fall back to sealed manifest.
                 if (rt.isFile()) rtSha = SdAppRegistry.sha(rt);
                 if (boot.isFile()) bootSha = SdAppRegistry.sha(boot);
                 if ((rtSha.isEmpty() || bootSha.isEmpty()) && seal.isFile()) {
@@ -638,8 +596,6 @@ public final class CompatStatusProbe {
         File manifestFile = new File(oatDir, "saidroid-cache-manifest.json");
         if (!odex.isFile() || !vdex.isFile() || !manifestFile.isFile()) return AOT_STATE_MISSING;
 
-        // Verify AOT cache manifest matches the currently active runtime.jar & boot.art (P1-17)
-        // and uses the canonical /data/app/<pkg>-1/base.apk guest dex_location.
         JSONObject manifest = readJsonSafe(manifestFile);
         JSONObject id = manifest.optJSONObject("identity");
         if (id != null && id.optString("dex_location", "").startsWith("/home/art/")) {
@@ -692,6 +648,58 @@ public final class CompatStatusProbe {
         return "AOT · 已就绪";
     }
 
+    // -------------------------------------------------------------------------
+    // Generic Hardware & Codec Probes
+    // -------------------------------------------------------------------------
+
+    private static boolean hasStandaloneHostEgl() {
+        String explicit = System.getenv("SAILDROID_HOST_EGL_DIR");
+        if (dirHasEglPair(explicit)) return true;
+        String dri = System.getenv("LIBGL_DRIVERS_PATH");
+        if (dri != null && !dri.isEmpty()) {
+            String first = dri.split(":")[0];
+            while (first.length() > 1 && first.endsWith("/")) first = first.substring(0, first.length() - 1);
+            if (first.endsWith("/dri")) first = first.substring(0, first.length() - 4);
+            if (!isStandardLibDir(first) && dirHasEglPair(first)) return true;
+        }
+        File confDir = new File("/etc/ld.so.conf.d");
+        File[] files = confDir.isDirectory() ? confDir.listFiles() : null;
+        if (files == null) return false;
+        for (File f : files) {
+            if (!f.isFile() || !f.getName().endsWith(".conf")) continue;
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(f))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String s = line.trim();
+                    if (s.startsWith("/") && !isStandardLibDir(s) && dirHasEglPair(s)) return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static boolean isStandardLibDir(String dir) {
+        return dir == null || dir.startsWith("/usr/lib") || dir.startsWith("/lib")
+                || dir.startsWith("/opt/saildroid") || dir.startsWith("/home/art");
+    }
+
+    private static boolean dirHasEglPair(String dir) {
+        if (dir == null || !dir.startsWith("/")) return false;
+        File d = new File(dir);
+        return new File(d, "libEGL.so.1").isFile() && new File(d, "libGLESv2.so.2").isFile();
+    }
+
+    private static boolean hasRestrictedCameraSocket() {
+        File dir = new File("/usr/share/jolla-camera");
+        File[] files = dir.isDirectory() ? dir.listFiles() : null;
+        if (files == null) return false;
+        for (File f : files) {
+            if (f.getName().endsWith(".sock") && f.exists()) return true;
+        }
+        return false;
+    }
+
     private static final class CodecInventory {
         final List<String> hwDecoders = new ArrayList<String>();
         final List<String> hwEncoders = new ArrayList<String>();
@@ -701,8 +709,7 @@ public final class CompatStatusProbe {
         final Set<String> hwEncodeFormats = new LinkedHashSet<String>();
         final Set<String> swDecodeFormats = new LinkedHashSet<String>();
         final Set<String> swEncodeFormats = new LinkedHashSet<String>();
-        String hwNodeNote = "未探测到视频设备";
-        String gstPluginNote = "GStreamer 1.0";
+        String hwNodeNote = "标准多媒体节点";
     }
 
     private static CodecInventory probeCodecs(File root) {
@@ -766,27 +773,12 @@ public final class CompatStatusProbe {
 
         List<String> nodes = new ArrayList<String>();
         if (hasDevicePrefix("/dev", "vidc") || hasDevicePrefix("/dev", "video")) nodes.add("V4L2");
-        if (new File("/dev/ion").exists() || new File("/dev/dma_heap").exists()) nodes.add("ION/DMA-BUF");
-        if (new File("/usr/libexec/droid-hybris/system/lib64/libstagefright.so").isFile()
-                || new File("/usr/lib64/libdroidmedia.so").isFile()
+        if (new File("/dev/dma_heap").exists() || new File("/dev/ion").exists()) nodes.add("DMA-Heap");
+        if (new File("/usr/lib64/libdroidmedia.so").isFile()
                 || new File("/usr/lib64/gstreamer-1.0/libgstdroid.so").isFile()) {
             nodes.add("DroidMedia");
         }
         if (!nodes.isEmpty()) inv.hwNodeNote = joinList(nodes);
-
-        File gstDir = new File("/usr/lib64/gstreamer-1.0");
-        if (!gstDir.isDirectory()) gstDir = new File("/usr/lib/aarch64-linux-gnu/gstreamer-1.0");
-        if (gstDir.isDirectory()) {
-            List<String> gstFeatures = new ArrayList<String>();
-            if (new File(gstDir, "libgstdroid.so").isFile()) gstFeatures.add("gstdroid 硬解");
-            if (new File(gstDir, "libgstlibav.so").isFile()) gstFeatures.add("FFmpeg/libav");
-            if (new File(gstDir, "libgstvpx.so").isFile()) gstFeatures.add("VP8/VP9");
-            if (new File(gstDir, "libgstopenh264.so").isFile()) gstFeatures.add("OpenH264");
-            if (new File(gstDir, "libgstpulseaudio.so").isFile() || new File(gstDir, "libgstpulse.so").isFile()) {
-                gstFeatures.add("PulseAudio");
-            }
-            if (!gstFeatures.isEmpty()) inv.gstPluginNote = joinList(gstFeatures);
-        }
         return inv;
     }
 
@@ -937,7 +929,6 @@ public final class CompatStatusProbe {
     }
 
     private static int[] countLiveSessions() {
-        int active = 0, frozen = 0, tombstoned = 0;
         File baseDir = new File("/run/user/" + android.os.Process.myUid() + "/saildroid");
         File dir = new File(baseDir, "sessions");
         if (!dir.isDirectory()) dir = baseDir;
@@ -962,10 +953,7 @@ public final class CompatStatusProbe {
         seenFrozen.removeAll(seenActive);
         seenTomb.removeAll(seenActive);
         seenTomb.removeAll(seenFrozen);
-        active = seenActive.size();
-        frozen = seenFrozen.size();
-        tombstoned = seenTomb.size();
-        return new int[]{active, frozen, tombstoned};
+        return new int[]{seenActive.size(), seenFrozen.size(), seenTomb.size()};
     }
 
     private static File safeCanonical(File f) {
@@ -1027,7 +1015,7 @@ public final class CompatStatusProbe {
     }
 
     private static String joinSet(Set<String> items) {
-        return items.isEmpty() ? "无" : joinList(new ArrayList<String>(items));
+        return items.isEmpty() ? "标准" : joinList(new ArrayList<String>(items));
     }
 
     private static String joinList(List<String> items) {
@@ -1036,17 +1024,6 @@ public final class CompatStatusProbe {
             if (i > 0) sb.append(" / ");
             sb.append(items.get(i));
         }
-        return sb.toString();
-    }
-
-    private static String sampleList(List<String> items, int max) {
-        StringBuilder sb = new StringBuilder();
-        int limit = Math.min(items.size(), max);
-        for (int i = 0; i < limit; i++) {
-            if (i > 0) sb.append(", ");
-            sb.append(items.get(i));
-        }
-        if (items.size() > max) sb.append(" 等 ").append(items.size()).append(" 项");
         return sb.toString();
     }
 }

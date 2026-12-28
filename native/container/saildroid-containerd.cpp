@@ -1330,8 +1330,16 @@ class ContainerSupervisor {
     }
     std::string boot_completed;
     std::string sf_running;
+    std::string fg_pkg;
+    std::vector<std::string> parked;
+    bool live_cover = false;
+    bool ime_ready = false;
     Json mem_json = Json::object();
     if (running && ipid > 1) {
+      fg_pkg = it->second->active_fg_pkg;
+      parked = it->second->cards.parked_packages();
+      live_cover = it->second->cover_mode.load();
+      ime_ready = true;
       auto r1 = exec_in_container(ipid, {"/system/bin/getprop", "sys.boot_completed"}, 5);
       boot_completed = sfos::trim_copy(r1.output);
       auto r2 = exec_in_container(ipid, {"/system/bin/getprop", "init.svc.surfaceflinger"}, 5);
@@ -1346,6 +1354,11 @@ class ContainerSupervisor {
                   {"host_total_mb", host.ram_total_mb},
                   {"host_avail_mb", host.ram_avail_mb}};
     }
+    std::error_code ec_ov;
+    bool has_nonav = fs::is_regular_file(
+        resolve_share_asset(saildroid::policy::default_runtimes_dir() / slot_id,
+                            "saildroid-nonav.apk"),
+        ec_ov);
     return Json{
         {"ok", true},
         {"slot_id", slot_id},
@@ -1353,8 +1366,309 @@ class ContainerSupervisor {
         {"init_pid", ipid},
         {"boot_completed", boot_completed == "1"},
         {"surfaceflinger", sf_running},
+        {"foreground_pkg", fg_pkg},
+        {"parked_pkgs", parked},
+        {"parked_count", static_cast<int>(parked.size())},
+        {"live_cover_mode", live_cover},
+        {"nonav_rro", has_nonav},
+        {"ime_bridge", ime_ready},
         {"memory", mem_json},
     };
+  }
+
+  static bool valid_android_perm(const std::string &perm) {
+    if (perm.size() < 5 || perm.size() > 160) return false;
+    for (char ch : perm) {
+      bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                (ch >= '0' && ch <= '9') || ch == '.' || ch == '_';
+      if (!ok) return false;
+    }
+    return perm.find('.') != std::string::npos;
+  }
+
+  static uint64_t clear_dir_children_nosymlink(const fs::path &dir) {
+    std::error_code ec;
+    auto st = fs::symlink_status(dir, ec);
+    if (ec || fs::is_symlink(st) || !fs::is_directory(st)) return 0;
+    uint64_t freed = 0;
+    for (const auto &ent : fs::directory_iterator(dir, ec)) {
+      auto est = fs::symlink_status(ent.path(), ec);
+      if (ec) continue;
+      if (fs::is_symlink(est)) {
+        fs::remove(ent.path(), ec);
+      } else if (fs::is_directory(est)) {
+        freed += clear_dir_children_nosymlink(ent.path());
+        fs::remove(ent.path(), ec);
+      } else if (fs::is_regular_file(est)) {
+        auto sz = fs::file_size(ent.path(), ec);
+        if (fs::remove(ent.path(), ec) && !ec) freed += sz;
+      }
+    }
+    return freed;
+  }
+
+  Json handle_apps_status(const std::string &slot_id) {
+    pid_t ipid = -1;
+    std::string fg_pkg;
+    std::vector<std::string> parked;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = active.find(slot_id);
+      if (it != active.end() && it->second->init_pid > 1) {
+        int st = 0;
+        if (::waitpid(it->second->init_pid, &st, WNOHANG) == 0) {
+          ipid = it->second->init_pid;
+          fg_pkg = it->second->active_fg_pkg;
+          parked = it->second->cards.parked_packages();
+        }
+      }
+    }
+    if (ipid <= 1) {
+      return Json{{"ok", true},
+                  {"slot_id", slot_id},
+                  {"running", false},
+                  {"foreground_pkg", ""},
+                  {"parked_pkgs", Json::array()},
+                  {"installed_pkgs", Json::array()},
+                  {"running_pkgs", Json::array()}};
+    }
+    auto res = exec_in_container(
+        ipid,
+        {"/system/bin/sh", "-c",
+         "echo __PKGS__; pm list packages -3 2>/dev/null; "
+         "echo __PROCS__; ps -A -o NAME 2>/dev/null | grep '\\.' | sort -u"},
+        6);
+    std::set<std::string> installed_set;
+    std::set<std::string> proc_set;
+    std::istringstream iss(res.output);
+    std::string line;
+    int section = 0;
+    while (std::getline(iss, line)) {
+      line = sfos::trim_copy(line);
+      if (line == "__PKGS__") {
+        section = 1;
+        continue;
+      }
+      if (line == "__PROCS__") {
+        section = 2;
+        continue;
+      }
+      if (section == 1 && line.rfind("package:", 0) == 0) {
+        std::string p = sfos::trim_copy(line.substr(8));
+        if (!p.empty() && p != "org.saildroid.ime") installed_set.insert(p);
+      } else if (section == 2 && !line.empty()) {
+        auto colon = line.find(':');
+        std::string base = (colon == std::string::npos) ? line : line.substr(0, colon);
+        if (!base.empty()) proc_set.insert(base);
+      }
+    }
+    std::vector<std::string> installed_vec(installed_set.begin(), installed_set.end());
+    std::vector<std::string> running_vec;
+    for (const auto &p : installed_vec) {
+      if (proc_set.count(p) > 0) running_vec.push_back(p);
+    }
+    return Json{{"ok", true},
+                {"slot_id", slot_id},
+                {"running", true},
+                {"foreground_pkg", fg_pkg},
+                {"parked_pkgs", parked},
+                {"installed_pkgs", installed_vec},
+                {"running_pkgs", running_vec}};
+  }
+
+  Json handle_force_stop(const std::string &slot_id, const std::string &pkg) {
+    if (!saildroid::policy::valid_package_name(pkg)) {
+      return Json{{"ok", false}, {"detail", "Invalid package name"}};
+    }
+    pid_t ipid = -1;
+    ActiveSlot *raw = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = active.find(slot_id);
+      if (it != active.end() && it->second->init_pid > 1) {
+        ipid = it->second->init_pid;
+        raw = it->second.get();
+      }
+    }
+    if (!raw || ipid <= 1) {
+      return Json{{"ok", true}, {"slot_id", slot_id}, {"running", false}, {"stopped", false}};
+    }
+    raw->cards.remove_card(pkg);
+    {
+      std::lock_guard<std::mutex> lk(raw->launch_mu);
+      if (raw->active_fg_pkg == pkg) {
+        raw->active_fg_pkg.clear();
+        raw->active_fg_desktop_id.clear();
+      }
+    }
+    auto r = exec_in_container(ipid, {"/system/bin/am", "force-stop", pkg}, 8);
+    return Json{{"ok", r.exit_code == 0},
+                {"slot_id", slot_id},
+                {"package", pkg},
+                {"stopped", r.exit_code == 0}};
+  }
+
+  Json handle_clear_cache(const std::string &slot_id, const std::string &pkg) {
+    if (!saildroid::policy::valid_package_name(pkg)) {
+      return Json{{"ok", false}, {"detail", "Invalid package name"}};
+    }
+    fs::path app_base = slot_data_dir(slot_id) / "user/0" / pkg;
+    uint64_t freed = 0;
+    freed += clear_dir_children_nosymlink(app_base / "cache");
+    freed += clear_dir_children_nosymlink(app_base / "code_cache");
+    return Json{{"ok", true},
+                {"slot_id", slot_id},
+                {"package", pkg},
+                {"freed_bytes", freed}};
+  }
+
+  Json handle_uninstall(const std::string &slot_id, const std::string &pkg) {
+    if (!saildroid::policy::valid_package_name(pkg)) {
+      return Json{{"ok", false}, {"detail", "Invalid package name"}};
+    }
+    pid_t ipid = -1;
+    ActiveSlot *raw = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = active.find(slot_id);
+      if (it != active.end() && it->second->init_pid > 1) {
+        ipid = it->second->init_pid;
+        raw = it->second.get();
+      }
+    }
+    if (!raw || ipid <= 1) {
+      return Json{{"ok", true}, {"slot_id", slot_id}, {"running", false}, {"uninstalled", false}};
+    }
+    raw->cards.remove_card(pkg);
+    {
+      std::lock_guard<std::mutex> lk(raw->launch_mu);
+      if (raw->active_fg_pkg == pkg) {
+        raw->active_fg_pkg.clear();
+        raw->active_fg_desktop_id.clear();
+      }
+    }
+    auto r = exec_in_container(ipid, {"/system/bin/pm", "uninstall", pkg}, 20);
+    return Json{{"ok", true},
+                {"slot_id", slot_id},
+                {"package", pkg},
+                {"uninstalled", r.exit_code == 0},
+                {"output", sfos::trim_copy(r.output)}};
+  }
+
+  Json handle_app_perms(const std::string &slot_id, const std::string &pkg,
+                        const std::string &perm, bool has_grant, bool grant) {
+    if (!saildroid::policy::valid_package_name(pkg)) {
+      return Json{{"ok", false}, {"detail", "Invalid package name"}};
+    }
+    pid_t ipid = -1;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = active.find(slot_id);
+      if (it != active.end() && it->second->init_pid > 1) {
+        int st = 0;
+        if (::waitpid(it->second->init_pid, &st, WNOHANG) == 0) ipid = it->second->init_pid;
+      }
+    }
+    if (ipid <= 1) {
+      return Json{{"ok", true},
+                  {"slot_id", slot_id},
+                  {"running", false},
+                  {"package", pkg},
+                  {"installed", false},
+                  {"permissions", Json::array()}};
+    }
+    std::string op_err;
+    if (!perm.empty() && has_grant) {
+      if (!valid_android_perm(perm)) {
+        return Json{{"ok", false}, {"detail", "Invalid Android permission name"}};
+      }
+      auto pr = exec_in_container(
+          ipid, {"/system/bin/pm", grant ? "grant" : "revoke", pkg, perm}, 8);
+      if (pr.exit_code != 0) op_err = sfos::trim_copy(pr.output);
+    }
+    auto dump = exec_in_container(ipid, {"/system/bin/dumpsys", "package", pkg}, 8);
+    bool installed = (dump.exit_code == 0 && dump.output.find("Package [" + pkg + "]") != std::string::npos);
+    Json perms_arr = Json::array();
+    if (installed) {
+      std::istringstream iss(dump.output);
+      std::string line;
+      bool in_rt = false;
+      int rt_indent = -1;
+      while (std::getline(iss, line)) {
+        int indent = 0;
+        while (indent < static_cast<int>(line.size()) && line[indent] == ' ') indent++;
+        std::string t = sfos::trim_copy(line);
+        if (t == "runtime permissions:") {
+          in_rt = true;
+          rt_indent = indent;
+          continue;
+        }
+        if (in_rt) {
+          if (t.empty() || indent <= rt_indent) {
+            in_rt = false;
+            continue;
+          }
+          auto colon = t.find(':');
+          if (colon == std::string::npos) continue;
+          std::string pname = sfos::trim_copy(t.substr(0, colon));
+          std::string rest = t.substr(colon + 1);
+          bool is_granted = (rest.find("granted=true") != std::string::npos);
+          if (valid_android_perm(pname)) {
+            perms_arr.push_back(Json{{"name", pname}, {"granted", is_granted}});
+          }
+        }
+      }
+    }
+    return Json{{"ok", op_err.empty()},
+                {"slot_id", slot_id},
+                {"running", true},
+                {"package", pkg},
+                {"installed", installed},
+                {"detail", op_err},
+                {"permissions", perms_arr}};
+  }
+
+  Json handle_app_logs(const std::string &slot_id, const std::string &pkg) {
+    if (!saildroid::policy::valid_package_name(pkg)) {
+      return Json{{"ok", false}, {"detail", "Invalid package name"}};
+    }
+    pid_t ipid = -1;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = active.find(slot_id);
+      if (it != active.end() && it->second->init_pid > 1) {
+        int st = 0;
+        if (::waitpid(it->second->init_pid, &st, WNOHANG) == 0) ipid = it->second->init_pid;
+      }
+    }
+    if (ipid <= 1) {
+      return Json{{"ok", true},
+                  {"slot_id", slot_id},
+                  {"running", false},
+                  {"logs", "容器当前未运行，请启动应用或容器后再查看实时日志。\n"}};
+    }
+    auto pr = exec_in_container(ipid, {"/system/bin/pidof", pkg}, 4);
+    std::string pid_s = sfos::trim_copy(pr.output);
+    std::vector<std::string> cmd;
+    if (!pid_s.empty()) {
+      auto sp = pid_s.find(' ');
+      if (sp != std::string::npos) pid_s = pid_s.substr(0, sp);
+      cmd = {"/system/bin/logcat", "-d", "-v", "time", "--pid=" + pid_s, "-t", "120"};
+    } else {
+      cmd = {"/system/bin/sh", "-c",
+             "logcat -d -v time -t 300 2>/dev/null | grep -F -- '" + pkg + "' | tail -n 80"};
+    }
+    auto lr = exec_in_container(ipid, cmd, 8);
+    std::string logs = lr.output;
+    if (logs.size() > 24576) logs = logs.substr(logs.size() - 24576);
+    if (sfos::trim_copy(logs).empty()) {
+      logs = "(容器 logcat 中暂未捕获到 " + pkg + " 的最近日志)\n";
+    }
+    return Json{{"ok", true},
+                {"slot_id", slot_id},
+                {"running", true},
+                {"pid", pid_s},
+                {"logs", logs}};
   }
 
   Json handle_memory_status(const std::string &slot_id) {
@@ -2540,6 +2854,21 @@ int run_daemon() {
                                       req.value("limit_mb", int64_t{0}));
         else if (act == "memory_reclaim")
           rep = sup.handle_memory_reclaim(slot, req.value("reclaim_mb", int64_t{0}));
+        else if (act == "apps_status")
+          rep = sup.handle_apps_status(slot);
+        else if (act == "force_stop")
+          rep = sup.handle_force_stop(slot, req.value("package", ""));
+        else if (act == "clear_cache")
+          rep = sup.handle_clear_cache(slot, req.value("package", ""));
+        else if (act == "uninstall")
+          rep = sup.handle_uninstall(slot, req.value("package", ""));
+        else if (act == "app_perms")
+          rep = sup.handle_app_perms(slot, req.value("package", ""),
+                                     req.value("permission", ""),
+                                     req.contains("grant") && req["grant"].is_boolean(),
+                                     req.value("grant", false));
+        else if (act == "app_logs")
+          rep = sup.handle_app_logs(slot, req.value("package", ""));
         else
           rep = Json{{"ok", false}, {"detail", "Unknown daemon action: " + act}};
       } catch (const std::exception &ex) {

@@ -629,6 +629,7 @@ static const char xml[] = R"(<node><interface name='org.saildroid.HostManager1'>
  <method name='SetGlobalApiPolicy'><arg type='s' direction='in'/><arg type='i' direction='in'/><arg type='b' direction='out'/><arg type='s' direction='out'/></method>
  <method name='SetAppApiOverride'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='b' direction='out'/><arg type='s' direction='out'/></method>
  <method name='ControlRuntimeSlot'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='b' direction='out'/><arg type='s' direction='out'/></method>
+ <method name='ContainerControl'><arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='out'/></method>
  <method name='NotificationsAvailable'><arg type='b' direction='out'/></method>
  <method name='PostNotification'>
   <arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>
@@ -4186,6 +4187,36 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (!is_privileged_host_caller(caller_pkg))
         throw std::runtime_error("ForceStopPackage requires manager privilege");
       gint32 count = force_stop_package_on_host(a);
+      // Also stop matching package inside any active container slot.
+      for (const char *slot_name : {"api33", "api35"}) {
+        if (saildroid::policy::is_container_slot_running(slot_name)) {
+          int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+          if (cfd >= 0) {
+            struct timeval tv{5, 0};
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            sockaddr_un caddr{};
+            caddr.sun_family = AF_UNIX;
+            std::strncpy(caddr.sun_path, "/run/saildroid/containerd.sock", sizeof(caddr.sun_path) - 1);
+            if (::connect(cfd, reinterpret_cast<struct sockaddr *>(&caddr), sizeof(caddr)) == 0) {
+              std::string payload =
+                  Json{{"action", "force_stop"}, {"slot_id", slot_name}, {"package", a}}.dump() + "\n";
+              (void)::send(cfd, payload.data(), payload.size(), MSG_NOSIGNAL);
+              char buf[512];
+              ssize_t rn = ::recv(cfd, buf, sizeof(buf) - 1, 0);
+              if (rn > 0) {
+                buf[rn] = '\0';
+                try {
+                  auto j = Json::parse(buf);
+                  if (j.value("stopped", false)) count++;
+                } catch (...) {
+                }
+              }
+            }
+            ::close(cfd);
+          }
+        }
+      }
       g_dbus_method_invocation_return_value(reply, g_variant_new("(i)", count));
       return;
     } else if (m == "UpdateMediaSession") {
@@ -4417,6 +4448,84 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       }
       g_dbus_method_invocation_return_value(
           reply, g_variant_new("(bs)", ok ? TRUE : FALSE, detail.c_str()));
+      return;
+    } else if (m == "ContainerControl") {
+      const char *slot_c = "", *req_c = "";
+      g_variant_get(params, "(&s&s)", &slot_c, &req_c);
+      if (!is_privileged_host_caller(caller_pkg))
+        throw std::runtime_error("ContainerControl requires manager privilege");
+      std::string slot_id = slot_c ? slot_c : "";
+      std::string req_raw = req_c ? req_c : "{}";
+      Json rep;
+      try {
+        int api = saildroid::policy::api_for_slot_id(slot_id);
+        if (api != 33 && api != 35) {
+          rep = Json{{"ok", false}, {"detail", "Unsupported container slot"}};
+        } else {
+          Json req = Json::parse(req_raw);
+          std::string act = req.value("action", "");
+          static const std::set<std::string> kAllowed = {
+              "status", "apps_status", "memory_status", "memory_set",
+              "memory_reclaim", "force_stop", "clear_cache", "uninstall",
+              "app_perms", "app_logs", "start", "stop"};
+          if (kAllowed.count(act) == 0) {
+            rep = Json{{"ok", false}, {"detail", "Unsupported container action"}};
+          } else {
+            req["slot_id"] = slot_id;
+            int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (cfd < 0) {
+              rep = Json{{"ok", false}, {"detail", "containerd socket() failed"}};
+            } else {
+              int tsec = (act == "start" || act == "stop" || act == "uninstall") ? 45 : 10;
+              struct timeval tv{tsec, 0};
+              ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+              ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+              sockaddr_un caddr{};
+              caddr.sun_family = AF_UNIX;
+              std::strncpy(caddr.sun_path, "/run/saildroid/containerd.sock",
+                           sizeof(caddr.sun_path) - 1);
+              if (::connect(cfd, reinterpret_cast<struct sockaddr *>(&caddr), sizeof(caddr)) != 0) {
+                rep = Json{{"ok", false}, {"daemon_offline", true}, {"detail", "saildroid-containerd 未运行"}};
+              } else {
+                std::string wire = req.dump() + "\n";
+                size_t off = 0;
+                bool sent = true;
+                while (off < wire.size()) {
+                  ssize_t wn = ::send(cfd, wire.data() + off, wire.size() - off, MSG_NOSIGNAL);
+                  if (wn < 0 && errno == EINTR) continue;
+                  if (wn <= 0) { sent = false; break; }
+                  off += static_cast<size_t>(wn);
+                }
+                std::string resp_line;
+                if (sent) {
+                  char buf[4096];
+                  while (resp_line.size() < 256 * 1024) {
+                    ssize_t rn = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (rn < 0 && errno == EINTR) continue;
+                    if (rn <= 0) break;
+                    resp_line.append(buf, static_cast<size_t>(rn));
+                    auto nl = resp_line.find('\n');
+                    if (nl != std::string::npos) {
+                      resp_line.resize(nl);
+                      break;
+                    }
+                  }
+                }
+                if (resp_line.empty()) {
+                  rep = Json{{"ok", false}, {"detail", "containerd empty response"}};
+                } else {
+                  rep = Json::parse(resp_line);
+                }
+              }
+              ::close(cfd);
+            }
+          }
+        }
+      } catch (const std::exception &ex) {
+        rep = Json{{"ok", false}, {"detail", ex.what()}};
+      }
+      std::string out_s = rep.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+      g_dbus_method_invocation_return_value(reply, g_variant_new("(s)", out_s.c_str()));
       return;
     } else if (m == "NotificationsAvailable") {
       gboolean avail = host_notifications_available() ? TRUE : FALSE;

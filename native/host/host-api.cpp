@@ -991,6 +991,26 @@ Java_org_saildroid_host_HostApi_controlRuntimeSlot(JNIEnv *e, jclass, jstring js
   }
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_saildroid_host_HostApi_containerControl(JNIEnv *e, jclass, jstring jslot, jstring jreq) {
+  try {
+    std::string slot = text(e, jslot);
+    std::string req = utf8_from_jstring(e, jreq);
+    auto c = session();
+    auto v = call(c, "ContainerControl", g_variant_new("(ss)", slot.c_str(), req.c_str()),
+                  G_VARIANT_TYPE("(s)"));
+    const char *s = "";
+    g_variant_get(v, "(&s)", &s);
+    std::string out = s ? s : "{}";
+    g_variant_unref(v);
+    g_object_unref(c);
+    return e->NewStringUTF(out.c_str());
+  } catch (const std::exception &ex) {
+    error(e, ex);
+    return nullptr;
+  }
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_saildroid_host_HostApi_notificationsAvailable(JNIEnv *e, jclass) {
   try {
