@@ -522,7 +522,11 @@ static int compute_layout(int w, int h, int format, int *out_stride, int *out_ys
             break;
         }
         case HAL_PIXEL_FORMAT_YV12: {
-            stride = align_up((size_t)w, 64U);
+            /* Align Y stride to 128 bytes so chroma stride (stride / 2) is always
+             * 64-byte aligned for linear GPU importers (e.g. Adreno/Turnip pitchalign=64),
+             * while strictly preserving Android's official YV12 contract
+             * c_stride = ALIGN(stride / 2, 16) for CPU software video decoders. */
+            stride = align_up((size_t)w, 128U);
             ystride = stride;
             cstride = align_up(ystride / 2U, 16U);
             size_t ah = align_up((size_t)h, 16U);
@@ -638,7 +642,7 @@ static int gr_lock_ycbcr(gralloc_module_t const *mod, buffer_handle_t handle, in
     } else {
         /* YV12 planar (Y -> V/Cr -> U/Cb) */
         cr_off = ys * y_rows;
-        cb_off = cr_off + cs * (y_rows / 2U);
+        cb_off = cr_off + cs * ((y_rows + 1U) / 2U);
         cstep = 1U;
     }
 

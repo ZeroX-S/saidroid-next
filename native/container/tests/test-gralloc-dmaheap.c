@@ -38,23 +38,47 @@ int main(void) {
   assert(HMI.unlock(&HMI, h_nv12) == 0);
   assert(dev->free(dev, h_nv12) == 0);
 
-  /* 2. YV12 1920x1080: exact height (1080, NOT 1088) so gr_lock() matches lock_ycbcr() */
-  buffer_handle_t h_yv12 = NULL;
-  assert(dev->alloc(dev, 1920, 1080, HAL_PIXEL_FORMAT_YV12, 0, &h_yv12, &stride) == 0);
-  assert(stride == 1920);
-  assert(HMI.lock_ycbcr(&HMI, h_yv12, 0, 0, 0, 0, 0, &q) == 0);
-  assert((uintptr_t)q.y == 0U);
-  assert((uintptr_t)q.cr == 1920U * 1080U);
-  assert((uintptr_t)q.cb == 1920U * 1080U + 960U * 540U);
-  assert(q.ystride == 1920U && q.cstride == 960U && q.chroma_step == 1U);
-  void *raw_va = NULL;
-  assert(HMI.lock(&HMI, h_yv12, GRALLOC_USAGE_SW_WRITE_MASK, 0, 0, 1920, 1080, &raw_va) == 0);
-  assert(HMI.lock_ycbcr(&HMI, h_yv12, GRALLOC_USAGE_SW_READ_MASK, 0, 0, 1920, 1080, &cpu) == 0);
-  assert(cpu.y == raw_va);
-  assert((uint8_t *)cpu.cr == (uint8_t *)raw_va + 1920U * 1080U);
-  assert((uint8_t *)cpu.cb == (uint8_t *)raw_va + 1920U * 1080U + 960U * 540U);
-  assert(HMI.unlock(&HMI, h_yv12) == 0);
-  assert(dev->free(dev, h_yv12) == 0);
+  /* 2. YV12 across landscape, portrait, and non-128-aligned widths:
+   *    - exact height (not 16-aligned) so gr_lock() matches lock_ycbcr()
+   *    - ystride multiple of 128 so cstride = ystride/2 is always 64-byte aligned
+   *      for linear GPU importers AND matches Android ALIGN(stride/2, 16). */
+  const int yv12_cases[][2] = {
+      {1920, 1080},
+      {1282, 720},
+      {1080, 1920},
+      {540, 960},
+      {544, 960},
+      {1080, 1728},
+      {720, 1280},
+      {854, 480},
+      {128, 128},
+  };
+  for (size_t i = 0; i < sizeof(yv12_cases) / sizeof(yv12_cases[0]); ++i) {
+    int cw = yv12_cases[i][0];
+    int ch = yv12_cases[i][1];
+    buffer_handle_t h_yv12 = NULL;
+    assert(dev->alloc(dev, cw, ch, HAL_PIXEL_FORMAT_YV12, 0, &h_yv12, &stride) == 0);
+    assert(stride >= cw && (stride % 128) == 0);
+    assert(HMI.lock_ycbcr(&HMI, h_yv12, 0, 0, 0, 0, 0, &q) == 0);
+    assert((uintptr_t)q.y == 0U);
+    assert(q.ystride == (size_t)stride);
+    assert(q.cstride == (size_t)stride / 2U);
+    assert((q.cstride % 64U) == 0U);
+    assert(q.cstride == align_up(q.ystride / 2U, 16U));
+    assert((uintptr_t)q.cr == (size_t)stride * (size_t)ch);
+    assert(((uintptr_t)q.cr % 64U) == 0U);
+    assert((uintptr_t)q.cb == (uintptr_t)q.cr + q.cstride * ((size_t)ch / 2U));
+    assert(((uintptr_t)q.cb % 64U) == 0U);
+    assert(q.chroma_step == 1U);
+    void *raw_va = NULL;
+    assert(HMI.lock(&HMI, h_yv12, GRALLOC_USAGE_SW_WRITE_MASK, 0, 0, cw, ch, &raw_va) == 0);
+    assert(HMI.lock_ycbcr(&HMI, h_yv12, GRALLOC_USAGE_SW_READ_MASK, 0, 0, cw, ch, &cpu) == 0);
+    assert(cpu.y == raw_va);
+    assert((uint8_t *)cpu.cr == (uint8_t *)raw_va + (uintptr_t)q.cr);
+    assert((uint8_t *)cpu.cb == (uint8_t *)raw_va + (uintptr_t)q.cb);
+    assert(HMI.unlock(&HMI, h_yv12) == 0);
+    assert(dev->free(dev, h_yv12) == 0);
+  }
 
   /* 3. NV21 (YCrCb_420_SP) 128x128: V before U, chroma_step=2 */
   buffer_handle_t h_nv21 = NULL;

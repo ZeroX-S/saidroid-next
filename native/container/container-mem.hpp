@@ -404,15 +404,24 @@ class ContainerMemoryController {
       ExecFn exec_copy;
       {
         std::lock_guard<std::mutex> lk(mu);
+        bool was_idle = in_idle_mode;
         in_idle_mode = now_idle;
         bool do_reclaim = (reclaim_cooldown <= 0);
         apply_step_locked(now_idle, do_reclaim);
-        if (do_reclaim && last_budget.reclaim_mb > 0) reclaim_cooldown = 15;
         if (last_budget.android_factor != last_applied_factor) {
           want_factor = last_budget.android_factor;
           last_applied_factor = want_factor;
         }
-        want_kill_cached = (do_reclaim && last_budget.kill_cached);
+        // Only run `am kill-all` on entering idle or when actively reclaiming under
+        // memory pressure, gated by reclaim_cooldown so an idle container below budget
+        // never forks `am kill-all` in a tight 3-second loop.
+        bool trigger_kill = last_budget.kill_cached &&
+                            ((now_idle && !was_idle) ||
+                             (do_reclaim && (last_budget.reclaim_mb > 0 || !now_idle)));
+        if (trigger_kill || (do_reclaim && last_budget.reclaim_mb > 0)) {
+          reclaim_cooldown = now_idle ? 60 : 15;
+        }
+        want_kill_cached = trigger_kill;
         exec_copy = guest_exec;
       }
       if (exec_copy) {

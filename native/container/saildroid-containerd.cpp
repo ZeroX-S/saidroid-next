@@ -1904,18 +1904,24 @@ class ContainerSupervisor {
     // Attach isolated veth pair + embedded DHCPv4 responder + DNS forwarder + host NAT
     bool net_ok = slot->net.start(slot_id, cpid);
 
-    // Start dynamic cgroup v2 + Android MemoryFactor governor (adapts live to host RAM)
+    ActiveSlot *raw = slot.get();
+
+    // Start dynamic cgroup v2 + Android MemoryFactor governor (adapts live to host RAM).
+    // Count both live Android windows and parked Sailfish OS Switcher cards so parked
+    // apps (e.g. background music/video) are not aggressively throttled or killed by
+    // idle mode while the host still has ample free memory.
     bool mem_ok = slot->mem.start(
         slot_id, cpid,
         [cpid](const std::vector<std::string> &argv) { (void)exec_in_container(cpid, argv, 8); },
-        [cpid]() -> int {
+        [raw, cpid]() -> int {
           auto r = exec_in_container(cpid, {"/system/bin/getprop", "waydroid.open_windows"}, 3);
-          return std::atoi(sfos::trim_copy(r.output).c_str());
+          int live = std::atoi(sfos::trim_copy(r.output).c_str());
+          int parked = static_cast<int>(raw->cards.parked_packages().size());
+          return live + parked;
         });
 
     // Start native Sailfish OS Switcher multi-app card manager (parks background apps
     // as lightweight 2x-scaled wl_shm cards with qt_extended_surface resume & close).
-    ActiveSlot *raw = slot.get();
     slot->cards.on_activate = [this, slot_id](const std::string &pkg, const std::string &did) {
       (void)this->handle_launch(slot_id, pkg, "", did);
     };
@@ -2710,8 +2716,8 @@ class ContainerSupervisor {
     if (it != active.end()) {
       auto &s = it->second;
       s->stop.store(true);
-      s->cards.shutdown();
       s->mem.shutdown();
+      s->cards.shutdown();
       s->ime_bridge.shutdown();
       s->wl_proxy.shutdown();
       s->net.shutdown();
