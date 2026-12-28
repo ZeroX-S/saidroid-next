@@ -201,8 +201,13 @@ static void sd_wait_and_close_fence(int fence_fd) {
 #define GRALLOC_HARDWARE_MODULE_ID "gralloc"
 #define GRALLOC_HARDWARE_GPU0 "gpu0"
 
+#define GRALLOC_USAGE_SW_READ_OFTEN 0x00000003U
 #define GRALLOC_USAGE_SW_READ_MASK 0x0000000F
+#define GRALLOC_USAGE_SW_WRITE_OFTEN 0x00000030U
 #define GRALLOC_USAGE_SW_WRITE_MASK 0x000000F0
+#define GRALLOC_USAGE_HW_COMPOSER 0x00000800U
+#define GRALLOC_USAGE_HW_FB 0x00001000U
+#define SD_USAGE_COMPRESSED_MASK 0x48000000U
 
 #define HAL_PIXEL_FORMAT_RGBA_8888 1
 #define HAL_PIXEL_FORMAT_RGBX_8888 2
@@ -307,10 +312,22 @@ typedef struct alloc_device_t {
  *        32 KB zero-initialized metadata dma-buf fd, monotonic 64-bit buffer id.
  */
 #define SD_GMSM_MAGIC MAKE_TAG('g', 'm', 's', 'm')
-#define SD_LINEAR_HANDLE_FLAGS 0x04100208
+#define SD_LINEAR_HANDLE_FLAGS 0x04100288
 #define SD_METADATA_BYTES 32768U
 #define SD_NUM_FDS 2
 #define SD_NUM_INTS 23
+
+/* Normalize handle usage bits for pure linear pitch-aligned DMA-BUF allocations:
+ * strip framebuffer/composer/compressed layout hints and assert CPU read/write
+ * capability so host libhybris / vendor IMapper & EGL importers always sample
+ * plane 0 from byte offset 0 instead of assuming a leading compression
+ * meta-plane header (e.g. on FramebufferSurface allocations with usage 0x1b00). */
+static uint32_t sanitize_linear_handle_usage(int usage) {
+    uint32_t u = (uint32_t)usage;
+    u &= ~(GRALLOC_USAGE_HW_FB | GRALLOC_USAGE_HW_COMPOSER | SD_USAGE_COMPRESSED_MASK);
+    u |= (GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN);
+    return u;
+}
 
 typedef struct sd_handle {
     native_handle_t base;        /* off  0..11: version=12, numFds=2, numInts=23 */
@@ -790,7 +807,7 @@ static int gr_alloc(alloc_device_t *dev, int w, int h, int format, int usage,
     sh->layer_count = 1U;
     sh->id_lo = (uint32_t)(bid & 0xffffffffULL);
     sh->id_hi = (uint32_t)(bid >> 32);
-    sh->usage_lo = (uint32_t)usage;
+    sh->usage_lo = sanitize_linear_handle_usage(usage);
     sh->usage_hi = 0U;
     sh->size = (uint32_t)size;
 

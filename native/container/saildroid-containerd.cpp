@@ -651,7 +651,7 @@ bool host_supports_hybris_wlegl_zero_copy(const fs::path &slot_root) {
     raw[3] = static_cast<int32_t>(a_main.fd);
     raw[4] = static_cast<int32_t>(a_meta.fd);
     raw[5] = 0x676d736d;  // 'gmsm'
-    raw[6] = 0x04100208;  // linear non-UBWC flags
+    raw[6] = 0x04100288;  // linear non-UBWC flags
     raw[7] = 64;          // aligned width
     raw[8] = 64;          // height
     raw[9] = 64;          // unaligned width
@@ -660,7 +660,7 @@ bool host_supports_hybris_wlegl_zero_copy(const fs::path &slot_root) {
     raw[12] = 0;          // BUFFER_TYPE_UI
     raw[13] = 1;          // layer_count
     raw[14] = 0x53440001; // id_lo
-    raw[16] = 0x300;      // usage_lo (HW_TEXTURE | HW_RENDER)
+    raw[16] = 0x333;      // usage_lo (HW_TEXTURE | HW_RENDER | SW_READ_OFTEN | SW_WRITE_OFTEN)
     raw[18] = 16384;      // size
 
     const void *imported = nullptr;
