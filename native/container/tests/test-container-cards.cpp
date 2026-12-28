@@ -29,6 +29,21 @@ int main() {
   int cw = 0, ch = 0;
   cover_buffer_dimensions(1080, 2400, cw, ch);
   assert(cw == 540 && ch == 864);
+  // True re-layout display override dimensions for 1080x2400 -> 1080x1728 (exact 5:8)
+  int dw = 0, dh = 0;
+  cover_display_dimensions(1080, 2400, dw, dh);
+  assert(dw == 1080 && dh == 1728);
+  // Full-bleed 5:8 re-rendered screencap (160x256 -> 80x128) MUST have ZERO black sidebars!
+  auto raw_58 = make_screencap(160, 256, 1, 0x33, 0x66, 0x99);
+  SnapshotRgba snap_58;
+  assert(parse_and_downsample_screencap(raw_58.data(), raw_58.size(), snap_58));
+  assert(snap_58.width == 80 && snap_58.height == 128 && snap_58.buf_scale == 1);
+  assert(snap_58.xrgb_pixels[0] == 0xff336699u);            // top-left pixel is app content (zero border!)
+  assert(snap_58.xrgb_pixels[79] == 0xff336699u);           // top-right pixel is app content (zero border!)
+  assert(snap_58.xrgb_pixels[127 * 80 + 79] == 0xff336699u);
+  assert(is_uniform_blank_frame(snap_58));
+  snap_58.xrgb_pixels[40 * 80 + 40] = 0xffffffffu;
+  assert(!is_uniform_blank_frame(snap_58));
   // Landscape 2400x1080 video frame -> portrait 5:8 cover (540x864)
   cover_buffer_dimensions(2400, 1080, cw, ch);
   assert(cw == 540 && ch == 864);

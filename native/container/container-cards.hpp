@@ -133,6 +133,35 @@ inline bool parse_and_downsample_screencap(const uint8_t *raw, size_t len, Snaps
   return true;
 }
 
+// Compute dynamic Android display override dimensions matching Sailfish OS ~5:8 Cover ratio
+// so backgrounded apps genuinely re-layout edge-to-edge (zero black sidebars/pillarboxes).
+inline void cover_display_dimensions(int disp_w, int disp_h, int &out_w, int &out_h) {
+  out_w = disp_w;
+  out_h = disp_h;
+  if (disp_w > 0 && disp_h > 0 &&
+      static_cast<int64_t>(disp_h) * 5 > static_cast<int64_t>(disp_w) * 8) {
+    out_h = ((disp_w * 8) / 5) & ~1;
+  }
+}
+
+// Detect solid-color blank transition frames (e.g. mid-relayout solid black/white frame).
+inline bool is_uniform_blank_frame(const SnapshotRgba &snap) {
+  if (snap.width < 16 || snap.height < 16 || snap.xrgb_pixels.empty()) return true;
+  uint32_t ref = snap.xrgb_pixels[(snap.height / 2) * static_cast<size_t>(snap.width) +
+                                  static_cast<size_t>(snap.width / 2)];
+  int step_y = std::max(1, snap.height / 16);
+  int step_x = std::max(1, snap.width / 16);
+  for (int y = step_y; y < snap.height - step_y; y += step_y) {
+    for (int x = step_x; x < snap.width - step_x; x += step_x) {
+      if (snap.xrgb_pixels[static_cast<size_t>(y) * static_cast<size_t>(snap.width) +
+                           static_cast<size_t>(x)] != ref) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 inline bool load_screencap_file(const std::filesystem::path &path, SnapshotRgba &out) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) return false;
