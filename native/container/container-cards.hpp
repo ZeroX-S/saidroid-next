@@ -311,6 +311,65 @@ inline bool is_switcher_background_visibility(int32_t visible) {
   return visible == 0 || visible == 3;
 }
 
+// Pure decision state machine for parked Switcher card visibility transitions.
+// Prevents dead-card traps (where Lipstick maps a lowered card directly into Switcher
+// without emitting a prior Hidden/Minimized event) and prevents static wl_shm cards
+// from ever getting stuck fullscreen during rapid multi-app rotations.
+struct CardVisibilityState {
+  bool seen_hidden = false;
+  bool currently_foreground = false;
+  bool activation_fired = false;
+  bool lower_on_first_map = false;
+  int64_t arm_after_ms = 0;
+  int64_t activation_fired_ms = 0;
+};
+
+enum class CardVisAction { kNone, kLowerToSwitcher, kActivate };
+
+inline CardVisAction decide_card_visibility(CardVisibilityState &st, int32_t visible,
+                                            int64_t now_ms) {
+  if (is_switcher_background_visibility(visible)) {
+    st.seen_hidden = true;
+    st.currently_foreground = false;
+    st.activation_fired = false;
+    st.lower_on_first_map = false;
+    return CardVisAction::kNone;
+  }
+  st.currently_foreground = true;
+  if (now_ms < st.arm_after_ms) {
+    if (st.lower_on_first_map && !st.seen_hidden) {
+      st.lower_on_first_map = false;
+      return CardVisAction::kLowerToSwitcher;
+    }
+    return CardVisAction::kNone;
+  }
+  st.lower_on_first_map = false;
+  if (!st.activation_fired) {
+    st.activation_fired = true;
+    st.activation_fired_ms = now_ms;
+    return CardVisAction::kActivate;
+  }
+  return CardVisAction::kNone;
+}
+
+inline CardVisAction sweep_stuck_foreground_card(CardVisibilityState &st, int64_t now_ms) {
+  if (!st.currently_foreground) return CardVisAction::kNone;
+  if (now_ms < st.arm_after_ms) return CardVisAction::kNone;
+  if (!st.activation_fired) {
+    st.lower_on_first_map = false;
+    st.activation_fired = true;
+    st.activation_fired_ms = now_ms;
+    return CardVisAction::kActivate;
+  }
+  // Safety recovery: if a parked static card somehow remained foreground >2.5s after a
+  // previous activation attempt (e.g. raced with another switch), re-trigger activation.
+  if (st.activation_fired_ms > 0 && (now_ms - st.activation_fired_ms) >= 2500) {
+    st.activation_fired_ms = now_ms;
+    return CardVisAction::kActivate;
+  }
+  return CardVisAction::kNone;
+}
+
 #ifdef SAILDROID_ENABLE_CARD_WAYLAND
 
 class MultiCardManager {
@@ -326,10 +385,7 @@ class MultiCardManager {
     wl_shell_surface *shell_surf = nullptr;
     qt_extended_surface *ext_surf = nullptr;
     wl_buffer *buffer = nullptr;
-    std::chrono::steady_clock::time_point arm_after;
-    bool seen_hidden = false;
-    bool activation_fired = false;
-    bool lower_on_first_map = false;
+    CardVisibilityState vis;
   };
 
   PkgCallback on_activate;
@@ -482,37 +538,38 @@ class MultiCardManager {
   static void on_shell_configure(void *, wl_shell_surface *, uint32_t, int32_t, int32_t) {}
   static void on_shell_popup_done(void *, wl_shell_surface *) {}
 
+  static int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  static void dispatch_card_activation(Card *card, int32_t visible, int64_t now_ms) {
+    card->mgr->last_activate_ms_.store(now_ms);
+    std::string pkg = card->pkg;
+    std::string did = card->desktop_id;
+    auto cb = card->mgr->on_activate;
+    std::cerr << "SAILDROID_CARDS=activate|pkg=" << pkg << "|desktop_id=" << did
+              << "|vis=" << visible << "\n";
+    if (cb) {
+      std::thread([cb, pkg, did]() { cb(pkg, did); }).detach();
+    }
+  }
+
   static void on_ext_visibility(void *data, qt_extended_surface *, int32_t visible) {
     auto *card = static_cast<Card *>(data);
     if (!card || !card->mgr) return;
-    if (is_switcher_background_visibility(visible)) {
-      card->seen_hidden = true;
-      card->activation_fired = false;
-      card->lower_on_first_map = false;
-      return;
-    }
-    if (card->lower_on_first_map && !card->seen_hidden) {
-      card->lower_on_first_map = false;
+    int64_t now_ms = steady_now_ms();
+    CardVisAction act = decide_card_visibility(card->vis, visible, now_ms);
+    if (act == CardVisAction::kLowerToSwitcher) {
       if (card->ext_surf && card->mgr->dpy_) {
         qt_extended_surface_lower(card->ext_surf);
         wl_display_flush(card->mgr->dpy_);
       }
       return;
     }
-    auto now = std::chrono::steady_clock::now();
-    if (card->seen_hidden && now >= card->arm_after && !card->activation_fired) {
-      card->activation_fired = true;
-      int64_t now_ms =
-          std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-      card->mgr->last_activate_ms_.store(now_ms);
-      std::string pkg = card->pkg;
-      std::string did = card->desktop_id;
-      auto cb = card->mgr->on_activate;
-      std::cerr << "SAILDROID_CARDS=activate|pkg=" << pkg << "|desktop_id=" << did
-                << "|vis=" << visible << "\n";
-      if (cb) {
-        std::thread([cb, pkg, did]() { cb(pkg, did); }).detach();
-      }
+    if (act == CardVisAction::kActivate) {
+      dispatch_card_activation(card, visible, now_ms);
     }
   }
 
@@ -585,8 +642,8 @@ class MultiCardManager {
     card->pkg = op.pkg;
     card->desktop_id = op.desktop_id;
     card->title = op.title;
-    card->arm_after = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
-    card->lower_on_first_map = op.lower_to_switcher;
+    card->vis.arm_after_ms = steady_now_ms() + 250;
+    card->vis.lower_on_first_map = op.lower_to_switcher;
 
     card->buffer = create_shm_buffer(op.snap);
     if (!card->buffer) return;
@@ -700,8 +757,20 @@ class MultiCardManager {
         }
         if (wl_display_flush(dpy_) < 0 && errno != EAGAIN) break;
 
+        // Sweep any parked card stuck foreground (e.g. tapped within the 250ms arm window)
+        bool any_fg = false;
+        int64_t now_ms = steady_now_ms();
+        for (auto &[_, c] : cards_) {
+          if (c->vis.currently_foreground) {
+            any_fg = true;
+            if (sweep_stuck_foreground_card(c->vis, now_ms) == CardVisAction::kActivate) {
+              dispatch_card_activation(c.get(), 5, now_ms);
+            }
+          }
+        }
+
         struct pollfd pfds[2] = {{wl_fd, POLLIN, 0}, {wake_pipe_[0], POLLIN, 0}};
-        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1, 250);
+        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1, any_fg ? 80 : 250);
         if (pr < 0) {
           if (errno == EINTR) continue;
           break;

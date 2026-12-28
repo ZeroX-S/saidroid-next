@@ -317,9 +317,11 @@ fs::path resolve_share_asset(const fs::path &slot_root, const std::string &filen
   return {};
 }
 
-// Ensure every SailDroid Android app .desktop entry declares X-apkd-packageName=<desktop_id>
-// and omits X-Nemo-Single-Instance=no so Sailfish OS Lipstick merges launching splash covers
-// cleanly into the real Wayland window (zero duplicate launch+app covers on API 28 and API 33).
+// Ensure every SailDroid Android app .desktop entry declares BOTH:
+// - X-Nemo-Single-Instance=no (prevents invoker --single-instance from locking on the shared
+//   saildroid-app binary held by SailDroid Manager or another running Android app)
+// - X-apkd-packageName=<desktop_id> (so Sailfish OS Lipstick merges launching splash covers
+//   1:1 into the real Wayland window whose class matches <desktop_id>, zero duplicate covers).
 void normalize_app_desktop_files(const HostUser &hu) {
   std::error_code ec;
   fs::path apps_dir = fs::path("/home") / hu.name / ".local/share/applications";
@@ -334,10 +336,11 @@ void normalize_app_desktop_files(const HostUser &hu) {
     if (!in) continue;
     std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     in.close();
-    std::string want_line = "X-apkd-packageName=" + stem;
-    bool has_apkd = (raw.find(want_line + "\n") != std::string::npos);
-    bool has_single_no = (raw.find("X-Nemo-Single-Instance=no") != std::string::npos);
-    if (has_apkd && !has_single_no) continue;
+    std::string want_single = "X-Nemo-Single-Instance=no";
+    std::string want_apkd = "X-apkd-packageName=" + stem;
+    bool has_apkd = (raw.find(want_apkd + "\n") != std::string::npos);
+    bool has_single_no = (raw.find(want_single + "\n") != std::string::npos);
+    if (has_apkd && has_single_no) continue;
 
     std::istringstream iss(raw);
     std::ostringstream oss;
@@ -348,16 +351,16 @@ void normalize_app_desktop_files(const HostUser &hu) {
       if (line.rfind("X-Nemo-Single-Instance=", 0) == 0) continue;
       if (line.rfind("X-apkd-packageName=", 0) == 0) continue;
       if (!inserted && line == "[X-Sailjail]") {
-        oss << want_line << "\n";
+        oss << want_single << "\n" << want_apkd << "\n";
         inserted = true;
       }
       oss << line << "\n";
       if (!inserted && line.rfind("StartupNotify=", 0) == 0) {
-        oss << want_line << "\n";
+        oss << want_single << "\n" << want_apkd << "\n";
         inserted = true;
       }
     }
-    if (!inserted) oss << want_line << "\n";
+    if (!inserted) oss << want_single << "\n" << want_apkd << "\n";
     std::string next = oss.str();
     if (next == raw) continue;
     fs::path tmp = ent.path();
@@ -2161,6 +2164,9 @@ class ContainerSupervisor {
         auto inst = exec_in_container(ipid, inst_cmd, 180);
         fs::remove_all(stage_host, ec);
         if (inst.exit_code != 0) {
+          auto dm_fail = saildroid::wlproxy::lookup_desktop_entry(pkg, host_user.name);
+          std::string fail_did = !desktop_id.empty() ? desktop_id : dm_fail.desktop_id;
+          raw_slot->send_cancel_launch(host_user.name, fail_did);
           return Json{{"ok", false}, {"detail", "pm install failed: " + inst.output}};
         }
       }
@@ -2227,11 +2233,22 @@ class ContainerSupervisor {
               return ok;
             };
             if (raw_slot->cover_mode.load()) {
-              // Already rendered live at exact 5:8 Cover size — single instant bright snapshot!
+              // Already rendered live at exact 5:8 Cover size — single instant bright snapshot,
+              // retrying once if video center is momentarily dark (e.g. episode fade).
               bool ok_s = grab_snap(park_snap, true);
-              if (!ok_s || saildroid::ccards::is_uniform_blank_frame(park_snap)) {
-                ::usleep(140000);
-                ok_s = grab_snap(park_snap, true);
+              auto luma = ok_s ? saildroid::ccards::compute_center_luma(park_snap)
+                               : saildroid::ccards::CenterLumaStats{};
+              if (!ok_s || saildroid::ccards::is_uniform_blank_frame(park_snap) ||
+                  luma.mean_luma < 10.0) {
+                ::usleep(180000);
+                saildroid::ccards::SnapshotRgba retry_snap;
+                if (grab_snap(retry_snap, true) &&
+                    !saildroid::ccards::is_uniform_blank_frame(retry_snap)) {
+                  auto r_luma = saildroid::ccards::compute_center_luma(retry_snap);
+                  if (!ok_s || r_luma.mean_luma >= luma.mean_luma) {
+                    park_snap = std::move(retry_snap);
+                  }
+                }
               }
             } else {
               // Capture bright full-bleed pre-resize frame first (video safety net), then
@@ -2357,6 +2374,11 @@ class ContainerSupervisor {
     raw_slot->cards.remove_card(pkg);
     // Guarantee zero leftover Lipstick launching splash cover alongside the real app window.
     raw_slot->send_cancel_launch(host_user.name, eff_did);
+    // If Lipstick already reports self_pid topmost (e.g. switched from a parked card owned by
+    // this daemon), arm fg_seen_topmost immediately so rapid swipe-back enters live Cover cleanly.
+    if (raw_slot->last_topmost_pid.load() == static_cast<int>(::getpid())) {
+      raw_slot->fg_seen_topmost.store(true);
+    }
     return Json{{"ok", lr.exit_code == 0}, {"slot_id", slot_id}, {"package", pkg},
                 {"component", comp}, {"output", sfos::trim_copy(lr.output)}};
   }

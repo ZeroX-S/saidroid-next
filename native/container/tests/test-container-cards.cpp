@@ -92,7 +92,7 @@ int main() {
   assert(is_dimmed_video_transition(fill_snap, dim_post));
   assert(!is_dimmed_video_transition(fill_snap, fill_snap));
 
-  // 6. Verify Qt5/Lipstick QWindow::Visibility classification (Hidden=0, Minimized=3 -> background)
+  // 6. Verify Qt5/Lipstick QWindow::Visibility classification & dead-card-free state machine
   assert(is_switcher_background_visibility(0));
   assert(is_switcher_background_visibility(3));
   assert(!is_switcher_background_visibility(1));
@@ -100,7 +100,48 @@ int main() {
   assert(!is_switcher_background_visibility(4));
   assert(!is_switcher_background_visibility(5));
 
+  // Case A: Lowered card mapped directly into Switcher (Lipstick never emitted prior Hidden=0/3)
+  // MUST activate immediately when tapped at >= arm_after_ms (never lower user's tap back down!)
+  {
+    CardVisibilityState vst;
+    vst.lower_on_first_map = true;
+    vst.arm_after_ms = 1250;
+    // Initial map bounce before arm_after_ms -> lower to Switcher
+    assert(decide_card_visibility(vst, 5, 1050) == CardVisAction::kLowerToSwitcher);
+    assert(!vst.lower_on_first_map);
+    // User taps card at t=1400 even though seen_hidden is still false -> MUST activate!
+    assert(decide_card_visibility(vst, 5, 1400) == CardVisAction::kActivate);
+    assert(vst.activation_fired);
+    // Duplicate foreground event while launching -> ignored
+    assert(decide_card_visibility(vst, 5, 1450) == CardVisAction::kNone);
+    // Card returns to Switcher -> rearms cleanly
+    assert(decide_card_visibility(vst, 3, 2000) == CardVisAction::kNone);
+    assert(!vst.activation_fired && vst.seen_hidden && !vst.currently_foreground);
+    // Tapped again -> activates cleanly!
+    assert(decide_card_visibility(vst, 5, 2200) == CardVisAction::kActivate);
+  }
+  // Case B: Card tapped without prior initial-map bounce and without seen_hidden -> activates!
+  {
+    CardVisibilityState vst;
+    vst.lower_on_first_map = true;
+    vst.arm_after_ms = 1250;
+    assert(decide_card_visibility(vst, 5, 2000) == CardVisAction::kActivate);
+  }
+  // Case C: Fast tap during arm window + sweep recovery prevents stuck static foreground card
+  {
+    CardVisibilityState vst;
+    vst.lower_on_first_map = false;
+    vst.arm_after_ms = 1250;
+    assert(decide_card_visibility(vst, 5, 1100) == CardVisAction::kNone);
+    assert(vst.currently_foreground && !vst.activation_fired);
+    assert(sweep_stuck_foreground_card(vst, 1200) == CardVisAction::kNone);
+    assert(sweep_stuck_foreground_card(vst, 1260) == CardVisAction::kActivate);
+    // Stuck >2.5s recovery re-triggers
+    assert(sweep_stuck_foreground_card(vst, 3000) == CardVisAction::kNone);
+    assert(sweep_stuck_foreground_card(vst, 3800) == CardVisAction::kActivate);
+  }
+
   std::cout << "CONTAINER_MULTI_CARDS=PASS|cover_5_8=ok|portrait_fit=ok|landscape_fit=ok|"
-               "cover_fill=ok|dimmed_video_guard=ok|bounds_guard=ok|vis_filter=ok\n";
+               "cover_fill=ok|dimmed_video_guard=ok|bounds_guard=ok|vis_filter=ok|card_fsm=ok\n";
   return 0;
 }
