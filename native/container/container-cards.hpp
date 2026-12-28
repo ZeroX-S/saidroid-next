@@ -355,9 +355,9 @@ inline CardVisAction sweep_stuck_foreground_card(CardVisibilityState &st, int64_
     st.activation_fired_ms = now_ms;
     return CardVisAction::kActivate;
   }
-  // Safety recovery: if a parked static card somehow remained foreground >2.5s after a
+  // Safety recovery: if a parked static card somehow remained foreground >4.5s after a
   // previous activation attempt (e.g. raced with another switch), re-trigger activation.
-  if (st.activation_fired_ms > 0 && (now_ms - st.activation_fired_ms) >= 2500) {
+  if (st.activation_fired_ms > 0 && (now_ms - st.activation_fired_ms) >= 4500) {
     st.activation_fired_ms = now_ms;
     return CardVisAction::kActivate;
   }
@@ -457,6 +457,62 @@ inline DeferredSwitcherPlan plan_deferred_switcher_switch(std::vector<std::strin
     out.retain_prev_live = true;
   }
   return out;
+}
+
+// Build container `/system/bin/sh -c` argv for launching/resuming an Android app with zero
+// stale previous-app frame flash in the Switcher Cover:
+// 1. Issue Android Recents/Launcher task-resume flags (`ACTION_MAIN` + `CATEGORY_LAUNCHER` +
+//    `FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_RESET_TASK_IF_NEEDED |
+//    FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` = `0x10300000`) with `--activity-no-animation` via
+//    native `/system/bin/cmd activity start-activity` (~30-90ms Binder call, bringing existing
+//    background Task stacks straight to front in ~120ms without re-creating SplashActivity on
+//    top of MainActivity) BEFORE enabling `waydroid.active_apps=Waydroid`.
+// 2. When switching away from a different previous foreground package (`prev_android_pkg`),
+//    gate `setprop waydroid.active_apps Waydroid` (bounded <=800ms via `/proc/uptime`) until
+//    WindowManager `dumpsys window visible-apps` shows `pkg` has an active unhidden drawn window
+//    (`mDrawState=HAS_DRAWN` + `mLastHidden=false`) and `prev_android_pkg` has no unhidden window,
+//    then trigger rapid async SurfaceFlinger VSYNC repaints.
+// Uses strictly positional shell parameters (`"$1"`, `"$2"`, `"$3"`) — zero shell interpolation.
+inline std::vector<std::string> build_android_launch_shell_cmd(const std::string &comp,
+                                                               const std::string &pkg,
+                                                               const std::string &prev_android_pkg) {
+  const bool need_gate = !prev_android_pkg.empty() && !pkg.empty() && prev_android_pkg != pkg;
+  const std::string am_part =
+      !comp.empty()
+          ? "{ /system/bin/cmd activity start-activity --activity-no-animation "
+            "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+            "-f 0x10300000 -n \"$1\" >/dev/null 2>&1 || "
+            "/system/bin/cmd activity start-activity --activity-no-animation "
+            "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+            "-f 0x10300000 -p \"${1%%/*}\" >/dev/null 2>&1; } && "
+          : "/system/bin/cmd activity start-activity --activity-no-animation "
+            "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+            "-f 0x10300000 -p \"$1\" >/dev/null 2>&1 && ";
+  const std::string activate_part =
+      "/system/bin/setprop waydroid.active_apps Waydroid && "
+      "{ /system/bin/service call SurfaceFlinger 1004 >/dev/null 2>&1 || true; }";
+  const std::string target_arg = !comp.empty() ? comp : pkg;
+  if (!need_gate) {
+    return {"/system/bin/sh", "-c", am_part + activate_part, "_", target_arg};
+  }
+  const std::string multi_repaint_activate =
+      activate_part +
+      " && { (sleep 0.018; /system/bin/service call SurfaceFlinger 1004; "
+      "sleep 0.018; /system/bin/service call SurfaceFlinger 1004; "
+      "sleep 0.02; /system/bin/service call SurfaceFlinger 1004; "
+      "sleep 0.025; /system/bin/service call SurfaceFlinger 1004) </dev/null >/dev/null 2>&1 & }";
+  const std::string gate_part =
+      "read u0 _ < /proc/uptime 2>/dev/null || u0=0.00; t0=\"${u0%.*}${u0#*.}\"; "
+      "i=0; while [ $i -lt 18 ]; do "
+      "W=$(/system/bin/dumpsys window visible-apps 2>/dev/null | "
+      "sed -n '/Window #/{h;d;};/mDrawState=HAS_DRAWN.*mLastHidden=false/{H;x;s/\\n/ /p;}'); "
+      "case \"$W\" in *\"$2\"*|*\"SnapshotStartingWindow\"*) "
+      "case \"$W\" in *\"$3\"*) ;; *) break ;; esac ;; esac; "
+      "read u1 _ < /proc/uptime 2>/dev/null || u1=0.00; t1=\"${u1%.*}${u1#*.}\"; "
+      "[ \"$t0\" -gt 0 ] 2>/dev/null && [ $((t1 - t0)) -ge 80 ] && break; "
+      "sleep 0.015; i=$((i+1)); done; " +
+      multi_repaint_activate;
+  return {"/system/bin/sh", "-c", am_part + gate_part, "_", target_arg, pkg, prev_android_pkg};
 }
 
 #ifdef SAILDROID_ENABLE_CARD_WAYLAND

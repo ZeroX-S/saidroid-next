@@ -69,13 +69,32 @@ int main() {
   assert(reg.release("org.example.trusted", "audio"));
   assert(reg.active_count(17000) == 0);
 
-  // 7. Thermal severity ladder (realistic ARM64 SoC die + battery skin thresholds)
+  // 7. Proactive <40C chassis thermal severity ladder, hysteresis & proportional cpufreq cooling
   assert(compute_thermal_level(590, 360) == 0);
-  assert(compute_thermal_level(680, 360) == 1);
-  assert(compute_thermal_level(760, 400) == 2);
-  assert(compute_thermal_level(850, 430) == 3);
-  assert(compute_thermal_level(910, 440) == 4);
-  assert(compute_thermal_level(450, 485) == 4);
+  assert(compute_thermal_level(630, 360) == 1);
+  assert(compute_thermal_level(690, 400) == 2);
+  assert(compute_thermal_level(760, 430) == 3);
+  assert(compute_thermal_level(860, 440) == 4);
+  assert(compute_thermal_level(450, 500) == 4);
+  // Hysteresis: immediate step-up, hold across boundary noise, clean step-down once cooled
+  assert(compute_thermal_level_with_hysteresis(0, 690, 400) == 2);
+  assert(compute_thermal_level_with_hysteresis(2, 660, 415) == 2);  // still > 64.0C -> holds level 2
+  assert(compute_thermal_level_with_hysteresis(2, 635, 415) == 1);  // cooled <= 64.0C -> drops to 1
+  assert(compute_thermal_level_with_hysteresis(1, 600, 390) == 1);  // still > 58.0C -> holds level 1
+  assert(compute_thermal_level_with_hysteresis(1, 575, 390) == 0);  // cooled <= 58.0C -> returns to 0
+  assert(compute_thermal_level_with_hysteresis(3, 700, 455) == 3);  // bat still > 44.5C -> holds 3
+  assert(compute_thermal_level_with_hysteresis(3, 700, 440) == 2);  // both cooled -> drops to 2
+
+  // Proportional cpufreq cooling_device target + 3.0C downward hysteresis
+  assert(compute_cpufreq_cooling_target(16, 560, 0) == 0);
+  int c1 = compute_cpufreq_cooling_target(16, 590, 0);
+  int c2 = compute_cpufreq_cooling_target(16, 650, c1);
+  int c3 = compute_cpufreq_cooling_target(16, 710, c2);
+  int c4 = compute_cpufreq_cooling_target(16, 770, c3);
+  assert(c1 == 3 && c2 == 6 && c3 == 8 && c4 == 10);
+  assert(compute_cpufreq_cooling_target(16, 745, c4) == c4);  // holds above 73.0C
+  assert(compute_cpufreq_cooling_target(16, 720, c4) == c3);  // steps down cleanly
+  assert(compute_cpufreq_cooling_target(16, 540, c1) == 0);   // releases completely to 0 when cool
 
   // 8. Config round-trip persistence
   cfg.freeze_delay_sec = 25;

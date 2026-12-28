@@ -90,7 +90,24 @@ int main(void) {
   assert(q.chroma_step == 2U);
   assert(dev->free(dev, h_nv21) == 0);
 
+  /* 4. 2-FD / 23-int zero-copy android_wlegl + Mesa Turnip u_gralloc_fallback ABI contract */
+  buffer_handle_t h_rgba = NULL;
+  assert(dev->alloc(dev, 1080, 2400, HAL_PIXEL_FORMAT_RGBA_8888, 0x300, &h_rgba, &stride) == 0);
+  assert(stride == 1088);
+  assert(sizeof(sd_handle_t) == 112U);
+  assert(h_rgba->version == 12 && h_rgba->numFds == 2 && h_rgba->numInts == 23);
+  assert(h_rgba->data[0] >= 0 && h_rgba->data[1] >= 0);
+  assert((uint32_t)h_rgba->data[h_rgba->numFds] == SD_GMSM_MAGIC);
+  assert((h_rgba->data[h_rgba->numFds + 1] & 0x08000000) == 0);
+  assert(h_rgba->data[4] == 1088 && h_rgba->data[5] == 2400);
+  assert(h_rgba->data[6] == 1080 && h_rgba->data[7] == 2400);
+  uint32_t tfds = 0, tints = 0;
+  assert(HMI.getTransportSize(&HMI, h_rgba, &tfds, &tints) == 0);
+  assert(tfds == 2U && tints == 23U);
+  assert(HMI.validateBufferSize(&HMI, h_rgba, 1080, 2400, HAL_PIXEL_FORMAT_RGBA_8888, 0x300, 1088) == 0);
+  assert(dev->free(dev, h_rgba) == 0);
+
   assert(raw_dev->close(raw_dev) == 0);
-  printf("CONTAINER_GRALLOC_YCBCR=PASS|nv12_offsets=ok|yv12_1080p_exact=ok|nv21=ok|cpu_map=ok\n");
+  printf("CONTAINER_GRALLOC_YCBCR=PASS|nv12_offsets=ok|yv12_1080p_exact=ok|nv21=ok|cpu_map=ok|wlegl_2fd=ok\n");
   return 0;
 }

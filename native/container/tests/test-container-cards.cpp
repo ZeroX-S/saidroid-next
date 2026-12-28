@@ -138,9 +138,9 @@ int main() {
     assert(vst.currently_foreground && !vst.activation_fired);
     assert(sweep_stuck_foreground_card(vst, 1200) == CardVisAction::kNone);
     assert(sweep_stuck_foreground_card(vst, 1260) == CardVisAction::kActivate);
-    // Stuck >2.5s recovery re-triggers
-    assert(sweep_stuck_foreground_card(vst, 3000) == CardVisAction::kNone);
-    assert(sweep_stuck_foreground_card(vst, 3800) == CardVisAction::kActivate);
+    // Stuck >4.5s recovery re-triggers
+    assert(sweep_stuck_foreground_card(vst, 4000) == CardVisAction::kNone);
+    assert(sweep_stuck_foreground_card(vst, 5800) == CardVisAction::kActivate);
   }
 
   // 7. Exhaustive verification of canonical Switcher order invariant across N=1..4 apps,
@@ -354,8 +354,52 @@ int main() {
     assert(current_names() == app_order);
   }
 
+  // 9. Verify WindowManager HAS_DRAWN gated launch command builder (zero stale previous-app
+  //    cover flash + Recents/Launcher task-resume `0x10300000` + multi-repaint SurfaceFlinger 1004):
+  {
+    auto cmd_first = build_android_launch_shell_cmd("org.example.a/.Main", "org.example.a", "");
+    assert(cmd_first.size() == 5 && cmd_first[4] == "org.example.a/.Main");
+    assert(cmd_first[2].find("cmd activity start-activity") != std::string::npos);
+    assert(cmd_first[2].find("--activity-no-animation") != std::string::npos);
+    assert(cmd_first[2].find("0x10300000") != std::string::npos);
+    assert(cmd_first[2].find("android.intent.category.LAUNCHER") != std::string::npos);
+    assert(cmd_first[2].find("start-activity") < cmd_first[2].find("waydroid.active_apps Waydroid"));
+    assert(cmd_first[2].find("waydroid.active_apps Waydroid") <
+           cmd_first[2].find("SurfaceFlinger 1004"));
+    assert(cmd_first[2].find("visible-apps") == std::string::npos);
+
+    auto cmd_same =
+        build_android_launch_shell_cmd("org.example.a/.Main", "org.example.a", "org.example.a");
+    assert(cmd_same.size() == 5 && cmd_same[2].find("visible-apps") == std::string::npos);
+    assert(cmd_same[2].find("SurfaceFlinger 1004") != std::string::npos);
+
+    auto cmd_sw =
+        build_android_launch_shell_cmd("org.example.b/.Main", "org.example.b", "org.example.a");
+    assert(cmd_sw.size() == 7 && cmd_sw[4] == "org.example.b/.Main" &&
+           cmd_sw[5] == "org.example.b" && cmd_sw[6] == "org.example.a");
+    assert(cmd_sw[2].find("cmd activity start-activity") != std::string::npos);
+    assert(cmd_sw[2].find("--activity-no-animation") != std::string::npos);
+    assert(cmd_sw[2].find("0x10300000") != std::string::npos);
+    assert(cmd_sw[2].find("dumpsys window visible-apps") != std::string::npos);
+    assert(cmd_sw[2].find("mDrawState=HAS_DRAWN.*mLastHidden=false") != std::string::npos);
+    assert(cmd_sw[2].find("SnapshotStartingWindow") != std::string::npos);
+    assert(cmd_sw[2].find("/proc/uptime") != std::string::npos);
+    assert(cmd_sw[2].find("-ge 80") != std::string::npos);
+    assert(cmd_sw[2].find("start-activity") < cmd_sw[2].find("visible-apps"));
+    assert(cmd_sw[2].find("visible-apps") < cmd_sw[2].find("waydroid.active_apps Waydroid"));
+    assert(cmd_sw[2].find("waydroid.active_apps Waydroid") <
+           cmd_sw[2].find("SurfaceFlinger 1004"));
+
+    auto cmd_pkg_only = build_android_launch_shell_cmd("", "org.example.c", "org.example.b");
+    assert(cmd_pkg_only.size() == 7 && cmd_pkg_only[4] == "org.example.c" &&
+           cmd_pkg_only[2].find("android.intent.action.MAIN") != std::string::npos &&
+           cmd_pkg_only[2].find("0x10300000") != std::string::npos &&
+           cmd_pkg_only[2].find("dumpsys window visible-apps") != std::string::npos &&
+           cmd_pkg_only[2].find("SurfaceFlinger 1004") != std::string::npos);
+  }
+
   std::cout << "CONTAINER_MULTI_CARDS=PASS|cover_5_8=ok|portrait_fit=ok|landscape_fit=ok|"
                "cover_fill=ok|dimmed_video_guard=ok|bounds_guard=ok|vis_filter=ok|card_fsm=ok|"
-               "switcher_order=ok|retain_cover_order=ok\n";
+               "switcher_order=ok|retain_cover_order=ok|hwc_launch_gate=ok\n";
   return 0;
 }

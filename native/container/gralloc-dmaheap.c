@@ -297,29 +297,53 @@ typedef struct alloc_device_t {
 
 /* ---------------- Private DMA-BUF handle layout ---------------- */
 
-/* Matches Mesa u_gralloc_fallback HAS_FREEDRENO check:
- * data[0] = dma-buf fd
- * data[1] = 'gmsm' magic
- * data[2] = flags (bit 0x08000000 cleared => DRM_FORMAT_MOD_LINEAR)
+/* 112-byte 2-FD / 23-int linear DMA-BUF handle layout compatible with BOTH:
+ *   1. Mesa Turnip KGSL u_gralloc_fallback:
+ *        data[0]         = main dma-buf fd
+ *        data[numFds]    = 'gmsm' magic (data[2] at byte offset 20)
+ *        data[numFds+1]  = linear flags (bit 0x08000000 cleared => DRM_FORMAT_MOD_LINEAR)
+ *   2. Host SFOS libhybris / IMapper 4.0 android_wlegl zero-copy Wayland EGL import:
+ *        numFds = 2 [fd, fd_metadata], numInts = 23, magic = 'gmsm', linear non-UBWC flags,
+ *        32 KB zero-initialized metadata dma-buf fd, monotonic 64-bit buffer id.
  */
 #define SD_GMSM_MAGIC MAKE_TAG('g', 'm', 's', 'm')
-#define SD_NUM_FDS 1
-#define SD_NUM_INTS 10
+#define SD_LINEAR_HANDLE_FLAGS 0x04100208
+#define SD_METADATA_BYTES 32768U
+#define SD_NUM_FDS 2
+#define SD_NUM_INTS 23
 
 typedef struct sd_handle {
-    native_handle_t base;
-    int fd;          /* data[0] */
-    int magic;       /* data[1] = SD_GMSM_MAGIC */
-    int flags;       /* data[2] = 0 (linear, non-UBWC) */
-    int size;        /* data[3] = page-aligned byte size */
-    int width;       /* data[4] */
-    int height;      /* data[5] */
-    int stride;      /* data[6] = pixel stride (64-aligned) */
-    int format;      /* data[7] = HAL_PIXEL_FORMAT_* */
-    int usage;       /* data[8] */
-    int y_stride;    /* data[9] = plane 0 byte stride */
-    int c_stride;    /* data[10] = chroma byte stride */
+    native_handle_t base;        /* off  0..11: version=12, numFds=2, numInts=23 */
+    int fd;                      /* off 12 (data[ 0]): main DMA-BUF fd */
+    int fd_metadata;             /* off 16 (data[ 1]): 32 KB zeroed metadata DMA-BUF fd */
+    int magic;                   /* off 20 (data[ 2]): SD_GMSM_MAGIC ('gmsm') */
+    int flags;                   /* off 24 (data[ 3]): linear flags (bit 0x08000000 == 0) */
+    int width;                   /* off 28 (data[ 4]): aligned width in pixels (stride) */
+    int height;                  /* off 32 (data[ 5]): height in pixels */
+    int unaligned_width;         /* off 36 (data[ 6]): requested width */
+    int unaligned_height;        /* off 40 (data[ 7]): requested height */
+    int format;                  /* off 44 (data[ 8]): HAL_PIXEL_FORMAT_* */
+    int buffer_type;             /* off 48 (data[ 9]): 0 = UI/RGB, 1 = VIDEO/YUV */
+    uint32_t layer_count;        /* off 52 (data[10]): 1 */
+    uint32_t id_lo;              /* off 56 (data[11]): unique buffer id low 32 */
+    uint32_t id_hi;              /* off 60 (data[12]): unique buffer id high 32 */
+    uint32_t usage_lo;           /* off 64 (data[13]): usage low 32 */
+    uint32_t usage_hi;           /* off 68 (data[14]): usage high 32 */
+    uint32_t size;               /* off 72 (data[15]): page-aligned byte size */
+    uint32_t offset;             /* off 76 (data[16]): 0 */
+    uint32_t base_lo;            /* off 80 (data[17]): 0 */
+    uint32_t base_hi;            /* off 84 (data[18]): 0 */
+    uint32_t fb_mdata_pad;       /* off 88 (data[19]): 0 */
+    uint32_t base_meta_lo;       /* off 92 (data[20]): 0 */
+    uint32_t base_meta_hi;       /* off 96 (data[21]): 0 */
+    uint32_t gpuaddr_lo;         /* off 100 (data[22]): 0 */
+    uint32_t gpuaddr_hi;         /* off 104 (data[23]): 0 */
+    uint32_t reserved_size;      /* off 108 (data[24]): 0 */
 } sd_handle_t;
+
+typedef char sd_handle_size_check[(sizeof(sd_handle_t) == 112) ? 1 : -1];
+
+static volatile uint64_t g_next_buf_id = 0x53440000ULL;
 
 static int validate_handle(buffer_handle_t h) {
     if (!h) return 0;
@@ -327,7 +351,7 @@ static int validate_handle(buffer_handle_t h) {
     if (h->numFds != SD_NUM_FDS || h->numInts != SD_NUM_INTS) return 0;
     const sd_handle_t *sh = (const sd_handle_t *)h;
     if ((uint32_t)sh->magic != SD_GMSM_MAGIC) return 0;
-    if (sh->fd < 0 || sh->size <= 0) return 0;
+    if (sh->fd < 0 || sh->fd_metadata < 0 || sh->size == 0) return 0;
     return 1;
 }
 
@@ -618,15 +642,21 @@ static int gr_lock_ycbcr(gralloc_module_t const *mod, buffer_handle_t handle, in
     }
 
     sd_zero(ycbcr, sizeof(*ycbcr));
-    size_t ys = (size_t)sh->y_stride;
-    size_t cs = (size_t)sh->c_stride;
+    int s_px = 0, ys_i = 0, cs_i = 0;
+    size_t req_sz = 0;
+    if (compute_layout(sh->unaligned_width, sh->unaligned_height, sh->format,
+                       &s_px, &ys_i, &cs_i, &req_sz) != 0) {
+        return -EINVAL;
+    }
+    size_t ys = (size_t)ys_i;
+    size_t cs = (size_t)cs_i;
     /* HAL_PIXEL_FORMAT_YV12 & YCrCb_420_SP (NV21) specify y_size = y_stride * height
      * (exact height, not 16-aligned) so callers using gr_lock() (e.g. MediaCodec
      * SoftwareRenderer on 1920x1080) match lock_ycbcr() byte-for-byte. */
     size_t y_rows = (sh->format == HAL_PIXEL_FORMAT_YV12 ||
                      sh->format == HAL_PIXEL_FORMAT_YCrCb_420_SP)
-                        ? (size_t)sh->height
-                        : align_up((size_t)sh->height, 16U);
+                        ? (size_t)sh->unaligned_height
+                        : align_up((size_t)sh->unaligned_height, 16U);
     size_t cb_off = 0, cr_off = 0, cstep = 2U;
 
     if (sh->format == HAL_PIXEL_FORMAT_YCbCr_420_888) {
@@ -724,28 +754,45 @@ static int gr_alloc(alloc_device_t *dev, int w, int h, int format, int usage,
 
     int fd = alloc_backing_fd(size);
     if (fd < 0) return -ENOMEM;
+    int fd_meta = alloc_backing_fd(SD_METADATA_BYTES);
+    if (fd_meta < 0) {
+        (void)sc1(SYS_close, fd);
+        return -ENOMEM;
+    }
 
     sd_handle_t *sh = (sd_handle_t *)sd_mmap(NULL, 4096U, PROT_READ | PROT_WRITE,
                                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (sh == (sd_handle_t *)-1L) {
+        (void)sc1(SYS_close, fd_meta);
         (void)sc1(SYS_close, fd);
         return -ENOMEM;
     }
+    uint64_t bid = __atomic_add_fetch(&g_next_buf_id, 1ULL, __ATOMIC_RELAXED);
+    int is_yuv = (format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
+                  format == HAL_PIXEL_FORMAT_YCrCb_420_SP ||
+                  format == HAL_PIXEL_FORMAT_YV12)
+                     ? 1
+                     : 0;
     sd_zero(sh, sizeof(*sh));
     sh->base.version = (int)sizeof(native_handle_t);
     sh->base.numFds = SD_NUM_FDS;
     sh->base.numInts = SD_NUM_INTS;
     sh->fd = fd;
+    sh->fd_metadata = fd_meta;
     sh->magic = (int)SD_GMSM_MAGIC;
-    sh->flags = 0; /* Linear DMA-BUF (no UBWC) */
-    sh->size = (int)size;
-    sh->width = w;
+    sh->flags = SD_LINEAR_HANDLE_FLAGS; /* Linear DMA-BUF (bit 0x08000000 == 0, non-UBWC) */
+    sh->width = stride;
     sh->height = h;
-    sh->stride = stride;
+    sh->unaligned_width = w;
+    sh->unaligned_height = h;
     sh->format = format;
-    sh->usage = usage;
-    sh->y_stride = ystride;
-    sh->c_stride = cstride;
+    sh->buffer_type = is_yuv;
+    sh->layer_count = 1U;
+    sh->id_lo = (uint32_t)(bid & 0xffffffffULL);
+    sh->id_hi = (uint32_t)(bid >> 32);
+    sh->usage_lo = (uint32_t)usage;
+    sh->usage_hi = 0U;
+    sh->size = (uint32_t)size;
 
     *out_handle = (buffer_handle_t)sh;
     *out_stride = stride;
@@ -757,6 +804,7 @@ static int gr_free(alloc_device_t *dev, buffer_handle_t handle) {
     if (!validate_handle(handle)) return -EINVAL;
     sd_handle_t *sh = (sd_handle_t *)handle;
     unmap_handle(handle);
+    if (sh->fd_metadata >= 0) (void)sc1(SYS_close, sh->fd_metadata);
     if (sh->fd >= 0) (void)sc1(SYS_close, sh->fd);
     (void)sc2(SYS_munmap, (long)sh, 4096L);
     return 0;

@@ -106,6 +106,91 @@ int main() {
   assert(ms.anon_mb == 1268 && ms.file_mb == 4073 && ms.kernel_mb == 127 && ms.shmem_mb == 24);
   assert(ms.working_set_mb() == 1395);
 
-  std::cout << "CONTAINER_MEM_GOVERNOR=PASS|auto=ok|idle_reclaim=ok|pressure=ok|manual=ok|psi=ok|mstat=ok\n";
+  // 7. Topology-driven CPU / thermal QoS planner (launch boost vs steady-state sweet-spot,
+  //    valid cgroup v2 0..100 uclamp percentages, prime-core shedding, uniform CPU fallback)
+  {
+    SdCpuTopology tri{};
+    for (int c = 0; c < 8; ++c) CPU_SET(c, &tri.all_online);
+    for (int c = 0; c < 4; ++c) CPU_SET(c, &tri.little);
+    for (int c = 4; c < 7; ++c) CPU_SET(c, &tri.mid);
+    for (int c = 0; c < 7; ++c) CPU_SET(c, &tri.bg_mask);  // mirrors sched-policy.hpp little|mid
+    CPU_SET(7, &tri.big);
+    tri.uniform = false;
+
+    auto q_boost = compute_cpu_qos_plan(tri, false, 0, true);
+    assert(q_boost.tier == "foreground_boost" && q_boost.cpuset == "0-7" &&
+           q_boost.uclamp_max_pct == "max");
+
+    auto q_fg = compute_cpu_qos_plan(tri, false, 0, false);
+    assert(q_fg.tier == "foreground" && q_fg.cpuset == "0-6" && q_fg.uclamp_max_pct == "58" &&
+           q_fg.cpu_max == "280000 100000");
+
+    auto q_t1 = compute_cpu_qos_plan(tri, false, 1, false);
+    assert(q_t1.tier == "thermal_light" && q_t1.cpuset == "0-6" && q_t1.uclamp_max_pct == "65");
+
+    auto q_t2 = compute_cpu_qos_plan(tri, false, 2, false);
+    assert(q_t2.tier == "thermal_moderate" && q_t2.cpuset == "0-6" && q_t2.uclamp_max_pct == "55" &&
+           q_t2.cpu_max == "260000 100000");
+
+    auto q_t3 = compute_cpu_qos_plan(tri, false, 3, false);
+    assert(q_t3.tier == "thermal_severe" && q_t3.cpuset == "0-6" && q_t3.uclamp_max_pct == "45" &&
+           q_t3.cpu_max == "220000 100000");
+
+    auto q_t4 = compute_cpu_qos_plan(tri, false, 4, false);
+    assert(q_t4.tier == "thermal_critical" && q_t4.cpuset == "0-3" && q_t4.uclamp_max_pct == "38");
+
+    auto q_bg = compute_cpu_qos_plan(tri, true, 0, true);
+    assert(q_bg.tier == "background" && q_bg.cpuset == "0-3" && q_bg.uclamp_max_pct == "35" &&
+           q_bg.cpu_max == "100000 100000");
+
+    // Uniform 4-core CPU fallback (little/mid/big empty)
+    SdCpuTopology uni{};
+    for (int c = 0; c < 4; ++c) {
+      CPU_SET(c, &uni.all_online);
+      CPU_SET(c, &uni.bg_mask);
+    }
+    uni.uniform = true;
+    auto q_uni_fg = compute_cpu_qos_plan(uni, false, 0, false);
+    assert(q_uni_fg.cpuset == "0-3" && q_uni_fg.uclamp_max_pct == "75");
+    auto q_uni = compute_cpu_qos_plan(uni, false, 2, false);
+    assert(q_uni.cpuset == "0-3" && q_uni.uclamp_max_pct == "55");
+  }
+
+  // 8. Per-app sub-cgroup background freezer cmdline extraction & audio/nav safety rules
+  {
+    assert(sanitize_app_cgroup_name("org.example.video") == "app-org.example.video");
+    assert(sanitize_app_cgroup_name("../evil").empty());
+    assert(extract_android_base_pkg_from_cmdline(
+               std::string("org.example.video:player\0--arg", 30)) == "org.example.video");
+    assert(extract_android_base_pkg_from_cmdline("/system/bin/surfaceflinger").empty());
+    assert(extract_android_base_pkg_from_cmdline("com.android.systemui").empty());
+    assert(extract_android_base_pkg_from_cmdline("org.saildroid.ime").empty());
+
+    BgFreezeSnapshot snap;
+    snap.fg_pkg = "org.example.reader";
+    snap.fg_age_ms = 5000;
+    snap.candidate_bg_pkgs = {"org.example.video", "org.example.music", "org.example.chat"};
+    snap.exempt_pkgs = {"org.example.chat"};
+
+    // Parked background app (oom_score_adj=700) freezes cleanly
+    assert(should_freeze_background_app("org.example.video", 700, snap));
+    // Foreground app & TOP_APP (<100) NEVER freeze
+    assert(!should_freeze_background_app("org.example.reader", 700, snap));
+    assert(!should_freeze_background_app("org.example.video", 0, snap));
+    // Whitelisted app NEVER freezes
+    assert(!should_freeze_background_app("org.example.chat", 700, snap));
+    // Perceptible background music player (oom_score_adj=200) stays alive ONLY while audio_active
+    snap.audio_active = true;
+    assert(!should_freeze_background_app("org.example.music", 200, snap));
+    assert(should_freeze_background_app("org.example.video", 700, snap));  // silent parked app still freezes!
+    snap.audio_active = false;
+    assert(should_freeze_background_app("org.example.music", 200, snap));  // paused -> freezes!
+    // Post-switch 3s grace window blocks premature freezing
+    snap.fg_age_ms = 1500;
+    assert(!should_freeze_background_app("org.example.video", 700, snap));
+  }
+
+  std::cout << "CONTAINER_MEM_GOVERNOR=PASS|auto=ok|idle_reclaim=ok|pressure=ok|manual=ok|psi=ok|"
+               "mstat=ok|cpu_qos=ok|bg_app_freezer=ok\n";
   return 0;
 }

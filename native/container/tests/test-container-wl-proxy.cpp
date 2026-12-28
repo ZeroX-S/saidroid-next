@@ -1066,11 +1066,156 @@ int main() {
              rd_u32(dout.data() + 4) == ((8u << 16) | 0u));
       assert(st4.deferred_destroy_by_pkg.empty() && unmap4 == 2);
     }
+
+    // --- Case 9: Protocol-adaptive wl_output.mode refresh cap (CPU wl_shm vs zwp_linux_dmabuf) ---
+    {
+      auto make_output_mode = [](uint32_t out_id, uint32_t flags, int32_t w, int32_t h,
+                                 int32_t refresh_mhz) {
+        std::vector<uint8_t> ev(24, 0);
+        wr_u32(ev.data() + 0, out_id);
+        wr_u32(ev.data() + 4, (24u << 16) | 1u);  // wl_output.mode opcode=1
+        wr_u32(ev.data() + 8, flags);
+        wr_u32(ev.data() + 12, static_cast<uint32_t>(w));
+        wr_u32(ev.data() + 16, static_cast<uint32_t>(h));
+        wr_u32(ev.data() + 20, static_cast<uint32_t>(refresh_mhz));
+        return ev;
+      };
+
+      // 9a. Compositor WITHOUT zwp_linux_dmabuf_v1 (CPU wl_shm path): 120Hz capped -> 60Hz, 60Hz unchanged
+      WireState st_shm;
+      st_shm.registry_id = 2;
+      auto g_out = make_global_event(2, 11, "wl_output", 2);
+      std::vector<uint8_t> sout;
+      st_shm.process_s2c(g_out, sout);
+      assert(st_shm.wl_output_global == 11 && !st_shm.seen_linux_dmabuf);
+
+      auto b_out = make_bind_req(2, 11, "wl_output", 2, 70);
+      std::vector<uint8_t> cout;
+      st_shm.process_c2s(b_out, cout);
+      assert(st_shm.wl_outputs.count(70) == 1);
+
+      auto ev120 = make_output_mode(70, 3u, 1080, 2400, 120000);
+      sout.clear();
+      st_shm.process_s2c(ev120, sout);
+      assert(sout.size() == 24 && static_cast<int32_t>(rd_u32(sout.data() + 12)) == 1080 &&
+             static_cast<int32_t>(rd_u32(sout.data() + 16)) == 2400 &&
+             static_cast<int32_t>(rd_u32(sout.data() + 20)) == 60000);
+
+      auto ev60 = make_output_mode(70, 3u, 1080, 2400, 60000);
+      sout.clear();
+      st_shm.process_s2c(ev60, sout);
+      assert(sout.size() == 24 && static_cast<int32_t>(rd_u32(sout.data() + 20)) == 60000);
+
+      // 9b. Compositor WITH zwp_linux_dmabuf_v1 (zero-copy GPU path): 120Hz passes through uncapped
+      WireState st_dma;
+      st_dma.registry_id = 2;
+      auto g_dma = make_global_event(2, 9, "zwp_linux_dmabuf_v1", 3);
+      auto g_out2 = make_global_event(2, 11, "wl_output", 2);
+      std::vector<uint8_t> s_all;
+      s_all.insert(s_all.end(), g_dma.begin(), g_dma.end());
+      s_all.insert(s_all.end(), g_out2.begin(), g_out2.end());
+      sout.clear();
+      st_dma.process_s2c(s_all, sout);
+      assert(st_dma.seen_linux_dmabuf && st_dma.wl_output_global == 11);
+
+      auto b_out2 = make_bind_req(2, 11, "wl_output", 2, 71);
+      cout.clear();
+      st_dma.process_c2s(b_out2, cout);
+      auto ev120_dma = make_output_mode(71, 3u, 1080, 2400, 120000);
+      sout.clear();
+      st_dma.process_s2c(ev120_dma, sout);
+      assert(sout.size() == 24 && static_cast<int32_t>(rd_u32(sout.data() + 20)) == 120000);
+    }
+
+    // --- Case 11: Wire-level stale initial FramebufferSurface commit dropper on cross-app switch ---
+    {
+      WireState st_skip;
+      st_skip.prefer_wl_shell = true;
+      st_skip.registry_id = 2;
+      st_skip.armed_skip_commits = 2;
+      int before_att = 0, first_cm = 0, pres = 0;
+      st_skip.on_before_first_attach = [&]() { ++before_att; };
+      st_skip.on_live_first_commit = [&]() { ++first_cm; };
+      st_skip.on_live_presented = [&]() { ++pres; };
+
+      auto c2s_init = make_bind_req(2, 1, "wl_compositor", 3, 50);
+      auto bsh = make_bind_req(2, 14, "wl_shell", 1, 51);
+      c2s_init.insert(c2s_init.end(), bsh.begin(), bsh.end());
+      size_t ioff = c2s_init.size();
+      c2s_init.resize(ioff + 12 + 16 + 8, 0);
+      wr_u32(c2s_init.data() + ioff, 50);
+      wr_u32(c2s_init.data() + ioff + 4, (12u << 16) | 0u);  // create_surface(60)
+      wr_u32(c2s_init.data() + ioff + 8, 60);
+      wr_u32(c2s_init.data() + ioff + 12, 51);
+      wr_u32(c2s_init.data() + ioff + 16, (16u << 16) | 0u);  // get_shell_surface(61, 60)
+      wr_u32(c2s_init.data() + ioff + 20, 61);
+      wr_u32(c2s_init.data() + ioff + 24, 60);
+      wr_u32(c2s_init.data() + ioff + 28, 61);
+      wr_u32(c2s_init.data() + ioff + 32, (8u << 16) | 3u);  // set_toplevel(61)
+      std::vector<uint8_t> out_s;
+      st_skip.process_c2s(c2s_init, out_s);
+      assert(st_skip.live_root_surf == 60 && st_skip.skip_initial_commits == 2);
+
+      auto make_full_frame = [](uint32_t surf, uint32_t cb_id, uint32_t buf_id, uint16_t dmg_op) {
+        std::vector<uint8_t> m(12 + 20 + 24 + 8, 0);
+        // wl_surface.frame(cb_id): op=3, 12B
+        wr_u32(m.data() + 0, surf);
+        wr_u32(m.data() + 4, (12u << 16) | 3u);
+        wr_u32(m.data() + 8, cb_id);
+        // wl_surface.attach(buf_id, 0, 0): op=1, 20B
+        wr_u32(m.data() + 12, surf);
+        wr_u32(m.data() + 16, (20u << 16) | 1u);
+        wr_u32(m.data() + 20, buf_id);
+        // wl_surface.damage / damage_buffer: op=2 or 9, 24B
+        wr_u32(m.data() + 32, surf);
+        wr_u32(m.data() + 36, (24u << 16) | static_cast<uint32_t>(dmg_op));
+        wr_u32(m.data() + 48, 1080u);
+        wr_u32(m.data() + 52, 2400u);
+        // wl_surface.commit(): op=6, 8B
+        wr_u32(m.data() + 56, surf);
+        wr_u32(m.data() + 60, (8u << 16) | 6u);
+        return m;
+      };
+
+      // Stale Frame #1 (cb=90, buf=80) & Stale Frame #2 (cb=91, buf=81):
+      // attach, damage, and commit MUST be swallowed; frame(90/91) rewritten to wl_display.sync(90/91);
+      // wl_buffer.release(80/81) synthesized back to client!
+      auto f1 = make_full_frame(60, 90, 80, 2u);
+      auto f2 = make_full_frame(60, 91, 81, 9u);
+      std::vector<uint8_t> stale_batch = f1;
+      stale_batch.insert(stale_batch.end(), f2.begin(), f2.end());
+      out_s.clear();
+      st_skip.synth_s2c.clear();
+      st_skip.process_c2s(stale_batch, out_s);
+      assert(st_skip.skip_initial_commits == 0 && st_skip.live_root_skipped_commits == 2);
+      assert(!st_skip.wl_surf_has_buf.count(60));
+      assert(before_att == 0 && first_cm == 0 && pres == 0);
+      assert(out_s.size() == 24);
+      assert(rd_u32(out_s.data() + 0) == 1u && rd_u32(out_s.data() + 4) == ((12u << 16) | 0u) &&
+             rd_u32(out_s.data() + 8) == 90u);
+      assert(rd_u32(out_s.data() + 12) == 1u && rd_u32(out_s.data() + 16) == ((12u << 16) | 0u) &&
+             rd_u32(out_s.data() + 20) == 91u);
+      assert(!st_skip.pending_sync_cbs.count(90) && !st_skip.pending_sync_cbs.count(91));
+      assert(st_skip.synth_s2c.size() == 16);
+      assert(rd_u32(st_skip.synth_s2c.data() + 0) == 80u &&
+             rd_u32(st_skip.synth_s2c.data() + 8) == 81u);
+
+      // Fresh Frame #3 (cb=92, buf=82) after foreground focus: forwarded intact (64B) and
+      // immediately fires on_before_first_attach, on_live_first_commit, AND on_live_presented!
+      st_skip.live_vis_fg = true;
+      auto f3 = make_full_frame(60, 92, 82, 2u);
+      out_s.clear();
+      st_skip.synth_s2c.clear();
+      st_skip.process_c2s(f3, out_s);
+      assert(out_s.size() == 64 && st_skip.synth_s2c.empty());
+      assert(st_skip.wl_surf_has_buf.count(60) == 1);
+      assert(before_att == 1 && first_cm == 1 && pres == 1);
+    }
   }
 
   std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok|"
                "live_cover_cfg=ok|visual_freeze=ok|qt_ext_raise=ok|wp_viewport_cover=ok|"
                "client_wp_vp=ok|vol_swallow=ok|clipboard=ok|back_gesture=ok|roundtrip_guard=ok|"
-               "live_presented=ok\n";
+               "live_presented=ok|output_refresh_cap=ok|skip_stale_commits=ok\n";
   return 0;
 }

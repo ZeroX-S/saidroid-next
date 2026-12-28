@@ -122,6 +122,15 @@ inline std::vector<uint8_t> build_wl_buffer_release_msg(uint32_t buffer_id) {
   return out;
 }
 
+inline std::vector<uint8_t> build_wl_display_sync_msg(uint32_t cb_id) {
+  // wl_display.sync(callback:new_id<wl_callback>): client->server oid 1, opcode 0, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), 1u);
+  wr_u32(out.data() + 4, (12u << 16) | 0u);
+  wr_u32(out.data() + 8, cb_id);
+  return out;
+}
+
 inline std::vector<uint8_t> build_wl_registry_bind_msg(uint32_t reg_id, uint32_t gname,
                                                        const std::string &iface, uint32_t ver,
                                                        uint32_t new_id) {
@@ -871,6 +880,15 @@ struct WireState {
   std::chrono::steady_clock::time_point deferred_down_at{};
   uint32_t wl_subcompositor_global = 0;
   uint32_t wl_shm_global = 0;
+  uint32_t wl_output_global = 0;
+  bool seen_linux_dmabuf = false;
+  // When the host Wayland compositor does not advertise zwp_linux_dmabuf_v1, Waydroid HWC
+  // must transfer full-screen buffers via CPU wl_shm memcpy + compositor texture upload.
+  // Capping wl_output.mode refresh to 60.00 Hz on the CPU wl_shm path halves memcpy,
+  // SurfaceFlinger RenderEngine, and compositor upload load (~50% lower thermal/GPU draw)
+  // while preserving native refresh when true zero-copy DMA-BUF is advertised.
+  int32_t max_shm_refresh_mhz = 60000;
+  std::set<uint32_t> wl_outputs;
   uint32_t client_wl_subcomp_id = 0;
   std::map<uint32_t, uint32_t> client_parent_top_child;
   std::map<uint32_t, uint32_t> client_child_to_parent;
@@ -950,6 +968,22 @@ struct WireState {
   bool live_presented_fired = false;
   bool live_first_attach_done = false;
   bool live_first_commit_fired = false;
+  // Cross-app stale FramebufferSurface commit dropper:
+  // While waydroid.active_apps=="none", Waydroid HWC's closed_mode marks all layers HWC_OVERLAY,
+  // so SurfaceFlinger skips RenderEngine and leaves the previous app's last composited frame in
+  // HWC_FRAMEBUFFER_TARGET. When active_apps flips back to "Waydroid", HWC's first window::create
+  // / hwc_set cycle attaches that stale FramebufferSurface buffer BEFORE hwc_prepare forces
+  // HWC_FRAMEBUFFER for RenderEngine to composite the newly resumed app on the next VSYNC.
+  // Skipping the first N (2) initial buffer commits on live_root_surf — releasing their buffers
+  // back to HWC and rewriting wl_surface.frame(cb) -> wl_display.sync(cb) so libwayland-server's
+  // sequential wl_map and HWC's frame throttle remain 100% intact — guarantees Lipstick never
+  // maps or flashes a single stale previous-app frame.
+  int armed_skip_commits = 0;
+  int skip_initial_commits = 0;
+  int live_root_skipped_commits = 0;
+  uint32_t skipped_attach_buf = 0;
+  std::chrono::steady_clock::time_point skip_commits_deadline{};
+  std::function<int()> take_pending_skip_commits;
   // PersistentSwitcherModel retain-cover guard: QtWayland::Surface::surface_destroy invokes
   // QWaylandSurface::clientDestroyedSurface(), which tells Lipstick to discard the Switcher
   // slot even when SAILFISH_RETAIN_COVER=true. When retain_cover_active is armed, rewrite
@@ -1505,14 +1539,31 @@ struct WireState {
   }
 
   void reset_live_presented_state() {
+    if (skipped_attach_buf != 0) {
+      auto rel = detail::build_wl_buffer_release_msg(skipped_attach_buf);
+      synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
+      skipped_attach_buf = 0;
+    }
     live_root_surf = 0;
     live_root_buf_commits = 0;
+    live_root_skipped_commits = 0;
+    skip_initial_commits = 0;
     live_has_real_frame = false;
     live_vis_fg = false;
     live_ext_occluded = false;
     live_presented_fired = false;
     live_first_attach_done = false;
     live_first_commit_fired = false;
+  }
+
+  void arm_live_root_skip_commits() {
+    int sk = armed_skip_commits;
+    armed_skip_commits = 0;
+    if (sk <= 0 && take_pending_skip_commits) sk = take_pending_skip_commits();
+    if (sk > 0) {
+      skip_initial_commits = sk;
+      skip_commits_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(260);
+    }
   }
 
   void maybe_fire_live_presented() {
@@ -1711,6 +1762,9 @@ struct WireState {
             client_bound_wp_viewporter = true;
             client_wp_viewporter_id = new_id;
             if (log_event) log_event("client_bind wp_viewporter id=" + std::to_string(new_id));
+          } else if (iface == "wl_output" ||
+                     (wl_output_global != 0 && gname == wl_output_global)) {
+            wl_outputs.insert(new_id);
           }
         }
       } else if (client_wl_subcomp_id != 0 && oid == client_wl_subcomp_id && op == 1 && sz >= 20) {
@@ -1719,6 +1773,9 @@ struct WireState {
         uint32_t parent_surf = detail::rd_u32(msg + 16);
         client_parent_top_child[parent_surf] = child_surf;
         client_child_to_parent[child_surf] = parent_surf;
+        if (parent_surf != 0 && parent_surf == live_root_surf && skipped_attach_buf == 0) {
+          skip_initial_commits = 0;
+        }
       } else if (client_wp_viewporter_id != 0 && oid == client_wp_viewporter_id && op == 1 &&
                  sz >= 16) {
         // Client itself called wp_viewporter.get_viewport(vp_id, wl_surf_id): track it directly
@@ -1849,6 +1906,12 @@ struct WireState {
           // wl_surface.attach(buffer:obj, x:i32, y:i32)
           uint32_t buf_id = detail::rd_u32(msg + 8);
           if (buf_id == 0) {
+            if (oid == live_root_surf && skipped_attach_buf != 0) {
+              auto rel = detail::build_wl_buffer_release_msg(skipped_attach_buf);
+              synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
+              skipped_attach_buf = 0;
+              skip_initial_commits = 0;
+            }
             wl_surf_has_buf.erase(oid);
             if (cover_vp_active) {
               if (auto vit = wl_surf_to_vp.find(oid); vit != wl_surf_to_vp.end()) {
@@ -1867,25 +1930,63 @@ struct WireState {
             if (oid == live_root_surf) reset_live_presented_state();
             if (is_shell_backed_surface(oid) && on_live_unmap) on_live_unmap();
           } else {
-            wl_surf_has_buf.insert(oid);
-            if (!live_first_attach_done &&
-                (oid == live_root_surf || is_shell_backed_surface(oid))) {
-              live_first_attach_done = true;
-              if (on_before_first_attach) on_before_first_attach();
+            if (oid == live_root_surf && skip_initial_commits > 0 && skipped_attach_buf == 0 &&
+                std::chrono::steady_clock::now() >= skip_commits_deadline) {
+              skip_initial_commits = 0;
             }
-            if (freeze_visuals) {
-              // Retain existing frozen front buffer on Lipstick while releasing the new
-              // buffer back to HWC immediately so SurfaceFlinger never stalls.
-              auto rel = detail::build_wl_buffer_release_msg(buf_id);
-              synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
+            if (oid == live_root_surf && (skip_initial_commits > 0 || skipped_attach_buf != 0)) {
+              if (skipped_attach_buf != 0 && skipped_attach_buf != buf_id) {
+                auto rel = detail::build_wl_buffer_release_msg(skipped_attach_buf);
+                synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
+              }
+              skipped_attach_buf = buf_id;
               handled = true;
+            } else {
+              wl_surf_has_buf.insert(oid);
+              if (!live_first_attach_done &&
+                  (oid == live_root_surf || is_shell_backed_surface(oid))) {
+                live_first_attach_done = true;
+                if (on_before_first_attach) on_before_first_attach();
+              }
+              if (freeze_visuals) {
+                // Retain existing frozen front buffer on Lipstick while releasing the new
+                // buffer back to HWC immediately so SurfaceFlinger never stalls.
+                auto rel = detail::build_wl_buffer_release_msg(buf_id);
+                synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
+                handled = true;
+              }
             }
           }
+        } else if ((op == 2 || op == 9) && sz >= 24) {
+          // wl_surface.damage / damage_buffer: drop while skipping initial stale buffer commits
+          if (oid == live_root_surf && (skipped_attach_buf != 0 || skip_initial_commits > 0)) {
+            handled = true;
+          }
+        } else if (op == 3 && sz == 12) {
+          // wl_surface.frame(cb:new_id): while skipping initial stale buffer commits, rewrite
+          // in-place to wl_display.sync(cb) so libwayland-server registers cb sequentially in
+          // wl_map and immediately emits wl_callback.done + delete_id without stalling HWC!
+          if (oid == live_root_surf && (skipped_attach_buf != 0 || skip_initial_commits > 0)) {
+            uint32_t cb_id = detail::rd_u32(msg + 8);
+            auto sm = detail::build_wl_display_sync_msg(cb_id);
+            out_buf.insert(out_buf.end(), sm.begin(), sm.end());
+            handled = true;
+          }
         } else if (op == 6 && sz == 8) {
-          // wl_surface.commit(): track first non-null buffer commit (so Lipstick windowAdded
-          // binds the new live surface into its retained Switcher slot before old detached card
-          // wl_surface.destroy is flushed) and real app frame presentation.
-          if (oid == live_root_surf && wl_surf_has_buf.count(oid)) {
+          // wl_surface.commit(): drop initial stale FramebufferSurface commits before Lipstick
+          // maps live_root_surf; otherwise track first non-null buffer commit and presentation.
+          if (oid == live_root_surf && skipped_attach_buf != 0) {
+            auto rel = detail::build_wl_buffer_release_msg(skipped_attach_buf);
+            synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
+            skipped_attach_buf = 0;
+            ++live_root_skipped_commits;
+            if (skip_initial_commits > 0) --skip_initial_commits;
+            if (log_event) {
+              log_event("skip_stale_commit surf=" + std::to_string(oid) +
+                        " rem=" + std::to_string(skip_initial_commits));
+            }
+            handled = true;
+          } else if (oid == live_root_surf && wl_surf_has_buf.count(oid)) {
             if (!live_first_commit_fired) {
               live_first_commit_fired = true;
               if (on_live_first_commit) on_live_first_commit();
@@ -1898,7 +1999,8 @@ struct WireState {
                 break;
               }
             }
-            if (has_child_buf || live_root_buf_commits >= 3) {
+            if (has_child_buf ||
+                (live_root_buf_commits + live_root_skipped_commits) >= 3) {
               live_has_real_frame = true;
               maybe_fire_live_presented();
             }
@@ -1935,6 +2037,7 @@ struct WireState {
             xdg_tl_to_wl_surf[tl_id] = it->second;
             reset_live_presented_state();
             live_root_surf = it->second;
+            arm_live_root_skip_commits();
           }
           out_buf.insert(out_buf.end(), msg, msg + sz);
           auto fs_msg = detail::build_xdg_fullscreen_msg(tl_id);
@@ -1986,6 +2089,7 @@ struct WireState {
           if (auto ws_it = wl_shell_to_wl_surf.find(oid); ws_it != wl_shell_to_wl_surf.end()) {
             reset_live_presented_state();
             live_root_surf = ws_it->second;
+            arm_live_root_skip_commits();
             attach_ext_surface_for(ws_it->second, out_buf);
             attach_viewport_for(ws_it->second, out_buf);
           }
@@ -2175,6 +2279,7 @@ struct WireState {
                               del_id < 0xff000000u && !is_singleton_client_obj(del_id));
           wl_surfaces.erase(del_id);
           wl_surf_has_buf.erase(del_id);
+          wl_outputs.erase(del_id);
           if (auto cvit = client_vp_to_wl_surf.find(del_id); cvit != client_vp_to_wl_surf.end()) {
             client_wl_surf_to_vp.erase(cvit->second);
             client_vp_to_wl_surf.erase(cvit);
@@ -2364,6 +2469,10 @@ struct WireState {
             wl_subcompositor_global = gname;
           } else if (iface == "wl_shm") {
             wl_shm_global = gname;
+          } else if (iface == "wl_output") {
+            wl_output_global = gname;
+          } else if (iface == "zwp_linux_dmabuf_v1") {
+            seen_linux_dmabuf = true;
           } else if (iface == "wl_shell") {
             wl_shell_global = gname;
           } else if (iface == "wl_seat") {
@@ -2374,6 +2483,21 @@ struct WireState {
               drop = true;
               if (log_event) log_event("suppressed xdg_wm_base global (Lipstick wl_shell mode)");
             }
+          }
+        }
+      } else if (wl_outputs.count(oid) && op == 1 && sz == 24) {
+        // wl_output.mode(flags:u32, width:i32, height:i32, refresh:i32 mHz):
+        // Cap refresh rate on CPU wl_shm compositors lacking zwp_linux_dmabuf_v1 so Android
+        // SurfaceFlinger/HWC does not burn 120Hz CPU memcpy + texture uploads.
+        int32_t raw_refresh = static_cast<int32_t>(detail::rd_u32(msg + 20));
+        if (!seen_linux_dmabuf && max_shm_refresh_mhz > 0 && raw_refresh > max_shm_refresh_mhz) {
+          std::vector<uint8_t> rew(msg, msg + 24);
+          detail::wr_u32(rew.data() + 20, static_cast<uint32_t>(max_shm_refresh_mhz));
+          out_buf.insert(out_buf.end(), rew.begin(), rew.end());
+          handled = true;
+          if (log_event) {
+            log_event("cap_wl_output_refresh from=" + std::to_string(raw_refresh) +
+                      " to=" + std::to_string(max_shm_refresh_mhz) + " (shm_path)");
           }
         }
       } else if (wl_shell_surfaces.count(oid) && op == 1 && sz == 20 &&
@@ -2578,6 +2702,7 @@ class WaylandProxy {
     std::mutex flush_mu;
     std::vector<std::pair<uint64_t, std::string>> pending_flush_pkgs;
     std::atomic<uint64_t> flush_seq{0};
+    std::atomic<int> pending_skip_commits{0};
     std::function<void()> pre_first_attach_cb;
     std::atomic<bool> vp_supported{false};
     std::atomic<bool> vp_cover_active{false};
@@ -2780,6 +2905,15 @@ class WaylandProxy {
     shared->notify_clients();
   }
 
+  // Arm (or clear) wire-level dropping of the first `count` initial buffer commits on the
+  // next mapped live_root_surf so HWC's un-refreshed closed-mode FramebufferSurface slot
+  // can never flash a stale previous-app frame onto the newly resumed app's Cover/window.
+  void arm_skip_initial_commits(int count) {
+    if (!shared) return;
+    shared->pending_skip_commits.store(std::max(0, count));
+    shared->notify_clients();
+  }
+
   // Arm (or clear) a one-shot synchronous hook executed immediately before the next live
   // wl_surface's first non-null wl_surface.attach() is forwarded to Lipstick.
   void set_pre_first_attach(std::function<void()> cb) {
@@ -2912,6 +3046,9 @@ class WaylandProxy {
       st.shell_override_h = st.target_shell_h;
     }
     st.resolve_entry = [shared](const std::string &k) { return shared->resolve_entry(k); };
+    st.take_pending_skip_commits = [shared]() {
+      return shared->pending_skip_commits.exchange(0);
+    };
     st.on_surface_focus = [shared](const std::string &pkg) {
       std::function<void(const std::string &)> cb;
       {

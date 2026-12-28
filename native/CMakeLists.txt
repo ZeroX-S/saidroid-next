@@ -781,6 +781,7 @@ target_link_libraries(saildroid-containerd PRIVATE
   PkgConfig::GIO_UNIX
   PkgConfig::WAYLAND_CLIENT
   PkgConfig::LIBCRYPTO
+  ${CMAKE_DL_LIBS}
   Threads::Threads
 )
 

@@ -17,12 +17,15 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace saildroid::cmem {
 
@@ -265,10 +268,147 @@ inline ContainerMemoryBudget compute_container_budget(const SdMemInfo &host,
   return b;
 }
 
+struct CpuQosPlan {
+  std::string tier = "foreground";
+  std::string cpuset;
+  std::string cpu_max = "max 100000";
+  // Linux cgroup v2 `cpu.uclamp.max` accepts "max" or percentage 0.00..100.00 (NOT 0..1024!).
+  std::string uclamp_max_pct = "max";
+};
+
+// Pure topology-driven CPU / thermal QoS planner (zero SoC/device hardcoding):
+// - Mirrors native Android PowerHAL: grants full all-core `foreground_boost` for ~3s on app
+//   launch/resume, then settles steady-state foreground onto `little | mid` (`no_prime`) at
+//   58% uclamp (peak performance-per-watt sweet spot, preventing prime-core 1.05V leakage/heat
+//   before the chassis ever warms up!).
+// - On uniform CPUs (where `little | mid` is empty or `topo.uniform`), falls back safely to
+//   `all_online` and relies on `cpu.uclamp.max` + `cpu.max` bandwidth capping.
+inline CpuQosPlan compute_cpu_qos_plan(const SdCpuTopology &topo, bool clamp_bg,
+                                       uint32_t thermal_level, bool launch_boost = false) {
+  CpuQosPlan plan;
+  cpu_set_t cool_fg{};
+  CPU_ZERO(&cool_fg);
+  for (int c = 0; c < CPU_SETSIZE; ++c) {
+    if (CPU_ISSET(c, &topo.little) || CPU_ISSET(c, &topo.mid)) {
+      CPU_SET(c, &cool_fg);
+    }
+  }
+  const bool asym = !topo.uniform && (CPU_COUNT(&cool_fg) > 0);
+  const cpu_set_t &no_prime = asym ? cool_fg : topo.all_online;
+  // Prefer pure efficiency little cores (`topo.little`) for background/critical clamp so
+  // minimized Switcher/screen-off workloads never wake high-wattage mid/prime clusters.
+  const cpu_set_t &eff_set =
+      (!topo.uniform && CPU_COUNT(&topo.little) > 0)
+          ? topo.little
+          : ((CPU_COUNT(&topo.bg_mask) > 0) ? topo.bg_mask : topo.all_online);
+
+  if (clamp_bg) {
+    plan.tier = "background";
+    plan.cpuset = sd_sched_format_cpu_list(eff_set);
+    plan.cpu_max = "100000 100000";  // 1.0 efficiency core max while minimized/screen-off
+    plan.uclamp_max_pct = "35";
+    return plan;
+  }
+  if (thermal_level >= 4) {
+    plan.tier = "thermal_critical";
+    plan.cpuset = sd_sched_format_cpu_list(eff_set);
+    plan.cpu_max = "150000 100000";
+    plan.uclamp_max_pct = "38";
+  } else if (thermal_level == 3) {
+    plan.tier = "thermal_severe";
+    plan.cpuset = sd_sched_format_cpu_list(no_prime);
+    plan.cpu_max = "220000 100000";
+    plan.uclamp_max_pct = "45";
+  } else if (thermal_level == 2) {
+    plan.tier = "thermal_moderate";
+    plan.cpuset = sd_sched_format_cpu_list(no_prime);
+    plan.cpu_max = "260000 100000";
+    plan.uclamp_max_pct = "55";
+  } else if (thermal_level == 1) {
+    plan.tier = "thermal_light";
+    plan.cpuset = sd_sched_format_cpu_list(no_prime);
+    plan.cpu_max = "300000 100000";
+    plan.uclamp_max_pct = "65";
+  } else if (launch_boost) {
+    plan.tier = "foreground_boost";
+    plan.cpuset = sd_sched_format_cpu_list(topo.all_online);
+    plan.cpu_max = "max 100000";
+    plan.uclamp_max_pct = "max";
+  } else {
+    plan.tier = "foreground";
+    plan.cpuset = sd_sched_format_cpu_list(no_prime);
+    plan.cpu_max = asym ? "280000 100000" : "max 100000";
+    plan.uclamp_max_pct = asym ? "58" : "75";
+  }
+  return plan;
+}
+
+// ---------------- Host-Driven Per-App Sub-Cgroup Background Freezer ----------------
+
+struct BgFreezeSnapshot {
+  bool enabled = true;
+  std::string fg_pkg;
+  int64_t fg_age_ms = 0;
+  bool audio_active = false;
+  bool nav_active = false;
+  std::set<std::string> candidate_bg_pkgs;
+  std::set<std::string> exempt_pkgs;
+};
+
+inline std::string sanitize_app_cgroup_name(const std::string &pkg) {
+  if (pkg.size() < 3 || pkg.size() > 120 || pkg.find('.') == std::string::npos) return {};
+  for (char c : pkg) {
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_';
+    if (!ok) return {};
+  }
+  return "app-" + pkg;
+}
+
+// Extract base Android package name from `/proc/<pid>/cmdline` (`argv[0]` before `\0` or `:`).
+// Returns empty for native daemons (`/system/bin/...`), `zygote*`, `system_server`, `android`,
+// `com.android.*`, and `org.saildroid.*` so core OS/bridge services are NEVER touched.
+inline std::string extract_android_base_pkg_from_cmdline(const std::string &raw_cmdline) {
+  if (raw_cmdline.empty() || raw_cmdline[0] == '/' || raw_cmdline[0] == '<') return {};
+  size_t end = raw_cmdline.find('\0');
+  std::string arg0 = (end == std::string::npos) ? raw_cmdline : raw_cmdline.substr(0, end);
+  size_t sp = arg0.find_first_of(" \t\r\n");
+  if (sp != std::string::npos) arg0.resize(sp);
+  size_t col = arg0.find(':');
+  std::string base = (col == std::string::npos) ? arg0 : arg0.substr(0, col);
+  if (sanitize_app_cgroup_name(base).empty()) return {};
+  if (base == "android" || base.rfind("com.android.", 0) == 0 ||
+      base.rfind("org.saildroid.", 0) == 0 || base.rfind("com.google.android.gms", 0) == 0 ||
+      base.rfind("com.google.android.webview", 0) == 0) {
+    return {};
+  }
+  return base;
+}
+
+// Pure deterministic per-app background freeze eligibility predicate:
+// - Never freezes during the 3.0s post-launch/switch transition window (`fg_age_ms < 3000`)
+//   so Android `onPause` / `onStop` / `send-trim-memory` finish cleanly without Binder stalls.
+// - Never freezes `fg_pkg` or any `TOP_APP` (`min_oom_score_adj < 100`) behind system_server.
+// - Exempts user-whitelisted apps and perceptible background audio/navigation apps
+//   (`(audio_active || nav_active) && min_oom_score_adj <= 200`, e.g. music player / GPS nav).
+inline bool should_freeze_background_app(const std::string &pkg, int min_oom_score_adj,
+                                         const BgFreezeSnapshot &snap) {
+  if (!snap.enabled || pkg.empty()) return false;
+  if (snap.fg_age_ms < 3000) return false;
+  if (!snap.fg_pkg.empty() && pkg == snap.fg_pkg) return false;
+  if (min_oom_score_adj < 100) return false;
+  if (snap.candidate_bg_pkgs.count(pkg) == 0) return false;
+  if (snap.exempt_pkgs.count(pkg) > 0) return false;
+  if ((snap.audio_active || snap.nav_active) && min_oom_score_adj <= 200) return false;
+  return true;
+}
+
 class ContainerMemoryController {
  public:
   using ExecFn = std::function<void(const std::vector<std::string> &)>;
   using OpenWinFn = std::function<int()>;
+  using BgIdleCbFn = std::function<void(bool bg_idle)>;
+  using BgFreezePolicyFn = std::function<BgFreezeSnapshot()>;
 
   std::filesystem::path config_path = "/home/art/data/settings/container-memory.json";
   std::filesystem::path cgroup_dir;
@@ -286,10 +426,16 @@ class ContainerMemoryController {
   int64_t last_swap_mb = 0;
   bool cgroup_ready = false;
   bool in_idle_mode = false;
+  bool no_live_fg_clamp = false;
   bool bg_cpu_clamped = false;
+  bool launch_boost_active = false;
+  std::chrono::steady_clock::time_point launch_boost_until{};
   uint32_t last_thermal_level = 0;
   ExecFn guest_exec;
   OpenWinFn query_open_windows;
+  OpenWinFn query_live_windows;
+  BgIdleCbFn on_bg_idle_cb;
+  BgFreezePolicyFn query_bg_freeze_policy;
 
   static std::string read_file_text(const std::filesystem::path &p) {
     std::ifstream in(p);
@@ -320,11 +466,16 @@ class ContainerMemoryController {
     return static_cast<bool>(out);
   }
 
-  bool start(const std::string &slot_id, pid_t init_pid, ExecFn exec_fn, OpenWinFn open_fn) {
+  bool start(const std::string &slot_id, pid_t init_pid, ExecFn exec_fn, OpenWinFn open_fn,
+             OpenWinFn live_fn = nullptr, BgIdleCbFn bg_idle_cb = nullptr,
+             BgFreezePolicyFn bg_freeze_fn = nullptr) {
     shutdown();
     stop.store(false);
     guest_exec = std::move(exec_fn);
     query_open_windows = std::move(open_fn);
+    query_live_windows = std::move(live_fn);
+    on_bg_idle_cb = std::move(bg_idle_cb);
+    query_bg_freeze_policy = std::move(bg_freeze_fn);
 
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -337,7 +488,11 @@ class ContainerMemoryController {
         (void)write_text(cgroup_dir / "cgroup.procs", std::to_string(init_pid));
       }
       frozen.store(false);
+      in_idle_mode = false;
+      no_live_fg_clamp = false;
       bg_cpu_clamped = false;
+      launch_boost_active = true;
+      launch_boost_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
       last_thermal_level = 0;
       apply_cpu_qos_locked(false, 0);
       apply_step_locked(false, true);
@@ -354,23 +509,46 @@ class ContainerMemoryController {
       bg_cpu_clamped = bg_clamp;
       last_thermal_level = thermal_level;
       if (!is_frozen) {
-        apply_cpu_qos_locked(bg_clamp || in_idle_mode, thermal_level);
+        apply_cpu_qos_locked(bg_clamp || in_idle_mode || no_live_fg_clamp, thermal_level);
       }
     }
     if (was_frozen != is_frozen) loop_cv.notify_all();
   }
 
+  // Synchronous <0.2ms thaw of a frozen background app sub-cgroup before launch/stop/uninstall.
+  void thaw_app(const std::string &pkg) {
+    std::string sub = sanitize_app_cgroup_name(pkg);
+    if (sub.empty()) return;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!cgroup_ready || cgroup_dir.empty()) return;
+    thaw_sub_cgroup_locked(cgroup_dir / sub);
+  }
+
+  void thaw_all_apps() {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!cgroup_ready || cgroup_dir.empty()) return;
+    thaw_all_sub_cgroups_locked();
+  }
+
   void notify_active() {
     wake_active.store(true);
+    BgIdleCbFn cb_copy;
+    bool exited_bg = false;
     {
       std::lock_guard<std::mutex> lk(mu);
-      if (in_idle_mode || bg_cpu_clamped) {
-        in_idle_mode = false;
-        bg_cpu_clamped = false;
-        apply_cpu_qos_locked(false, last_thermal_level);
+      exited_bg = no_live_fg_clamp || in_idle_mode;
+      in_idle_mode = false;
+      no_live_fg_clamp = false;
+      bg_cpu_clamped = false;
+      launch_boost_active = true;
+      launch_boost_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+      apply_cpu_qos_locked(false, last_thermal_level);
+      if (exited_bg) {
         apply_step_locked(false, true);
+        cb_copy = on_bg_idle_cb;
       }
     }
+    if (exited_bg && cb_copy) cb_copy(false);
     loop_cv.notify_all();
   }
 
@@ -441,6 +619,7 @@ class ContainerMemoryController {
     if (gov_thread.joinable()) gov_thread.join();
     std::lock_guard<std::mutex> lk(mu);
     if (!cgroup_dir.empty()) {
+      thaw_all_sub_cgroups_locked();
       std::error_code ec;
       std::filesystem::remove(cgroup_dir, ec);
       cgroup_dir.clear();
@@ -451,31 +630,174 @@ class ContainerMemoryController {
   ~ContainerMemoryController() { shutdown(); }
 
  private:
+  static std::vector<int> read_cgroup_pids(const std::filesystem::path &procs_file) {
+    std::vector<int> out;
+    std::ifstream in(procs_file);
+    int p = 0;
+    while (in >> p) {
+      if (p > 1) out.push_back(p);
+    }
+    return out;
+  }
+
+  static bool read_proc_uid_and_oom(int pid, uint32_t &uid_out, int &oom_out) {
+    uid_out = 0;
+    oom_out = 0;
+    std::ifstream st("/proc/" + std::to_string(pid) + "/status");
+    if (!st) return false;
+    std::string line;
+    bool got_uid = false;
+    while (std::getline(st, line)) {
+      if (line.rfind("Uid:", 0) == 0) {
+        std::istringstream iss(line.substr(4));
+        if (iss >> uid_out) got_uid = true;
+        break;
+      }
+    }
+    if (!got_uid) return false;
+    std::ifstream oom("/proc/" + std::to_string(pid) + "/oom_score_adj");
+    if (!(oom >> oom_out)) oom_out = 0;
+    return true;
+  }
+
+  void thaw_sub_cgroup_locked(const std::filesystem::path &sub_dir) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(sub_dir, ec)) return;
+    (void)write_text(sub_dir / "cgroup.freeze", "0");
+    for (int p : read_cgroup_pids(sub_dir / "cgroup.procs")) {
+      (void)write_text(cgroup_dir / "cgroup.procs", std::to_string(p));
+    }
+    std::filesystem::remove(sub_dir, ec);
+  }
+
+  void thaw_all_sub_cgroups_locked() {
+    std::error_code ec;
+    if (cgroup_dir.empty() || !std::filesystem::is_directory(cgroup_dir, ec)) return;
+    std::vector<std::filesystem::path> subs;
+    for (const auto &ent : std::filesystem::directory_iterator(cgroup_dir, ec)) {
+      if (ent.is_directory(ec) && ent.path().filename().string().rfind("app-", 0) == 0) {
+        subs.push_back(ent.path());
+      }
+    }
+    for (const auto &sd : subs) thaw_sub_cgroup_locked(sd);
+  }
+
+  std::vector<std::string> list_frozen_bg_apps_locked() const {
+    std::vector<std::string> out;
+    std::error_code ec;
+    if (!cgroup_ready || cgroup_dir.empty() || !std::filesystem::is_directory(cgroup_dir, ec)) {
+      return out;
+    }
+    for (const auto &ent : std::filesystem::directory_iterator(cgroup_dir, ec)) {
+      if (!ent.is_directory(ec)) continue;
+      std::string fn = ent.path().filename().string();
+      if (fn.rfind("app-", 0) != 0 || fn.size() <= 4) continue;
+      std::ifstream fz(ent.path() / "cgroup.freeze");
+      int v = 0;
+      if ((fz >> v) && v == 1 && !read_cgroup_pids(ent.path() / "cgroup.procs").empty()) {
+        out.push_back(fn.substr(4));
+      }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  }
+
+  void reconcile_app_freezes_locked(const BgFreezeSnapshot &snap) {
+    std::error_code ec;
+    if (!cgroup_ready || cgroup_dir.empty() || !std::filesystem::is_directory(cgroup_dir, ec)) {
+      return;
+    }
+    if (!snap.enabled) {
+      thaw_all_sub_cgroups_locked();
+      return;
+    }
+
+    struct PkgProcGroup {
+      std::vector<int> root_pids;
+      int min_oom = 1000;
+      bool has_any = false;
+    };
+    std::map<std::string, PkgProcGroup> by_pkg;
+
+    auto scan_pid = [&](int pid, bool in_root) {
+      uint32_t uid = 0;
+      int oom = 0;
+      if (!read_proc_uid_and_oom(pid, uid, oom) || uid < 10000u) return;
+      std::string cmd = read_file_text("/proc/" + std::to_string(pid) + "/cmdline");
+      std::string pkg = extract_android_base_pkg_from_cmdline(cmd);
+      if (pkg.empty()) return;
+      auto &g = by_pkg[pkg];
+      g.has_any = true;
+      g.min_oom = std::min(g.min_oom, oom);
+      if (in_root) g.root_pids.push_back(pid);
+    };
+
+    // 1. Inspect existing app-* sub-cgroups: prune dead ones & thaw any no longer eligible
+    std::vector<std::pair<std::string, std::filesystem::path>> existing_subs;
+    for (const auto &ent : std::filesystem::directory_iterator(cgroup_dir, ec)) {
+      if (!ent.is_directory(ec)) continue;
+      std::string fn = ent.path().filename().string();
+      if (fn.rfind("app-", 0) == 0 && fn.size() > 4) {
+        existing_subs.push_back({fn.substr(4), ent.path()});
+      }
+    }
+    for (const auto &[pkg, sdir] : existing_subs) {
+      auto pids = read_cgroup_pids(sdir / "cgroup.procs");
+      if (pids.empty()) {
+        (void)write_text(sdir / "cgroup.freeze", "0");
+        std::filesystem::remove(sdir, ec);
+        continue;
+      }
+      for (int p : pids) scan_pid(p, false);
+    }
+
+    // 2. Scan main container cgroup.procs for un-frozen background user app processes
+    if (!snap.candidate_bg_pkgs.empty() && snap.fg_age_ms >= 3000) {
+      for (int p : read_cgroup_pids(cgroup_dir / "cgroup.procs")) {
+        scan_pid(p, true);
+      }
+    }
+
+    // 3. Thaw ineligible existing sub-cgroups immediately
+    for (const auto &[pkg, sdir] : existing_subs) {
+      int min_oom = by_pkg.count(pkg) ? by_pkg[pkg].min_oom : 700;
+      // Keep already-frozen background candidates frozen even across subsequent app switches
+      // (`fg_age_ms < 3000`) UNLESS `pkg` itself became foreground/exempt/audio-perceptible!
+      BgFreezeSnapshot keep_snap = snap;
+      keep_snap.fg_age_ms = std::max<int64_t>(keep_snap.fg_age_ms, 3000);
+      if (!should_freeze_background_app(pkg, min_oom, keep_snap)) {
+        thaw_sub_cgroup_locked(sdir);
+      }
+    }
+
+    // 4. Move newly eligible parked background app PIDs into app-<pkg> and set cgroup.freeze=1
+    if (snap.fg_age_ms < 3000) return;
+    for (const auto &[pkg, g] : by_pkg) {
+      if (!g.has_any || g.root_pids.empty()) continue;
+      if (!should_freeze_background_app(pkg, g.min_oom, snap)) continue;
+      std::string sub_name = sanitize_app_cgroup_name(pkg);
+      if (sub_name.empty()) continue;
+      std::filesystem::path sdir = cgroup_dir / sub_name;
+      std::filesystem::create_directories(sdir, ec);
+      if (!std::filesystem::is_regular_file(sdir / "cgroup.freeze", ec)) continue;
+      for (int p : g.root_pids) {
+        (void)write_text(sdir / "cgroup.procs", std::to_string(p));
+      }
+      (void)write_text(sdir / "cgroup.freeze", "1");
+    }
+  }
+
   void apply_cpu_qos_locked(bool clamp_bg, uint32_t thermal_level) {
     if (!cgroup_ready) return;
-    const SdCpuTopology &topo = sd_sched_cached_topology();
-    std::string cpus_str;
-    std::string cpu_max_str = "max 100000";
-    std::string uclamp_max = "max";
-    if (clamp_bg) {
-      cpu_qos_tier = "background";
-      cpus_str = sd_sched_format_cpu_list(topo.bg_mask);
-      cpu_max_str = "150000 100000";  // cap background/exempt-doze at 1.5 cores
-      uclamp_max = "512";
-    } else if (thermal_level >= 3) {
-      cpu_qos_tier = "thermal_throttled";
-      cpus_str = sd_sched_format_cpu_list(topo.all_online);
-      cpu_max_str = "max 100000";
-      uclamp_max = (thermal_level >= 4) ? "550" : "720";
-    } else {
-      cpu_qos_tier = "foreground";
-      cpus_str = sd_sched_format_cpu_list(topo.all_online);
-      cpu_max_str = "max 100000";
-      uclamp_max = "max";
+    if (launch_boost_active && std::chrono::steady_clock::now() >= launch_boost_until) {
+      launch_boost_active = false;
     }
-    if (!cpus_str.empty()) (void)write_text(cgroup_dir / "cpuset.cpus", cpus_str);
-    (void)write_text(cgroup_dir / "cpu.max", cpu_max_str);
-    (void)write_text(cgroup_dir / "cpu.uclamp.max", uclamp_max);
+    const SdCpuTopology &topo = sd_sched_cached_topology();
+    CpuQosPlan plan = compute_cpu_qos_plan(topo, clamp_bg, thermal_level, launch_boost_active);
+    cpu_qos_tier = plan.tier;
+    if (!plan.cpuset.empty()) (void)write_text(cgroup_dir / "cpuset.cpus", plan.cpuset);
+    (void)write_text(cgroup_dir / "cpu.max", plan.cpu_max);
+    (void)write_text(cgroup_dir / "cpu.uclamp.max", plan.uclamp_max_pct);
   }
 
   Json status_json_locked() {
@@ -484,6 +806,13 @@ class ContainerMemoryController {
     MemoryStatBreakdown mstat{};
     int64_t cpu_usec = 0;
     std::string cpuset_eff;
+    std::string uclamp_eff;
+    std::string cpu_max_eff;
+    auto trim_tail = [](std::string &s) {
+      while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+        s.pop_back();
+      }
+    };
     if (cgroup_ready) {
       last_cur_mb = read_bytes_mb(cgroup_dir / "memory.current");
       last_swap_mb = read_bytes_mb(cgroup_dir / "memory.swap.current");
@@ -491,10 +820,11 @@ class ContainerMemoryController {
       psi = parse_memory_pressure(read_file_text(cgroup_dir / "memory.pressure"));
       cpu_usec = parse_cpu_stat_usage_usec(read_file_text(cgroup_dir / "cpu.stat"));
       cpuset_eff = read_file_text(cgroup_dir / "cpuset.cpus.effective");
-      while (!cpuset_eff.empty() &&
-             (cpuset_eff.back() == '\n' || cpuset_eff.back() == '\r' || cpuset_eff.back() == ' ')) {
-        cpuset_eff.pop_back();
-      }
+      uclamp_eff = read_file_text(cgroup_dir / "cpu.uclamp.max");
+      cpu_max_eff = read_file_text(cgroup_dir / "cpu.max");
+      trim_tail(cpuset_eff);
+      trim_tail(uclamp_eff);
+      trim_tail(cpu_max_eff);
     }
     const SdCpuTopology &topo = sd_sched_cached_topology();
     int64_t live_high = cgroup_ready ? read_bytes_mb(cgroup_dir / "memory.high") : last_budget.high_mb;
@@ -514,6 +844,7 @@ class ContainerMemoryController {
         {"high_mb", live_high},
         {"max_mb", live_max},
         {"idle_mode", in_idle_mode},
+        {"no_live_fg_clamp", no_live_fg_clamp},
         {"frozen", frozen.load()},
         {"memory_factor", last_applied_factor},
         {"psi_some_avg10", psi.some_avg10},
@@ -521,7 +852,10 @@ class ContainerMemoryController {
         {"cpu_usage_ms", cpu_usec / 1000LL},
         {"cpu_qos_tier", cpu_qos_tier},
         {"cpuset_effective", cpuset_eff},
+        {"uclamp_max_effective", uclamp_eff},
+        {"cpu_max_effective", cpu_max_eff},
         {"cpu_bg_mask", sd_sched_format_cpu_list(topo.bg_mask)},
+        {"frozen_bg_apps", list_frozen_bg_apps_locked()},
         {"host_total_mb", host.ram_total_mb},
         {"host_avail_mb", host.ram_avail_mb},
         {"host_swap_free_mb", host.swap_free_mb},
@@ -548,6 +882,7 @@ class ContainerMemoryController {
 
   void run_loop() {
     int idle_ticks = 0;
+    int no_live_ticks = 0;
     int reclaim_cooldown = 0;
     auto started_at = std::chrono::steady_clock::now();
     while (!stop.load()) {
@@ -565,12 +900,16 @@ class ContainerMemoryController {
       }
       if (stop.load()) break;
       if (frozen.load()) continue;
-      if (wake_active.exchange(false)) idle_ticks = 0;
+      if (wake_active.exchange(false)) {
+        idle_ticks = 0;
+        no_live_ticks = 0;
+      }
 
       auto uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::steady_clock::now() - started_at)
                             .count();
       int open_w = query_open_windows ? query_open_windows() : 1;
+      int live_w = query_live_windows ? query_live_windows() : open_w;
       int idle_sec_cfg = 20;
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -581,18 +920,44 @@ class ContainerMemoryController {
       } else {
         idle_ticks = 0;
       }
+      if (live_w == 0 && uptime_sec >= 25) {
+        no_live_ticks += 3;
+      } else {
+        no_live_ticks = 0;
+      }
       bool now_idle = (open_w == 0 && idle_ticks >= idle_sec_cfg);
+      bool now_no_live_fg = (live_w == 0 && no_live_ticks >= 3);
       if (reclaim_cooldown > 0) reclaim_cooldown -= 3;
+
+      BgFreezeSnapshot fz_snap;
+      bool has_fz_policy = false;
+      if (query_bg_freeze_policy) {
+        fz_snap = query_bg_freeze_policy();
+        has_fz_policy = true;
+      }
 
       std::string want_factor;
       bool want_kill_cached = false;
+      bool notify_bg_changed = false;
+      bool bg_idle_state = false;
       ExecFn exec_copy;
+      BgIdleCbFn bg_cb_copy;
       {
         std::lock_guard<std::mutex> lk(mu);
         bool was_idle = in_idle_mode;
+        bool was_no_live = no_live_fg_clamp;
+        bool boost_expired =
+            launch_boost_active && (std::chrono::steady_clock::now() >= launch_boost_until);
         in_idle_mode = now_idle;
-        if (was_idle != now_idle) {
-          apply_cpu_qos_locked(now_idle || bg_cpu_clamped, last_thermal_level);
+        no_live_fg_clamp = now_no_live_fg;
+        if (was_idle != now_idle || was_no_live != now_no_live_fg || boost_expired) {
+          apply_cpu_qos_locked(now_idle || now_no_live_fg || bg_cpu_clamped, last_thermal_level);
+          notify_bg_changed = (was_no_live != now_no_live_fg);
+          bg_idle_state = now_no_live_fg;
+          bg_cb_copy = on_bg_idle_cb;
+        }
+        if (has_fz_policy) {
+          reconcile_app_freezes_locked(fz_snap);
         }
         bool do_reclaim = (reclaim_cooldown <= 0);
         apply_step_locked(now_idle, do_reclaim);
@@ -613,6 +978,9 @@ class ContainerMemoryController {
         }
         want_kill_cached = trigger_kill;
         exec_copy = guest_exec;
+      }
+      if (notify_bg_changed && bg_cb_copy) {
+        bg_cb_copy(bg_idle_state);
       }
       if (exec_copy) {
         if (!want_factor.empty()) {

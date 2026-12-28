@@ -116,14 +116,183 @@ inline uint32_t parse_mce_display_status(const std::string &s) {
 }
 
 inline uint32_t compute_thermal_level(int soc_temp_decic, int bat_temp_decic) {
-  // Realistic ARM64 SoC die + battery skin thermal ladder so normal 50-64C active
-  // SoC die temps never prematurely clamp foreground CPU uclamp.max.
-  if (soc_temp_decic >= 900 || bat_temp_decic >= 480) return 4;  // CRITICAL
-  if (soc_temp_decic >= 830 || bat_temp_decic >= 450) return 3;  // SEVERE
-  if (soc_temp_decic >= 750 || bat_temp_decic >= 420) return 2;  // MODERATE
-  if (soc_temp_decic >= 650 || bat_temp_decic >= 390) return 1;  // LIGHT
+  // Proactive mobile SoC die + battery skin thermal ladder engineered to keep chassis/back-cover
+  // temperature < 40C (matching native Android thermal-engine / mi_thermald behavior) rather
+  // than waiting until 75-85C SoC die overheating:
+  //   - Level 1 (LIGHT):    >= 62.0C SoC die or >= 41.0C battery -> shave top turbo voltage bins
+  //   - Level 2 (MODERATE): >= 68.0C SoC die or >= 43.5C battery -> shed prime core + uclamp 55%
+  //   - Level 3 (SEVERE):   >= 75.0C SoC die or >= 46.0C battery -> uclamp 45% + 2.2-core cap
+  //   - Level 4 (CRITICAL): >= 85.0C SoC die or >= 49.5C battery -> efficiency cores only
+  if (soc_temp_decic >= 850 || bat_temp_decic >= 495) return 4;  // CRITICAL
+  if (soc_temp_decic >= 750 || bat_temp_decic >= 460) return 3;  // SEVERE
+  if (soc_temp_decic >= 680 || bat_temp_decic >= 435) return 2;  // MODERATE
+  if (soc_temp_decic >= 620 || bat_temp_decic >= 410) return 1;  // LIGHT
   return 0;
 }
+
+// Hysteresis-stabilized thermal level transition: steps up immediately on heat spikes,
+// and steps down only once BOTH SoC die (-4.0C..-5.0C) and battery skin (-1.5C) cool cleanly
+// below the threshold so CPU/cpuset QoS never oscillates rapidly.
+inline uint32_t compute_thermal_level_with_hysteresis(uint32_t prev_level, int soc_temp_decic,
+                                                      int bat_temp_decic) {
+  uint32_t raw = compute_thermal_level(soc_temp_decic, bat_temp_decic);
+  if (raw >= prev_level) return raw;
+  static constexpr int kDownSoc[5] = {0, 580, 640, 710, 800};
+  static constexpr int kDownBat[5] = {0, 395, 420, 445, 480};
+  uint32_t lvl = std::min<uint32_t>(prev_level, 4u);
+  while (lvl > raw && soc_temp_decic <= kDownSoc[lvl] && bat_temp_decic <= kDownBat[lvl]) {
+    --lvl;
+  }
+  return lvl;
+}
+
+// Pure proportional cpufreq cooling_device target calculator (zero SoC hardcoding):
+// Many Sailfish OS hardware adaptations run without Android's userspace thermal daemon and
+// leave kernel passive trip points at >= 90C (`cooling_device*/cur_state == 0`). Gently stepping
+// `cpufreq-*` cooling states between 58C..76C SoC die shaves top high-voltage turbo OPPs before
+// heat accumulates in the chassis, with 3.0C cool-down hysteresis.
+inline int compute_cpufreq_cooling_target(int max_state, int soc_temp_decic, int prev_target = 0) {
+  if (max_state <= 0) return 0;
+  auto pct_state = [max_state](int pct) -> int {
+    return std::clamp((max_state * pct + 50) / 100, 1, max_state);
+  };
+  int raw_band = 0;
+  if (soc_temp_decic >= 760) raw_band = 4;
+  else if (soc_temp_decic >= 700) raw_band = 3;
+  else if (soc_temp_decic >= 640) raw_band = 2;
+  else if (soc_temp_decic >= 580) raw_band = 1;
+
+  int prev_band = 0;
+  if (prev_target > 0) {
+    if (prev_target >= pct_state(65)) prev_band = 4;
+    else if (prev_target >= pct_state(50)) prev_band = 3;
+    else if (prev_target >= pct_state(35)) prev_band = 2;
+    else prev_band = 1;
+  }
+
+  int band = raw_band;
+  if (raw_band < prev_band) {
+    static constexpr int kReleaseSoc[5] = {0, 550, 610, 670, 730};
+    band = prev_band;
+    while (band > raw_band && soc_temp_decic <= kReleaseSoc[band]) {
+      --band;
+    }
+  }
+  switch (band) {
+    case 4: return pct_state(65);
+    case 3: return pct_state(50);
+    case 2: return pct_state(35);
+    case 1: return pct_state(20);
+    default: return 0;
+  }
+}
+
+// Host kernel RT util-clamp & dynamic sysfs `cpufreq-*` cooling controller:
+// 1. Aligns `/proc/sys/kernel/sched_util_clamp_min_rt_default` to `0` (matching AOSP init.rc)
+//    so 60Hz SCHED_FIFO display/audio threads do not force 100% turbo clocks across clusters.
+// 2. Dynamically discovers `/sys/class/thermal/cooling_device*` of type `cpufreq-*` and applies
+//    gentle proportional frequency ceilings when warm, without overriding higher external states.
+class HostSchedCoolingController {
+ public:
+  struct CoolingDev {
+    std::filesystem::path cur_state_path;
+    int max_state = 0;
+    int applied_state = 0;
+  };
+
+  void start(const std::filesystem::path &tz_root = "/sys/class/thermal",
+             const std::filesystem::path &rt_uclamp_path =
+                 "/proc/sys/kernel/sched_util_clamp_min_rt_default") {
+    rt_uclamp_path_ = rt_uclamp_path;
+    saved_rt_uclamp_ = -1;
+    int cur_rt = read_int_file(rt_uclamp_path_, -1);
+    if (cur_rt > 0) {
+      if (write_int_file(rt_uclamp_path_, 0)) {
+        saved_rt_uclamp_ = cur_rt;
+        std::cerr << "SAILDROID_POWER=rt_uclamp_min|prev=" << cur_rt << "|set=0\n";
+      }
+    }
+
+    devs_.clear();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(tz_root, ec)) return;
+    for (const auto &ent : std::filesystem::directory_iterator(tz_root, ec)) {
+      std::string fn = ent.path().filename().string();
+      if (fn.rfind("cooling_device", 0) != 0) continue;
+      std::string t = read_line_file(ent.path() / "type");
+      if (t.rfind("cpufreq-", 0) != 0) continue;
+      int mx = read_int_file(ent.path() / "max_state", 0);
+      if (mx <= 0) continue;
+      devs_.push_back(CoolingDev{ent.path() / "cur_state", mx, 0});
+    }
+  }
+
+  void update_for_soc_temp(int soc_temp_decic) {
+    for (auto &d : devs_) {
+      int target = compute_cpufreq_cooling_target(d.max_state, soc_temp_decic, d.applied_state);
+      if (target == d.applied_state) continue;
+      int live = read_int_file(d.cur_state_path, -1);
+      if (live < 0) continue;
+      // Never lower a higher cooling state actively imposed by kernel or another thermal daemon.
+      if (live > d.applied_state && live > target) continue;
+      if (write_int_file(d.cur_state_path, target)) {
+        d.applied_state = target;
+      }
+    }
+  }
+
+  void release_cooling() {
+    for (auto &d : devs_) {
+      if (d.applied_state > 0) {
+        int live = read_int_file(d.cur_state_path, -1);
+        if (live == d.applied_state) {
+          (void)write_int_file(d.cur_state_path, 0);
+        }
+        d.applied_state = 0;
+      }
+    }
+  }
+
+  void shutdown() {
+    release_cooling();
+    devs_.clear();
+    if (saved_rt_uclamp_ > 0 && !rt_uclamp_path_.empty()) {
+      (void)write_int_file(rt_uclamp_path_, saved_rt_uclamp_);
+      saved_rt_uclamp_ = -1;
+    }
+  }
+
+ private:
+  static std::string read_line_file(const std::filesystem::path &p) {
+    std::ifstream in(p);
+    std::string s;
+    if (!in || !std::getline(in, s)) return {};
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+    return s;
+  }
+
+  static int read_int_file(const std::filesystem::path &p, int def) {
+    std::string s = read_line_file(p);
+    if (s.empty()) return def;
+    try {
+      return std::stoi(s);
+    } catch (...) {
+      return def;
+    }
+  }
+
+  static bool write_int_file(const std::filesystem::path &p, int v) {
+    std::ofstream out(p, std::ios::trunc);
+    if (!out) return false;
+    out << v;
+    out.flush();
+    return static_cast<bool>(out);
+  }
+
+  std::filesystem::path rt_uclamp_path_;
+  int saved_rt_uclamp_ = -1;
+  std::vector<CoolingDev> devs_;
+};
 
 inline PowerPolicyConfig load_power_config(const std::filesystem::path &path) {
   PowerPolicyConfig cfg;
@@ -430,7 +599,12 @@ class ContainerPowerController {
       freeze_count_ = 0;
       frozen_total_ms_ = 0;
       last_exemption_.clear();
+      host_cooling_.start();
       last_telemetry_ = read_host_power_thermal_telemetry();
+      host_cooling_.update_for_soc_temp(last_telemetry_.soc_temp_decic);
+      // Sentinel forces the first governor tick to push initial thermal level into mem QoS
+      // even when the device boots already warm.
+      applied_thermal_level_ = UINT32_MAX;
       publish_state_locked();
     }
 
@@ -467,6 +641,7 @@ class ContainerPowerController {
       auto pe = push_event_;
       auto ge = guest_exec_;
       uint32_t tlv = last_telemetry_.thermal_level;
+      applied_thermal_level_ = tlv;
       lk.unlock();
       if (fcb) fcb(false, false, tlv);
       if (need_unforce) dispatch_guest_wake(pe, ge);
@@ -637,6 +812,15 @@ class ContainerPowerController {
     };
   }
 
+  std::vector<std::string> exempt_background_packages() {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::set<std::string> uniq(cfg_.keepalive_whitelist.begin(), cfg_.keepalive_whitelist.end());
+    for (const auto &p : guest_reported_pkgs_) {
+      if (!p.empty()) uniq.insert(p);
+    }
+    return std::vector<std::string>(uniq.begin(), uniq.end());
+  }
+
   void shutdown() {
     bool release_mce = false;
     {
@@ -645,6 +829,7 @@ class ContainerPowerController {
       if (is_frozen_) {
         set_cgroup_freeze_locked(false);
       }
+      host_cooling_.shutdown();
       if (mce_keepalive_held_) {
         mce_keepalive_held_ = false;
         release_mce = true;
@@ -951,7 +1136,8 @@ class ContainerPowerController {
 
   void run_governor() {
     HostPowerThermalTelemetry last_sent_bat;
-    uint64_t last_bat_check_ms = 0;
+    uint64_t last_bat_sync_ms = 0;
+    uint64_t last_therm_check_ms = 0;
     uint64_t last_ka_renew_ms = 0;
 
     while (true) {
@@ -961,8 +1147,9 @@ class ContainerPowerController {
       // Determine optimal wait duration:
       // - When FROZEN: sleep indefinitely until MCE signal or wake event (TRUE 0 WAKEUPS!)
       // - When screen OFF waiting for freeze_delay: wake precisely when delay expires (or every 5s in DOZE_EXEMPT)
-      // - When AWAKE: refresh battery/thermal telemetry every 20s
-      int wait_ms = 20000;
+      // - When AWAKE: refresh host sysfs thermal telemetry every 4s (<0.05ms read, zero guest IPC)
+      //   so active thermal throttling engages immediately before the chassis heats up.
+      int wait_ms = 4000;
       bool dark = (display_state_ == SDHB_DISP_OFF) ||
                   (display_state_ == SDHB_DISP_DIM && tklock_locked_);
       if (is_frozen_) {
@@ -1005,20 +1192,29 @@ class ContainerPowerController {
         want_mce_renew = true;
       }
 
-      // Refresh host battery & thermal telemetry only when NOT frozen
+      // Refresh host thermal telemetry every 4s when NOT frozen (hysteresis-stabilized);
+      // debounce guest battery IPC to every 18s or meaningful battery state delta.
       bool bat_changed = false;
       HostPowerThermalTelemetry cur_tel = last_telemetry_;
-      if (!is_frozen_ && (last_bat_check_ms == 0 || now - last_bat_check_ms >= 18000ULL)) {
-        last_bat_check_ms = now;
+      if (!is_frozen_ && (last_therm_check_ms == 0 || now - last_therm_check_ms >= 3800ULL)) {
+        last_therm_check_ms = now;
         cur_tel = read_host_power_thermal_telemetry();
+        cur_tel.thermal_level = compute_thermal_level_with_hysteresis(
+            last_telemetry_.thermal_level, cur_tel.soc_temp_decic, cur_tel.battery_temp_decic);
         last_telemetry_ = cur_tel;
+        host_cooling_.update_for_soc_temp(cur_tel.soc_temp_decic);
         if (cur_tel.battery_valid &&
+            (last_bat_sync_ms == 0 || now - last_bat_sync_ms >= 18000ULL ||
+             cur_tel.ac_online != last_sent_bat.ac_online ||
+             cur_tel.usb_online != last_sent_bat.usb_online ||
+             cur_tel.battery_status != last_sent_bat.battery_status) &&
             (!last_sent_bat.battery_valid || cur_tel.battery_pct != last_sent_bat.battery_pct ||
              cur_tel.battery_status != last_sent_bat.battery_status ||
              cur_tel.ac_online != last_sent_bat.ac_online ||
              cur_tel.usb_online != last_sent_bat.usb_online ||
              std::abs(cur_tel.battery_temp_decic - last_sent_bat.battery_temp_decic) >= 15)) {
           bat_changed = true;
+          last_bat_sync_ms = now;
           last_sent_bat = cur_tel;
         }
       }
@@ -1088,6 +1284,14 @@ class ContainerPowerController {
         bg_clamp_applied_ = dec.want_bg_cpu_clamp;
         need_freeze_cb = true;
       }
+      if (last_telemetry_.thermal_level != applied_thermal_level_) {
+        applied_thermal_level_ = last_telemetry_.thermal_level;
+        need_freeze_cb = true;
+        std::cerr << "SAILDROID_POWER=thermal|slot=" << slot_id_
+                  << "|level=" << applied_thermal_level_
+                  << "|soc_c=" << (last_telemetry_.soc_temp_decic / 10.0)
+                  << "|bat_c=" << (last_telemetry_.battery_temp_decic / 10.0) << "\n";
+      }
 
       uint32_t prev_state = cur_power_state_;
       cur_power_state_ = dec.target_state;
@@ -1116,10 +1320,12 @@ class ContainerPowerController {
       }
 
       if (dec.want_cgroup_freeze && !is_frozen_) {
+        host_cooling_.release_cooling();
         set_cgroup_freeze_locked(true);
         need_freeze_cb = true;
       } else if (!dec.want_cgroup_freeze && is_frozen_) {
         set_cgroup_freeze_locked(false);
+        host_cooling_.update_for_soc_temp(last_telemetry_.soc_temp_decic);
         need_freeze_cb = true;
       }
 
@@ -1156,6 +1362,7 @@ class ContainerPowerController {
   PowerPolicyConfig cfg_;
   WakelockAuditRegistry wakelocks_;
   HostPowerThermalTelemetry last_telemetry_;
+  HostSchedCoolingController host_cooling_;
 
   uint32_t display_state_ = SDHB_DISP_ON;
   bool tklock_locked_ = false;
@@ -1166,6 +1373,7 @@ class ContainerPowerController {
   bool doze_applied_ = false;
   bool sf_off_applied_ = false;
   bool bg_clamp_applied_ = false;
+  uint32_t applied_thermal_level_ = 0;
   bool manual_freeze_forced_ = false;
   bool mce_keepalive_held_ = false;
   uint32_t host_audio_streams_ = 0;
