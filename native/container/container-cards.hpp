@@ -539,6 +539,11 @@ class MultiCardManager {
     return out;
   }
 
+  bool has_card(const std::string &pkg) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return std::find(parked_set_.begin(), parked_set_.end(), pkg) != parked_set_.end();
+  }
+
   bool recently_activated(int64_t window_ms = 600) const {
     int64_t last = last_activate_ms_.load();
     if (last <= 0) return false;

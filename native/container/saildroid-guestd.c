@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -337,6 +338,30 @@ static int connect_broker(const char *sock_path) {
   return fd;
 }
 
+static void ignore_bionic_rt_signals(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_IGN;
+  sa.sa_flags = SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  for (int sig = 34; sig <= 40; ++sig) {
+    if (sig >= SIGRTMIN && sig <= SIGRTMAX) {
+      (void)sigaction(sig, &sa, NULL);
+    }
+#if defined(__aarch64__) && defined(SYS_rt_sigaction)
+    else {
+      struct {
+        void (*k_sa_handler)(int);
+        unsigned long sa_flags;
+        uint64_t sa_mask;
+      } ksa = {SIG_IGN, SA_RESTART, 0ULL};
+      _Static_assert(sizeof(ksa) == 24, "aarch64 kernel_sigaction must be 24 bytes");
+      (void)syscall(SYS_rt_sigaction, sig, &ksa, NULL, (size_t)8);
+    }
+#endif
+  }
+}
+
 int main(int argc, char **argv) {
   const char *sock_path = "/run/xdg/saildroid_broker";
   bool dry_run = false;
@@ -352,6 +377,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  ignore_bionic_rt_signals();
   signal(SIGPIPE, SIG_IGN);
   signal(SIGTERM, on_sig);
   signal(SIGINT, on_sig);

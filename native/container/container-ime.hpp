@@ -310,7 +310,7 @@ struct SessionCtrlState {
   bool loc_active = false;
   bool hybris_ref = false;
   bool mlsdb_ref = false;
-  guint loc_timer_id = 0;
+  GSource *loc_timer_src = nullptr;
   guint hybris_sig_id = 0;
   guint mlsdb_sig_id = 0;
 
@@ -531,7 +531,13 @@ inline void poll_geoclue_once(SessionCtrlState *cs, const char *source, const ch
 
 inline gboolean on_loc_poll_timer(gpointer data) {
   auto *cs = static_cast<SessionCtrlState *>(data);
-  if (!cs || !cs->loc_active) return G_SOURCE_REMOVE;
+  if (!cs || !cs->loc_active) {
+    if (cs && cs->loc_timer_src) {
+      g_source_unref(cs->loc_timer_src);
+      cs->loc_timer_src = nullptr;
+    }
+    return G_SOURCE_REMOVE;
+  }
   if (cs->hybris_ref) {
     poll_geoclue_once(cs, "hybris", "org.freedesktop.Geoclue.Providers.Hybris",
                       "/org/freedesktop/Geoclue/Providers/Hybris");
@@ -546,9 +552,10 @@ inline gboolean on_loc_poll_timer(gpointer data) {
 inline void stop_geoclue_session(SessionCtrlState *cs) {
   if (!cs) return;
   cs->loc_active = false;
-  if (cs->loc_timer_id) {
-    g_source_remove(cs->loc_timer_id);
-    cs->loc_timer_id = 0;
+  if (cs->loc_timer_src) {
+    g_source_destroy(cs->loc_timer_src);
+    g_source_unref(cs->loc_timer_src);
+    cs->loc_timer_src = nullptr;
   }
   if (cs->bus && !g_dbus_connection_is_closed(cs->bus)) {
     if (cs->hybris_sig_id) {
@@ -627,15 +634,16 @@ inline gboolean dispatch_loc_ctrl(gpointer data) {
   add_provider(cs->mlsdb_ref, cs->mlsdb_sig_id, "org.freedesktop.Geoclue.Providers.Mlsdb",
                "/org/freedesktop/Geoclue/Providers/Mlsdb", 4);
 
-  if (cs->loc_timer_id) {
-    g_source_remove(cs->loc_timer_id);
-    cs->loc_timer_id = 0;
+  if (cs->loc_timer_src) {
+    g_source_destroy(cs->loc_timer_src);
+    g_source_unref(cs->loc_timer_src);
+    cs->loc_timer_src = nullptr;
   }
   uint32_t poll_ms = std::clamp(job->interval_ms, 1000u, 5000u);
   GSource *src = g_timeout_source_new(poll_ms);
   g_source_set_callback(src, on_loc_poll_timer, cs, nullptr);
-  cs->loc_timer_id = g_source_attach(src, cs->ctx);
-  g_source_unref(src);
+  (void)g_source_attach(src, cs->ctx);
+  cs->loc_timer_src = src;  // own 1 ref so g_source_destroy + g_source_unref works on cs->ctx!
   on_loc_poll_timer(cs);
   delete job;
   return G_SOURCE_REMOVE;

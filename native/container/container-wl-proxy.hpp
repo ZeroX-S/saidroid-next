@@ -102,6 +102,17 @@ inline std::vector<uint8_t> build_wl_shell_configure_msg(uint32_t shell_surf_id,
   return out;
 }
 
+static constexpr uint32_t kMagicPingSerial = 0x53445047u;  // "SDPG" synthetic roundtrip nudge
+
+inline std::vector<uint8_t> build_wl_shell_ping_msg(uint32_t shell_surf_id, uint32_t serial) {
+  // wl_shell_surface.ping(serial:u32): server->client opcode 0, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), shell_surf_id);
+  wr_u32(out.data() + 4, (12u << 16) | 0u);
+  wr_u32(out.data() + 8, serial);
+  return out;
+}
+
 inline std::vector<uint8_t> build_wl_buffer_release_msg(uint32_t buffer_id) {
   // wl_buffer.release(): server->client opcode 0, 8 bytes
   std::vector<uint8_t> out(8, 0);
@@ -873,11 +884,36 @@ struct WireState {
   std::set<uint32_t> xdg_toplevels;
   std::map<uint32_t, uint32_t> xdg_tl_to_wl_surf;
   std::set<uint32_t> wl_shell_surfaces;
+  std::set<uint32_t> toplevel_shell_surfaces;  // listener guaranteed installed after set_toplevel
   std::map<uint32_t, uint32_t> wl_shell_to_wl_surf;
   std::map<uint32_t, std::string> wl_shell_class_sent;
   std::map<uint32_t, std::string> wl_surf_to_pkg;
   std::set<uint32_t> wl_keyboards;
   std::set<uint32_t> wl_touches;
+  // Multi-thread wl_display_roundtrip() deadlock immunity for Waydroid HWC:
+  // 1) Coalesce synthetic initial wl_shell_surface.configure ahead of Lipstick's wl_callback.done
+  //    in the exact same s2c write (so HWC reads both in one recvmsg instead of a 2-pass race).
+  // 2) After forwarding wl_callback.done for a tracked wl_display.sync(), arm a brief watchdog
+  //    nudge (wl_shell_surface.ping with kMagicPingSerial, or wl_touch.frame fallback) so if
+  //    hwc_wayland_thread ever stole wl_callback.done before the Binder thread entered poll(),
+  //    one harmless queued event wakes reader_cond and unblocks roundtrip in 25ms!
+  struct PendingShellConfig {
+    uint32_t ss_id = 0;
+    int32_t w = 0;
+    int32_t h = 0;
+    std::chrono::steady_clock::time_point queued_at{};
+  };
+  std::vector<PendingShellConfig> pending_shell_configures;
+  std::set<uint32_t> pending_sync_cbs;
+  int sync_nudges_left = 0;
+  std::chrono::steady_clock::time_point next_sync_nudge_at{};
+  // Live surface presentation gate (avoids premature parked-card removal on set_toplevel or
+  // window::create's 1x1 SHM probe commit before Lipstick actually maps the real app frame!)
+  uint32_t live_root_surf = 0;
+  int live_root_buf_commits = 0;
+  bool live_has_real_frame = false;
+  bool live_vis_fg = false;
+  bool live_presented_fired = false;
   // Server-freed client object IDs swallowed via wl_display.delete_id so the proxy
   // can safely bind qt_surface_extension and attach qt_extended_surface to live
   // HWC wl_surfaces without any client-ID rewriting or collision risk.
@@ -907,8 +943,9 @@ struct WireState {
   std::function<DesktopMatch(const std::string &)> resolve_entry;
   // Callback when Lipstick sends focus (wl_keyboard.enter / wl_touch.down) to a surface
   std::function<void(const std::string &)> on_surface_focus;
-  // Callbacks when live shell surface maps or unmaps (destroys / detaches null buffer)
+  // Callbacks when live shell surface maps, presents a real foreground frame, or unmaps
   std::function<void()> on_live_map;
+  std::function<void()> on_live_presented;
   std::function<void()> on_live_unmap;
   // Callbacks from proxy-injected qt_extended_surface on the live HWC surface
   std::function<void(int32_t)> on_live_visibility;
@@ -1044,18 +1081,20 @@ struct WireState {
     int32_t h = (disp_h >= detail::kBackIndH) ? disp_h : 2400;
     int32_t px = (side == BackGesture::kSideLeft) ? 0 : (w - detail::kBackIndW);
     int32_t py = std::clamp(y - detail::kBackIndH / 2, 0, std::max<int32_t>(0, h - detail::kBackIndH));
-    uint32_t top_sibling = parent_surf;
-    if (auto it = client_parent_top_child.find(parent_surf);
-        it != client_parent_top_child.end() && wl_surfaces.count(it->second)) {
-      top_sibling = it->second;
+    if (!seen_qt_surface_ext) {
+      uint32_t top_sibling = parent_surf;
+      if (auto it = client_parent_top_child.find(parent_surf);
+          it != client_parent_top_child.end() && wl_surfaces.count(it->second)) {
+        top_sibling = it->second;
+      }
+      auto pa = detail::build_wl_subsurface_place_above_msg(back_ind_sub_id, top_sibling);
+      c2s_buf.insert(c2s_buf.end(), pa.begin(), pa.end());
     }
-    auto pa = detail::build_wl_subsurface_place_above_msg(back_ind_sub_id, top_sibling);
     auto sp = detail::build_wl_subsurface_set_position_msg(back_ind_sub_id, px, py);
     auto at = detail::build_wl_surface_attach_msg(back_ind_surf_id, back_ind_buf_id, 0, 0);
     auto dm =
         detail::build_wl_surface_damage_msg(back_ind_surf_id, 0, 0, detail::kBackIndW, detail::kBackIndH);
     auto cm = detail::build_wl_surface_commit_msg(back_ind_surf_id);
-    c2s_buf.insert(c2s_buf.end(), pa.begin(), pa.end());
     c2s_buf.insert(c2s_buf.end(), sp.begin(), sp.end());
     c2s_buf.insert(c2s_buf.end(), at.begin(), at.end());
     c2s_buf.insert(c2s_buf.end(), dm.begin(), dm.end());
@@ -1381,11 +1420,89 @@ struct WireState {
     return false;
   }
 
+  void reset_live_presented_state() {
+    live_root_surf = 0;
+    live_root_buf_commits = 0;
+    live_has_real_frame = false;
+    live_vis_fg = false;
+    live_presented_fired = false;
+  }
+
+  void maybe_fire_live_presented() {
+    if (live_presented_fired || live_root_surf == 0) return;
+    if (!live_has_real_frame || !live_vis_fg) return;
+    live_presented_fired = true;
+    if (log_event) {
+      log_event("live_presented surf=" + std::to_string(live_root_surf) +
+                " commits=" + std::to_string(live_root_buf_commits));
+    }
+    if (on_live_presented) on_live_presented();
+  }
+
+  void flush_pending_shell_configures(std::vector<uint8_t> &s2c_out) {
+    if (pending_shell_configures.empty()) return;
+    for (const auto &pc : pending_shell_configures) {
+      if (wl_shell_surfaces.count(pc.ss_id) && pc.w >= 2 && pc.h >= 2) {
+        auto cfg_msg = detail::build_wl_shell_configure_msg(pc.ss_id, 0u, pc.w, pc.h);
+        s2c_out.insert(s2c_out.end(), cfg_msg.begin(), cfg_msg.end());
+      }
+    }
+    pending_shell_configures.clear();
+  }
+
+  bool flush_pending_shell_configures_if_due(std::chrono::steady_clock::time_point now,
+                                             std::vector<uint8_t> &s2c_out) {
+    if (pending_shell_configures.empty()) return false;
+    auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      now - pending_shell_configures.front().queued_at)
+                      .count();
+    if (age_ms < 15) return false;
+    flush_pending_shell_configures(s2c_out);
+    return !s2c_out.empty();
+  }
+
+  bool build_roundtrip_nudge_if_due(std::chrono::steady_clock::time_point now,
+                                    std::vector<uint8_t> &s2c_out) {
+    if (sync_nudges_left <= 0 || now < next_sync_nudge_at) return false;
+    --sync_nudges_left;
+    if (sync_nudges_left > 0) {
+      next_sync_nudge_at = now + std::chrono::milliseconds(80);
+    }
+    if (!toplevel_shell_surfaces.empty()) {
+      uint32_t ss_id = *toplevel_shell_surfaces.begin();
+      auto ping = detail::build_wl_shell_ping_msg(ss_id, detail::kMagicPingSerial);
+      s2c_out.insert(s2c_out.end(), ping.begin(), ping.end());
+      if (log_event) {
+        log_event("roundtrip_nudge ping ss=" + std::to_string(ss_id) +
+                  " rem=" + std::to_string(sync_nudges_left));
+      }
+      return true;
+    }
+    if (!wl_touches.empty()) {
+      uint32_t tid = *wl_touches.begin();
+      auto tf = detail::build_wl_touch_frame_msg(tid);
+      s2c_out.insert(s2c_out.end(), tf.begin(), tf.end());
+      if (log_event) {
+        log_event("roundtrip_nudge touch_frame tid=" + std::to_string(tid) +
+                  " rem=" + std::to_string(sync_nudges_left));
+      }
+      return true;
+    }
+    return false;
+  }
+
   void erase_shell_mappings_for_surface(uint32_t wl_surf_id) {
+    if (wl_surf_id == live_root_surf) reset_live_presented_state();
     for (auto it = wl_shell_to_wl_surf.begin(); it != wl_shell_to_wl_surf.end();) {
       if (it->second == wl_surf_id) {
-        wl_shell_surfaces.erase(it->first);
-        wl_shell_class_sent.erase(it->first);
+        uint32_t ss_id = it->first;
+        wl_shell_surfaces.erase(ss_id);
+        toplevel_shell_surfaces.erase(ss_id);
+        wl_shell_class_sent.erase(ss_id);
+        pending_shell_configures.erase(
+            std::remove_if(pending_shell_configures.begin(), pending_shell_configures.end(),
+                           [ss_id](const PendingShellConfig &p) { return p.ss_id == ss_id; }),
+            pending_shell_configures.end());
         it = wl_shell_to_wl_surf.erase(it);
       } else {
         ++it;
@@ -1450,6 +1567,7 @@ struct WireState {
   // Process complete Wayland messages in `in_buf` from client -> server.
   void process_c2s(std::vector<uint8_t> &in_buf, std::vector<uint8_t> &out_buf) {
     size_t off = 0;
+    bool saw_real_c2s = false;
     while (off + 8 <= in_buf.size()) {
       uint32_t oid = detail::rd_u32(in_buf.data() + off);
       uint32_t sz_op = detail::rd_u32(in_buf.data() + off + 4);
@@ -1459,14 +1577,19 @@ struct WireState {
         out_buf.insert(out_buf.end(), in_buf.begin() + static_cast<std::ptrdiff_t>(off),
                        in_buf.end());
         off = in_buf.size();
+        saw_real_c2s = true;
         break;
       }
       if (off + sz > in_buf.size()) break;
 
       const uint8_t *msg = in_buf.data() + off;
       bool handled = false;
+      bool is_magic_pong = false;
 
-      if (oid == 1 && op == 1 && sz >= 12) {
+      if (oid == 1 && op == 0 && sz >= 12) {
+        // wl_display.sync(callback:new_id): track for configure coalescing + roundtrip watchdog
+        pending_sync_cbs.insert(detail::rd_u32(msg + 8));
+      } else if (oid == 1 && op == 1 && sz >= 12) {
         registry_id = detail::rd_u32(msg + 8);
       } else if (registry_id != 0 && oid == registry_id && op == 0 && sz >= 20) {
         uint32_t gname = detail::rd_u32(msg + 8);
@@ -1630,6 +1753,7 @@ struct WireState {
                 out_buf.insert(out_buf.end(), dm.begin(), dm.end());
               }
             }
+            if (oid == live_root_surf) reset_live_presented_state();
             if (is_shell_backed_surface(oid) && on_live_unmap) on_live_unmap();
           } else {
             wl_surf_has_buf.insert(oid);
@@ -1640,6 +1764,29 @@ struct WireState {
               synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
               handled = true;
             }
+          }
+        } else if (op == 6 && sz == 8) {
+          // wl_surface.commit(): track real app frame presentation (ignoring window::create's
+          // 1x1 SHM probe commit #1 and 1x1 black background commit #2 unless a child layer
+          // subsurface already has a DMA-BUF attached).
+          if (oid == live_root_surf && wl_surf_has_buf.count(oid)) {
+            ++live_root_buf_commits;
+            bool has_child_buf = false;
+            for (const auto &[ch, par] : client_child_to_parent) {
+              if (par == live_root_surf && wl_surf_has_buf.count(ch)) {
+                has_child_buf = true;
+                break;
+              }
+            }
+            if (has_child_buf || live_root_buf_commits >= 3) {
+              live_has_real_frame = true;
+              maybe_fire_live_presented();
+            }
+          } else if (auto pit = client_child_to_parent.find(oid);
+                     pit != client_child_to_parent.end() && pit->second == live_root_surf &&
+                     wl_surf_has_buf.count(oid)) {
+            live_has_real_frame = true;
+            maybe_fire_live_presented();
           }
         }
       } else if (wl_seat_id != 0 && oid == wl_seat_id && sz >= 12) {
@@ -1666,6 +1813,8 @@ struct WireState {
           xdg_toplevels.insert(tl_id);
           if (auto it = xdg_surf_to_wl_surf.find(oid); it != xdg_surf_to_wl_surf.end()) {
             xdg_tl_to_wl_surf[tl_id] = it->second;
+            reset_live_presented_state();
+            live_root_surf = it->second;
           }
           out_buf.insert(out_buf.end(), msg, msg + sz);
           auto fs_msg = detail::build_xdg_fullscreen_msg(tl_id);
@@ -1703,12 +1852,20 @@ struct WireState {
           handled = true;
         }
       } else if (wl_shell_surfaces.count(oid)) {
-        if (op == 3 && sz == 8) {
+        if (op == 0 && sz == 12 && detail::rd_u32(msg + 8) == detail::kMagicPingSerial) {
+          // Swallow client pong to our synthetic roundtrip watchdog ping without clearing
+          // sync_nudges_left (so cascading roundtrips stay protected).
+          handled = true;
+          is_magic_pong = true;
+        } else if (op == 3 && sz == 8) {
           // wl_shell_surface.set_toplevel(): attach proxy qt_extended_surface (if available),
-          // inject fallback set_class before set_toplevel + set_fullscreen, and synthesize
-          // wl_shell_surface.configure(target_w, target_h) so a newly mapped window never
-          // inherits a stale 5:8 Cover display size from the previously parked app.
+          // inject fallback set_class before set_toplevel + set_fullscreen, and queue initial
+          // wl_shell_surface.configure(target_w, target_h) to be coalesced directly ahead of
+          // Lipstick's wl_callback.done (eliminating the 2-packet roundtrip thread race!).
+          toplevel_shell_surfaces.insert(oid);
           if (auto ws_it = wl_shell_to_wl_surf.find(oid); ws_it != wl_shell_to_wl_surf.end()) {
+            reset_live_presented_state();
+            live_root_surf = ws_it->second;
             attach_ext_surface_for(ws_it->second, out_buf);
             attach_viewport_for(ws_it->second, out_buf);
           }
@@ -1732,8 +1889,8 @@ struct WireState {
           int32_t cw = (shell_override_w >= 2) ? shell_override_w : target_shell_w;
           int32_t ch = (shell_override_h >= 2) ? shell_override_h : target_shell_h;
           if (cw >= 2 && ch >= 2) {
-            auto cfg_msg = detail::build_wl_shell_configure_msg(oid, 0u, cw, ch);
-            synth_s2c.insert(synth_s2c.end(), cfg_msg.begin(), cfg_msg.end());
+            pending_shell_configures.push_back(
+                PendingShellConfig{oid, cw, ch, std::chrono::steady_clock::now()});
           }
           handled = true;
           if (on_live_map) on_live_map();
@@ -1793,11 +1950,13 @@ struct WireState {
         }
       }
 
+      if (!is_magic_pong) saw_real_c2s = true;
       if (!handled) {
         out_buf.insert(out_buf.end(), msg, msg + sz);
       }
       off += sz;
     }
+    if (saw_real_c2s) sync_nudges_left = 0;
     if (off > 0) {
       in_buf.erase(in_buf.begin(), in_buf.begin() + static_cast<std::ptrdiff_t>(off));
     }
@@ -1906,8 +2065,15 @@ struct WireState {
           xdg_toplevels.erase(del_id);
           xdg_tl_to_wl_surf.erase(del_id);
           wl_shell_surfaces.erase(del_id);
+          toplevel_shell_surfaces.erase(del_id);
           wl_shell_to_wl_surf.erase(del_id);
           wl_shell_class_sent.erase(del_id);
+          pending_sync_cbs.erase(del_id);
+          pending_shell_configures.erase(
+              std::remove_if(pending_shell_configures.begin(), pending_shell_configures.end(),
+                             [del_id](const PendingShellConfig &p) { return p.ss_id == del_id; }),
+              pending_shell_configures.end());
+          if (del_id == live_root_surf) reset_live_presented_state();
           wl_surf_to_pkg.erase(del_id);
           wl_keyboards.erase(del_id);
           wl_touches.erase(del_id);
@@ -1926,6 +2092,10 @@ struct WireState {
             int32_t vis = static_cast<int32_t>(detail::rd_u32(msg + 8));
             if (log_event) {
               log_event("live_ext_vis ext=" + std::to_string(oid) + " vis=" + std::to_string(vis));
+            }
+            if (vis != 0 && vis != 3 && live_root_surf != 0) {
+              live_vis_fg = true;
+              maybe_fire_live_presented();
             }
             if (on_live_visibility) on_live_visibility(vis);
           } else if (op == 2) {
@@ -2097,8 +2267,15 @@ struct WireState {
           if (kfd >= 0) kept_fds.push_back(kfd);
         } else if (op == 1 && sz >= 16) {
           // wl_keyboard.enter(serial:u32, surface:obj, keys:array)
+          // Lipstick sends wl_keyboard.enter (without an initial onscreen_visibility(5))
+          // when a newly mapped wl_shell_surface becomes topmostWindow fullscreen!
           last_input_serial = detail::rd_u32(msg + 8);
-          notify_focus_surface(detail::rd_u32(msg + 12));
+          uint32_t entered_surf = detail::rd_u32(msg + 12);
+          notify_focus_surface(entered_surf);
+          if (entered_surf == live_root_surf) {
+            live_vis_fg = true;
+            maybe_fire_live_presented();
+          }
         } else if (op == 3 && sz >= 24) {
           // wl_keyboard.key(serial:u32, time:u32, key:u32, state:u32)
           // Swallow hardware volume keys (KEY_MUTE=113, KEY_VOLUMEDOWN=114, KEY_VOLUMEUP=115)
@@ -2228,6 +2405,13 @@ struct WireState {
             drop = true;
           }
         }
+      } else if (pending_sync_cbs.erase(oid) > 0 && op == 0 && sz == 12) {
+        // wl_callback.done for a tracked wl_display.sync(): prepend any pending initial
+        // wl_shell_surface.configure directly ahead of this event so HWC receives both
+        // atomically in one socket read, and arm the post-sync anti-deadlock nudge!
+        flush_pending_shell_configures(out_buf);
+        sync_nudges_left = 2;
+        next_sync_nudge_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
       } else if (proxy_owned_ids.count(oid)) {
         // Swallow server events addressed to proxy-owned objects (e.g., wl_shm.format,
         // wl_buffer.release on back_ind_buf_id, wl_surface.enter/leave on back_ind_surf_id)
@@ -2283,6 +2467,7 @@ class WaylandProxy {
     DesktopMatch last_match;
     std::function<void(const std::string &)> on_surface_focus;
     std::function<void()> on_live_map;
+    std::function<void()> on_live_presented;
     std::function<void()> on_live_unmap;
     std::function<void(int32_t)> on_live_visibility;
     std::function<void()> on_live_close;
@@ -2354,6 +2539,11 @@ class WaylandProxy {
   void set_map_callback(std::function<void()> cb) {
     std::lock_guard<std::mutex> lk(shared->map_mu);
     shared->on_live_map = std::move(cb);
+  }
+
+  void set_presented_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_live_presented = std::move(cb);
   }
 
   void set_unmap_callback(std::function<void()> cb) {
@@ -2561,6 +2751,14 @@ class WaylandProxy {
       }
       if (cb) cb();
     };
+    st.on_live_presented = [shared]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_live_presented;
+      }
+      if (cb) cb();
+    };
     st.on_live_unmap = [shared]() {
       std::function<void()> cb;
       {
@@ -2728,25 +2926,51 @@ class WaylandProxy {
           {wpipe[0], POLLIN, 0},
       };
       int poll_ms = 250;
+      auto poll_now = std::chrono::steady_clock::now();
       if (st.deferred_edge_down) {
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::steady_clock::now() - st.deferred_down_at)
-                           .count();
-        poll_ms = static_cast<int>(std::clamp<int64_t>(120 - elapsed, 5, 120));
+        auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(poll_now - st.deferred_down_at)
+                .count();
+        poll_ms = std::min(poll_ms, static_cast<int>(std::clamp<int64_t>(120 - elapsed, 5, 120)));
+      }
+      if (!st.pending_shell_configures.empty()) {
+        auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       poll_now - st.pending_shell_configures.front().queued_at)
+                       .count();
+        poll_ms = std::min(poll_ms, static_cast<int>(std::clamp<int64_t>(15 - age, 1, 15)));
+      }
+      if (st.sync_nudges_left > 0) {
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(st.next_sync_nudge_at -
+                                                                         poll_now)
+                       .count();
+        poll_ms = std::min(poll_ms, static_cast<int>(std::clamp<int64_t>(rem, 1, 80)));
       }
       int pr = ::poll(pfds, wpipe[0] >= 0 ? 3 : 2, poll_ms);
       if (pr < 0) {
         if (errno == EINTR) continue;
         break;
       }
+      auto post_now = std::chrono::steady_clock::now();
       if (st.deferred_edge_down) {
         std::vector<uint8_t> deferred_flush;
-        if (st.flush_deferred_edge_down_if_due(std::chrono::steady_clock::now(), deferred_flush) &&
+        if (st.flush_deferred_edge_down_if_due(post_now, deferred_flush) &&
             !deferred_flush.empty()) {
           if (!detail::send_all_with_fds(cfd, deferred_flush.data(), deferred_flush.size(),
                                          no_fds)) {
             break;
           }
+        }
+      }
+      if (!st.pending_shell_configures.empty()) {
+        std::vector<uint8_t> cfg_flush;
+        if (st.flush_pending_shell_configures_if_due(post_now, cfg_flush) && !cfg_flush.empty()) {
+          if (!detail::send_all_with_fds(cfd, cfg_flush.data(), cfg_flush.size(), no_fds)) break;
+        }
+      }
+      if (st.sync_nudges_left > 0) {
+        std::vector<uint8_t> nudge_buf;
+        if (st.build_roundtrip_nudge_if_due(post_now, nudge_buf) && !nudge_buf.empty()) {
+          if (!detail::send_all_with_fds(cfd, nudge_buf.data(), nudge_buf.size(), no_fds)) break;
         }
       }
       if (pr == 0) continue;

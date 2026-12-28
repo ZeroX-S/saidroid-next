@@ -296,13 +296,14 @@ int main() {
            (rd_u32(st.synth_c2s.data() + 4) & 0xffffu) == 0u);
 
     // Client binds wl_compositor(50) & wl_shell(51), creates surface(60) & shell_surface(61),
-    // calls set_toplevel(61) -> proxy injects get_extended_surface(4, 60) + orientation_mask(4, 1)
-    // AND synthesizes wl_shell_surface.configure(61, 0, 1080, 2400) in synth_s2c!
+    // calls set_toplevel(61) + wl_display.sync(62) -> proxy injects get_extended_surface(4, 60) +
+    // orientation_mask(4, 1) and queues initial wl_shell_surface.configure(61, 0, 1080, 2400)
+    // to coalesce atomically ahead of Lipstick's wl_callback(62).done (zero 2-packet roundtrip race!).
     auto c2s = make_bind_req(2, 1, "wl_compositor", 3, 50);
     auto bsh = make_bind_req(2, 14, "wl_shell", 1, 51);
     c2s.insert(c2s.end(), bsh.begin(), bsh.end());
     size_t off = c2s.size();
-    c2s.resize(off + 12 + 16 + 8, 0);
+    c2s.resize(off + 12 + 16 + 8 + 12, 0);
     wr_u32(c2s.data() + off, 50);
     wr_u32(c2s.data() + off + 4, (12u << 16) | 0u);
     wr_u32(c2s.data() + off + 8, 60);
@@ -312,13 +313,28 @@ int main() {
     wr_u32(c2s.data() + off + 24, 60);
     wr_u32(c2s.data() + off + 28, 61);
     wr_u32(c2s.data() + off + 32, (8u << 16) | 3u);  // set_toplevel
+    wr_u32(c2s.data() + off + 36, 1);
+    wr_u32(c2s.data() + off + 40, (12u << 16) | 0u);  // wl_display.sync(62)
+    wr_u32(c2s.data() + off + 44, 62);
     std::vector<uint8_t> out;
     st.synth_s2c.clear();
     st.process_c2s(c2s, out);
     assert(st.wl_surf_to_ext[60] == 4 && st.ext_surfs.count(4) == 1);
-    assert(st.synth_s2c.size() == 20 && rd_u32(st.synth_s2c.data()) == 61 &&
-           static_cast<int32_t>(rd_u32(st.synth_s2c.data() + 12)) == 1080 &&
-           static_cast<int32_t>(rd_u32(st.synth_s2c.data() + 16)) == 2400);
+    assert(st.synth_s2c.empty());
+    assert(st.pending_shell_configures.size() == 1 && st.pending_sync_cbs.count(62) == 1);
+    // When server replies wl_callback(62).done, proxy prepends configure(61, 1080, 2400) right
+    // ahead of done(62) in ONE atomic s2c_out buffer (20 + 12 = 32 bytes)!
+    s2c.assign(12, 0);
+    wr_u32(s2c.data(), 62);
+    wr_u32(s2c.data() + 4, (12u << 16) | 0u);
+    wr_u32(s2c.data() + 8, 1u);
+    sout.clear();
+    st.process_s2c(s2c, sout);
+    assert(st.pending_shell_configures.empty() && st.sync_nudges_left == 2);
+    assert(sout.size() == 32 && rd_u32(sout.data()) == 61 &&
+           static_cast<int32_t>(rd_u32(sout.data() + 12)) == 1080 &&
+           static_cast<int32_t>(rd_u32(sout.data() + 16)) == 2400 &&
+           rd_u32(sout.data() + 20) == 62 && (rd_u32(sout.data() + 24) & 0xffffu) == 0u);
 
     // Raise synthesis produces exact 8-byte qt_extended_surface.raise(4)
     auto rmsg = st.build_raise_for_all_ext();
@@ -733,8 +749,188 @@ int main() {
            (rd_u32(bc2s.data() + bc2s.size() - 4) & 0xffffu) == 6u);
   }
 
+  // --- Case 10: HWC multi-thread wl_display_roundtrip deadlock immunity (ping/pong watchdog +
+  //              wl_touch.frame fallback), on_live_presented gating, and Lipstick place_above guard ---
+  {
+    WireState st;
+    st.prefer_wl_shell = true;
+    st.registry_id = 2;
+    st.target_shell_w = 1080;
+    st.target_shell_h = 2400;
+    int map_cnt = 0;
+    int presented_cnt = 0;
+    st.on_live_map = [&]() { ++map_cnt; };
+    st.on_live_presented = [&]() { ++presented_cnt; };
+
+    // Advertise qt_surface_extension, wl_shell, wl_subcompositor, wl_seat & reserve IDs
+    std::vector<uint8_t> s2c, sout;
+    for (auto &ev : {make_global_event(2, 7, "qt_surface_extension", 1),
+                     make_global_event(2, 14, "wl_shell", 1),
+                     make_global_event(2, 8, "wl_subcompositor", 1),
+                     make_global_event(2, 9, "wl_shm", 1),
+                     make_global_event(2, 10, "wl_seat", 4)}) {
+      s2c.insert(s2c.end(), ev.begin(), ev.end());
+    }
+    st.process_s2c(s2c, sout);
+    assert(st.seen_qt_surface_ext);
+    for (uint32_t id = 100; id <= 115; ++id) {
+      st.proxy_owned_ids.insert(id);
+      st.reserved_ids.push_back(id);
+    }
+
+    // Bind compositor(50), wl_shell(51), subcompositor(52), seat(53) -> get_touch(54)
+    auto c2s = make_bind_req(2, 1, "wl_compositor", 3, 50);
+    for (auto &b : {make_bind_req(2, 14, "wl_shell", 1, 51),
+                    make_bind_req(2, 8, "wl_subcompositor", 1, 52),
+                    make_bind_req(2, 10, "wl_seat", 4, 53)}) {
+      c2s.insert(c2s.end(), b.begin(), b.end());
+    }
+    size_t off = c2s.size();
+    c2s.resize(off + 12, 0);
+    wr_u32(c2s.data() + off, 53);
+    wr_u32(c2s.data() + off + 4, (12u << 16) | 2u);  // wl_seat.get_touch(54)
+    wr_u32(c2s.data() + off + 8, 54);
+    std::vector<uint8_t> out;
+    st.process_c2s(c2s, out);
+    assert(st.wl_touches.count(54) == 1);
+
+    // 10a. When NO toplevel exists (e.g. clipboard getClipboardData roundtrip), watchdog emits
+    //      harmless wl_touch.frame(54) fallback!
+    c2s.assign(12, 0);
+    wr_u32(c2s.data(), 1);
+    wr_u32(c2s.data() + 4, (12u << 16) | 0u);  // wl_display.sync(70)
+    wr_u32(c2s.data() + 8, 70);
+    out.clear();
+    st.process_c2s(c2s, out);
+    s2c.assign(12, 0);
+    wr_u32(s2c.data(), 70);
+    wr_u32(s2c.data() + 4, (12u << 16) | 0u);  // wl_callback(70).done
+    wr_u32(s2c.data() + 8, 1u);
+    sout.clear();
+    st.process_s2c(s2c, sout);
+    assert(st.sync_nudges_left == 2);
+    std::vector<uint8_t> nudge;
+    auto t_future = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+    assert(st.build_roundtrip_nudge_if_due(t_future, nudge));
+    assert(nudge.size() == 8 && rd_u32(nudge.data()) == 54 &&
+           rd_u32(nudge.data() + 4) == ((8u << 16) | 3u));  // wl_touch.frame
+
+    // 10b. Create root surf(60), shell_surf(61), set_toplevel(61), sync(71):
+    //      on_live_map fires immediately, on_live_presented MUST stay 0!
+    c2s.assign(12 + 16 + 8 + 12, 0);
+    wr_u32(c2s.data(), 50);
+    wr_u32(c2s.data() + 4, (12u << 16) | 0u);
+    wr_u32(c2s.data() + 8, 60);
+    wr_u32(c2s.data() + 12, 51);
+    wr_u32(c2s.data() + 16, (16u << 16) | 0u);
+    wr_u32(c2s.data() + 20, 61);
+    wr_u32(c2s.data() + 24, 60);
+    wr_u32(c2s.data() + 28, 61);
+    wr_u32(c2s.data() + 32, (8u << 16) | 3u);  // set_toplevel
+    wr_u32(c2s.data() + 36, 1);
+    wr_u32(c2s.data() + 40, (12u << 16) | 0u);  // wl_display.sync(71)
+    wr_u32(c2s.data() + 44, 71);
+    out.clear();
+    st.process_c2s(c2s, out);
+    assert(map_cnt == 1 && presented_cnt == 0 && st.toplevel_shell_surfaces.count(61) == 1);
+    assert(st.sync_nudges_left == 0);  // real c2s canceled previous clipboard nudge
+
+    // wl_callback(71).done flushes configure + arms ping nudge on shell_surf(61)
+    s2c.assign(12, 0);
+    wr_u32(s2c.data(), 71);
+    wr_u32(s2c.data() + 4, (12u << 16) | 0u);
+    wr_u32(s2c.data() + 8, 2u);
+    sout.clear();
+    st.process_s2c(s2c, sout);
+    assert(sout.size() == 32 && st.sync_nudges_left == 2);
+    nudge.clear();
+    assert(st.build_roundtrip_nudge_if_due(
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(60), nudge));
+    assert(nudge.size() == 12 && rd_u32(nudge.data()) == 61 &&
+           rd_u32(nudge.data() + 4) == ((12u << 16) | 0u) &&
+           rd_u32(nudge.data() + 8) == kMagicPingSerial);
+    assert(st.sync_nudges_left == 1);
+
+    // Client replies wl_shell_surface.pong(61, kMagicPingSerial): MUST be swallowed (out empty)
+    // AND MUST NOT clear remaining sync_nudges_left!
+    c2s.assign(12, 0);
+    wr_u32(c2s.data(), 61);
+    wr_u32(c2s.data() + 4, (12u << 16) | 0u);
+    wr_u32(c2s.data() + 8, kMagicPingSerial);
+    out.clear();
+    st.process_c2s(c2s, out);
+    assert(out.empty() && st.sync_nudges_left == 1);
+
+    // 10c. on_live_presented ignores commit #1 (1x1 probe) & commit #2 (1x1 black bg) even after
+    //      wl_keyboard.enter (with ext_surfs attached — matching Lipstick's initial fullscreen map!),
+    //      and fires IMMEDIATELY when child layer subsurface(65) attaches DMA-BUF & commits!
+    uint32_t ext_id = st.wl_surf_to_ext[60];
+    assert(ext_id != 0);
+    st.wl_keyboards.insert(55);
+    s2c.assign(20, 0);
+    wr_u32(s2c.data(), 55);
+    wr_u32(s2c.data() + 4, (20u << 16) | 1u);  // wl_keyboard.enter(serial=9, surf=60, keys=[])
+    wr_u32(s2c.data() + 8, 9u);
+    wr_u32(s2c.data() + 12, 60u);
+    wr_u32(s2c.data() + 16, 0u);
+    sout.clear();
+    st.process_s2c(s2c, sout);
+    assert(st.live_vis_fg && presented_cnt == 0);
+    // Commit #1 (1x1 probe) + Commit #2 (1x1 bg): still NOT presented!
+    auto make_attach_commit = [](uint32_t surf, uint32_t buf) {
+      std::vector<uint8_t> m(28, 0);
+      wr_u32(m.data(), surf);
+      wr_u32(m.data() + 4, (20u << 16) | 1u);
+      wr_u32(m.data() + 8, buf);
+      wr_u32(m.data() + 20, surf);
+      wr_u32(m.data() + 24, (8u << 16) | 6u);
+      return m;
+    };
+    c2s = make_attach_commit(60, 80);
+    auto ac2 = make_attach_commit(60, 81);
+    c2s.insert(c2s.end(), ac2.begin(), ac2.end());
+    out.clear();
+    st.process_c2s(c2s, out);
+    assert(st.live_root_buf_commits == 2 && presented_cnt == 0 && st.sync_nudges_left == 0);
+    // Child layer subsurface(65) created under parent(60), attaches DMA-BUF(82) & commits -> FIRES!
+    c2s.assign(12 + 20, 0);
+    wr_u32(c2s.data(), 50);
+    wr_u32(c2s.data() + 4, (12u << 16) | 0u);  // create_surface(65)
+    wr_u32(c2s.data() + 8, 65);
+    wr_u32(c2s.data() + 12, 52);
+    wr_u32(c2s.data() + 16, (20u << 16) | 1u);  // get_subsurface(66, 65, 60)
+    wr_u32(c2s.data() + 20, 66);
+    wr_u32(c2s.data() + 24, 65);
+    wr_u32(c2s.data() + 28, 60);
+    auto ac3 = make_attach_commit(65, 82);
+    c2s.insert(c2s.end(), ac3.begin(), ac3.end());
+    out.clear();
+    st.process_c2s(c2s, out);
+    assert(presented_cnt == 1);
+
+    // 10d. On Lipstick (seen_qt_surface_ext == true), update_back_indicator MUST NOT emit
+    //      wl_subsurface.place_above (which Lipstick logs as unimplemented)!
+    std::vector<uint8_t> lc2s;
+    std::vector<int> lfds;
+    st.update_back_indicator(60, BackGesture::kSideLeft, 1200, 1.0f, true, lc2s, lfds);
+    for (int f : lfds) ::close(f);
+    assert(st.back_ind_visible && st.back_ind_sub_id != 0);
+    bool saw_place_above_on_lipstick = false;
+    size_t loff = 0;
+    while (loff + 8 <= lc2s.size()) {
+      uint32_t loid = rd_u32(lc2s.data() + loff);
+      uint32_t lsz_op = rd_u32(lc2s.data() + loff + 4);
+      uint32_t lsz = lsz_op >> 16;
+      uint16_t lop = static_cast<uint16_t>(lsz_op & 0xffffu);
+      if (loid == st.back_ind_sub_id && lop == 2u) saw_place_above_on_lipstick = true;
+      loff += lsz;
+    }
+    assert(!saw_place_above_on_lipstick);
+  }
+
   std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok|"
                "live_cover_cfg=ok|visual_freeze=ok|qt_ext_raise=ok|wp_viewport_cover=ok|"
-               "client_wp_vp=ok|vol_swallow=ok|clipboard=ok|back_gesture=ok\n";
+               "client_wp_vp=ok|vol_swallow=ok|clipboard=ok|back_gesture=ok|roundtrip_guard=ok|"
+               "live_presented=ok\n";
   return 0;
 }

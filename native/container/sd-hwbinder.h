@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <linux/android/binder.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,7 +16,39 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+// Ignore Android Bionic internal real-time debug/profiler signals (34..40, notably
+// BIONIC_SIGNAL_DEBUGGER = 35 sent by system_server Watchdog / tombstoned). Static
+// glibc binaries do not install Bionic's debuggerd handler, so default termination
+// would kill our HIDL HALs and cause SensorService SIGABRT -> framework crash!
+// SIG_IGN drops these signals at send time inside the kernel without even returning
+// EINTR to blocking ioctl()/poll() calls. Never touch glibc NPTL signals 32/33.
+static inline void sd_ignore_bionic_rt_signals(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_IGN;
+  sa.sa_flags = SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  for (int sig = 34; sig <= 40; ++sig) {
+    if (sig >= SIGRTMIN && sig <= SIGRTMAX) {
+      (void)sigaction(sig, &sa, NULL);
+    }
+#if defined(__aarch64__) && defined(SYS_rt_sigaction)
+    else {
+      // Linux aarch64 kernel_sigaction is 24 bytes (NO sa_restorer field on arm64).
+      struct {
+        void (*k_sa_handler)(int);
+        unsigned long sa_flags;
+        uint64_t sa_mask;
+      } ksa = {SIG_IGN, SA_RESTART, 0ULL};
+      _Static_assert(sizeof(ksa) == 24, "aarch64 kernel_sigaction must be 24 bytes");
+      (void)syscall(SYS_rt_sigaction, sig, &ksa, NULL, (size_t)8);
+    }
+#endif
+  }
+}
 
 #ifndef BINDER_BUFFER_FLAG_HAS_PARENT
 #define BINDER_BUFFER_FLAG_HAS_PARENT 0x01
@@ -294,6 +327,7 @@ struct HwbState {
 
 static inline bool hwb_open(HwbState *st, const char *dev_path, const char *iface_name,
                             const uint8_t iface_hash[32], HwbTxHandler handler, void *udata) {
+  sd_ignore_bionic_rt_signals();
   memset(st, 0, sizeof(*st));
   st->fd = -1;
   st->iface_name = iface_name;
@@ -568,7 +602,11 @@ static inline bool hwb_transact(HwbState *st, uint32_t handle, uint32_t code, ui
   bwr.read_buffer = (binder_uintptr_t)(uintptr_t)rbuf;
   bwr.read_size = sizeof(rbuf);
 
-  if (ioctl(st->fd, BINDER_WRITE_READ, &bwr) != 0) return false;
+  int rc = 0;
+  do {
+    rc = ioctl(st->fd, BINDER_WRITE_READ, &bwr);
+  } while (rc < 0 && errno == EINTR);
+  if (rc != 0) return false;
   int r = hwb_process_readbuf(st, rbuf, (size_t)bwr.read_consumed, reply_out, reply_len_io);
   if (flags & TF_ONE_WAY) return r >= 0;
 
