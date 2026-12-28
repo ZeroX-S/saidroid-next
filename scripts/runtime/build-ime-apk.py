@@ -30,6 +30,8 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix='sd-ime-apk-') as td:
         tmp = Path(td)
+        stub_classes = tmp / 'stub_classes'
+        stub_classes.mkdir()
         classes = tmp / 'classes'
         classes.mkdir()
         dex_dir = tmp / 'dex'
@@ -37,21 +39,35 @@ def main() -> None:
         res_zip = tmp / 'res.zip'
         unsigned_apk = tmp / 'unsigned.apk'
 
-        # 1. Compile pure-Java InputMethodService + Home bridge activity
+        # 0. Compile Android 13 com.android.location.provider compile-only stubs (NOT packaged into DEX!)
+        stub_srcs = sorted((ime_dir / 'stubs').rglob('*.java')) if (ime_dir / 'stubs').is_dir() else []
+        cp_entries = [str(fw)]
+        d8_libs = ['--lib', str(fw)]
+        if stub_srcs:
+            subprocess.run([
+                'javac', '--release', '8',
+                '-classpath', str(fw),
+                '-d', str(stub_classes),
+                *map(str, stub_srcs),
+            ], check=True)
+            cp_entries.append(str(stub_classes))
+            d8_libs.extend(['--lib', str(stub_classes)])
+
+        # 1. Compile pure-Java InputMethodService + Home + LocationProvider services
         java_srcs = sorted((ime_dir / 'src').rglob('*.java'))
         subprocess.run([
             'javac', '--release', '8',
-            '-classpath', str(fw),
+            '-classpath', ':'.join(cp_entries),
             '-d', str(classes),
             *map(str, java_srcs),
         ], check=True)
 
-        # 2. Convert to DEX via D8
+        # 2. Convert ONLY app classes to DEX via D8 (runtime resolves com.android.location.provider.jar!)
         class_files = sorted(classes.rglob('*.class'))
         subprocess.run([
             'java', '-Xmx1g', '-cp', str(r8), 'com.android.tools.r8.D8',
             '--release', '--min-api', '28',
-            '--lib', str(fw),
+            *d8_libs,
             '--output', str(dex_dir),
             *map(str, class_files),
         ], check=True)

@@ -10,9 +10,11 @@
 #include "container-cards.hpp"
 #include "container-identity.hpp"
 #include "container-ime.hpp"
+#include "container-location.hpp"
 #include "container-mem.hpp"
 #include "container-net.hpp"
 #include "container-power.hpp"
+#include "container-sensors.hpp"
 #include "container-wl-proxy.hpp"
 #include "hal-broker.hpp"
 #include "../host/host-api-policy.hpp"
@@ -593,7 +595,7 @@ fs::path generate_slot_props(const std::string &slot_id, int api, const HostUser
       << "dalvik.vm.heapmaxfree=" << dp.max_free_mb << "m\n"
       << "ro.lmk.use_psi=true\n"
       << "sys.use_memfd=true\n"
-      << "waydroid.stub_sensors_hal=1\n"
+      << "waydroid.stub_sensors_hal=0\n"
       << "waydroid.background_start=true\n"
       << "waydroid.active_apps=none\n"
       << "waydroid.blacklist_apps=com.android.launcher3:com.android.systemui:org.saildroid.ime\n"
@@ -782,6 +784,8 @@ struct ContainerChildArgs {
   fs::path no_freeform_xml;
   fs::path nonav_overlay_apk;
   fs::path guestd_bin;
+  fs::path sensors_hal_bin;
+  fs::path gnss_hal_bin;
   fs::path broker_sock;
   fs::path wl_proxy_dir;
   fs::path ime_bridge_dir;
@@ -1175,6 +1179,22 @@ int container_child_entry(void *arg) {
         log_msg("Bound fallback saildroid-guestd binary -> /run/xdg/saildroid-guestd");
       }
     }
+    if (!cfg->sensors_hal_bin.empty() && fs::is_regular_file(cfg->sensors_hal_bin, ec)) {
+      fs::path sh_dst = rootfs / "vendor/bin/hw/android.hardware.sensors@1.0-service.waydroid";
+      if (fs::exists(sh_dst, ec) &&
+          ::mount(cfg->sensors_hal_bin.c_str(), sh_dst.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+        (void)::mount(nullptr, sh_dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+        log_msg("Bound real SFOS ISensors@1.0 HAL -> " + sh_dst.string());
+      }
+    }
+    if (!cfg->gnss_hal_bin.empty() && fs::is_regular_file(cfg->gnss_hal_bin, ec)) {
+      fs::path gh_dst = rootfs / "vendor/bin/hw/android.hardware.gnss@1.0-service.saildroid";
+      if (fs::exists(gh_dst, ec) &&
+          ::mount(cfg->gnss_hal_bin.c_str(), gh_dst.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+        (void)::mount(nullptr, gh_dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+        log_msg("Bound real SFOS IGnss@1.0 HAL -> " + gh_dst.string());
+      }
+    }
 
     // Persistent /data and /cache
     fs::create_directories(cfg->data_dir, ec);
@@ -1420,6 +1440,8 @@ struct ActiveSlot {
   saildroid::wlproxy::WaylandProxy wl_proxy;
   saildroid::cmem::ContainerMemoryController mem;
   saildroid::cpower::ContainerPowerController power;
+  saildroid::csensors::ContainerSensorBridge sensors;
+  saildroid::cloc::ContainerLocationHub loc_hub;
   saildroid::cime::ContainerImeBridge ime_bridge;
   saildroid::ccards::MultiCardManager cards;
 
@@ -1524,11 +1546,8 @@ struct ActiveSlot {
     }
   }
 
-  void send_cancel_launch(const std::string &host_uname, const std::string &desktop_id) {
-    if (desktop_id.empty()) return;
-    std::string df = "/home/" + host_uname + "/.local/share/applications/" + desktop_id + ".desktop";
-    std::string line =
-        Json{{"op", "cancel_launch"}, {"desktop_file", df}}.dump() + "\n";
+  void send_ctrl_json(const Json &j) {
+    std::string line = j.dump() + "\n";
     std::lock_guard<std::mutex> lk(ctrl_mu);
     if (ctrl_client_fd < 0) return;
     size_t off = 0;
@@ -1538,6 +1557,12 @@ struct ActiveSlot {
       if (n <= 0) break;
       off += static_cast<size_t>(n);
     }
+  }
+
+  void send_cancel_launch(const std::string &host_uname, const std::string &desktop_id) {
+    if (desktop_id.empty()) return;
+    std::string df = "/home/" + host_uname + "/.local/share/applications/" + desktop_id + ".desktop";
+    send_ctrl_json({{"op", "cancel_launch"}, {"desktop_file", df}});
   }
 };
 
@@ -1767,6 +1792,8 @@ class ContainerSupervisor {
         {"image_fs", img_fs},
         {"memory", mem_json},
         {"power", pwr_json},
+        {"sensors", running ? it->second->sensors.status_json() : Json::object()},
+        {"location", running ? it->second->loc_hub.status_json() : Json::object()},
     };
   }
 
@@ -2315,6 +2342,8 @@ class ContainerSupervisor {
 
     fs::path nonav_apk_host = resolve_share_asset(slot_root, "saildroid-nonav.apk");
     fs::path guestd_host = resolve_gpu_overlay(slot_root, "saildroid-guestd");
+    fs::path sensors_hal_host = resolve_gpu_overlay(slot_root, "saildroid-sensors-hal");
+    fs::path gnss_hal_host = resolve_gpu_overlay(slot_root, "saildroid-gnss-hal");
     normalize_app_desktop_files(host_user);
 
     auto slot = std::make_unique<ActiveSlot>();
@@ -2393,10 +2422,29 @@ class ContainerSupervisor {
       }
     }
 
+    // Start SFOS sensorfw & Geoclue host bridges inside shared /run/ime directory BEFORE clone
+    if (!ime_dir.empty()) {
+      (void)slot->sensors.start((ime_dir / "saildroid_sensors.sock").string());
+      ActiveSlot *loc_raw = slot.get();
+      (void)slot->loc_hub.start(
+          (ime_dir / "saildroid_location.sock").string(),
+          [loc_raw](bool active, uint32_t iv, bool fine) {
+            if (active) {
+              loc_raw->send_ctrl_json({{"op", "loc_start"}, {"interval_ms", iv}, {"fine", fine}});
+            } else {
+              loc_raw->send_ctrl_json({{"op", "loc_stop"}});
+            }
+          },
+          [loc_raw](uint32_t nav_sessions) {
+            loc_raw->power.report_guest_keepalive(0, nav_sessions, {});
+          });
+    }
+
     // Allocate heap-backed child args & stack (kept alive during clone startup sync)
     auto cfg = std::make_unique<ContainerChildArgs>(ContainerChildArgs{
         slot_id, api, slot_root, mount_root, ddir, cdir, prop_file, no_ff_xml, nonav_apk_host,
-        guestd_host, bsock, wl_dir, ime_dir, log_file, host_user, host_id});
+        guestd_host, sensors_hal_host, gnss_hal_host, bsock, wl_dir, ime_dir, log_file, host_user,
+        host_id});
     std::vector<char> stack(2 * 1024 * 1024);
 
     // Full namespace isolation including CLONE_NEWNET so guest Android netd can never
@@ -2475,6 +2523,8 @@ class ContainerSupervisor {
         [cpid](const std::vector<std::string> &argv) { (void)exec_in_container(cpid, argv, 8); },
         [raw](bool frozen, bool bg_clamp, uint32_t thermal_level) {
           raw->mem.set_power_qos(frozen, bg_clamp, thermal_level);
+          raw->sensors.set_paused(frozen);
+          raw->loc_hub.set_paused(frozen);
         },
         [raw]() -> uint32_t {
           // Trigger optional guest keepalive probe (audio/GPS nav) + query host PulseAudio
@@ -2756,6 +2806,10 @@ class ContainerSupervisor {
                       static_cast<uint32_t>(std::max(0, msg.value("active_streams", 0))));
                   continue;
                 }
+                if (mop == "loc_fix") {
+                  raw->loc_hub.on_host_fix(msg);
+                  continue;
+                }
                 if (mop != "topmost_pid") continue;
                 int top_pid = msg.value("pid", 0);
                 raw->last_topmost_pid.store(top_pid);
@@ -2867,7 +2921,7 @@ class ContainerSupervisor {
           (void)exec_in_container(cpid, {"/system/bin/mkdir", "-p", "/dev/input"}, 3);
           (void)exec_in_container(cpid, {"/system/bin/chmod", "0777", "/dev/input"}, 3);
           (void)exec_in_container(cpid, {"/system/bin/setprop", "sys.use_memfd", "true"}, 3);
-          (void)exec_in_container(cpid, {"/system/bin/setprop", "waydroid.stub_sensors_hal", "1"},
+          (void)exec_in_container(cpid, {"/system/bin/setprop", "waydroid.stub_sensors_hal", "0"},
                                   3);
           if (host_tz != "UTC") {
             (void)exec_in_container(cpid, {"/system/bin/setprop", "persist.sys.timezone", host_tz},
@@ -3426,6 +3480,8 @@ class ContainerSupervisor {
       auto &s = it->second;
       s->stop.store(true);
       s->power.shutdown();  // Always thaw cgroup.freeze=0 BEFORE killing init!
+      s->sensors.shutdown();
+      s->loc_hub.shutdown();
       s->mem.shutdown();
       s->state_memfd.shutdown();
       s->cards.shutdown();

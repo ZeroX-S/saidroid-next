@@ -305,6 +305,14 @@ struct SessionCtrlState {
   GMainContext *ctx = nullptr;
   GMainLoop *loop = nullptr;
 
+  // On-demand SFOS Geoclue (Hybris + Mlsdb) location session state (GLib thread only)
+  bool loc_active = false;
+  bool hybris_ref = false;
+  bool mlsdb_ref = false;
+  guint loc_timer_id = 0;
+  guint hybris_sig_id = 0;
+  guint mlsdb_sig_id = 0;
+
   void send_line(const Json &ev) {
     std::string line = encode_host_event(ev);
     std::lock_guard<std::mutex> lk(fd_mu);
@@ -411,6 +419,226 @@ struct CancelLaunchJob {
   SessionCtrlState *cs = nullptr;
   std::string desktop_file;
 };
+
+struct LocCtrlJob {
+  SessionCtrlState *cs = nullptr;
+  bool start = false;
+  uint32_t interval_ms = 1000;
+  bool fine = true;
+};
+
+inline void emit_geoclue_fix(SessionCtrlState *cs, const char *source, const char *service,
+                             const char *path, gint32 fields, gint32 ts_sec, gdouble lat,
+                             gdouble lon, gdouble alt, gdouble horiz_acc) {
+  if (!cs || (fields & 0x3) != 0x3) return;
+  if (!std::isfinite(lat) || !std::isfinite(lon)) return;
+  if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) return;
+  if (std::fabs(lat) < 1e-6 && std::fabs(lon) < 1e-6) return;
+
+  double speed_mps = -1.0;
+  double bearing_deg = -1.0;
+  int sats_used = 0;
+  if (cs->bus && !g_dbus_connection_is_closed(cs->bus)) {
+    GError *err = nullptr;
+    if (GVariant *vel = g_dbus_connection_call_sync(
+            cs->bus, service, path, "org.freedesktop.Geoclue.Velocity", "GetVelocity", nullptr,
+            G_VARIANT_TYPE("(iiddd)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 400, nullptr, &err)) {
+      gint32 vf = 0, vts = 0;
+      gdouble spd = 0.0, dir = 0.0, climb = 0.0;
+      g_variant_get(vel, "(iiddd)", &vf, &vts, &spd, &dir, &climb);
+      g_variant_unref(vel);
+      if ((vf & 0x1) && std::isfinite(spd) && spd >= 0.0) speed_mps = spd * 0.5144444444444444;
+      if ((vf & 0x2) && std::isfinite(dir) && dir >= 0.0) bearing_deg = dir;
+    } else if (err) {
+      g_error_free(err);
+      err = nullptr;
+    }
+    if (std::strcmp(source, "hybris") == 0) {
+      if (GVariant *sat = g_dbus_connection_call_sync(
+              cs->bus, service, path, "org.freedesktop.Geoclue.Satellite", "GetSatellite", nullptr,
+              nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 350, nullptr, &err)) {
+        if (g_variant_n_children(sat) >= 3) {
+          GVariant *uv = g_variant_get_child_value(sat, 1);
+          if (uv) {
+            if (g_variant_is_of_type(uv, G_VARIANT_TYPE_INT32)) sats_used = g_variant_get_int32(uv);
+            else if (g_variant_is_of_type(uv, G_VARIANT_TYPE_UINT32))
+              sats_used = static_cast<int>(g_variant_get_uint32(uv));
+            g_variant_unref(uv);
+          }
+        }
+        g_variant_unref(sat);
+      } else if (err) {
+        g_error_free(err);
+      }
+    }
+  }
+
+  int64_t time_ms = (ts_sec > 1000000000) ? (static_cast<int64_t>(ts_sec) * 1000LL)
+                                          : (static_cast<int64_t>(::time(nullptr)) * 1000LL);
+  Json ev = {
+      {"op", "loc_fix"},
+      {"source", source},
+      {"lat", lat},
+      {"lon", lon},
+      {"has_alt", (fields & 0x4) != 0 && std::isfinite(alt)},
+      {"alt", std::isfinite(alt) ? alt : 0.0},
+      {"acc", (std::isfinite(horiz_acc) && horiz_acc > 0.0) ? horiz_acc : 25.0},
+      {"has_speed", speed_mps >= 0.0},
+      {"speed", speed_mps >= 0.0 ? speed_mps : 0.0},
+      {"has_bearing", bearing_deg >= 0.0},
+      {"bearing", bearing_deg >= 0.0 ? bearing_deg : 0.0},
+      {"sats", sats_used},
+      {"time_ms", time_ms},
+  };
+  cs->send_line(ev);
+}
+
+inline void on_geoclue_pos_changed(GDBusConnection *, const gchar *, const gchar *obj_path,
+                                   const gchar *, const gchar *, GVariant *params,
+                                   gpointer udata) {
+  auto *cs = static_cast<SessionCtrlState *>(udata);
+  if (!cs || !params) return;
+  gint32 fields = 0, ts = 0, acc_lv = 0;
+  gdouble lat = 0, lon = 0, alt = 0, horiz = 25.0, vert = 0;
+  g_variant_get(params, "(iiddd(idd))", &fields, &ts, &lat, &lon, &alt, &acc_lv, &horiz, &vert);
+  bool is_hybris = (obj_path && std::strstr(obj_path, "Hybris") != nullptr);
+  emit_geoclue_fix(cs, is_hybris ? "hybris" : "mlsdb",
+                   is_hybris ? "org.freedesktop.Geoclue.Providers.Hybris"
+                             : "org.freedesktop.Geoclue.Providers.Mlsdb",
+                   is_hybris ? "/org/freedesktop/Geoclue/Providers/Hybris"
+                             : "/org/freedesktop/Geoclue/Providers/Mlsdb",
+                   fields, ts, lat, lon, alt, horiz);
+}
+
+inline void poll_geoclue_once(SessionCtrlState *cs, const char *source, const char *service,
+                              const char *path) {
+  if (!cs || !cs->bus || g_dbus_connection_is_closed(cs->bus)) return;
+  GError *err = nullptr;
+  GVariant *res = g_dbus_connection_call_sync(
+      cs->bus, service, path, "org.freedesktop.Geoclue.Position", "GetPosition", nullptr,
+      G_VARIANT_TYPE("(iiddd(idd))"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 700, nullptr, &err);
+  if (!res) {
+    if (err) g_error_free(err);
+    return;
+  }
+  gint32 fields = 0, ts = 0, acc_lv = 0;
+  gdouble lat = 0, lon = 0, alt = 0, horiz = 25.0, vert = 0;
+  g_variant_get(res, "(iiddd(idd))", &fields, &ts, &lat, &lon, &alt, &acc_lv, &horiz, &vert);
+  g_variant_unref(res);
+  emit_geoclue_fix(cs, source, service, path, fields, ts, lat, lon, alt, horiz);
+}
+
+inline gboolean on_loc_poll_timer(gpointer data) {
+  auto *cs = static_cast<SessionCtrlState *>(data);
+  if (!cs || !cs->loc_active) return G_SOURCE_REMOVE;
+  if (cs->hybris_ref) {
+    poll_geoclue_once(cs, "hybris", "org.freedesktop.Geoclue.Providers.Hybris",
+                      "/org/freedesktop/Geoclue/Providers/Hybris");
+  }
+  if (cs->mlsdb_ref) {
+    poll_geoclue_once(cs, "mlsdb", "org.freedesktop.Geoclue.Providers.Mlsdb",
+                      "/org/freedesktop/Geoclue/Providers/Mlsdb");
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+inline void stop_geoclue_session(SessionCtrlState *cs) {
+  if (!cs) return;
+  cs->loc_active = false;
+  if (cs->loc_timer_id) {
+    g_source_remove(cs->loc_timer_id);
+    cs->loc_timer_id = 0;
+  }
+  if (cs->bus && !g_dbus_connection_is_closed(cs->bus)) {
+    if (cs->hybris_sig_id) {
+      g_dbus_connection_signal_unsubscribe(cs->bus, cs->hybris_sig_id);
+      cs->hybris_sig_id = 0;
+    }
+    if (cs->mlsdb_sig_id) {
+      g_dbus_connection_signal_unsubscribe(cs->bus, cs->mlsdb_sig_id);
+      cs->mlsdb_sig_id = 0;
+    }
+    auto rem_ref = [&](bool &flag, const char *svc, const char *path) {
+      if (!flag) return;
+      flag = false;
+      GError *err = nullptr;
+      GVariant *r = g_dbus_connection_call_sync(cs->bus, svc, path, "org.freedesktop.Geoclue",
+                                                "RemoveReference", nullptr, nullptr,
+                                                G_DBUS_CALL_FLAGS_NO_AUTO_START, 700, nullptr, &err);
+      if (r) g_variant_unref(r);
+      if (err) g_error_free(err);
+    };
+    rem_ref(cs->hybris_ref, "org.freedesktop.Geoclue.Providers.Hybris",
+            "/org/freedesktop/Geoclue/Providers/Hybris");
+    rem_ref(cs->mlsdb_ref, "org.freedesktop.Geoclue.Providers.Mlsdb",
+            "/org/freedesktop/Geoclue/Providers/Mlsdb");
+  }
+  cs->hybris_ref = false;
+  cs->mlsdb_ref = false;
+}
+
+inline gboolean dispatch_loc_ctrl(gpointer data) {
+  auto *job = static_cast<LocCtrlJob *>(data);
+  SessionCtrlState *cs = job->cs;
+  if (!cs || !cs->bus || g_dbus_connection_is_closed(cs->bus)) {
+    delete job;
+    return G_SOURCE_REMOVE;
+  }
+  if (!job->start) {
+    stop_geoclue_session(cs);
+    delete job;
+    return G_SOURCE_REMOVE;
+  }
+
+  cs->loc_active = true;
+  auto add_provider = [&](bool &ref_flag, guint &sig_id, const char *svc, const char *path,
+                          int acc_lv) {
+    if (ref_flag) return;
+    GError *err = nullptr;
+    GVariant *r = g_dbus_connection_call_sync(cs->bus, svc, path, "org.freedesktop.Geoclue",
+                                              "AddReference", nullptr, nullptr,
+                                              G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &err);
+    if (!r) {
+      if (err) g_error_free(err);
+      return;
+    }
+    g_variant_unref(r);
+    ref_flag = true;
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&opts, "{sv}", "UpdateInterval",
+                          g_variant_new_uint32(std::clamp(job->interval_ms, 500u, 10000u)));
+    g_variant_builder_add(&opts, "{sv}", "AccuracyLevel", g_variant_new_int32(acc_lv));
+    GVariant *sr = g_dbus_connection_call_sync(cs->bus, svc, path, "org.freedesktop.Geoclue",
+                                               "SetOptions", g_variant_new("(a{sv})", &opts),
+                                               nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, &err);
+    if (sr) g_variant_unref(sr);
+    if (err) g_error_free(err);
+    if (!sig_id) {
+      sig_id = g_dbus_connection_signal_subscribe(
+          cs->bus, svc, "org.freedesktop.Geoclue.Position", "PositionChanged", path, nullptr,
+          G_DBUS_SIGNAL_FLAGS_NONE, on_geoclue_pos_changed, cs, nullptr);
+    }
+  };
+
+  add_provider(cs->hybris_ref, cs->hybris_sig_id, "org.freedesktop.Geoclue.Providers.Hybris",
+               "/org/freedesktop/Geoclue/Providers/Hybris", job->fine ? 6 : 4);
+  add_provider(cs->mlsdb_ref, cs->mlsdb_sig_id, "org.freedesktop.Geoclue.Providers.Mlsdb",
+               "/org/freedesktop/Geoclue/Providers/Mlsdb", 4);
+
+  if (cs->loc_timer_id) {
+    g_source_remove(cs->loc_timer_id);
+    cs->loc_timer_id = 0;
+  }
+  uint32_t poll_ms = std::clamp(job->interval_ms, 1000u, 5000u);
+  GSource *src = g_timeout_source_new(poll_ms);
+  g_source_set_callback(src, on_loc_poll_timer, cs, nullptr);
+  cs->loc_timer_id = g_source_attach(src, cs->ctx);
+  g_source_unref(src);
+  on_loc_poll_timer(cs);
+  delete job;
+  return G_SOURCE_REMOVE;
+}
 
 inline gboolean dispatch_cancel_launch(gpointer data) {
   auto *job = static_cast<CancelLaunchJob *>(data);
@@ -528,6 +756,18 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
               if (cs.ctx) {
                 g_main_context_invoke(cs.ctx, dispatch_query_audio, &cs);
               }
+            } else if (op == "loc_start") {
+              if (cs.ctx) {
+                uint32_t iv = static_cast<uint32_t>(std::max(500, req.value("interval_ms", 1000)));
+                bool fine = req.value("fine", true);
+                g_main_context_invoke(cs.ctx, dispatch_loc_ctrl,
+                                      new LocCtrlJob{&cs, true, iv, fine});
+              }
+            } else if (op == "loc_stop") {
+              if (cs.ctx) {
+                g_main_context_invoke(cs.ctx, dispatch_loc_ctrl,
+                                      new LocCtrlJob{&cs, false, 0, false});
+              }
             }
           } catch (...) {
           }
@@ -544,6 +784,7 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
       cs.ctrl_fd = -1;
     }
     if (reader.joinable()) reader.join();
+    stop_geoclue_session(&cs);
     if (sub) g_dbus_connection_signal_unsubscribe(bus, sub);
     if (cs.pa_conn) {
       g_object_unref(cs.pa_conn);

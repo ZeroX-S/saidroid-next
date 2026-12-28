@@ -8,4 +8,15 @@
     <dimen name="navigation_bar_height_landscape">0dp</dimen>
     <dimen name="navigation_bar_width">0dp</dimen>
     <dimen name="navigation_bar_frame_height">0dp</dimen>
+
+    <!-- Bind official non-mock Android Network & Fused Location Providers directly
+         to SailDroidBridge (backed by Sailfish OS Geoclue Hybris/Mlsdb). -->
+    <bool name="config_enableNetworkLocationOverlay">false</bool>
+    <string name="config_networkLocationProviderPackageName" translatable="false">org.saildroid.ime</string>
+    <bool name="config_enableFusedLocationOverlay">false</bool>
+    <string name="config_fusedLocationProviderPackageName" translatable="false">org.saildroid.ime</string>
+    <string-array name="config_locationProviderPackageNames" translatable="false">
+        <item>org.saildroid.ime</item>
+        <item>com.android.location.fused</item>
+    </string-array>
 </resources>

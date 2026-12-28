@@ -1,16 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.saildroid.ime"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="3"
+    android:versionName="2.1">
 
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="29" />
 
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.INSTALL_LOCATION_PROVIDER" />
+
     <application
-        android:label="Sailfish OS Keyboard"
+        android:label="Sailfish OS Bridge"
         android:theme="@android:style/Theme.Translucent.NoTitleBar"
         android:directBootAware="true"
         android:allowBackup="false">
+
+        <uses-library
+            android:name="com.android.location.provider"
+            android:required="false" />
 
         <service
             android:name=".SailDroidHostImeService"
@@ -24,6 +34,30 @@
             <meta-data
                 android:name="android.view.im"
                 android:resource="@xml/method" />
+        </service>
+
+        <service
+            android:name=".SailDroidNetworkLocationService"
+            android:permission="android.permission.WRITE_SECURE_SETTINGS"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.android.location.service.v3.NetworkLocationProvider" />
+            </intent-filter>
+            <meta-data android:name="serviceVersion" android:value="1" />
+            <meta-data android:name="serviceIsMultiuser" android:value="true" />
+        </service>
+
+        <service
+            android:name=".SailDroidFusedLocationService"
+            android:permission="android.permission.WRITE_SECURE_SETTINGS"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.android.location.service.FusedLocationProvider" />
+            </intent-filter>
+            <meta-data android:name="serviceVersion" android:value="1" />
+            <meta-data android:name="serviceIsMultiuser" android:value="true" />
         </service>
 
         <activity

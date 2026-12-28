@@ -15,7 +15,10 @@ temp space, cleaned immediately upon completion):
        - /system/system_ext/bin/saildroid-guestd (static ARM64 SDHB v2 daemon)
        - /system/system_ext/etc/init/saildroid-guestd.rc
        - /system/product/overlay/SailDroidNoNavBar.apk (4-byte aligned RRO)
-       - /system/system_ext/app/SailDroidBridge/SailDroidBridge.apk
+       - /system/system_ext/priv-app/SailDroidBridge/SailDroidBridge.apk
+       - /system/system_ext/etc/permissions/privapp-permissions-saildroid.xml
+       - /vendor/bin/hw/android.hardware.sensors@1.0-service.waydroid (ISensors@1.0 HAL)
+       - /vendor/bin/hw/android.hardware.gnss@1.0-service.saildroid (IGnss@1.0 HAL + VINTF)
   4. Packs into EROFS LZ4HC (when mkfs.erofs is available & requested) or
      tightly compacted zero-journal read-only EXT4 (saving 350-500+ MiB).
   5. Writes custom slot.json ready for scripts/packaging/build-slot-rpm-vm.py.
@@ -104,6 +107,42 @@ service saildroid-guestd /system/system_ext/bin/saildroid-guestd
     class main
     user root
     group system graphics audio
+"""
+
+PRIVAPP_PERMISSIONS_XML = """<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <privapp-permissions package="org.saildroid.ime">
+        <permission name="android.permission.INSTALL_LOCATION_PROVIDER"/>
+    </privapp-permissions>
+</permissions>
+"""
+
+SENSORS_INIT_RC = """# SailDroid native SFOS sensorfw -> Android ISensors@1.0 HIDL HAL
+service vendor.sensors-hal-1-0 /vendor/bin/hw/android.hardware.sensors@1.0-service.waydroid
+    class hal
+    user system
+    group system
+"""
+
+GNSS_INIT_RC = """# SailDroid native SFOS Geoclue -> Android IGnss@1.0 HIDL HAL
+service vendor.gnss-hal-1-0 /vendor/bin/hw/android.hardware.gnss@1.0-service.saildroid
+    class hal
+    user system
+    group system
+"""
+
+GNSS_VINTF_XML = """<manifest version="1.0" type="device">
+    <hal format="hidl">
+        <name>android.hardware.gnss</name>
+        <transport>hwbinder</transport>
+        <version>1.0</version>
+        <interface>
+            <name>IGnss</name>
+            <instance>default</instance>
+        </interface>
+        <fqname>@1.0::IGnss/default</fqname>
+    </hal>
+</manifest>
 """
 
 
@@ -201,8 +240,8 @@ def pack_image(stage_dir: Path, out_img: Path, fs_mode: str, label: str) -> str:
     # Compact zero-journal read-only EXT4 image with exact inode budget & packed metadata
     payload_bytes, entry_count = dir_stats(stage_dir)
     inode_budget = max(4096, entry_count + 1024)
-    # Allocate ~1.06x + 48 MiB initial room for mke2fs -d, then shrink tightly via resize2fs -M
-    alloc_mb = max(128, int((payload_bytes * 1.06) // (1024 * 1024)) + 48)
+    # Allocate ~1.08x + 48 MiB initial room for mke2fs -d, then shrink tightly via resize2fs -M
+    alloc_mb = max(64, int((payload_bytes * 1.08) // (1024 * 1024)) + 48)
     with out_img.open('wb') as f:
         f.truncate(alloc_mb * 1024 * 1024)
     subprocess.run([
@@ -243,8 +282,12 @@ def main() -> None:
     p.add_argument('--fs', choices=('auto', 'ext4', 'erofs'), default='auto')
     p.add_argument('--guestd', type=Path, required=True,
                    help='Built static ARM64 saildroid-guestd binary')
+    p.add_argument('--sensors-hal', type=Path, default=None,
+                   help='Built static ARM64 saildroid-sensors-hal (ISensors@1.0 HIDL)')
+    p.add_argument('--gnss-hal', type=Path, default=None,
+                   help='Built static ARM64 saildroid-gnss-hal (IGnss@1.0 HIDL)')
     p.add_argument('--bridge-apk', type=Path, required=True,
-                   help='Built saildroid-ime.apk (Home + Maliit IME bridge)')
+                   help='Built saildroid-ime.apk (Home + Maliit IME + LocationProvider bridge)')
     p.add_argument('--nonav-apk', type=Path, required=True,
                    help='Built 4-byte aligned saildroid-nonav.apk RRO')
     p.add_argument('--gralloc', type=Path, default=None,
@@ -260,6 +303,10 @@ def main() -> None:
     assert sys_src.is_file(), f'Missing source system.img in {src}'
     assert vnd_src.is_file(), f'Missing source vendor.img in {src}'
     assert a.guestd.is_file(), f'Missing guestd binary: {a.guestd}'
+    if a.sensors_hal is not None:
+        assert a.sensors_hal.is_file(), f'Missing sensors HAL binary: {a.sensors_hal}'
+    if a.gnss_hal is not None:
+        assert a.gnss_hal.is_file(), f'Missing GNSS HAL binary: {a.gnss_hal}'
     assert a.bridge_apk.is_file(), f'Missing bridge APK: {a.bridge_apk}'
     assert a.nonav_apk.is_file(), f'Missing nonav RRO APK: {a.nonav_apk}'
     if out.exists():
@@ -321,10 +368,20 @@ def main() -> None:
         shutil.copy2(a.nonav_apk, rro_dst)
         os.chmod(rro_dst, 0o644)
 
-        bridge_dst = sys_stage / 'system/system_ext/app/SailDroidBridge/SailDroidBridge.apk'
+        # Promote SailDroidBridge to privileged system_ext/priv-app so Android's
+        # LocationManagerService grants INSTALL_LOCATION_PROVIDER cleanly.
+        legacy_bridge_dir = sys_stage / 'system/system_ext/app/SailDroidBridge'
+        if legacy_bridge_dir.exists():
+            shutil.rmtree(legacy_bridge_dir)
+        bridge_dst = sys_stage / 'system/system_ext/priv-app/SailDroidBridge/SailDroidBridge.apk'
         bridge_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(a.bridge_apk, bridge_dst)
         os.chmod(bridge_dst, 0o644)
+
+        priv_perm_dst = sys_stage / 'system/system_ext/etc/permissions/privapp-permissions-saildroid.xml'
+        priv_perm_dst.parent.mkdir(parents=True, exist_ok=True)
+        priv_perm_dst.write_text(PRIVAPP_PERMISSIONS_XML, encoding='utf-8')
+        os.chmod(priv_perm_dst, 0o644)
 
         # Re-verify required paths survived pruning intact
         for req in REQUIRED_SYSTEM_PATHS:
@@ -337,12 +394,44 @@ def main() -> None:
         fs_used = pack_image(sys_stage, out_sys, a.fs, 'system')
         os.chmod(out_sys, 0o644)
 
-        # Preserve vendor.img (compact if EROFS requested, else bit-exact copy)
+        # Customize vendor.img with real SFOS ISensors@1.0 + IGnss@1.0 HIDL HALs & VINTF
         out_vnd = out / 'vendor.img'
-        if fs_used == 'erofs':
+        need_vendor_patch = (fs_used == 'erofs') or (a.sensors_hal is not None) or (a.gnss_hal is not None)
+        if need_vendor_patch:
+            print('[5/5] Patching & packing custom vendor.img (ISensors@1.0 + IGnss@1.0 HALs)...')
             vnd_stage = work / 'vendor-root'
             extract_ext4_image(vnd_src, vnd_stage)
-            pack_image(vnd_stage, out_vnd, 'erofs', 'vendor')
+            if a.sensors_hal is not None:
+                sh_dst = vnd_stage / 'bin/hw/android.hardware.sensors@1.0-service.waydroid'
+                sh_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(a.sensors_hal, sh_dst)
+                os.chmod(sh_dst, 0o755)
+                try:
+                    os.chown(sh_dst, 0, 2000)
+                except PermissionError:
+                    pass
+                sh_rc = vnd_stage / 'etc/init/android.hardware.sensors@1.0-service.waydroid.rc'
+                sh_rc.parent.mkdir(parents=True, exist_ok=True)
+                sh_rc.write_text(SENSORS_INIT_RC, encoding='utf-8')
+                os.chmod(sh_rc, 0o644)
+            if a.gnss_hal is not None:
+                gh_dst = vnd_stage / 'bin/hw/android.hardware.gnss@1.0-service.saildroid'
+                gh_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(a.gnss_hal, gh_dst)
+                os.chmod(gh_dst, 0o755)
+                try:
+                    os.chown(gh_dst, 0, 2000)
+                except PermissionError:
+                    pass
+                gh_rc = vnd_stage / 'etc/init/android.hardware.gnss@1.0-service.saildroid.rc'
+                gh_rc.parent.mkdir(parents=True, exist_ok=True)
+                gh_rc.write_text(GNSS_INIT_RC, encoding='utf-8')
+                os.chmod(gh_rc, 0o644)
+                gh_vintf = vnd_stage / 'etc/vintf/manifest/android.hardware.gnss@1.0-service.saildroid.xml'
+                gh_vintf.parent.mkdir(parents=True, exist_ok=True)
+                gh_vintf.write_text(GNSS_VINTF_XML, encoding='utf-8')
+                os.chmod(gh_vintf, 0o644)
+            pack_image(vnd_stage, out_vnd, fs_used, 'vendor')
         else:
             shutil.copy2(vnd_src, out_vnd)
         os.chmod(out_vnd, 0o644)
@@ -379,6 +468,8 @@ def main() -> None:
             'profile': 'saildroid-fusion-v1',
             'image_fs': fs_used,
             'guestd_version': 2,
+            'sensors_hal_baked': a.sensors_hal is not None,
+            'gnss_hal_baked': a.gnss_hal is not None,
             'pruned_count': len(pruned),
             'saved_mb': saved_mb,
             'min_kernel': '4.19',

@@ -365,6 +365,12 @@ def main() -> None:
                 'native/container/tests/test-guestd-protocol.cpp && '
                 '"$tmp/test-guestd" "$tmp/saildroid-guestd"',
             ]),
+            ('container-sensors-bridge', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-csensors" '
+                'native/container/tests/test-container-sensors.cpp && "$tmp/test-csensors"',
+            ]),
             ('container-ime-maliit', [
                 'bash', '-lc',
                 'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '

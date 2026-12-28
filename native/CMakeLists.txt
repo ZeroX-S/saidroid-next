@@ -854,4 +854,31 @@ if(SD_TARGET_ARCH STREQUAL "aarch64")
     VERBATIM
   )
   add_custom_target(saildroid-guestd ALL DEPENDS "${SD_GUESTD_OUT}")
+
+  # Static ARM64 Android HIDL HAL services (ISensors@1.0 & IGnss@1.0) over /dev/hwbinder
+  set(SD_SENSORS_HAL_OUT "${SD_OUTPUT_DIR}/saildroid-sensors-hal")
+  add_custom_command(
+    OUTPUT "${SD_SENSORS_HAL_OUT}"
+    COMMAND "${CMAKE_C_COMPILER}" -std=c11 -static -Os -pthread -Wall -Wextra -Werror=return-type
+      -Wl,-s "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-sensors-hal.c" -o "${SD_SENSORS_HAL_OUT}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-sensors-hal.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/sd-hwbinder.h"
+    COMMENT "Building static ARM64 saildroid-sensors-hal (ISensors@1.0)"
+    VERBATIM
+  )
+  add_custom_target(saildroid-sensors-hal ALL DEPENDS "${SD_SENSORS_HAL_OUT}")
+
+  set(SD_GNSS_HAL_OUT "${SD_OUTPUT_DIR}/saildroid-gnss-hal")
+  add_custom_command(
+    OUTPUT "${SD_GNSS_HAL_OUT}"
+    COMMAND "${CMAKE_C_COMPILER}" -std=c11 -static -Os -pthread -Wall -Wextra -Werror=return-type
+      -Wl,-s "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-gnss-hal.c" -o "${SD_GNSS_HAL_OUT}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-gnss-hal.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/sd-hwbinder.h"
+    COMMENT "Building static ARM64 saildroid-gnss-hal (IGnss@1.0)"
+    VERBATIM
+  )
+  add_custom_target(saildroid-gnss-hal ALL DEPENDS "${SD_GNSS_HAL_OUT}")
 endif()
