@@ -101,6 +101,53 @@ inline std::vector<uint8_t> build_wl_buffer_release_msg(uint32_t buffer_id) {
   return out;
 }
 
+inline std::vector<uint8_t> build_wl_registry_bind_msg(uint32_t reg_id, uint32_t gname,
+                                                       const std::string &iface, uint32_t ver,
+                                                       uint32_t new_id) {
+  // wl_registry.bind(name:u32, interface:string, version:u32, id:new_id): opcode 0
+  uint32_t slen = static_cast<uint32_t>(iface.size() + 1);
+  uint32_t pad = (slen + 3u) & ~3u;
+  uint32_t total = 16u + pad + 8u;
+  std::vector<uint8_t> out(total, 0);
+  wr_u32(out.data(), reg_id);
+  wr_u32(out.data() + 4, (total << 16) | 0u);
+  wr_u32(out.data() + 8, gname);
+  wr_u32(out.data() + 12, slen);
+  std::memcpy(out.data() + 16, iface.data(), iface.size());
+  out[16 + iface.size()] = '\0';
+  wr_u32(out.data() + 16 + pad, ver);
+  wr_u32(out.data() + 16 + pad + 4, new_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_qt_get_ext_surface_msg(uint32_t ext_mgr_id, uint32_t new_ext_id,
+                                                         uint32_t wl_surf_id) {
+  // qt_surface_extension.get_extended_surface(id:new_id, surface:obj): opcode 0, 16 bytes
+  std::vector<uint8_t> out(16, 0);
+  wr_u32(out.data(), ext_mgr_id);
+  wr_u32(out.data() + 4, (16u << 16) | 0u);
+  wr_u32(out.data() + 8, new_ext_id);
+  wr_u32(out.data() + 12, wl_surf_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_qt_ext_orientation_mask_msg(uint32_t ext_id, int32_t mask) {
+  // qt_extended_surface.set_content_orientation_mask(orientation:i32): opcode 1, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), ext_id);
+  wr_u32(out.data() + 4, (12u << 16) | 1u);
+  wr_u32(out.data() + 8, static_cast<uint32_t>(mask));
+  return out;
+}
+
+inline std::vector<uint8_t> build_qt_ext_raise_msg(uint32_t ext_id) {
+  // qt_extended_surface.raise(): opcode 3, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), ext_id);
+  wr_u32(out.data() + 4, (8u << 16) | 3u);
+  return out;
+}
+
 inline bool send_all_with_fds(int fd, const uint8_t *data, size_t len, std::vector<int> &fds) {
   if (len == 0) return true;
   size_t off = 0;
@@ -233,11 +280,17 @@ struct WireState {
   uint32_t wl_shell_id = 0;
   uint32_t wl_seat_global = 0;
   uint32_t wl_seat_id = 0;
+  uint32_t qt_surface_ext_global = 0;
+  uint32_t qt_surface_ext_id = 0;
+  bool client_bound_qt_surface_ext = false;
   bool seen_qt_surface_ext = false;
   bool prefer_wl_shell = false;
   bool freeze_visuals = false;
+  bool pending_raise = false;
   int32_t shell_override_w = 0;
   int32_t shell_override_h = 0;
+  int32_t target_shell_w = 0;
+  int32_t target_shell_h = 0;
   std::set<uint32_t> wl_surfaces;
   std::set<uint32_t> xdg_surfaces;
   std::map<uint32_t, uint32_t> xdg_surf_to_wl_surf;
@@ -249,9 +302,21 @@ struct WireState {
   std::map<uint32_t, std::string> wl_surf_to_pkg;
   std::set<uint32_t> wl_keyboards;
   std::set<uint32_t> wl_touches;
+  // Server-freed client object IDs swallowed via wl_display.delete_id so the proxy
+  // can safely bind qt_surface_extension and attach qt_extended_surface to live
+  // HWC wl_surfaces without any client-ID rewriting or collision risk.
+  std::vector<uint32_t> reserved_ids;
+  std::set<uint32_t> proxy_owned_ids;
+  std::set<uint32_t> ext_surfs;
+  std::set<uint32_t> retired_ext_surfs;
+  std::map<uint32_t, uint32_t> wl_surf_to_ext;
   std::string last_focused_pkg;
-  // Synthetic server->client events generated while processing c2s (e.g. wl_buffer.release)
+  // Synthetic server->client events generated while processing c2s (e.g. wl_buffer.release,
+  // wl_shell_surface.configure on set_toplevel)
   std::vector<uint8_t> synth_s2c;
+  // Synthetic client->server requests generated while processing s2c (e.g. qt_surface_extension
+  // bind / get_extended_surface / deferred raise)
+  std::vector<uint8_t> synth_c2s;
 
   // Map Android package name or window title -> SailDroid desktop ID
   std::function<std::string(const std::string &)> resolve_app_id;
@@ -262,7 +327,74 @@ struct WireState {
   // Callbacks when live shell surface maps or unmaps (destroys / detaches null buffer)
   std::function<void()> on_live_map;
   std::function<void()> on_live_unmap;
+  // Callbacks from proxy-injected qt_extended_surface on the live HWC surface
+  std::function<void(int32_t)> on_live_visibility;
+  std::function<void()> on_live_close;
   std::function<void(const std::string &)> log_event;
+
+  bool is_singleton_client_obj(uint32_t id) const {
+    return id == registry_id || id == wl_compositor_id || id == xdg_wm_base_id ||
+           id == wl_shell_id || id == wl_seat_id || wl_keyboards.count(id) > 0 ||
+           wl_touches.count(id) > 0;
+  }
+
+  void ensure_qt_ext_bound(std::vector<uint8_t> &c2s_buf) {
+    if (client_bound_qt_surface_ext || qt_surface_ext_id != 0 || qt_surface_ext_global == 0 ||
+        registry_id == 0 || reserved_ids.empty()) {
+      return;
+    }
+    uint32_t id = reserved_ids.back();
+    reserved_ids.pop_back();
+    qt_surface_ext_id = id;
+    auto bind_msg = detail::build_wl_registry_bind_msg(registry_id, qt_surface_ext_global,
+                                                       "qt_surface_extension", 1u, id);
+    c2s_buf.insert(c2s_buf.end(), bind_msg.begin(), bind_msg.end());
+    if (log_event) log_event("proxy_bind qt_surface_extension id=" + std::to_string(id));
+  }
+
+  void attach_ext_surface_for(uint32_t wl_surf_id, std::vector<uint8_t> &c2s_buf) {
+    if (client_bound_qt_surface_ext || wl_surf_id == 0 || wl_surf_to_ext.count(wl_surf_id)) return;
+    ensure_qt_ext_bound(c2s_buf);
+    if (qt_surface_ext_id == 0 || reserved_ids.empty()) return;
+    uint32_t ext_id = reserved_ids.back();
+    reserved_ids.pop_back();
+    wl_surf_to_ext[wl_surf_id] = ext_id;
+    ext_surfs.insert(ext_id);
+    auto get_msg = detail::build_qt_get_ext_surface_msg(qt_surface_ext_id, ext_id, wl_surf_id);
+    auto ori_msg = detail::build_qt_ext_orientation_mask_msg(ext_id, 1);
+    c2s_buf.insert(c2s_buf.end(), get_msg.begin(), get_msg.end());
+    c2s_buf.insert(c2s_buf.end(), ori_msg.begin(), ori_msg.end());
+    if (pending_raise) {
+      auto raise_msg = detail::build_qt_ext_raise_msg(ext_id);
+      c2s_buf.insert(c2s_buf.end(), raise_msg.begin(), raise_msg.end());
+      pending_raise = false;
+    }
+    if (log_event) {
+      log_event("proxy_ext_attach surf=" + std::to_string(wl_surf_id) +
+                " ext=" + std::to_string(ext_id));
+    }
+  }
+
+  void try_bind_and_attach_all(std::vector<uint8_t> &c2s_buf) {
+    ensure_qt_ext_bound(c2s_buf);
+    for (const auto &[_, wsurf] : wl_shell_to_wl_surf) {
+      attach_ext_surface_for(wsurf, c2s_buf);
+    }
+  }
+
+  std::vector<uint8_t> build_raise_for_all_ext() {
+    std::vector<uint8_t> out;
+    if (ext_surfs.empty()) {
+      pending_raise = true;
+      return out;
+    }
+    pending_raise = false;
+    for (uint32_t ext_id : ext_surfs) {
+      auto msg = detail::build_qt_ext_raise_msg(ext_id);
+      out.insert(out.end(), msg.begin(), msg.end());
+    }
+    return out;
+  }
 
   bool is_shell_backed_surface(uint32_t wl_surf_id) const {
     for (const auto &[ss, ws] : wl_shell_to_wl_surf) {
@@ -380,14 +512,24 @@ struct WireState {
             if (log_event) log_event("bind wl_shell id=" + std::to_string(new_id));
           } else if (iface == "wl_seat" || (wl_seat_global != 0 && gname == wl_seat_global)) {
             wl_seat_id = new_id;
+          } else if (iface == "qt_surface_extension" ||
+                     (qt_surface_ext_global != 0 && gname == qt_surface_ext_global)) {
+            client_bound_qt_surface_ext = true;
           }
         }
       } else if (wl_compositor_id != 0 && oid == wl_compositor_id && op == 0 && sz >= 12) {
         wl_surfaces.insert(detail::rd_u32(msg + 8));
       } else if (wl_surfaces.count(oid)) {
         if (op == 0 && sz == 8) {
-          // wl_surface.destroy(): always forward; fire instant unmap if shell-backed
+          // wl_surface.destroy(): always forward; retire any proxy-attached qt_extended_surface
+          // and fire instant unmap if shell-backed.
           bool was_shell = is_shell_backed_surface(oid);
+          if (auto eit = wl_surf_to_ext.find(oid); eit != wl_surf_to_ext.end()) {
+            uint32_t ext_id = eit->second;
+            wl_surf_to_ext.erase(eit);
+            ext_surfs.erase(ext_id);
+            retired_ext_surfs.insert(ext_id);
+          }
           wl_surfaces.erase(oid);
           wl_surf_to_pkg.erase(oid);
           erase_shell_mappings_for_surface(oid);
@@ -467,8 +609,13 @@ struct WireState {
         }
       } else if (wl_shell_surfaces.count(oid)) {
         if (op == 3 && sz == 8) {
-          // wl_shell_surface.set_toplevel(): inject fallback set_class before set_toplevel +
-          // set_fullscreen; set_title() right below refines set_class per-window in multi-app mode.
+          // wl_shell_surface.set_toplevel(): attach proxy qt_extended_surface (if available),
+          // inject fallback set_class before set_toplevel + set_fullscreen, and synthesize
+          // wl_shell_surface.configure(target_w, target_h) so a newly mapped window never
+          // inherits a stale 5:8 Cover display size from the previously parked app.
+          if (auto ws_it = wl_shell_to_wl_surf.find(oid); ws_it != wl_shell_to_wl_surf.end()) {
+            attach_ext_surface_for(ws_it->second, out_buf);
+          }
           if (!wl_shell_class_sent.count(oid)) {
             DesktopMatch dm = match_key("");
             if (!dm.desktop_id.empty()) {
@@ -486,6 +633,12 @@ struct WireState {
           out_buf.insert(out_buf.end(), msg, msg + sz);
           auto fs_msg = detail::build_wl_shell_fullscreen_msg(oid);
           out_buf.insert(out_buf.end(), fs_msg.begin(), fs_msg.end());
+          int32_t cw = (shell_override_w >= 2) ? shell_override_w : target_shell_w;
+          int32_t ch = (shell_override_h >= 2) ? shell_override_h : target_shell_h;
+          if (cw >= 2 && ch >= 2) {
+            auto cfg_msg = detail::build_wl_shell_configure_msg(oid, 0u, cw, ch);
+            synth_s2c.insert(synth_s2c.end(), cfg_msg.begin(), cfg_msg.end());
+          }
           handled = true;
           if (on_live_map) on_live_map();
           if (log_event) log_event("wl_shell set_toplevel id=" + std::to_string(oid) + " +fullscreen");
@@ -576,17 +729,58 @@ struct WireState {
       if (oid == 1 && op == 1 && sz >= 12) {
         // wl_display.delete_id(id:u32)
         uint32_t del_id = detail::rd_u32(msg + 8);
-        wl_surfaces.erase(del_id);
-        xdg_surfaces.erase(del_id);
-        xdg_surf_to_wl_surf.erase(del_id);
-        xdg_toplevels.erase(del_id);
-        xdg_tl_to_wl_surf.erase(del_id);
-        wl_shell_surfaces.erase(del_id);
-        wl_shell_to_wl_surf.erase(del_id);
-        wl_shell_class_sent.erase(del_id);
-        wl_surf_to_pkg.erase(del_id);
-        wl_keyboards.erase(del_id);
-        wl_touches.erase(del_id);
+        if (proxy_owned_ids.count(del_id)) {
+          // Server freed one of our proxy-owned IDs (e.g. qt_extended_surface after wl_surface
+          // destroy): swallow it and recycle back into reserved_ids for reuse!
+          drop = true;
+          ext_surfs.erase(del_id);
+          retired_ext_surfs.erase(del_id);
+          for (auto it = wl_surf_to_ext.begin(); it != wl_surf_to_ext.end();) {
+            if (it->second == del_id) it = wl_surf_to_ext.erase(it);
+            else ++it;
+          }
+          if (del_id == qt_surface_ext_id) qt_surface_ext_id = 0;
+          if (reserved_ids.size() < 8) {
+            reserved_ids.push_back(del_id);
+            try_bind_and_attach_all(synth_c2s);
+          }
+        } else {
+          bool can_reserve = (!client_bound_qt_surface_ext && qt_surface_ext_global != 0 &&
+                              reserved_ids.size() < 4 && del_id >= 2 && del_id < 0xff000000u &&
+                              !is_singleton_client_obj(del_id));
+          wl_surfaces.erase(del_id);
+          xdg_surfaces.erase(del_id);
+          xdg_surf_to_wl_surf.erase(del_id);
+          xdg_toplevels.erase(del_id);
+          xdg_tl_to_wl_surf.erase(del_id);
+          wl_shell_surfaces.erase(del_id);
+          wl_shell_to_wl_surf.erase(del_id);
+          wl_shell_class_sent.erase(del_id);
+          wl_surf_to_pkg.erase(del_id);
+          wl_keyboards.erase(del_id);
+          wl_touches.erase(del_id);
+          if (can_reserve) {
+            drop = true;
+            proxy_owned_ids.insert(del_id);
+            reserved_ids.push_back(del_id);
+            try_bind_and_attach_all(synth_c2s);
+          }
+        }
+      } else if (ext_surfs.count(oid) || retired_ext_surfs.count(oid)) {
+        // Proxy-owned qt_extended_surface events: always swallow so HWC never sees unknown IDs.
+        drop = true;
+        if (ext_surfs.count(oid)) {
+          if (op == 0 && sz >= 12) {
+            int32_t vis = static_cast<int32_t>(detail::rd_u32(msg + 8));
+            if (log_event) {
+              log_event("live_ext_vis ext=" + std::to_string(oid) + " vis=" + std::to_string(vis));
+            }
+            if (on_live_visibility) on_live_visibility(vis);
+          } else if (op == 2) {
+            if (log_event) log_event("live_ext_close ext=" + std::to_string(oid));
+            if (on_live_close) on_live_close();
+          }
+        }
       } else if (registry_id != 0 && oid == registry_id && op == 0 && sz >= 20) {
         uint32_t gname = detail::rd_u32(msg + 8);
         uint32_t slen = detail::rd_u32(msg + 12);
@@ -596,6 +790,7 @@ struct WireState {
             wl_compositor_global = gname;
           } else if (iface == "qt_surface_extension") {
             seen_qt_surface_ext = true;
+            qt_surface_ext_global = gname;
           } else if (iface == "wl_shell") {
             wl_shell_global = gname;
           } else if (iface == "wl_seat") {
@@ -644,6 +839,7 @@ class WaylandProxy {
     std::atomic<int32_t> cfg_h{0};
     std::atomic<bool> cfg_override{false};
     std::atomic<uint64_t> cfg_seq{0};
+    std::atomic<uint64_t> raise_seq{0};
     std::string upstream_path = "/run/display/wayland-0";
     std::string host_user = "defaultuser";
     bool prefer_wl_shell = true;
@@ -653,6 +849,8 @@ class WaylandProxy {
     std::function<void(const std::string &)> on_surface_focus;
     std::function<void()> on_live_map;
     std::function<void()> on_live_unmap;
+    std::function<void(int32_t)> on_live_visibility;
+    std::function<void()> on_live_close;
     std::mutex wake_mu;
     std::vector<int> wake_fds;
 
@@ -722,8 +920,26 @@ class WaylandProxy {
     shared->on_live_unmap = std::move(cb);
   }
 
+  void set_visibility_callback(std::function<void(int32_t)> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_live_visibility = std::move(cb);
+  }
+
+  void set_close_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_live_close = std::move(cb);
+  }
+
   void set_freeze_visuals(bool freeze) {
     shared->freeze_visuals.store(freeze);
+    shared->notify_clients();
+  }
+
+  // Raise the active live HWC surface in Lipstick via proxy-injected qt_extended_surface.raise()
+  // so re-parking cards after it in Switcher preserves canonical card order while keeping the
+  // active app 100% fullscreen foreground.
+  void request_raise_live() {
+    shared->raise_seq.fetch_add(1);
     shared->notify_clients();
   }
 
@@ -825,9 +1041,11 @@ class WaylandProxy {
     WireState st;
     st.prefer_wl_shell = shared->prefer_wl_shell;
     st.freeze_visuals = shared->freeze_visuals.load();
+    st.target_shell_w = shared->cfg_w.load();
+    st.target_shell_h = shared->cfg_h.load();
     if (shared->cfg_override.load()) {
-      st.shell_override_w = shared->cfg_w.load();
-      st.shell_override_h = shared->cfg_h.load();
+      st.shell_override_w = st.target_shell_w;
+      st.shell_override_h = st.target_shell_h;
     }
     st.resolve_entry = [shared](const std::string &k) { return shared->resolve_entry(k); };
     st.on_surface_focus = [shared](const std::string &pkg) {
@@ -854,6 +1072,22 @@ class WaylandProxy {
       }
       if (cb) cb();
     };
+    st.on_live_visibility = [shared](int32_t vis) {
+      std::function<void(int32_t)> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_live_visibility;
+      }
+      if (cb) cb(vis);
+    };
+    st.on_live_close = [shared]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_live_close;
+      }
+      if (cb) cb();
+    };
     st.log_event = [](const std::string &msg) {
       std::cerr << "SAILDROID_WLPROXY=" << msg << "\n";
     };
@@ -864,6 +1098,7 @@ class WaylandProxy {
       shared->wake_fds.push_back(wpipe[1]);
     }
     uint64_t last_cfg_seq = shared->cfg_seq.load();
+    uint64_t last_raise_seq = shared->raise_seq.load();
 
     std::vector<uint8_t> c2s_in, c2s_out, s2c_in, s2c_out;
     std::vector<int> c2s_fds, s2c_fds, no_fds;
@@ -876,6 +1111,8 @@ class WaylandProxy {
         int32_t tw = shared->cfg_w.load();
         int32_t th = shared->cfg_h.load();
         bool ov = shared->cfg_override.load();
+        st.target_shell_w = tw;
+        st.target_shell_h = th;
         st.shell_override_w = ov ? tw : 0;
         st.shell_override_h = ov ? th : 0;
         if (tw >= 2 && th >= 2 && !st.wl_shell_surfaces.empty()) {
@@ -888,6 +1125,18 @@ class WaylandProxy {
             }
             if (!detail::send_all_with_fds(cfd, cfg_ev.data(), cfg_ev.size(), no_fds)) break;
           }
+        }
+      }
+
+      uint64_t cur_rseq = shared->raise_seq.load();
+      if (cur_rseq != last_raise_seq) {
+        last_raise_seq = cur_rseq;
+        auto raise_req = st.build_raise_for_all_ext();
+        if (!raise_req.empty()) {
+          if (st.log_event) {
+            st.log_event("live_ext_raise exts=" + std::to_string(st.ext_surfs.size()));
+          }
+          if (!detail::send_all_with_fds(sfd, raise_req.data(), raise_req.size(), no_fds)) break;
         }
       }
 
@@ -928,9 +1177,15 @@ class WaylandProxy {
         ssize_t n = detail::recv_with_fds(sfd, s2c_in, s2c_fds);
         if (n <= 0) break;
         s2c_out.clear();
+        st.synth_c2s.clear();
         st.process_s2c(s2c_in, s2c_out);
         if (!s2c_out.empty()) {
           if (!detail::send_all_with_fds(cfd, s2c_out.data(), s2c_out.size(), s2c_fds)) break;
+        }
+        if (!st.synth_c2s.empty()) {
+          if (!detail::send_all_with_fds(sfd, st.synth_c2s.data(), st.synth_c2s.size(), no_fds)) {
+            break;
+          }
         }
       }
     }

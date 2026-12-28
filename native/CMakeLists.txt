@@ -762,6 +762,8 @@ add_executable(saildroid-containerd
   "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-containerd.cpp"
   "${SD_SURF_CODE}"
   "${SD_SURF_HEADER}"
+  "${SD_VP_CODE}"
+  "${SD_VP_HEADER}"
 )
 set_target_properties(saildroid-containerd PROPERTIES
   CXX_STANDARD 17

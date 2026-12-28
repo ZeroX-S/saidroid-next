@@ -1239,6 +1239,12 @@ int container_child_entry(void *arg) {
   }
 }
 
+struct ParkedAppMeta {
+  std::string desktop_id;
+  std::string title;
+  saildroid::ccards::SnapshotRgba snap;
+};
+
 struct ActiveSlot {
   std::string slot_id;
   int api = 0;
@@ -1257,6 +1263,8 @@ struct ActiveSlot {
   std::atomic<bool> fg_seen_topmost{false};
   std::atomic<bool> cover_mode{false};
   std::atomic<bool> wm_size_overridden{false};
+  std::atomic<bool> live_ext_seen{false};
+  std::atomic<int32_t> live_vis{0};
   std::atomic<uint64_t> fg_generation{0};
   std::atomic<int> last_topmost_pid{0};
   int disp_w = 1080;
@@ -1264,6 +1272,7 @@ struct ActiveSlot {
   std::chrono::steady_clock::time_point fg_launched_at = std::chrono::steady_clock::now();
   std::mutex launch_mu;
   std::mutex snap_mu;
+  std::mutex order_mu;
   std::mutex ctrl_mu;
   std::mutex map_mu;
   std::condition_variable map_cv;
@@ -1285,11 +1294,117 @@ struct ActiveSlot {
   std::string active_fg_desktop_id;
   std::string cached_snap_pkg;
   saildroid::ccards::SnapshotRgba cached_snap;
+  std::chrono::steady_clock::time_point cached_snap_at{};
+  bool cached_snap_is_cover = false;
+  std::vector<std::string> app_order;
+  std::map<std::string, ParkedAppMeta> app_meta;
+  std::map<std::string, std::string> comp_cache;
   saildroid::cnet::SlotNetwork net;
   saildroid::wlproxy::WaylandProxy wl_proxy;
   saildroid::cmem::ContainerMemoryController mem;
   saildroid::cime::ContainerImeBridge ime_bridge;
   saildroid::ccards::MultiCardManager cards;
+
+  void forget_app(const std::string &pkg) {
+    if (pkg.empty()) return;
+    std::lock_guard<std::mutex> lk(order_mu);
+    app_order.erase(std::remove(app_order.begin(), app_order.end(), pkg), app_order.end());
+    app_meta.erase(pkg);
+  }
+
+  void save_app_meta(const std::string &pkg, const std::string &did, const std::string &title,
+                     const saildroid::ccards::SnapshotRgba *snap = nullptr) {
+    if (pkg.empty()) return;
+    std::lock_guard<std::mutex> lk(order_mu);
+    auto &m = app_meta[pkg];
+    if (!did.empty()) m.desktop_id = did;
+    if (!title.empty()) m.title = title;
+    if (snap && !snap->xrgb_pixels.empty()) m.snap = *snap;
+  }
+
+  void park_from_meta(const std::string &pkg, const std::string &host_uname,
+                      bool lower_to_switcher) {
+    if (pkg.empty()) return;
+    ParkedAppMeta m;
+    {
+      std::lock_guard<std::mutex> lk(order_mu);
+      auto it = app_meta.find(pkg);
+      if (it != app_meta.end()) m = it->second;
+    }
+    if (m.desktop_id.empty()) {
+      auto dm = saildroid::wlproxy::lookup_desktop_entry(pkg, host_uname);
+      m.desktop_id = dm.desktop_id;
+      if (m.title.empty()) m.title = dm.display_name;
+    }
+    if (m.desktop_id.empty()) return;
+    if (m.title.empty()) m.title = pkg;
+    cards.park_app(pkg, m.desktop_id, m.title, std::move(m.snap), lower_to_switcher);
+  }
+
+  void schedule_live_cover_enter(pid_t cpid, const std::string &sid, uint64_t gen,
+                                 bool use_live_vis) {
+    const int self_pid = static_cast<int>(::getpid());
+    ::usleep(90000);
+    auto still_bg = [&]() -> bool {
+      if (stop.load() || in_app_switch.load() || cover_mode.load() ||
+          fg_generation.load() != gen) {
+        return false;
+      }
+      if (use_live_vis) {
+        return saildroid::ccards::is_switcher_background_visibility(live_vis.load());
+      }
+      return last_topmost_pid.load() != self_pid;
+    };
+    if (!still_bg()) return;
+    if (!is_host_display_active_and_unlocked()) return;
+
+    std::lock_guard<std::mutex> lmu(launch_mu);
+    if (!still_bg()) return;
+    std::string prev_pkg;
+    {
+      std::lock_guard<std::mutex> lk(snap_mu);
+      prev_pkg = active_fg_pkg;
+    }
+    if (prev_pkg.empty() || ::kill(cpid, 0) != 0) return;
+
+    int cover_w = disp_w, cover_h = disp_h;
+    saildroid::ccards::cover_display_dimensions(disp_w, disp_h, cover_w, cover_h);
+    if (cover_h > 0 && cover_h < disp_h) {
+      cover_mode.store(true);
+      wl_proxy.request_shell_configure(cover_w, cover_h, true);
+      std::cerr << "SAILDROID_CARDS=live_cover_enter|pkg=" << prev_pkg << "|size=" << cover_w
+                << "x" << cover_h << "|src=" << (use_live_vis ? "ext_vis" : "topmost") << "\n";
+      // Asynchronously pre-cache a bright 5:8 Cover snapshot ~280ms after resize so tapping
+      // another app in Switcher has 0ms snapshot blocking!
+      std::thread([this, cpid, sid, gen, prev_pkg]() {
+        ::usleep(280000);
+        if (stop.load() || in_app_switch.load() || !cover_mode.load() ||
+            fg_generation.load() != gen || ::kill(cpid, 0) != 0) {
+          return;
+        }
+        fs::path sc_host = slot_data_dir(sid) / "local/tmp/.sd-cover-snap.raw";
+        (void)exec_in_container(
+            cpid,
+            {"/system/bin/sh", "-c", "/system/bin/screencap > /data/local/tmp/.sd-cover-snap.raw"},
+            3);
+        saildroid::ccards::SnapshotRgba snap;
+        bool ok_s = saildroid::ccards::load_screencap_file(sc_host, snap, true);
+        std::error_code sec;
+        fs::remove(sc_host, sec);
+        if (!ok_s || saildroid::ccards::is_uniform_blank_frame(snap)) return;
+        auto luma = saildroid::ccards::compute_center_luma(snap);
+        if (luma.mean_luma < 6.0) return;
+        if (stop.load() || in_app_switch.load() || fg_generation.load() != gen) return;
+        std::lock_guard<std::mutex> lk(snap_mu);
+        if (active_fg_pkg == prev_pkg) {
+          cached_snap_pkg = prev_pkg;
+          cached_snap = std::move(snap);
+          cached_snap_at = std::chrono::steady_clock::now();
+          cached_snap_is_cover = true;
+        }
+      }).detach();
+    }
+  }
 
   void send_cancel_launch(const std::string &host_uname, const std::string &desktop_id) {
     if (desktop_id.empty()) return;
@@ -1494,6 +1609,7 @@ class ContainerSupervisor {
       return Json{{"ok", true}, {"slot_id", slot_id}, {"running", false}, {"stopped", false}};
     }
     raw->cards.remove_card(pkg);
+    raw->forget_app(pkg);
     {
       std::lock_guard<std::mutex> lk(raw->launch_mu);
       if (raw->active_fg_pkg == pkg) {
@@ -1540,6 +1656,11 @@ class ContainerSupervisor {
       return Json{{"ok", true}, {"slot_id", slot_id}, {"running", false}, {"uninstalled", false}};
     }
     raw->cards.remove_card(pkg);
+    raw->forget_app(pkg);
+    {
+      std::lock_guard<std::mutex> olk(raw->order_mu);
+      raw->comp_cache.erase(pkg);
+    }
     {
       std::lock_guard<std::mutex> lk(raw->launch_mu);
       if (raw->active_fg_pkg == pkg) {
@@ -1803,6 +1924,8 @@ class ContainerSupervisor {
     if (!slot->wl_proxy.start(wl_sock.string(), "/run/display/wayland-0", host_user.name,
                               host_user.uid, host_user.gid, true)) {
       wl_dir.clear();
+    } else {
+      slot->wl_proxy.request_shell_configure(slot->disp_w, slot->disp_h, false);
     }
 
     // Host-private control socket (NOT mounted into container) between containerd and the
@@ -1921,16 +2044,17 @@ class ContainerSupervisor {
         });
 
     // Start native Sailfish OS Switcher multi-app card manager (parks background apps
-    // as lightweight 2x-scaled wl_shm cards with qt_extended_surface resume & close).
+    // as lightweight viewporter-scaled wl_shm cards with qt_extended_surface resume & close).
     slot->cards.on_activate = [this, slot_id](const std::string &pkg, const std::string &did) {
       (void)this->handle_launch(slot_id, pkg, "", did);
     };
-    slot->cards.on_close = [cpid](const std::string &pkg, const std::string &) {
+    slot->cards.on_close = [raw, cpid](const std::string &pkg, const std::string &) {
+      raw->forget_app(pkg);
       if (::kill(cpid, 0) == 0) {
         (void)exec_in_container(cpid, {"/system/bin/am", "force-stop", pkg}, 8);
       }
     };
-    (void)slot->cards.start("/run/display/wayland-0");
+    (void)slot->cards.start("/run/display/wayland-0", slot->disp_w, slot->disp_h);
     slot->wl_proxy.set_focus_callback([raw](const std::string &) { raw->mem.notify_active(); });
     slot->wl_proxy.set_map_callback([raw]() {
       {
@@ -1945,6 +2069,60 @@ class ContainerSupervisor {
         ++raw->live_unmap_seq;
       }
       raw->map_cv.notify_all();
+    });
+    slot->wl_proxy.set_visibility_callback([raw, cpid, slot_id](int32_t vis) {
+      raw->live_ext_seen.store(true);
+      raw->live_vis.store(vis);
+      if (raw->in_app_switch.load()) return;
+      if (!saildroid::ccards::is_switcher_background_visibility(vis)) {
+        raw->fg_seen_topmost.store(true);
+        if (raw->cover_mode.exchange(false)) {
+          std::cerr << "SAILDROID_CARDS=live_cover_exit|restore=" << raw->disp_w << "x"
+                    << raw->disp_h << "|src=ext_vis\n";
+          raw->wl_proxy.request_shell_configure(raw->disp_w, raw->disp_h, false);
+        }
+        return;
+      }
+      if (raw->cover_mode.load()) return;
+      std::string fg;
+      std::chrono::steady_clock::time_point launched_at;
+      {
+        std::lock_guard<std::mutex> lk(raw->snap_mu);
+        fg = raw->active_fg_pkg;
+        launched_at = raw->fg_launched_at;
+      }
+      auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - launched_at)
+                        .count();
+      if (fg.empty()) return;
+      if (!raw->fg_seen_topmost.load() && age_ms < 1200) return;
+      uint64_t gen = raw->fg_generation.load();
+      std::thread([raw, cpid, slot_id, gen]() {
+        raw->schedule_live_cover_enter(cpid, slot_id, gen, true);
+      }).detach();
+    });
+    slot->wl_proxy.set_close_callback([raw, cpid]() {
+      std::thread([raw, cpid]() {
+        std::lock_guard<std::mutex> lmu(raw->launch_mu);
+        if (raw->in_app_switch.load() || raw->active_fg_pkg.empty()) return;
+        std::string pkg = raw->active_fg_pkg;
+        std::cerr << "SAILDROID_CARDS=live_close|pkg=" << pkg << "\n";
+        raw->cover_mode.store(false);
+        raw->wl_proxy.request_shell_configure(raw->disp_w, raw->disp_h, false);
+        if (::kill(cpid, 0) == 0) {
+          (void)exec_in_container(
+              cpid, {"/system/bin/setprop", "waydroid.active_apps", "none"}, 3);
+          (void)exec_in_container(cpid, {"/system/bin/am", "force-stop", pkg}, 8);
+        }
+        raw->forget_app(pkg);
+        {
+          std::lock_guard<std::mutex> lk(raw->snap_mu);
+          raw->active_fg_pkg.clear();
+          raw->active_fg_desktop_id.clear();
+          raw->fg_seen_topmost.store(false);
+          raw->fg_generation.fetch_add(1);
+        }
+      }).detach();
     });
 
     uid_t allowed_uid = host_user.uid;
@@ -1987,6 +2165,8 @@ class ContainerSupervisor {
                     if (raw->active_fg_pkg == fg) {
                       raw->cached_snap_pkg = fg;
                       raw->cached_snap = std::move(snap);
+                      raw->cached_snap_at = std::chrono::steady_clock::now();
+                      raw->cached_snap_is_cover = false;
                     }
                   }
                 }
@@ -2032,11 +2212,26 @@ class ContainerSupervisor {
             if (raw->cover_mode.exchange(false)) {
               raw->wl_proxy.request_shell_configure(raw->disp_w, raw->disp_h, false);
             }
+            raw->save_app_meta(prev_pkg, prev_did, prev_title, &snap);
+            std::vector<std::string> to_park;
+            {
+              std::lock_guard<std::mutex> olk(raw->order_mu);
+              to_park = saildroid::ccards::plan_switcher_home_minimize(raw->app_order, prev_pkg);
+            }
+            uint64_t u_seq = 0;
+            {
+              std::lock_guard<std::mutex> mlk(raw->map_mu);
+              u_seq = raw->live_unmap_seq;
+            }
             (void)exec_in_container(
                 cpid, {"/system/bin/setprop", "waydroid.active_apps", "none"}, 3);
+            (void)raw->wait_for_live_unmap(u_seq, 350);
             std::cerr << "SAILDROID_CARDS=home_minimize|pkg=" << prev_pkg
-                      << "|desktop_id=" << prev_did << "\n";
-            raw->cards.park_app(prev_pkg, prev_did, prev_title, std::move(snap), true);
+                      << "|desktop_id=" << prev_did << "|repark=" << to_park.size() << "\n";
+            for (const auto &p : to_park) {
+              raw->park_from_meta(p, host_uname, true);
+            }
+            raw->cards.sync_barrier(400);
             {
               std::lock_guard<std::mutex> lk(raw->snap_mu);
               raw->active_fg_pkg.clear();
@@ -2095,13 +2290,14 @@ class ContainerSupervisor {
                 if (msg.value("op", "") != "topmost_pid") continue;
                 int top_pid = msg.value("pid", 0);
                 raw->last_topmost_pid.store(top_pid);
+                // When proxy-injected qt_extended_surface visibility is active on the live HWC
+                // surface, per-surface onscreen_visibility drives Cover enter/exit directly with
+                // zero PID collision against parked MultiCardManager cards.
+                if (raw->live_ext_seen.load()) continue;
                 if (top_pid == self_pid) {
                   if (!raw->in_app_switch.load()) {
                     raw->fg_seen_topmost.store(true);
                     if (raw->cover_mode.load()) {
-                      // Brief 40ms guard distinguishes tapping the live HWC Cover from tapping a
-                      // parked MultiCardManager card (same PID; parked card sets recently_activated
-                      // in <5ms so handle_launch can snapshot the live Cover without double-resize).
                       std::thread([raw, self_pid]() {
                         ::usleep(40000);
                         if (raw->stop.load() || raw->in_app_switch.load() ||
@@ -2111,7 +2307,7 @@ class ContainerSupervisor {
                         }
                         if (raw->cover_mode.exchange(false)) {
                           std::cerr << "SAILDROID_CARDS=live_cover_exit|restore=" << raw->disp_w
-                                    << "x" << raw->disp_h << "\n";
+                                    << "x" << raw->disp_h << "|src=topmost\n";
                           raw->wl_proxy.request_shell_configure(raw->disp_w, raw->disp_h, false);
                         }
                       }).detach();
@@ -2133,43 +2329,9 @@ class ContainerSupervisor {
                 if (fg.empty()) continue;
                 if (!raw->fg_seen_topmost.load() && age_ms < 2500) continue;
 
-                // User swiped the live Android app to Sailfish OS Switcher (top_pid == 0) or
-                // switched to another native SFOS app. Dynamically hotplug-resize the SAME live
-                // Wayland shell surface to exact 5:8 Cover dimensions via wl_shell_surface.configure
-                // (zero duplicate card jump, zero white letterbox bars, and live video keeps
-                // playing smoothly inside the Cover!).
                 uint64_t gen = raw->fg_generation.load();
-                std::thread([raw, cpid, self_pid, gen]() {
-                  ::usleep(50000);
-                  if (raw->stop.load() || raw->in_app_switch.load() || raw->cover_mode.load() ||
-                      raw->fg_generation.load() != gen ||
-                      raw->last_topmost_pid.load() == self_pid) {
-                    return;
-                  }
-                  if (!is_host_display_active_and_unlocked()) return;
-
-                  std::lock_guard<std::mutex> lmu(raw->launch_mu);
-                  if (raw->stop.load() || raw->in_app_switch.load() || raw->cover_mode.load() ||
-                      raw->fg_generation.load() != gen ||
-                      raw->last_topmost_pid.load() == self_pid) {
-                    return;
-                  }
-                  std::string prev_pkg;
-                  {
-                    std::lock_guard<std::mutex> lk(raw->snap_mu);
-                    prev_pkg = raw->active_fg_pkg;
-                  }
-                  if (prev_pkg.empty() || ::kill(cpid, 0) != 0) return;
-
-                  int cover_w = raw->disp_w, cover_h = raw->disp_h;
-                  saildroid::ccards::cover_display_dimensions(raw->disp_w, raw->disp_h, cover_w,
-                                                              cover_h);
-                  if (cover_h > 0 && cover_h < raw->disp_h) {
-                    raw->cover_mode.store(true);
-                    raw->wl_proxy.request_shell_configure(cover_w, cover_h, true);
-                    std::cerr << "SAILDROID_CARDS=live_cover_enter|pkg=" << prev_pkg
-                              << "|size=" << cover_w << "x" << cover_h << "\n";
-                  }
+                std::thread([raw, cpid, slot_id, gen]() {
+                  raw->schedule_live_cover_enter(cpid, slot_id, gen, false);
                 }).detach();
               } catch (...) {
               }
@@ -2430,9 +2592,9 @@ class ContainerSupervisor {
     } switch_guard(raw_slot->in_app_switch);
     raw_slot->mem.notify_active();
 
-    // Wait up to 45s for sys.boot_completed=1
-    bool booted = false;
-    for (int i = 0; i < 45; ++i) {
+    // Wait up to 45s for sys.boot_completed=1 (instant skip when handle_status already confirmed)
+    bool booted = was_running;
+    for (int i = 0; !booted && i < 45; ++i) {
       auto r = exec_in_container(ipid, {"/system/bin/getprop", "sys.boot_completed"}, 5);
       if (sfos::trim_copy(r.output) == "1") {
         booted = true;
@@ -2521,109 +2683,104 @@ class ContainerSupervisor {
     } freeze_guard(raw_slot->wl_proxy);
 
     bool reuse_live_same_app = false;
+    bool had_open = false;
+    std::string prev_pkg;
+    saildroid::ccards::SwitcherOrderPlan order_plan;
+
     if (was_running) {
       auto ow = exec_in_container(ipid, {"/system/bin/getprop", "waydroid.open_windows"}, 3);
-      bool had_open = (sfos::trim_copy(ow.output) != "0");
+      had_open = (sfos::trim_copy(ow.output) != "0");
       if (had_open && raw_slot->active_fg_pkg == pkg) {
         reuse_live_same_app = true;
         if (raw_slot->cover_mode.exchange(false)) {
           raw_slot->wl_proxy.request_shell_configure(raw_slot->disp_w, raw_slot->disp_h, false);
         }
+        raw_slot->wl_proxy.request_raise_live();
       } else if (had_open) {
-        std::string prev_pkg = raw_slot->active_fg_pkg;
-        std::string prev_did, prev_title;
-        saildroid::ccards::SnapshotRgba park_snap;
-        bool will_park = false;
+        prev_pkg = raw_slot->active_fg_pkg;
         if (!prev_pkg.empty() && prev_pkg != pkg) {
           auto prev_dm = saildroid::wlproxy::lookup_desktop_entry(prev_pkg, host_user.name);
-          prev_did = !raw_slot->active_fg_desktop_id.empty() ? raw_slot->active_fg_desktop_id
-                                                             : prev_dm.desktop_id;
-          prev_title = prev_dm.display_name.empty() ? prev_pkg : prev_dm.display_name;
+          std::string prev_did = !raw_slot->active_fg_desktop_id.empty()
+                                     ? raw_slot->active_fg_desktop_id
+                                     : prev_dm.desktop_id;
+          std::string prev_title = prev_dm.display_name.empty() ? prev_pkg : prev_dm.display_name;
           if (!prev_did.empty()) {
-            will_park = true;
-            fs::path sc_host = slot_data_dir(slot_id) / "local/tmp/.sd-card.raw";
-            auto grab_snap = [&](saildroid::ccards::SnapshotRgba &dst, bool fill) -> bool {
-              (void)exec_in_container(
-                  ipid,
-                  {"/system/bin/sh", "-c", "/system/bin/screencap > /data/local/tmp/.sd-card.raw"},
-                  4);
-              bool ok = saildroid::ccards::load_screencap_file(sc_host, dst, fill);
-              std::error_code sec;
-              fs::remove(sc_host, sec);
-              return ok;
-            };
-            if (raw_slot->cover_mode.load()) {
-              // Already rendered live at exact 5:8 Cover size — single instant bright snapshot,
-              // retrying once if video center is momentarily dark (e.g. episode fade).
-              bool ok_s = grab_snap(park_snap, true);
-              auto luma = ok_s ? saildroid::ccards::compute_center_luma(park_snap)
-                               : saildroid::ccards::CenterLumaStats{};
-              if (!ok_s || saildroid::ccards::is_uniform_blank_frame(park_snap) ||
-                  luma.mean_luma < 10.0) {
-                ::usleep(180000);
-                saildroid::ccards::SnapshotRgba retry_snap;
-                if (grab_snap(retry_snap, true) &&
-                    !saildroid::ccards::is_uniform_blank_frame(retry_snap)) {
-                  auto r_luma = saildroid::ccards::compute_center_luma(retry_snap);
-                  if (!ok_s || r_luma.mean_luma >= luma.mean_luma) {
+            saildroid::ccards::SnapshotRgba park_snap;
+            // Fast 0ms path: reuse freshly pre-cached bright 5:8 Cover/live snapshot if available!
+            {
+              std::lock_guard<std::mutex> lk(raw_slot->snap_mu);
+              auto snap_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - raw_slot->cached_snap_at)
+                                     .count();
+              if (raw_slot->cached_snap_pkg == prev_pkg &&
+                  !raw_slot->cached_snap.xrgb_pixels.empty() &&
+                  (raw_slot->cached_snap_is_cover || snap_age_ms <= 8000) &&
+                  !saildroid::ccards::is_uniform_blank_frame(raw_slot->cached_snap) &&
+                  saildroid::ccards::compute_center_luma(raw_slot->cached_snap).mean_luma >= 6.0) {
+                park_snap = raw_slot->cached_snap;
+              }
+            }
+            if (park_snap.xrgb_pixels.empty()) {
+              fs::path sc_host = slot_data_dir(slot_id) / "local/tmp/.sd-card.raw";
+              auto grab_snap = [&](saildroid::ccards::SnapshotRgba &dst, bool fill) -> bool {
+                (void)exec_in_container(
+                    ipid,
+                    {"/system/bin/sh", "-c", "/system/bin/screencap > /data/local/tmp/.sd-card.raw"},
+                    4);
+                bool ok = saildroid::ccards::load_screencap_file(sc_host, dst, fill);
+                std::error_code sec;
+                fs::remove(sc_host, sec);
+                return ok;
+              };
+              if (raw_slot->cover_mode.load()) {
+                bool ok_s = grab_snap(park_snap, true);
+                if (!ok_s || saildroid::ccards::is_uniform_blank_frame(park_snap)) {
+                  ::usleep(120000);
+                  saildroid::ccards::SnapshotRgba retry_snap;
+                  if (grab_snap(retry_snap, true) &&
+                      !saildroid::ccards::is_uniform_blank_frame(retry_snap)) {
                     park_snap = std::move(retry_snap);
                   }
                 }
-              }
-            } else {
-              // Capture bright full-bleed pre-resize frame first (video safety net), then
-              // resize cleanly behind visual freeze and wait until video SurfaceView is bright.
-              saildroid::ccards::SnapshotRgba pre_snap;
-              bool has_pre = grab_snap(pre_snap, true);
-              int cover_w = raw_slot->disp_w, cover_h = raw_slot->disp_h;
-              saildroid::ccards::cover_display_dimensions(raw_slot->disp_w, raw_slot->disp_h,
-                                                          cover_w, cover_h);
-              if (cover_h > 0 && cover_h < raw_slot->disp_h) {
-                freeze_guard.lock();
-                raw_slot->wl_proxy.request_shell_configure(cover_w, cover_h, true);
-                bool ready = false;
-                for (int attempt = 0; attempt < 6; ++attempt) {
-                  ::usleep(attempt == 0 ? 320000 : 140000);
-                  saildroid::ccards::SnapshotRgba cand;
-                  if (grab_snap(cand, true) && !saildroid::ccards::is_uniform_blank_frame(cand) &&
-                      (!has_pre || !saildroid::ccards::is_dimmed_video_transition(pre_snap, cand))) {
-                    park_snap = std::move(cand);
-                    ready = true;
-                    break;
+              } else {
+                saildroid::ccards::SnapshotRgba pre_snap;
+                bool has_pre = grab_snap(pre_snap, true);
+                int cover_w = raw_slot->disp_w, cover_h = raw_slot->disp_h;
+                saildroid::ccards::cover_display_dimensions(raw_slot->disp_w, raw_slot->disp_h,
+                                                            cover_w, cover_h);
+                if (cover_h > 0 && cover_h < raw_slot->disp_h) {
+                  freeze_guard.lock();
+                  raw_slot->wl_proxy.request_shell_configure(cover_w, cover_h, true);
+                  bool ready = false;
+                  for (int attempt = 0; attempt < 4; ++attempt) {
+                    ::usleep(attempt == 0 ? 260000 : 120000);
+                    saildroid::ccards::SnapshotRgba cand;
+                    if (grab_snap(cand, true) && !saildroid::ccards::is_uniform_blank_frame(cand) &&
+                        (!has_pre ||
+                         !saildroid::ccards::is_dimmed_video_transition(pre_snap, cand))) {
+                      park_snap = std::move(cand);
+                      ready = true;
+                      break;
+                    }
                   }
+                  if (!ready && has_pre) park_snap = std::move(pre_snap);
+                } else if (has_pre) {
+                  park_snap = std::move(pre_snap);
                 }
-                if (!ready && has_pre) park_snap = std::move(pre_snap);
-              } else if (has_pre) {
-                park_snap = std::move(pre_snap);
               }
             }
+            raw_slot->save_app_meta(prev_pkg, prev_did, prev_title, &park_snap);
           }
         }
-
-        // Atomic zero-jump swap: freeze visuals, restore HWC display size to native fullscreen
-        // before unmapping, wait <1ms for HWC wl_surface unmap, then immediately park card.
-        freeze_guard.lock();
-        raw_slot->cover_mode.store(false);
-        raw_slot->wl_proxy.request_shell_configure(raw_slot->disp_w, raw_slot->disp_h, false);
-        uint64_t u_seq = 0;
-        {
-          std::lock_guard<std::mutex> mlk(raw_slot->map_mu);
-          u_seq = raw_slot->live_unmap_seq;
+      } else if (!raw_slot->active_fg_pkg.empty()) {
+        // Previous live app exited on its own; clean up stale entry if not parked.
+        std::string stale_fg = raw_slot->active_fg_pkg;
+        auto parked = raw_slot->cards.parked_packages();
+        if (std::find(parked.begin(), parked.end(), stale_fg) == parked.end()) {
+          raw_slot->forget_app(stale_fg);
         }
-        (void)exec_in_container(ipid, {"/system/bin/setprop", "waydroid.active_apps", "none"}, 3);
-        (void)exec_in_container(ipid, {"/system/bin/input", "keyevent", "KEYCODE_HOME"}, 5);
-        if (!raw_slot->wait_for_live_unmap(u_seq, 900)) {
-          for (int w = 0; w < 10; ++w) {
-            auto chk_w =
-                exec_in_container(ipid, {"/system/bin/getprop", "waydroid.open_windows"}, 3);
-            if (sfos::trim_copy(chk_w.output) == "0") break;
-            ::usleep(60000);
-          }
-        }
-        if (will_park) {
-          raw_slot->cards.park_app(prev_pkg, prev_did, prev_title, std::move(park_snap), true);
-        }
-        freeze_guard.unlock();
+        raw_slot->active_fg_pkg.clear();
+        raw_slot->active_fg_desktop_id.clear();
       }
       if (raw_slot->wm_size_overridden.exchange(false)) {
         (void)exec_in_container(ipid, {"/system/bin/wm", "size", "reset"}, 3);
@@ -2634,6 +2791,56 @@ class ContainerSupervisor {
 
     auto dm = saildroid::wlproxy::lookup_desktop_entry(pkg, host_user.name);
     std::string eff_did = !desktop_id.empty() ? desktop_id : dm.desktop_id;
+    std::string eff_title = dm.display_name.empty() ? pkg : dm.display_name;
+    raw_slot->save_app_meta(pkg, eff_did, eff_title);
+
+    if (!reuse_live_same_app) {
+      {
+        std::lock_guard<std::mutex> olk(raw_slot->order_mu);
+        order_plan = saildroid::ccards::plan_switcher_switch(raw_slot->app_order, prev_pkg, pkg);
+      }
+
+      if (had_open) {
+        // Restore HWC display to full native size BEFORE unmapping (behind visual freeze) so
+        // the incoming app never inherits a stale 5:8 Cover resolution.
+        freeze_guard.lock();
+        bool was_cover = raw_slot->cover_mode.exchange(false);
+        raw_slot->wl_proxy.request_shell_configure(raw_slot->disp_w, raw_slot->disp_h, false);
+        if (was_cover) ::usleep(60000);
+        uint64_t u_seq = 0;
+        {
+          std::lock_guard<std::mutex> mlk(raw_slot->map_mu);
+          u_seq = raw_slot->live_unmap_seq;
+        }
+        (void)exec_in_container(ipid, {"/system/bin/setprop", "waydroid.active_apps", "none"}, 3);
+        if (!raw_slot->wait_for_live_unmap(u_seq, 180)) {
+          // Static 0fps app didn't trigger an SF commit: nudge with KEYCODE_HOME fallback.
+          (void)exec_in_container(ipid, {"/system/bin/input", "keyevent", "KEYCODE_HOME"}, 5);
+          if (!raw_slot->wait_for_live_unmap(u_seq, 700)) {
+            for (int w = 0; w < 8; ++w) {
+              auto chk_w =
+                  exec_in_container(ipid, {"/system/bin/getprop", "waydroid.open_windows"}, 3);
+              if (sfos::trim_copy(chk_w.output) == "0") break;
+              ::usleep(60000);
+            }
+          }
+        }
+        freeze_guard.unlock();
+      }
+
+      // Park cards preceding `pkg` in canonical Switcher order BEFORE mapping `pkg`'s live
+      // HWC surface so `pkg` lands at its exact launch-order slot in Lipstick!
+      if (!order_plan.park_before.empty()) {
+        for (const auto &p : order_plan.park_before) {
+          raw_slot->park_from_meta(p, host_user.name, true);
+        }
+        raw_slot->cards.sync_barrier(400);
+        // Keep `pkg`'s already-tapped fullscreen parked card raised (if present) so lowering
+        // preceding cards never flashes Switcher while `pkg`'s live HWC surface maps.
+        raw_slot->cards.raise_card(pkg);
+      }
+    }
+
     raw_slot->wl_proxy.set_desktop_id(pkg, eff_did);
     raw_slot->cover_mode.store(false);
     raw_slot->wl_proxy.request_shell_configure(raw_slot->disp_w, raw_slot->disp_h, false);
@@ -2641,12 +2848,13 @@ class ContainerSupervisor {
       std::lock_guard<std::mutex> lk(raw_slot->snap_mu);
       raw_slot->active_fg_pkg = pkg;
       raw_slot->active_fg_desktop_id = eff_did;
-      raw_slot->fg_seen_topmost.store(false);
+      if (!reuse_live_same_app) raw_slot->fg_seen_topmost.store(false);
       raw_slot->fg_launched_at = std::chrono::steady_clock::now();
       raw_slot->fg_generation.fetch_add(1);
       if (raw_slot->cached_snap_pkg != pkg) {
         raw_slot->cached_snap_pkg.clear();
         raw_slot->cached_snap.xrgb_pixels.clear();
+        raw_slot->cached_snap_is_cover = false;
       }
     }
 
@@ -2656,30 +2864,49 @@ class ContainerSupervisor {
       m_seq = raw_slot->live_map_seq;
     }
 
-    // Strict single-surface full_ui_mode ("Waydroid"): HWC maintains at most ONE live
-    // wl_shell_surface (preventing ghost windows for previously parked apps), while
-    // container-wl-proxy maps "Waydroid" to the active package's exact .desktop class/title.
-    (void)exec_in_container(ipid, {"/system/bin/setprop", "waydroid.active_apps", "Waydroid"}, 3);
-    auto res_act = exec_in_container(
-        ipid, {"/system/bin/cmd", "package", "resolve-activity", "--brief", pkg}, 8);
+    // Resolve and cache main launcher Activity component to avoid ~200ms lookup on every switch.
     std::string comp;
-    if (res_act.exit_code == 0) {
-      std::istringstream iss(res_act.output);
-      std::string ln;
-      while (std::getline(iss, ln)) {
-        ln = sfos::trim_copy(ln);
-        if (ln.find('/') != std::string::npos && ln.find(' ') == std::string::npos) comp = ln;
+    {
+      std::lock_guard<std::mutex> olk(raw_slot->order_mu);
+      auto cit = raw_slot->comp_cache.find(pkg);
+      if (cit != raw_slot->comp_cache.end()) comp = cit->second;
+    }
+    if (comp.empty()) {
+      auto res_act = exec_in_container(
+          ipid, {"/system/bin/cmd", "package", "resolve-activity", "--brief", pkg}, 8);
+      if (res_act.exit_code == 0) {
+        std::istringstream iss(res_act.output);
+        std::string ln;
+        while (std::getline(iss, ln)) {
+          ln = sfos::trim_copy(ln);
+          if (ln.find('/') != std::string::npos && ln.find(' ') == std::string::npos) comp = ln;
+        }
+        if (!comp.empty()) {
+          std::lock_guard<std::mutex> olk(raw_slot->order_mu);
+          raw_slot->comp_cache[pkg] = comp;
+        }
       }
     }
+
+    // Strict single-surface full_ui_mode ("Waydroid"): enable HWC window and reorder target
+    // Activity to front in a single container exec (positional arg avoids shell expansion).
     ExecResult lr;
     if (!comp.empty()) {
       lr = exec_in_container(
-          ipid, {"/system/bin/am", "start", "--activity-reorder-to-front", "-n", comp}, 15);
+          ipid,
+          {"/system/bin/sh", "-c",
+           "/system/bin/setprop waydroid.active_apps Waydroid && "
+           "exec /system/bin/am start --activity-reorder-to-front -n \"$1\"",
+           "_", comp},
+          15);
     } else {
       lr = exec_in_container(
           ipid,
-          {"/system/bin/am", "start", "--activity-reorder-to-front", "-a",
-           "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", pkg},
+          {"/system/bin/sh", "-c",
+           "/system/bin/setprop waydroid.active_apps Waydroid && "
+           "exec /system/bin/am start --activity-reorder-to-front -a android.intent.action.MAIN "
+           "-c android.intent.category.LAUNCHER -p \"$1\"",
+           "_", pkg},
           15);
     }
     // Wait instantaneously (<1ms via wl_proxy map callback) for live 120Hz surface to map
@@ -2692,13 +2919,26 @@ class ContainerSupervisor {
       }
     }
     raw_slot->cards.remove_card(pkg);
+    if (!reuse_live_same_app && !order_plan.repark_after.empty()) {
+      // Re-park cards that follow `pkg` in canonical launch order, wait for Lipstick sync,
+      // then immediately raise `pkg`'s live surface via proxy-injected qt_extended_surface.raise()
+      // so `pkg` stays 100% fullscreen foreground while Switcher preserves exact [A, B, C] order!
+      for (const auto &p : order_plan.repark_after) {
+        raw_slot->park_from_meta(p, host_user.name, true);
+      }
+      raw_slot->cards.sync_barrier(500);
+      raw_slot->wl_proxy.request_raise_live();
+      ::usleep(30000);
+      if (raw_slot->live_ext_seen.load() &&
+          saildroid::ccards::is_switcher_background_visibility(raw_slot->live_vis.load())) {
+        raw_slot->wl_proxy.request_raise_live();
+        ::usleep(30000);
+      }
+    } else {
+      raw_slot->cards.sync_barrier(200);
+    }
     // Guarantee zero leftover Lipstick launching splash cover alongside the real app window.
     raw_slot->send_cancel_launch(host_user.name, eff_did);
-    // If Lipstick already reports self_pid topmost (e.g. switched from a parked card owned by
-    // this daemon), arm fg_seen_topmost immediately so rapid swipe-back enters live Cover cleanly.
-    if (raw_slot->last_topmost_pid.load() == static_cast<int>(::getpid())) {
-      raw_slot->fg_seen_topmost.store(true);
-    }
     return Json{{"ok", lr.exit_code == 0}, {"slot_id", slot_id}, {"package", pkg},
                 {"component", comp}, {"output", sfos::trim_copy(lr.output)}};
   }

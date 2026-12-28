@@ -252,7 +252,110 @@ int main() {
            st.wl_shell_surfaces.count(61) == 0);
   }
 
+  // --- Case 4: Reserved delete_id qt_extended_surface injection, visibility/close/raise &
+  //             set_toplevel fullscreen configure synthesis ---
+  {
+    WireState st;
+    st.prefer_wl_shell = true;
+    st.registry_id = 2;
+    st.target_shell_w = 1080;
+    st.target_shell_h = 2400;
+    std::vector<int32_t> live_vis;
+    int live_closes = 0;
+    st.on_live_visibility = [&](int32_t v) { live_vis.push_back(v); };
+    st.on_live_close = [&]() { ++live_closes; };
+
+    // Server advertises qt_surface_extension (gname=7) and wl_shell (gname=14)
+    std::vector<uint8_t> s2c, sout;
+    auto g1 = make_global_event(2, 7, "qt_surface_extension", 1);
+    auto g2 = make_global_event(2, 14, "wl_shell", 1);
+    s2c.insert(s2c.end(), g1.begin(), g1.end());
+    s2c.insert(s2c.end(), g2.begin(), g2.end());
+    st.process_s2c(s2c, sout);
+    assert(st.qt_surface_ext_global == 7);
+
+    // Server sends delete_id(3) and delete_id(4) (freed sync callbacks):
+    // proxy swallows BOTH, immediately binds qt_surface_extension with id=3, and reserves id=4.
+    auto make_del = [](uint32_t id) {
+      std::vector<uint8_t> m(12, 0);
+      wr_u32(m.data(), 1);
+      wr_u32(m.data() + 4, (12u << 16) | 1u);
+      wr_u32(m.data() + 8, id);
+      return m;
+    };
+    s2c = make_del(3);
+    auto d4 = make_del(4);
+    s2c.insert(s2c.end(), d4.begin(), d4.end());
+    sout.clear();
+    st.synth_c2s.clear();
+    st.process_s2c(s2c, sout);
+    assert(sout.empty());
+    assert(st.qt_surface_ext_id == 3);
+    assert(st.reserved_ids.size() == 1 && st.reserved_ids[0] == 4);
+    assert(st.synth_c2s.size() == 48 && rd_u32(st.synth_c2s.data()) == 2 &&
+           (rd_u32(st.synth_c2s.data() + 4) & 0xffffu) == 0u);
+
+    // Client binds wl_compositor(50) & wl_shell(51), creates surface(60) & shell_surface(61),
+    // calls set_toplevel(61) -> proxy injects get_extended_surface(4, 60) + orientation_mask(4, 1)
+    // AND synthesizes wl_shell_surface.configure(61, 0, 1080, 2400) in synth_s2c!
+    auto c2s = make_bind_req(2, 1, "wl_compositor", 3, 50);
+    auto bsh = make_bind_req(2, 14, "wl_shell", 1, 51);
+    c2s.insert(c2s.end(), bsh.begin(), bsh.end());
+    size_t off = c2s.size();
+    c2s.resize(off + 12 + 16 + 8, 0);
+    wr_u32(c2s.data() + off, 50);
+    wr_u32(c2s.data() + off + 4, (12u << 16) | 0u);
+    wr_u32(c2s.data() + off + 8, 60);
+    wr_u32(c2s.data() + off + 12, 51);
+    wr_u32(c2s.data() + off + 16, (16u << 16) | 0u);
+    wr_u32(c2s.data() + off + 20, 61);
+    wr_u32(c2s.data() + off + 24, 60);
+    wr_u32(c2s.data() + off + 28, 61);
+    wr_u32(c2s.data() + off + 32, (8u << 16) | 3u);  // set_toplevel
+    std::vector<uint8_t> out;
+    st.synth_s2c.clear();
+    st.process_c2s(c2s, out);
+    assert(st.wl_surf_to_ext[60] == 4 && st.ext_surfs.count(4) == 1);
+    assert(st.synth_s2c.size() == 20 && rd_u32(st.synth_s2c.data()) == 61 &&
+           static_cast<int32_t>(rd_u32(st.synth_s2c.data() + 12)) == 1080 &&
+           static_cast<int32_t>(rd_u32(st.synth_s2c.data() + 16)) == 2400);
+
+    // Raise synthesis produces exact 8-byte qt_extended_surface.raise(4)
+    auto rmsg = st.build_raise_for_all_ext();
+    assert(rmsg.size() == 8 && rd_u32(rmsg.data()) == 4 &&
+           rd_u32(rmsg.data() + 4) == ((8u << 16) | 3u));
+
+    // Server sends qt_extended_surface.onscreen_visibility(4, 5), (4, 3), and close(4):
+    // ALL swallowed (never leaked to HWC), callbacks invoked accurately!
+    s2c.assign(12 + 12 + 8, 0);
+    wr_u32(s2c.data(), 4);
+    wr_u32(s2c.data() + 4, (12u << 16) | 0u);
+    wr_u32(s2c.data() + 8, 5u);
+    wr_u32(s2c.data() + 12, 4);
+    wr_u32(s2c.data() + 16, (12u << 16) | 0u);
+    wr_u32(s2c.data() + 20, 3u);
+    wr_u32(s2c.data() + 24, 4);
+    wr_u32(s2c.data() + 28, (8u << 16) | 2u);
+    sout.clear();
+    st.process_s2c(s2c, sout);
+    assert(sout.empty());
+    assert(live_vis.size() == 2 && live_vis[0] == 5 && live_vis[1] == 3 && live_closes == 1);
+
+    // Client destroys wl_surface(60) -> ext_id=4 retires; server delete_id(4) recycles it!
+    c2s.assign(8, 0);
+    wr_u32(c2s.data(), 60);
+    wr_u32(c2s.data() + 4, (8u << 16) | 0u);
+    out.clear();
+    st.process_c2s(c2s, out);
+    assert(st.ext_surfs.empty() && st.retired_ext_surfs.count(4) == 1);
+    s2c = make_del(4);
+    sout.clear();
+    st.process_s2c(s2c, sout);
+    assert(sout.empty() && st.retired_ext_surfs.empty() && st.reserved_ids.size() == 1 &&
+           st.reserved_ids[0] == 4);
+  }
+
   std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok|"
-               "live_cover_cfg=ok|visual_freeze=ok\n";
+               "live_cover_cfg=ok|visual_freeze=ok|qt_ext_raise=ok\n";
   return 0;
 }

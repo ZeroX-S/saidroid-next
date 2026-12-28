@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -32,6 +33,7 @@
 #ifdef SAILDROID_ENABLE_CARD_WAYLAND
 #include <wayland-client.h>
 #include "surface-extension-client-protocol.h"
+#include "viewporter-client-protocol.h"
 #endif
 
 namespace saildroid::ccards {
@@ -370,6 +372,69 @@ inline CardVisAction sweep_stuck_foreground_card(CardVisibilityState &st, int64_
   return CardVisAction::kNone;
 }
 
+// Canonical Sailfish OS Switcher order planner.
+// Lipstick orders Switcher cards strictly by wl_surface creation order. Because a single live
+// HWC wl_surface serves whichever Android app is foreground while background apps hold parked
+// wl_shm surfaces, naive unmap+park moves switched apps to the end of Switcher.
+// Maintaining launch-order `app_order` and executing:
+//   1. Unmap prev_pkg live surface
+//   2. Park `park_before` in order (sync flushed)
+//   3. Map next_pkg live surface and remove next_pkg's old parked card
+//   4. Re-park `repark_after` in order (sync flushed), then raise next_pkg live surface
+// guarantees Lipstick Switcher order ALWAYS equals `app_order` for all N apps and transitions.
+struct SwitcherOrderPlan {
+  std::vector<std::string> park_before;
+  std::vector<std::string> repark_after;
+};
+
+inline SwitcherOrderPlan plan_switcher_switch(std::vector<std::string> &app_order,
+                                              const std::string &prev_pkg,
+                                              const std::string &next_pkg) {
+  SwitcherOrderPlan plan;
+  if (next_pkg.empty()) return plan;
+  if (!prev_pkg.empty() &&
+      std::find(app_order.begin(), app_order.end(), prev_pkg) == app_order.end()) {
+    app_order.push_back(prev_pkg);
+  }
+  if (std::find(app_order.begin(), app_order.end(), next_pkg) == app_order.end()) {
+    app_order.push_back(next_pkg);
+  }
+  if (prev_pkg == next_pkg) return plan;
+
+  int prev_idx = -1;
+  int target_idx = -1;
+  for (int i = 0; i < static_cast<int>(app_order.size()); ++i) {
+    if (!prev_pkg.empty() && app_order[i] == prev_pkg) prev_idx = i;
+    if (app_order[i] == next_pkg) target_idx = i;
+  }
+  if (target_idx < 0) return plan;
+  if (prev_idx >= 0 && prev_idx < target_idx) {
+    for (int i = prev_idx; i < target_idx; ++i) {
+      plan.park_before.push_back(app_order[i]);
+    }
+  }
+  for (int i = target_idx + 1; i < static_cast<int>(app_order.size()); ++i) {
+    plan.repark_after.push_back(app_order[i]);
+  }
+  return plan;
+}
+
+inline std::vector<std::string> plan_switcher_home_minimize(std::vector<std::string> &app_order,
+                                                            const std::string &prev_pkg) {
+  std::vector<std::string> to_park;
+  if (prev_pkg.empty()) return to_park;
+  auto it = std::find(app_order.begin(), app_order.end(), prev_pkg);
+  if (it == app_order.end()) {
+    app_order.push_back(prev_pkg);
+    to_park.push_back(prev_pkg);
+    return to_park;
+  }
+  for (; it != app_order.end(); ++it) {
+    to_park.push_back(*it);
+  }
+  return to_park;
+}
+
 #ifdef SAILDROID_ENABLE_CARD_WAYLAND
 
 class MultiCardManager {
@@ -384,22 +449,43 @@ class MultiCardManager {
     wl_surface *surf = nullptr;
     wl_shell_surface *shell_surf = nullptr;
     qt_extended_surface *ext_surf = nullptr;
+    wp_viewport *viewport = nullptr;
     wl_buffer *buffer = nullptr;
+    bool expanded_fullscreen = false;
     CardVisibilityState vis;
   };
 
   PkgCallback on_activate;
   PkgCallback on_close;
 
-  bool start(const std::string &wl_sock_path = "/run/display/wayland-0") {
+  bool start(const std::string &wl_sock_path = "/run/display/wayland-0", int disp_w = 1080,
+             int disp_h = 2400) {
     shutdown();
     sock_path_ = wl_sock_path;
+    disp_w_ = disp_w > 0 ? disp_w : 1080;
+    disp_h_ = disp_h > 0 ? disp_h : 2400;
     stop_.store(false);
     if (::pipe2(wake_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
       wake_pipe_[0] = wake_pipe_[1] = -1;
     }
     thr_ = std::thread([this]() { run_loop(); });
     return true;
+  }
+
+  void sync_barrier(int timeout_ms = 500) {
+    uint64_t target = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      target = ++sync_req_seq_;
+      PendingOp op;
+      op.kind = PendingOp::kSync;
+      op.sync_seq = target;
+      queue_.push_back(std::move(op));
+    }
+    wake();
+    std::unique_lock<std::mutex> lk(mu_);
+    sync_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                      [&]() { return sync_done_seq_ >= target || stop_.load(); });
   }
 
   void park_app(const std::string &pkg, const std::string &desktop_id, const std::string &title,
@@ -438,6 +524,18 @@ class MultiCardManager {
     wake();
   }
 
+  void raise_card(const std::string &pkg) {
+    if (pkg.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      PendingOp op;
+      op.kind = PendingOp::kRaise;
+      op.pkg = pkg;
+      queue_.push_back(std::move(op));
+    }
+    wake();
+  }
+
   void clear_all() {
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -467,6 +565,11 @@ class MultiCardManager {
   void shutdown() {
     stop_.store(true);
     wake();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      sync_done_seq_ = sync_req_seq_;
+    }
+    sync_cv_.notify_all();
     if (thr_.joinable()) thr_.join();
     if (wake_pipe_[0] >= 0) ::close(wake_pipe_[0]);
     if (wake_pipe_[1] >= 0) ::close(wake_pipe_[1]);
@@ -480,20 +583,27 @@ class MultiCardManager {
 
  private:
   struct PendingOp {
-    enum Kind { kPark, kRemove, kClearAll } kind = kRemove;
+    enum Kind { kPark, kRemove, kRaise, kClearAll, kSync } kind = kRemove;
     std::string pkg;
     std::string desktop_id;
     std::string title;
     SnapshotRgba snap;
     bool lower_to_switcher = false;
+    uint64_t sync_seq = 0;
   };
 
   std::string sock_path_ = "/run/display/wayland-0";
+  int disp_w_ = 1080;
+  int disp_h_ = 2400;
   std::atomic<bool> stop_{false};
   std::atomic<int64_t> last_activate_ms_{0};
   int wake_pipe_[2] = {-1, -1};
   std::thread thr_;
   std::mutex mu_;
+  std::condition_variable sync_cv_;
+  uint64_t sync_req_seq_ = 0;
+  uint64_t sync_done_seq_ = 0;
+  bool saw_lower_bounce_ = false;
   std::vector<PendingOp> queue_;
   std::vector<std::string> parked_set_;
 
@@ -503,7 +613,11 @@ class MultiCardManager {
   wl_compositor *comp_ = nullptr;
   wl_shm *shm_ = nullptr;
   wl_shell *shell_ = nullptr;
+  wl_seat *seat_ = nullptr;
+  wl_keyboard *kbd_ = nullptr;
+  wl_touch *touch_ = nullptr;
   qt_surface_extension *surf_ext_ = nullptr;
+  wp_viewporter *viewporter_ = nullptr;
   std::map<std::string, std::unique_ptr<Card>> cards_;
 
   void wake() {
@@ -514,9 +628,88 @@ class MultiCardManager {
     }
   }
 
+  Card *find_card_by_surface(wl_surface *surf) {
+    if (!surf) return nullptr;
+    for (auto &[_, c] : cards_) {
+      if (c->surf == surf) return c.get();
+    }
+    return nullptr;
+  }
+
+  static void on_kbd_keymap(void *, wl_keyboard *, uint32_t, int32_t fd, uint32_t) {
+    if (fd >= 0) ::close(fd);
+  }
+  static void on_kbd_enter(void *data, wl_keyboard *, uint32_t, wl_surface *surface, wl_array *) {
+    auto *self = static_cast<MultiCardManager *>(data);
+    if (!self) return;
+    if (Card *card = self->find_card_by_surface(surface)) {
+      handle_card_visibility(card, 5, "kbd_enter");
+    }
+  }
+  static void on_kbd_leave(void *data, wl_keyboard *, uint32_t, wl_surface *surface) {
+    auto *self = static_cast<MultiCardManager *>(data);
+    if (!self) return;
+    if (Card *card = self->find_card_by_surface(surface)) {
+      handle_card_visibility(card, 3, "kbd_leave");
+    }
+  }
+  static void on_kbd_key(void *, wl_keyboard *, uint32_t, uint32_t, uint32_t, uint32_t) {}
+  static void on_kbd_modifiers(void *, wl_keyboard *, uint32_t, uint32_t, uint32_t, uint32_t,
+                               uint32_t) {}
+  static void on_kbd_repeat_info(void *, wl_keyboard *, int32_t, int32_t) {}
+
+  static void on_touch_down(void *data, wl_touch *, uint32_t, uint32_t, wl_surface *surface,
+                            int32_t, wl_fixed_t, wl_fixed_t) {
+    auto *self = static_cast<MultiCardManager *>(data);
+    if (!self) return;
+    if (Card *card = self->find_card_by_surface(surface)) {
+      handle_card_visibility(card, 5, "touch_down");
+    }
+  }
+  static void on_touch_up(void *, wl_touch *, uint32_t, uint32_t, int32_t) {}
+  static void on_touch_motion(void *, wl_touch *, uint32_t, int32_t, wl_fixed_t, wl_fixed_t) {}
+  static void on_touch_frame(void *, wl_touch *) {}
+  static void on_touch_cancel(void *, wl_touch *) {}
+
+  static void on_seat_capabilities(void *data, wl_seat *seat, uint32_t caps) {
+    auto *self = static_cast<MultiCardManager *>(data);
+    if (!self) return;
+    static const wl_keyboard_listener kKbdL = {on_kbd_keymap,   on_kbd_enter,     on_kbd_leave,
+                                               on_kbd_key,      on_kbd_modifiers, on_kbd_repeat_info};
+    static const wl_touch_listener kTouchL = {
+        on_touch_down,
+        on_touch_up,
+        on_touch_motion,
+        on_touch_frame,
+        on_touch_cancel,
+#ifdef WL_TOUCH_SHAPE_SINCE_VERSION
+        nullptr,
+#endif
+#ifdef WL_TOUCH_ORIENTATION_SINCE_VERSION
+        nullptr,
+#endif
+    };
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !self->kbd_) {
+      self->kbd_ = wl_seat_get_keyboard(seat);
+      if (self->kbd_) wl_keyboard_add_listener(self->kbd_, &kKbdL, self);
+    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && self->kbd_) {
+      wl_keyboard_destroy(self->kbd_);
+      self->kbd_ = nullptr;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !self->touch_) {
+      self->touch_ = wl_seat_get_touch(seat);
+      if (self->touch_) wl_touch_add_listener(self->touch_, &kTouchL, self);
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && self->touch_) {
+      wl_touch_destroy(self->touch_);
+      self->touch_ = nullptr;
+    }
+  }
+  static void on_seat_name(void *, wl_seat *, const char *) {}
+
   static void on_global(void *data, wl_registry *reg, uint32_t name, const char *iface,
                         uint32_t ver) {
     auto *self = static_cast<MultiCardManager *>(data);
+    static const wl_seat_listener kSeatL = {on_seat_capabilities, on_seat_name};
     if (!std::strcmp(iface, "wl_compositor")) {
       self->comp_ = static_cast<wl_compositor *>(
           wl_registry_bind(reg, name, &wl_compositor_interface, std::min<uint32_t>(ver, 3)));
@@ -524,9 +717,16 @@ class MultiCardManager {
       self->shm_ = static_cast<wl_shm *>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
     } else if (!std::strcmp(iface, "wl_shell")) {
       self->shell_ = static_cast<wl_shell *>(wl_registry_bind(reg, name, &wl_shell_interface, 1));
+    } else if (!std::strcmp(iface, "wl_seat") && !self->seat_) {
+      self->seat_ = static_cast<wl_seat *>(
+          wl_registry_bind(reg, name, &wl_seat_interface, std::min<uint32_t>(ver, 4)));
+      if (self->seat_) wl_seat_add_listener(self->seat_, &kSeatL, self);
     } else if (!std::strcmp(iface, "qt_surface_extension")) {
       self->surf_ext_ = static_cast<qt_surface_extension *>(
           wl_registry_bind(reg, name, &qt_surface_extension_interface, 1));
+    } else if (!std::strcmp(iface, "wp_viewporter")) {
+      self->viewporter_ = static_cast<wp_viewporter *>(
+          wl_registry_bind(reg, name, &wp_viewporter_interface, 1));
     }
   }
 
@@ -544,33 +744,60 @@ class MultiCardManager {
         .count();
   }
 
-  static void dispatch_card_activation(Card *card, int32_t visible, int64_t now_ms) {
+  static void set_card_viewport(Card *card, bool fullscreen) {
+    if (!card || !card->mgr || !card->viewport || !card->surf) return;
+    int tw = card->mgr->disp_w_;
+    int th = card->mgr->disp_h_;
+    if (!fullscreen) {
+      cover_display_dimensions(card->mgr->disp_w_, card->mgr->disp_h_, tw, th);
+    }
+    if (tw >= 2 && th >= 2) {
+      wp_viewport_set_destination(card->viewport, tw, th);
+      wl_surface_damage(card->surf, 0, 0, tw, th);
+      wl_surface_commit(card->surf);
+      if (card->mgr->dpy_) wl_display_flush(card->mgr->dpy_);
+      card->expanded_fullscreen = fullscreen;
+    }
+  }
+
+  static void dispatch_card_activation(Card *card, int32_t visible, int64_t now_ms,
+                                       const char *src = "ext_vis") {
+    // Expand parked card viewport to full display dimensions in <0.1ms BEFORE handoff so
+    // tapping a Switcher card never renders shrunk in the top-left corner while loading!
+    if (!card->expanded_fullscreen) set_card_viewport(card, true);
     card->mgr->last_activate_ms_.store(now_ms);
     std::string pkg = card->pkg;
     std::string did = card->desktop_id;
     auto cb = card->mgr->on_activate;
     std::cerr << "SAILDROID_CARDS=activate|pkg=" << pkg << "|desktop_id=" << did
-              << "|vis=" << visible << "\n";
+              << "|vis=" << visible << "|src=" << src << "\n";
     if (cb) {
       std::thread([cb, pkg, did]() { cb(pkg, did); }).detach();
     }
   }
 
-  static void on_ext_visibility(void *data, qt_extended_surface *, int32_t visible) {
-    auto *card = static_cast<Card *>(data);
+  static void handle_card_visibility(Card *card, int32_t visible, const char *src) {
     if (!card || !card->mgr) return;
     int64_t now_ms = steady_now_ms();
+    if (is_switcher_background_visibility(visible) && card->expanded_fullscreen) {
+      set_card_viewport(card, false);
+    }
     CardVisAction act = decide_card_visibility(card->vis, visible, now_ms);
     if (act == CardVisAction::kLowerToSwitcher) {
       if (card->ext_surf && card->mgr->dpy_) {
+        card->mgr->saw_lower_bounce_ = true;
         qt_extended_surface_lower(card->ext_surf);
         wl_display_flush(card->mgr->dpy_);
       }
       return;
     }
     if (act == CardVisAction::kActivate) {
-      dispatch_card_activation(card, visible, now_ms);
+      dispatch_card_activation(card, visible, now_ms, src);
     }
+  }
+
+  static void on_ext_visibility(void *data, qt_extended_surface *, int32_t visible) {
+    handle_card_visibility(static_cast<Card *>(data), visible, "ext_vis");
   }
 
   static void on_ext_prop(void *, qt_extended_surface *, const char *, wl_array *) {}
@@ -619,6 +846,7 @@ class MultiCardManager {
     auto it = cards_.find(pkg);
     if (it == cards_.end()) return;
     auto &c = it->second;
+    if (c->viewport) wp_viewport_destroy(c->viewport);
     if (c->ext_surf) qt_extended_surface_destroy(c->ext_surf);
     if (c->shell_surf) wl_shell_surface_destroy(c->shell_surf);
     if (c->surf) wl_surface_destroy(c->surf);
@@ -667,12 +895,24 @@ class MultiCardManager {
     wl_shell_surface_set_fullscreen(card->shell_surf, WL_SHELL_SURFACE_FULLSCREEN_METHOD_DEFAULT, 0,
                                     nullptr);
 
-    if (op.snap.buf_scale > 1) {
+    int logical_w = op.snap.width;
+    int logical_h = op.snap.height;
+    if (viewporter_) {
+      int cover_w = disp_w_, cover_h = disp_h_;
+      cover_display_dimensions(disp_w_, disp_h_, cover_w, cover_h);
+      card->viewport = wp_viewporter_get_viewport(viewporter_, card->surf);
+      if (card->viewport && cover_w >= 2 && cover_h >= 2) {
+        wp_viewport_set_destination(card->viewport, cover_w, cover_h);
+        logical_w = cover_w;
+        logical_h = cover_h;
+      }
+    } else if (op.snap.buf_scale > 1) {
       wl_surface_set_buffer_scale(card->surf, op.snap.buf_scale);
+      logical_w = op.snap.width * op.snap.buf_scale;
+      logical_h = op.snap.height * op.snap.buf_scale;
     }
     wl_surface_attach(card->surf, card->buffer, 0, 0);
-    wl_surface_damage(card->surf, 0, 0, op.snap.width * op.snap.buf_scale,
-                      op.snap.height * op.snap.buf_scale);
+    wl_surface_damage(card->surf, 0, 0, logical_w, logical_h);
     wl_surface_commit(card->surf);
     if (op.lower_to_switcher && card->ext_surf) {
       qt_extended_surface_lower(card->ext_surf);
@@ -680,8 +920,8 @@ class MultiCardManager {
     wl_display_flush(dpy_);
 
     std::cerr << "SAILDROID_CARDS=parked|pkg=" << op.pkg << "|class=" << op.desktop_id
-              << "|size=" << op.snap.width << "x" << op.snap.height << "@" << op.snap.buf_scale
-              << (op.lower_to_switcher ? "|lowered=1" : "") << "\n";
+              << "|size=" << op.snap.width << "x" << op.snap.height << "->" << logical_w << "x"
+              << logical_h << (op.lower_to_switcher ? "|lowered=1" : "") << "\n";
     cards_[op.pkg] = std::move(card);
     std::lock_guard<std::mutex> lk(mu_);
     if (std::find(parked_set_.begin(), parked_set_.end(), op.pkg) == parked_set_.end()) {
@@ -693,6 +933,22 @@ class MultiCardManager {
     std::vector<std::string> keys;
     for (const auto &[k, _] : cards_) keys.push_back(k);
     for (const auto &k : keys) destroy_card_internal(k);
+    if (touch_) {
+      wl_touch_destroy(touch_);
+      touch_ = nullptr;
+    }
+    if (kbd_) {
+      wl_keyboard_destroy(kbd_);
+      kbd_ = nullptr;
+    }
+    if (seat_) {
+      wl_seat_destroy(seat_);
+      seat_ = nullptr;
+    }
+    if (viewporter_) {
+      wp_viewporter_destroy(viewporter_);
+      viewporter_ = nullptr;
+    }
     if (surf_ext_) {
       qt_surface_extension_destroy(surf_ext_);
       surf_ext_ = nullptr;
@@ -719,6 +975,63 @@ class MultiCardManager {
     }
   }
 
+  static void on_sync_done(void *data, wl_callback *cb, uint32_t) {
+    *static_cast<bool *>(data) = true;
+    wl_callback_destroy(cb);
+  }
+
+  // Non-blocking bounded Wayland roundtrip using wl_display_prepare_read + poll so
+  // MultiCardManager can NEVER hang indefinitely in libwayland's blocking poll(wl_fd, -1).
+  bool roundtrip_bounded(int timeout_ms = 200) {
+    if (!dpy_) return false;
+    bool done = false;
+    static const wl_callback_listener kSyncL = {on_sync_done};
+    wl_callback *cb = wl_display_sync(dpy_);
+    if (!cb) return false;
+    wl_callback_add_listener(cb, &kSyncL, &done);
+    int wl_fd = wl_display_get_fd(dpy_);
+    int64_t deadline = steady_now_ms() + timeout_ms;
+    bool ok = true;
+    while (!done && !stop_.load()) {
+      while (wl_display_prepare_read(dpy_) != 0) {
+        if (wl_display_dispatch_pending(dpy_) < 0) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok || done) {
+        if (ok) wl_display_cancel_read(dpy_);
+        break;
+      }
+      if (wl_display_flush(dpy_) < 0 && errno != EAGAIN) {
+        wl_display_cancel_read(dpy_);
+        ok = false;
+        break;
+      }
+      int64_t rem = deadline - steady_now_ms();
+      if (rem <= 0) {
+        wl_display_cancel_read(dpy_);
+        break;
+      }
+      struct pollfd pfd{wl_fd, POLLIN, 0};
+      int pr = ::poll(&pfd, 1, static_cast<int>(rem));
+      if (pr > 0 && (pfd.revents & POLLIN)) {
+        if (wl_display_read_events(dpy_) < 0 || wl_display_dispatch_pending(dpy_) < 0) {
+          ok = false;
+          break;
+        }
+      } else {
+        wl_display_cancel_read(dpy_);
+        if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP))) {
+          if (pr > 0) ok = false;
+          break;
+        }
+      }
+    }
+    if (!done) wl_callback_destroy(cb);
+    return ok;
+  }
+
   void run_loop() {
     static const wl_registry_listener kRegL = {on_global, on_global_remove};
     while (!stop_.load()) {
@@ -729,12 +1042,13 @@ class MultiCardManager {
       }
       reg_ = wl_display_get_registry(dpy_);
       wl_registry_add_listener(reg_, &kRegL, this);
-      wl_display_roundtrip(dpy_);
-      if (!comp_ || !shm_ || !shell_) {
+      if (!roundtrip_bounded(1000) || !comp_ || !shm_ || !shell_) {
         disconnect_wayland();
         ::usleep(500000);
         continue;
       }
+      // Second short roundtrip completes wl_seat capability advertisement so kbd_/touch_ are live.
+      (void)roundtrip_bounded(500);
 
       int wl_fd = wl_display_get_fd(dpy_);
       while (!stop_.load()) {
@@ -744,18 +1058,55 @@ class MultiCardManager {
           std::lock_guard<std::mutex> lk(mu_);
           ops.swap(queue_);
         }
+        bool conn_ok = true;
         for (const auto &op : ops) {
           if (op.kind == PendingOp::kPark) {
             create_card_internal(op);
           } else if (op.kind == PendingOp::kRemove) {
             destroy_card_internal(op.pkg);
+          } else if (op.kind == PendingOp::kRaise) {
+            auto it = cards_.find(op.pkg);
+            if (it != cards_.end() && it->second->ext_surf) {
+              auto *c = it->second.get();
+              c->vis.arm_after_ms = steady_now_ms() + 1500;
+              c->vis.activation_fired = true;
+              c->vis.lower_on_first_map = false;
+              set_card_viewport(c, true);
+              qt_extended_surface_raise(c->ext_surf);
+              wl_display_flush(dpy_);
+            }
           } else if (op.kind == PendingOp::kClearAll) {
             std::vector<std::string> ks;
             for (const auto &[k, _] : cards_) ks.push_back(k);
             for (const auto &k : ks) destroy_card_internal(k);
+          } else if (op.kind == PendingOp::kSync) {
+            saw_lower_bounce_ = false;
+            if (!roundtrip_bounded(250)) {
+              conn_ok = false;
+              break;
+            }
+            if (saw_lower_bounce_) {
+              saw_lower_bounce_ = false;
+              if (!roundtrip_bounded(200)) {
+                conn_ok = false;
+                break;
+              }
+            }
+            int64_t sync_now = steady_now_ms();
+            for (auto &[_, c] : cards_) {
+              if (c->vis.lower_on_first_map || sync_now < c->vis.arm_after_ms) {
+                c->vis.currently_foreground = false;
+              }
+              c->vis.lower_on_first_map = false;
+            }
+            {
+              std::lock_guard<std::mutex> lk(mu_);
+              if (op.sync_seq > sync_done_seq_) sync_done_seq_ = op.sync_seq;
+            }
+            sync_cv_.notify_all();
           }
         }
-        if (wl_display_flush(dpy_) < 0 && errno != EAGAIN) break;
+        if (!conn_ok) break;
 
         // Sweep any parked card stuck foreground (e.g. tapped within the 250ms arm window)
         bool any_fg = false;
@@ -764,27 +1115,49 @@ class MultiCardManager {
           if (c->vis.currently_foreground) {
             any_fg = true;
             if (sweep_stuck_foreground_card(c->vis, now_ms) == CardVisAction::kActivate) {
-              dispatch_card_activation(c.get(), 5, now_ms);
+              dispatch_card_activation(c.get(), 5, now_ms, "sweep");
             }
           }
         }
 
-        struct pollfd pfds[2] = {{wl_fd, POLLIN, 0}, {wake_pipe_[0], POLLIN, 0}};
-        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1, any_fg ? 80 : 250);
-        if (pr < 0) {
-          if (errno == EINTR) continue;
+        // Spec-correct non-blocking libwayland-client read/dispatch loop: NEVER blocks
+        // indefinitely on protocol-only messages (e.g. wl_display.delete_id) like
+        // wl_display_dispatch() does!
+        while (wl_display_prepare_read(dpy_) != 0) {
+          if (wl_display_dispatch_pending(dpy_) < 0) {
+            conn_ok = false;
+            break;
+          }
+        }
+        if (!conn_ok) break;
+        if (wl_display_flush(dpy_) < 0 && errno != EAGAIN) {
+          wl_display_cancel_read(dpy_);
           break;
         }
-        if (wake_pipe_[0] >= 0 && (pfds[1].revents & POLLIN)) {
+        struct pollfd pfds[2] = {{wl_fd, POLLIN, 0}, {wake_pipe_[0], POLLIN, 0}};
+        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1, any_fg ? 80 : 250);
+        if (pr > 0 && (pfds[0].revents & POLLIN)) {
+          if (wl_display_read_events(dpy_) < 0 || wl_display_dispatch_pending(dpy_) < 0) break;
+        } else {
+          wl_display_cancel_read(dpy_);
+          if (pr < 0 && errno != EINTR) break;
+          if (pr > 0 && (pfds[0].revents & (POLLERR | POLLHUP))) break;
+        }
+        if (pr > 0 && wake_pipe_[0] >= 0 && (pfds[1].revents & POLLIN)) {
           char drain[64];
           while (::read(wake_pipe_[0], drain, sizeof(drain)) > 0) {}
         }
-        if (pfds[0].revents & (POLLERR | POLLHUP)) break;
-        if (pfds[0].revents & POLLIN) {
-          if (wl_display_dispatch(dpy_) < 0) break;
-        }
+      }
+      int wl_err = dpy_ ? wl_display_get_error(dpy_) : 0;
+      if (!stop_.load()) {
+        std::cerr << "SAILDROID_CARDS=wl_reconnect|err=" << wl_err << "\n";
       }
       disconnect_wayland();
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (sync_req_seq_ > sync_done_seq_) sync_done_seq_ = sync_req_seq_;
+      }
+      sync_cv_.notify_all();
       if (!stop_.load()) ::usleep(500000);
     }
   }

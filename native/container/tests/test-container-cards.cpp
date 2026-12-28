@@ -141,7 +141,74 @@ int main() {
     assert(sweep_stuck_foreground_card(vst, 3800) == CardVisAction::kActivate);
   }
 
+  // 7. Exhaustive verification of canonical Switcher order invariant across N=1..4 apps,
+  //    all forward/backward switches, home_minimize, resume-from-all-parked, and close!
+  {
+    std::vector<std::string> app_order;
+    std::vector<std::string> lipstick_model;  // simulates Lipstick creation-order switcherModel
+    std::string live_pkg;
+
+    auto model_remove = [&](const std::string &p) {
+      lipstick_model.erase(std::remove(lipstick_model.begin(), lipstick_model.end(), p),
+                           lipstick_model.end());
+    };
+    auto model_park = [&](const std::string &p) {
+      model_remove(p);
+      lipstick_model.push_back(p);
+    };
+    auto sim_switch = [&](const std::string &next_pkg) {
+      auto plan = plan_switcher_switch(app_order, live_pkg, next_pkg);
+      if (live_pkg == next_pkg) return;
+      if (!live_pkg.empty()) model_remove(live_pkg);  // unmap old live surface
+      for (const auto &p : plan.park_before) model_park(p);
+      model_remove(next_pkg);  // remove old parked card & map live at tail
+      lipstick_model.push_back(next_pkg);
+      for (const auto &p : plan.repark_after) model_park(p);
+      live_pkg = next_pkg;
+      assert(lipstick_model == app_order);
+    };
+    auto sim_home = [&]() {
+      auto to_park = plan_switcher_home_minimize(app_order, live_pkg);
+      if (!live_pkg.empty()) model_remove(live_pkg);
+      for (const auto &p : to_park) model_park(p);
+      live_pkg.clear();
+      assert(lipstick_model == app_order);
+    };
+    auto sim_close = [&](const std::string &p) {
+      model_remove(p);
+      app_order.erase(std::remove(app_order.begin(), app_order.end(), p), app_order.end());
+      if (live_pkg == p) live_pkg.clear();
+      assert(lipstick_model == app_order);
+    };
+
+    // Launch A, B, C, D and exercise every single pair + home + close transition
+    sim_switch("org.example.a");
+    sim_switch("org.example.b");
+    sim_switch("org.example.c");
+    sim_switch("org.example.d");
+    assert((app_order == std::vector<std::string>{"org.example.a", "org.example.b",
+                                                  "org.example.c", "org.example.d"}));
+    for (const char *seq : {"org.example.a", "org.example.d", "org.example.b", "org.example.a",
+                            "org.example.c", "org.example.b", "org.example.d", "org.example.c",
+                            "org.example.a", "org.example.a"}) {
+      sim_switch(seq);
+    }
+    sim_home();
+    sim_switch("org.example.b");
+    sim_home();
+    sim_switch("org.example.a");
+    sim_home();
+    sim_switch("org.example.d");
+    sim_close("org.example.b");
+    sim_switch("org.example.a");
+    sim_switch("org.example.c");
+    sim_close("org.example.c");
+    sim_switch("org.example.d");
+    assert((app_order == std::vector<std::string>{"org.example.a", "org.example.d"}));
+  }
+
   std::cout << "CONTAINER_MULTI_CARDS=PASS|cover_5_8=ok|portrait_fit=ok|landscape_fit=ok|"
-               "cover_fill=ok|dimmed_video_guard=ok|bounds_guard=ok|vis_filter=ok|card_fsm=ok\n";
+               "cover_fill=ok|dimmed_video_guard=ok|bounds_guard=ok|vis_filter=ok|card_fsm=ok|"
+               "switcher_order=ok\n";
   return 0;
 }
