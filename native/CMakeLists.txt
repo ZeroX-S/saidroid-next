@@ -791,10 +791,10 @@ if(SD_TARGET_ARCH STREQUAL "aarch64")
     OUTPUT_NAME "gralloc.dmaheap"
   )
   target_compile_options(gralloc-dmaheap PRIVATE
-    -O2 -fPIC -Wall -Wextra -Werror=return-type -mno-outline-atomics
+    -O2 -fPIC -fno-stack-protector -fno-builtin -Wall -Wextra -Werror=return-type -mno-outline-atomics
   )
   target_link_options(gralloc-dmaheap PRIVATE
-    -nostdlib -Wl,-soname,gralloc.dmaheap.so -Wl,--hash-style=gnu
+    -nostdlib -Wl,-z,defs -Wl,-soname,gralloc.dmaheap.so -Wl,--hash-style=gnu
   )
 
   # Freestanding Android Bionic EGL/GLES hardware GPU string normalizer shims.
@@ -820,16 +820,16 @@ if(SD_TARGET_ARCH STREQUAL "aarch64")
       "${SD_EGL_STUB_DIR}/stub_empty.c" -o "${SD_EGL_STUB_DIR}/libGLESv2_angle.so"
     COMMAND "${CMAKE_C_COMPILER}" -shared -fPIC -nostdlib -Wl,-soname,libGLESv1_CM_angle.so -Wl,--hash-style=gnu
       "${SD_EGL_STUB_DIR}/stub_empty.c" -o "${SD_EGL_STUB_DIR}/libGLESv1_CM_angle.so"
-    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
-      -DSD_EGL_ROLE_EGL -shared -nostdlib -Wl,-soname,libEGL_gpu.so -Wl,--hash-style=gnu
+    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-stack-protector -fno-builtin -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
+      -DSD_EGL_ROLE_EGL -shared -nostdlib -Wl,-z,defs -Wl,-soname,libEGL_gpu.so -Wl,--hash-style=gnu
       -Wl,--no-as-needed "${CMAKE_CURRENT_SOURCE_DIR}/container/egl-gpu-norm.c"
       "-L${SD_EGL_STUB_DIR}" -lEGL_angle -ldl -o "${SD_OUTPUT_DIR}/libEGL_gpu.so"
-    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
-      -DSD_EGL_ROLE_GLES2 -shared -nostdlib -Wl,-soname,libGLESv2_gpu.so -Wl,--hash-style=gnu
+    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-stack-protector -fno-builtin -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
+      -DSD_EGL_ROLE_GLES2 -shared -nostdlib -Wl,-z,defs -Wl,-soname,libGLESv2_gpu.so -Wl,--hash-style=gnu
       -Wl,--no-as-needed "${CMAKE_CURRENT_SOURCE_DIR}/container/egl-gpu-norm.c"
       "-L${SD_EGL_STUB_DIR}" -lGLESv2_angle -ldl -o "${SD_OUTPUT_DIR}/libGLESv2_gpu.so"
-    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
-      -DSD_EGL_ROLE_GLES1 -shared -nostdlib -Wl,-soname,libGLESv1_CM_gpu.so -Wl,--hash-style=gnu
+    COMMAND "${CMAKE_C_COMPILER}" -O2 -fPIC -fno-stack-protector -fno-builtin -fno-omit-frame-pointer -Wall -Wextra -Werror=return-type -mno-outline-atomics
+      -DSD_EGL_ROLE_GLES1 -shared -nostdlib -Wl,-z,defs -Wl,-soname,libGLESv1_CM_gpu.so -Wl,--hash-style=gnu
       -Wl,--no-as-needed "${CMAKE_CURRENT_SOURCE_DIR}/container/egl-gpu-norm.c"
       "-L${SD_EGL_STUB_DIR}" -lGLESv1_CM_angle -ldl -o "${SD_OUTPUT_DIR}/libGLESv1_CM_gpu.so"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/container/egl-gpu-norm.c"

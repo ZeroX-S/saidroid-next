@@ -39,12 +39,33 @@ namespace saildroid::ccards {
 struct SnapshotRgba {
   int width = 0;
   int height = 0;
-  std::vector<uint32_t> xrgb_pixels;  // 2x downsampled WL_SHM_FORMAT_XRGB8888
-  int buf_scale = 2;
+  std::vector<uint32_t> xrgb_pixels;  // 5:8 aspect-fit WL_SHM_FORMAT_XRGB8888 cover
+  int buf_scale = 1;
 };
 
+// Compute Sailfish OS Switcher Cover buffer dimensions (~5:8 portrait aspect ratio),
+// matching API 28 native/window/sdwindow.c (cover_buffer_dimensions).
+// Lipstick SwitcherItem.qml scales tall surfaces via:
+//   yScale = min(1.0, (windowSize.w/windowSize.h) / (card.w/card.h))
+// Rendering background covers at 5:8 prevents vertical cropping of tall phones.
+inline void cover_buffer_dimensions(int src_w, int src_h, int &out_w, int &out_h) {
+  int base_w = std::min(src_w, src_h);
+  int base_h = std::max(src_w, src_h);
+  int cw = std::max(64, base_w / 2);
+  int ch = std::max(64, base_h / 2);
+  if (static_cast<int64_t>(ch) * 5 > static_cast<int64_t>(cw) * 8) {
+    ch = (cw * 8) / 5;
+  }
+  cw = (cw + 1) & ~1;
+  ch = (ch + 1) & ~1;
+  out_w = cw;
+  out_h = ch;
+}
+
 // Parse Android raw `screencap` (16-byte LE header: w, h, fmt, colorSpace + RGBA8888)
-// and 2x2 box-downsample to XRGB8888 (~2.5 MB for 1080x2400 -> 540x1200 @ scale=2).
+// and aspect-fit render into a 5:8 Sailfish OS Switcher Cover buffer (e.g. 1080x2400 ->
+// 540x864 with centered 389x864 area-averaged content over #101820 dark slate backdrop),
+// showing 100% of the app with zero vertical or horizontal cropping.
 inline bool parse_and_downsample_screencap(const uint8_t *raw, size_t len, SnapshotRgba &out) {
   if (!raw || len < 16) return false;
   uint32_t w = 0, h = 0, fmt = 0;
@@ -56,25 +77,57 @@ inline bool parse_and_downsample_screencap(const uint8_t *raw, size_t len, Snaps
   if (len < need) return false;
 
   const uint8_t *src = raw + 16;
-  int dw = static_cast<int>(w / 2);
-  int dh = static_cast<int>(h / 2);
+  int sw = static_cast<int>(w);
+  int sh = static_cast<int>(h);
+  int dw = 0, dh = 0;
+  cover_buffer_dimensions(sw, sh, dw, dh);
+
   out.width = dw;
   out.height = dh;
-  out.buf_scale = 2;
-  out.xrgb_pixels.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh));
+  out.buf_scale = 1;
+  constexpr uint32_t kCoverBackdrop = 0xff101820u;
+  out.xrgb_pixels.assign(static_cast<size_t>(dw) * static_cast<size_t>(dh), kCoverBackdrop);
 
-  for (int y = 0; y < dh; ++y) {
-    const uint8_t *row0 = src + static_cast<size_t>(y * 2) * w * 4u;
-    const uint8_t *row1 = src + static_cast<size_t>(y * 2 + 1) * w * 4u;
-    uint32_t *dst = out.xrgb_pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(dw);
-    for (int x = 0; x < dw; ++x) {
-      size_t p0 = static_cast<size_t>(x * 2) * 4u;
-      size_t p1 = p0 + 4u;
-      uint32_t r = (uint32_t(row0[p0 + 0]) + row0[p1 + 0] + row1[p0 + 0] + row1[p1 + 0]) >> 2;
-      uint32_t g = (uint32_t(row0[p0 + 1]) + row0[p1 + 1] + row1[p0 + 1] + row1[p1 + 1]) >> 2;
-      uint32_t b = (uint32_t(row0[p0 + 2]) + row0[p1 + 2] + row1[p0 + 2] + row1[p1 + 2]) >> 2;
-      if (fmt == 5) std::swap(r, b);  // BGRA_8888 if ever emitted
-      dst[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+  int fit_w = 0, fit_h = 0;
+  if (static_cast<int64_t>(sw) * dh <= static_cast<int64_t>(dw) * sh) {
+    fit_h = dh;
+    fit_w = static_cast<int>((static_cast<int64_t>(sw) * dh + sh / 2) / sh);
+  } else {
+    fit_w = dw;
+    fit_h = static_cast<int>((static_cast<int64_t>(sh) * dw + sw / 2) / sw);
+  }
+  fit_w = std::clamp(fit_w, 1, dw);
+  fit_h = std::clamp(fit_h, 1, dh);
+  int off_x = (dw - fit_w) / 2;
+  int off_y = (dh - fit_h) / 2;
+  bool swap_rb = (fmt == 5);  // BGRA_8888 if ever emitted
+
+  for (int dy = 0; dy < fit_h; ++dy) {
+    int sy0 = static_cast<int>((static_cast<int64_t>(dy) * sh) / fit_h);
+    int sy1 = static_cast<int>((static_cast<int64_t>(dy + 1) * sh) / fit_h);
+    if (sy1 <= sy0) sy1 = std::min(sh, sy0 + 1);
+    uint32_t *dst =
+        out.xrgb_pixels.data() + static_cast<size_t>(off_y + dy) * static_cast<size_t>(dw) + off_x;
+    for (int dx = 0; dx < fit_w; ++dx) {
+      int sx0 = static_cast<int>((static_cast<int64_t>(dx) * sw) / fit_w);
+      int sx1 = static_cast<int>((static_cast<int64_t>(dx + 1) * sw) / fit_w);
+      if (sx1 <= sx0) sx1 = std::min(sw, sx0 + 1);
+      uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+      for (int sy = sy0; sy < sy1; ++sy) {
+        const uint8_t *row = src + static_cast<size_t>(sy) * static_cast<size_t>(sw) * 4u;
+        for (int sx = sx0; sx < sx1; ++sx) {
+          size_t p = static_cast<size_t>(sx) * 4u;
+          sr += row[p + 0];
+          sg += row[p + 1];
+          sb += row[p + 2];
+          ++cnt;
+        }
+      }
+      uint32_t r = static_cast<uint32_t>((sr + cnt / 2) / cnt);
+      uint32_t g = static_cast<uint32_t>((sg + cnt / 2) / cnt);
+      uint32_t b = static_cast<uint32_t>((sb + cnt / 2) / cnt);
+      if (swap_rb) std::swap(r, b);
+      dst[dx] = 0xff000000u | (r << 16) | (g << 8) | b;
     }
   }
   return true;
@@ -137,11 +190,11 @@ class MultiCardManager {
                 SnapshotRgba snap, bool lower_to_switcher = false) {
     if (pkg.empty() || desktop_id.empty()) return;
     if (snap.width <= 0 || snap.height <= 0 || snap.xrgb_pixels.empty()) {
-      // Fallback dark slate cover if screencap failed
+      // Fallback 5:8 dark slate cover matching API 28 Switcher cover ratio
       snap.width = 540;
-      snap.height = 1200;
-      snap.buf_scale = 2;
-      snap.xrgb_pixels.assign(540u * 1200u, 0xff16181du);
+      snap.height = 864;
+      snap.buf_scale = 1;
+      snap.xrgb_pixels.assign(540u * 864u, 0xff101820u);
     }
     {
       std::lock_guard<std::mutex> lk(mu_);

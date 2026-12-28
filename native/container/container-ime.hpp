@@ -295,6 +295,183 @@ inline void on_maliit_closed(GDBusConnection *, gboolean, GError *, gpointer uda
   if (st->loop) g_main_loop_quit(st->loop);
 }
 
+struct SessionCtrlState {
+  std::atomic<bool> *stop = nullptr;
+  std::mutex fd_mu;
+  int ctrl_fd = -1;
+  GDBusConnection *bus = nullptr;
+  GMainContext *ctx = nullptr;
+  GMainLoop *loop = nullptr;
+
+  void send_line(const Json &ev) {
+    std::string line = encode_host_event(ev);
+    std::lock_guard<std::mutex> lk(fd_mu);
+    if (ctrl_fd < 0) return;
+    size_t off = 0;
+    while (off < line.size()) {
+      ssize_t n = ::send(ctrl_fd, line.data() + off, line.size() - off, MSG_NOSIGNAL);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      off += static_cast<size_t>(n);
+    }
+  }
+};
+
+inline void on_topmost_pid_signal(GDBusConnection *, const gchar *, const gchar *, const gchar *,
+                                  const gchar *, GVariant *params, gpointer udata) {
+  auto *cs = static_cast<SessionCtrlState *>(udata);
+  if (!cs || !params) return;
+  gint32 pid = 0;
+  g_variant_get(params, "(i)", &pid);
+  cs->send_line({{"op", "topmost_pid"}, {"pid", static_cast<int>(pid)}});
+}
+
+inline void on_session_bus_closed(GDBusConnection *, gboolean, GError *, gpointer udata) {
+  auto *cs = static_cast<SessionCtrlState *>(udata);
+  if (cs && cs->loop) g_main_loop_quit(cs->loop);
+}
+
+struct CancelLaunchJob {
+  SessionCtrlState *cs = nullptr;
+  std::string desktop_file;
+};
+
+inline gboolean dispatch_cancel_launch(gpointer data) {
+  auto *job = static_cast<CancelLaunchJob *>(data);
+  if (job->cs && job->cs->bus && !g_dbus_connection_is_closed(job->cs->bus) &&
+      !job->desktop_file.empty()) {
+    g_dbus_connection_call(job->cs->bus, "org.nemomobile.lipstick", "/LauncherModel",
+                           "org.nemomobile.lipstick.LauncherModel", "cancelNotifyLaunching",
+                           g_variant_new("(s)", job->desktop_file.c_str()), nullptr,
+                           G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, maliit_call_done, nullptr);
+  }
+  delete job;
+  return G_SOURCE_REMOVE;
+}
+
+inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
+                                    std::string ctrl_sock_path) {
+  if (ctrl_sock_path.empty()) return;
+  std::string bus_path = "/run/user/" + std::to_string(uid) + "/dbus/user_bus_socket";
+  while (!stop->load()) {
+    int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (cfd < 0) {
+      ::usleep(500000);
+      continue;
+    }
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, ctrl_sock_path.c_str(), sizeof(addr.sun_path) - 1);
+    if (::connect(cfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+      ::close(cfd);
+      ::usleep(300000);
+      continue;
+    }
+
+    GError *err = nullptr;
+    gchar *esc = g_dbus_address_escape_value(bus_path.c_str());
+    std::string baddr = std::string("unix:path=") + (esc ? esc : bus_path);
+    g_free(esc);
+
+    GMainContext *owned = g_main_context_new();
+    g_main_context_push_thread_default(owned);
+    GDBusConnection *bus = g_dbus_connection_new_for_address_sync(
+        baddr.c_str(),
+        static_cast<GDBusConnectionFlags>(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+                                          G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
+        nullptr, nullptr, &err);
+    if (!bus) {
+      if (err) g_error_free(err);
+      g_main_context_pop_thread_default(owned);
+      g_main_context_unref(owned);
+      ::close(cfd);
+      ::usleep(500000);
+      continue;
+    }
+    g_dbus_connection_set_exit_on_close(bus, FALSE);
+
+    SessionCtrlState cs;
+    cs.stop = stop;
+    cs.ctrl_fd = cfd;
+    cs.bus = bus;
+    cs.ctx = owned;
+    cs.loop = g_main_loop_new(owned, FALSE);
+    g_signal_connect(bus, "closed", G_CALLBACK(on_session_bus_closed), &cs);
+
+    guint sub = g_dbus_connection_signal_subscribe(
+        bus, "org.nemomobile.lipstick", "org.nemomobile.compositor",
+        "privateTopmostWindowProcessIdChanged", "/", nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_topmost_pid_signal, &cs, nullptr);
+
+    // Emit initial topmost PID so containerd knows current compositor focus immediately
+    if (GVariant *cur = g_dbus_connection_call_sync(
+            bus, "org.nemomobile.lipstick", "/", "org.nemomobile.compositor",
+            "privateTopmostWindowProcessId", nullptr, G_VARIANT_TYPE("(i)"),
+            G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &err)) {
+      gint32 pid = 0;
+      g_variant_get(cur, "(i)", &pid);
+      g_variant_unref(cur);
+      cs.send_line({{"op", "topmost_pid"}, {"pid", static_cast<int>(pid)}});
+    } else if (err) {
+      g_error_free(err);
+      err = nullptr;
+    }
+
+    // Reader thread for host -> session D-Bus commands (e.g. cancel_launch)
+    std::atomic<bool> reader_done{false};
+    std::thread reader([&cs, &reader_done, cfd]() {
+      std::string buf;
+      char tmp[2048];
+      while (!cs.stop->load() && !reader_done.load()) {
+        struct pollfd pfd{cfd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, 250);
+        if (pr < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        if (pr == 0) continue;
+        ssize_t n = ::read(cfd, tmp, sizeof(tmp));
+        if (n <= 0) break;
+        buf.append(tmp, static_cast<size_t>(n));
+        size_t nl = 0;
+        while ((nl = buf.find('\n')) != std::string::npos) {
+          std::string line = buf.substr(0, nl);
+          buf.erase(0, nl + 1);
+          if (line.empty()) continue;
+          try {
+            Json req = Json::parse(line);
+            if (req.value("op", "") == "cancel_launch") {
+              std::string df = req.value("desktop_file", "");
+              if (!df.empty() && cs.ctx) {
+                g_main_context_invoke(cs.ctx, dispatch_cancel_launch,
+                                      new CancelLaunchJob{&cs, std::move(df)});
+              }
+            }
+          } catch (...) {
+          }
+        }
+      }
+      if (cs.loop) g_main_loop_quit(cs.loop);
+    });
+
+    g_main_loop_run(cs.loop);
+    reader_done.store(true);
+    {
+      std::lock_guard<std::mutex> lk(cs.fd_mu);
+      ::shutdown(cfd, SHUT_RDWR);
+      cs.ctrl_fd = -1;
+    }
+    if (reader.joinable()) reader.join();
+    if (sub) g_dbus_connection_signal_unsubscribe(bus, sub);
+    g_main_loop_unref(cs.loop);
+    g_object_unref(bus);
+    g_main_context_pop_thread_default(owned);
+    g_main_context_unref(owned);
+    ::close(cfd);
+    if (!stop->load()) ::usleep(500000);
+  }
+}
+
 inline void run_maliit_glib_thread(MaliitBridgeState *st, std::string maliit_sock_path) {
   while (!st->stop.load()) {
     GError *err = nullptr;
@@ -353,8 +530,9 @@ inline void run_maliit_glib_thread(MaliitBridgeState *st, std::string maliit_soc
 
 }  // namespace detail
 
-// Entry point for `saildroid-containerd --ime-bridge --sock <path> --uid <uid> --gid <gid>`
-inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid_t gid) {
+// Entry point for `saildroid-containerd --ime-bridge --sock <path> --uid <uid> --gid <gid> [--ctrl-sock <path>]`
+inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid_t gid,
+                                    const std::string &ctrl_sock_path = "") {
   ::signal(SIGPIPE, SIG_IGN);
   // Drop privileges to host_user so Maliit peer D-Bus EXTERNAL auth succeeds cleanly.
   if (::geteuid() == 0 && uid != 0) {
@@ -406,6 +584,10 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
   std::string maliit_sock =
       "/run/user/" + std::to_string(uid) + "/maliit-server/dbus-socket";
   std::thread glib_thr(detail::run_maliit_glib_thread, &g_st, maliit_sock);
+  std::thread ctrl_thr;
+  if (!ctrl_sock_path.empty()) {
+    ctrl_thr = std::thread(detail::run_session_ctrl_thread, &g_st.stop, uid, ctrl_sock_path);
+  }
 
   while (!g_st.stop.load()) {
     struct pollfd pfd{lfd, POLLIN, 0};
@@ -471,6 +653,7 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
     if (g_st.loop) g_main_loop_quit(g_st.loop);
   }
   if (glib_thr.joinable()) glib_thr.join();
+  if (ctrl_thr.joinable()) ctrl_thr.join();
   ::close(lfd);
   ::unlink(sock_path.c_str());
   return 0;
@@ -483,7 +666,8 @@ class ContainerImeBridge {
   pid_t worker_pid = -1;
   std::string sock_path;
 
-  bool start(const std::string &listen_sock_path, uid_t uid, gid_t gid) {
+  bool start(const std::string &listen_sock_path, uid_t uid, gid_t gid,
+             const std::string &ctrl_sock_path = "") {
     shutdown();
     sock_path = listen_sock_path;
     std::error_code ec;
@@ -503,8 +687,14 @@ class ContainerImeBridge {
 
     pid_t pid = ::fork();
     if (pid == 0) {
-      ::execl(self_exe.c_str(), self_exe.c_str(), "--ime-bridge", "--sock", sock_path.c_str(),
-              "--uid", uid_s.c_str(), "--gid", gid_s.c_str(), nullptr);
+      if (!ctrl_sock_path.empty()) {
+        ::execl(self_exe.c_str(), self_exe.c_str(), "--ime-bridge", "--sock", sock_path.c_str(),
+                "--uid", uid_s.c_str(), "--gid", gid_s.c_str(), "--ctrl-sock",
+                ctrl_sock_path.c_str(), nullptr);
+      } else {
+        ::execl(self_exe.c_str(), self_exe.c_str(), "--ime-bridge", "--sock", sock_path.c_str(),
+                "--uid", uid_s.c_str(), "--gid", gid_s.c_str(), nullptr);
+      }
       _exit(127);
     }
     if (pid < 0) return false;

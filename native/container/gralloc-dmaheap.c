@@ -45,6 +45,7 @@
 #define ENOMEM 12
 #define EBADF 9
 #define ENOENT 2
+#define ENOSYS 38
 
 /* Linux <linux/dma-heap.h> & <linux/dma-buf.h> */
 #define DMA_HEAP_IOCTL_ALLOC 0xc0184800UL
@@ -76,6 +77,37 @@ struct sd_timespec {
     long tv_nsec;
 };
 
+#ifdef SD_GRALLOC_TEST_HOST
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static inline long sc1(long n, long a0) {
+    if (n == SYS_close) return close((int)a0);
+    return -ENOSYS;
+}
+static inline long sc2(long n, long a0, long a1) {
+    if (n == SYS_munmap) return munmap((void *)a0, (size_t)a1);
+    if (n == SYS_ftruncate) return ftruncate((int)a0, (off_t)a1);
+    if (n == SYS_memfd_create) return syscall(__NR_memfd_create, (const char *)a0, (unsigned)a1);
+    return -ENOSYS;
+}
+static inline long sc3(long n, long a0, long a1, long a2) {
+    (void)n; (void)a0; (void)a1; (void)a2;
+    return 0; /* ioctl(DMA_BUF_IOCTL_SYNC) no-op in host memfd test */
+}
+static inline long sc4(long n, long a0, long a1, long a2, long a3) {
+    (void)n; (void)a0; (void)a1; (void)a2; (void)a3;
+    return -ENOENT; /* force memfd fallback in host unit test */
+}
+static inline long sc5(long n, long a0, long a1, long a2, long a3, long a4) {
+    (void)n; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    return 0;
+}
+static inline long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+    if (n == SYS_mmap) return (long)mmap((void *)a0, (size_t)a1, (int)a2, (int)a3, (int)a4, (off_t)a5);
+    return -ENOSYS;
+}
+#else
 static inline long sc1(long n, long a0) {
     register long x8 __asm__("x8") = n;
     register long x0 __asm__("x0") = a0;
@@ -127,6 +159,7 @@ static inline long sc6(long n, long a0, long a1, long a2, long a3, long a4, long
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
     return x0;
 }
+#endif
 
 static void sd_zero(void *p, size_t n) {
     uint8_t *b = (uint8_t *)p;
@@ -318,7 +351,9 @@ static struct map_entry g_maps[MAX_MAPS];
 
 static inline void spin_lock(volatile int *lk) {
     while (__atomic_exchange_n(lk, 1, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__aarch64__)
         __asm__ volatile("yield");
+#endif
     }
 }
 static inline void spin_unlock(volatile int *lk) {
@@ -362,6 +397,18 @@ static void *ensure_mapped(const sd_handle_t *sh) {
     spin_unlock(&g_map_lock);
     (void)sc2(SYS_munmap, (long)va, (long)sh->size);
     return NULL;
+}
+
+static int is_handle_mapped(buffer_handle_t key) {
+    spin_lock(&g_map_lock);
+    for (int i = 0; i < MAX_MAPS; ++i) {
+        if (g_maps[i].handle == key && g_maps[i].vaddr != NULL) {
+            spin_unlock(&g_map_lock);
+            return 1;
+        }
+    }
+    spin_unlock(&g_map_lock);
+    return 0;
 }
 
 static void unmap_handle(buffer_handle_t key) {
@@ -539,7 +586,9 @@ static int gr_unlock(gralloc_module_t const *mod, buffer_handle_t handle) {
     (void)mod;
     if (!validate_handle(handle)) return -EINVAL;
     const sd_handle_t *sh = (const sd_handle_t *)handle;
-    sync_dmabuf(sh->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
+    if (is_handle_mapped(handle)) {
+        sync_dmabuf(sh->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
+    }
     return 0;
 }
 
@@ -564,36 +613,55 @@ static int gr_lock_ycbcr(gralloc_module_t const *mod, buffer_handle_t handle, in
         return -EINVAL;
     }
 
-    void *va = ensure_mapped(sh);
-    if (!va) return -ENOMEM;
-    uint64_t sf = DMA_BUF_SYNC_START |
-                  ((usage & GRALLOC_USAGE_SW_WRITE_MASK) ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ);
-    sync_dmabuf(sh->fd, sf);
-
     sd_zero(ycbcr, sizeof(*ycbcr));
-    uint8_t *base = (uint8_t *)va;
-    size_t ah = align_up((size_t)sh->height, 16U);
     size_t ys = (size_t)sh->y_stride;
     size_t cs = (size_t)sh->c_stride;
+    /* HAL_PIXEL_FORMAT_YV12 & YCrCb_420_SP (NV21) specify y_size = y_stride * height
+     * (exact height, not 16-aligned) so callers using gr_lock() (e.g. MediaCodec
+     * SoftwareRenderer on 1920x1080) match lock_ycbcr() byte-for-byte. */
+    size_t y_rows = (sh->format == HAL_PIXEL_FORMAT_YV12 ||
+                     sh->format == HAL_PIXEL_FORMAT_YCrCb_420_SP)
+                        ? (size_t)sh->height
+                        : align_up((size_t)sh->height, 16U);
+    size_t cb_off = 0, cr_off = 0, cstep = 2U;
 
-    ycbcr->y = base;
-    ycbcr->ystride = ys;
-    ycbcr->cstride = cs;
     if (sh->format == HAL_PIXEL_FORMAT_YCbCr_420_888) {
         /* NV12 semi-planar */
-        ycbcr->cb = base + ys * ah;
-        ycbcr->cr = base + ys * ah + 1U;
-        ycbcr->chroma_step = 2U;
+        cb_off = ys * y_rows;
+        cr_off = cb_off + 1U;
+        cstep = 2U;
     } else if (sh->format == HAL_PIXEL_FORMAT_YCrCb_420_SP) {
         /* NV21 semi-planar */
-        ycbcr->cr = base + ys * ah;
-        ycbcr->cb = base + ys * ah + 1U;
-        ycbcr->chroma_step = 2U;
+        cr_off = ys * y_rows;
+        cb_off = cr_off + 1U;
+        cstep = 2U;
     } else {
-        /* YV12 planar */
-        ycbcr->cr = base + ys * ah;
-        ycbcr->cb = base + ys * ah + cs * (ah / 2U);
-        ycbcr->chroma_step = 1U;
+        /* YV12 planar (Y -> V/Cr -> U/Cb) */
+        cr_off = ys * y_rows;
+        cb_off = cr_off + cs * (y_rows / 2U);
+        cstep = 1U;
+    }
+
+    ycbcr->ystride = ys;
+    ycbcr->cstride = cs;
+    ycbcr->chroma_step = cstep;
+
+    if ((usage & (GRALLOC_USAGE_SW_READ_MASK | GRALLOC_USAGE_SW_WRITE_MASK)) != 0) {
+        void *va = ensure_mapped(sh);
+        if (!va) return -ENOMEM;
+        uint64_t sf = DMA_BUF_SYNC_START |
+                      ((usage & GRALLOC_USAGE_SW_WRITE_MASK) ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ);
+        sync_dmabuf(sh->fd, sf);
+        uint8_t *base = (uint8_t *)va;
+        ycbcr->y = base;
+        ycbcr->cb = base + cb_off;
+        ycbcr->cr = base + cr_off;
+    } else {
+        /* Offset-query mode (usage == 0, e.g. Mesa u_gralloc_fallback):
+         * return relative byte offsets from start of the DMA-BUF without mmap. */
+        ycbcr->y = (void *)(uintptr_t)0;
+        ycbcr->cb = (void *)(uintptr_t)cb_off;
+        ycbcr->cr = (void *)(uintptr_t)cr_off;
     }
     return 0;
 }

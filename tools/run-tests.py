@@ -374,6 +374,12 @@ def main() -> None:
                 'gcc -std=c11 -O2 -Wall -Wextra -Werror -o "$tmp/test-eglnorm" '
                 'native/container/tests/test-egl-gpu-norm.c && "$tmp/test-eglnorm"',
             ]),
+            ('container-gralloc-ycbcr', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'gcc -std=c11 -O2 -Wall -Wextra -Werror -o "$tmp/test-gralloc" '
+                'native/container/tests/test-gralloc-dmaheap.c && "$tmp/test-gralloc"',
+            ]),
             ('fs-sandbox-policy', fs_sandbox_cmd),
             ('codec-reliability', [sys.executable, 'native/media/codec-host/tests/check-codec-reliability.py']),
             ('mediacodec-contract', [sys.executable, 'native/media/codec-host/tests/check-mediacodec-contract.py']),

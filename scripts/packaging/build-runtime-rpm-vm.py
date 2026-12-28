@@ -73,7 +73,7 @@ if api == 28:
     subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'api28/prepare-core-linker.py'),
                     '--root', str(root), '--release-id', a.release_id, '--check'], check=True)
 required_apks = {'share/manager.apk', 'system/framework/framework-res.apk'}
-optional_apks = {'share/saildroid-ime.apk'}
+optional_apks = {'share/saildroid-ime.apk', 'share/saildroid-nonav.apk'}
 actual_apks = {s for s in expected['files'] if s.endswith('.apk')}
 assert required_apks.issubset(actual_apks) and actual_apks.issubset(required_apks | optional_apks)
 assert not any(s.startswith(('data/', 'apps/', 'home/')) for s in expected['files'])
