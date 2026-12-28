@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -77,6 +78,26 @@ inline std::vector<uint8_t> build_wl_shell_fullscreen_msg(uint32_t shell_surf_id
   wr_u32(out.data() + 8, 0u);
   wr_u32(out.data() + 12, 0u);
   wr_u32(out.data() + 16, 0u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_shell_configure_msg(uint32_t shell_surf_id, uint32_t edges,
+                                                         int32_t width, int32_t height) {
+  // wl_shell_surface.configure(edges:u32, width:i32, height:i32): server->client opcode 1, 20 bytes
+  std::vector<uint8_t> out(20, 0);
+  wr_u32(out.data(), shell_surf_id);
+  wr_u32(out.data() + 4, (20u << 16) | 1u);
+  wr_u32(out.data() + 8, edges);
+  wr_u32(out.data() + 12, static_cast<uint32_t>(width));
+  wr_u32(out.data() + 16, static_cast<uint32_t>(height));
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_buffer_release_msg(uint32_t buffer_id) {
+  // wl_buffer.release(): server->client opcode 0, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), buffer_id);
+  wr_u32(out.data() + 4, (8u << 16) | 0u);
   return out;
 }
 
@@ -204,6 +225,8 @@ inline std::string lookup_desktop_id_for_package(const std::string &pkg,
 
 struct WireState {
   uint32_t registry_id = 0;
+  uint32_t wl_compositor_global = 0;
+  uint32_t wl_compositor_id = 0;
   uint32_t xdg_wm_base_global = 0;
   uint32_t xdg_wm_base_id = 0;
   uint32_t wl_shell_global = 0;
@@ -212,6 +235,10 @@ struct WireState {
   uint32_t wl_seat_id = 0;
   bool seen_qt_surface_ext = false;
   bool prefer_wl_shell = false;
+  bool freeze_visuals = false;
+  int32_t shell_override_w = 0;
+  int32_t shell_override_h = 0;
+  std::set<uint32_t> wl_surfaces;
   std::set<uint32_t> xdg_surfaces;
   std::map<uint32_t, uint32_t> xdg_surf_to_wl_surf;
   std::set<uint32_t> xdg_toplevels;
@@ -223,6 +250,8 @@ struct WireState {
   std::set<uint32_t> wl_keyboards;
   std::set<uint32_t> wl_touches;
   std::string last_focused_pkg;
+  // Synthetic server->client events generated while processing c2s (e.g. wl_buffer.release)
+  std::vector<uint8_t> synth_s2c;
 
   // Map Android package name or window title -> SailDroid desktop ID
   std::function<std::string(const std::string &)> resolve_app_id;
@@ -230,7 +259,58 @@ struct WireState {
   std::function<DesktopMatch(const std::string &)> resolve_entry;
   // Callback when Lipstick sends focus (wl_keyboard.enter / wl_touch.down) to a surface
   std::function<void(const std::string &)> on_surface_focus;
+  // Callbacks when live shell surface maps or unmaps (destroys / detaches null buffer)
+  std::function<void()> on_live_map;
+  std::function<void()> on_live_unmap;
   std::function<void(const std::string &)> log_event;
+
+  bool is_shell_backed_surface(uint32_t wl_surf_id) const {
+    for (const auto &[ss, ws] : wl_shell_to_wl_surf) {
+      if (ws == wl_surf_id) return true;
+    }
+    for (const auto &[xs, ws] : xdg_surf_to_wl_surf) {
+      if (ws == wl_surf_id) return true;
+    }
+    return false;
+  }
+
+  void erase_shell_mappings_for_surface(uint32_t wl_surf_id) {
+    for (auto it = wl_shell_to_wl_surf.begin(); it != wl_shell_to_wl_surf.end();) {
+      if (it->second == wl_surf_id) {
+        wl_shell_surfaces.erase(it->first);
+        wl_shell_class_sent.erase(it->first);
+        it = wl_shell_to_wl_surf.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = xdg_surf_to_wl_surf.begin(); it != xdg_surf_to_wl_surf.end();) {
+      if (it->second == wl_surf_id) {
+        xdg_surfaces.erase(it->first);
+        it = xdg_surf_to_wl_surf.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = xdg_tl_to_wl_surf.begin(); it != xdg_tl_to_wl_surf.end();) {
+      if (it->second == wl_surf_id) {
+        xdg_toplevels.erase(it->first);
+        it = xdg_tl_to_wl_surf.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  std::vector<uint8_t> build_configure_for_all_shells(int32_t w, int32_t h) const {
+    std::vector<uint8_t> out;
+    if (w < 2 || h < 2) return out;
+    for (uint32_t ss_id : wl_shell_surfaces) {
+      auto ev = detail::build_wl_shell_configure_msg(ss_id, 0u, w, h);
+      out.insert(out.end(), ev.begin(), ev.end());
+    }
+    return out;
+  }
 
   std::string strip_prefix(const std::string &raw_id) const {
     if (raw_id.rfind("waydroid.", 0) == 0) return raw_id.substr(9);
@@ -288,8 +368,11 @@ struct WireState {
         if (slen > 0 && 16u + pad + 8u <= sz) {
           std::string iface(reinterpret_cast<const char *>(msg + 16), slen - 1);
           uint32_t new_id = detail::rd_u32(msg + 16u + pad + 4u);
-          if (iface == "xdg_wm_base" ||
-              (xdg_wm_base_global != 0 && gname == xdg_wm_base_global)) {
+          if (iface == "wl_compositor" ||
+              (wl_compositor_global != 0 && gname == wl_compositor_global)) {
+            wl_compositor_id = new_id;
+          } else if (iface == "xdg_wm_base" ||
+                     (xdg_wm_base_global != 0 && gname == xdg_wm_base_global)) {
             xdg_wm_base_id = new_id;
             if (log_event) log_event("bind xdg_wm_base id=" + std::to_string(new_id));
           } else if (iface == "wl_shell" || (wl_shell_global != 0 && gname == wl_shell_global)) {
@@ -299,17 +382,42 @@ struct WireState {
             wl_seat_id = new_id;
           }
         }
+      } else if (wl_compositor_id != 0 && oid == wl_compositor_id && op == 0 && sz >= 12) {
+        wl_surfaces.insert(detail::rd_u32(msg + 8));
+      } else if (wl_surfaces.count(oid)) {
+        if (op == 0 && sz == 8) {
+          // wl_surface.destroy(): always forward; fire instant unmap if shell-backed
+          bool was_shell = is_shell_backed_surface(oid);
+          wl_surfaces.erase(oid);
+          wl_surf_to_pkg.erase(oid);
+          erase_shell_mappings_for_surface(oid);
+          if (was_shell && on_live_unmap) on_live_unmap();
+        } else if (op == 1 && sz >= 20) {
+          // wl_surface.attach(buffer:obj, x:i32, y:i32)
+          uint32_t buf_id = detail::rd_u32(msg + 8);
+          if (buf_id == 0) {
+            if (is_shell_backed_surface(oid) && on_live_unmap) on_live_unmap();
+          } else if (freeze_visuals) {
+            // Retain existing frozen front buffer on Lipstick while releasing the new
+            // buffer back to HWC immediately so SurfaceFlinger never stalls.
+            auto rel = detail::build_wl_buffer_release_msg(buf_id);
+            synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
+            handled = true;
+          }
+        }
       } else if (wl_seat_id != 0 && oid == wl_seat_id && sz >= 12) {
         if (op == 1) wl_keyboards.insert(detail::rd_u32(msg + 8));  // get_keyboard
         else if (op == 2) wl_touches.insert(detail::rd_u32(msg + 8));  // get_touch
       } else if (xdg_wm_base_id != 0 && oid == xdg_wm_base_id && op == 2 && sz >= 16) {
         uint32_t xsurf = detail::rd_u32(msg + 8);
         uint32_t wsurf = detail::rd_u32(msg + 12);
+        wl_surfaces.insert(wsurf);
         xdg_surfaces.insert(xsurf);
         xdg_surf_to_wl_surf[xsurf] = wsurf;
       } else if (wl_shell_id != 0 && oid == wl_shell_id && op == 0 && sz >= 16) {
         uint32_t ssurf = detail::rd_u32(msg + 8);
         uint32_t wsurf = detail::rd_u32(msg + 12);
+        wl_surfaces.insert(wsurf);
         wl_shell_surfaces.insert(ssurf);
         wl_shell_to_wl_surf[ssurf] = wsurf;
       } else if (xdg_surfaces.count(oid)) {
@@ -326,6 +434,7 @@ struct WireState {
           auto fs_msg = detail::build_xdg_fullscreen_msg(tl_id);
           out_buf.insert(out_buf.end(), fs_msg.begin(), fs_msg.end());
           handled = true;
+          if (on_live_map) on_live_map();
           if (log_event) log_event("xdg_toplevel created id=" + std::to_string(tl_id) + " +fullscreen");
         }
       } else if (xdg_toplevels.count(oid)) {
@@ -378,6 +487,7 @@ struct WireState {
           auto fs_msg = detail::build_wl_shell_fullscreen_msg(oid);
           out_buf.insert(out_buf.end(), fs_msg.begin(), fs_msg.end());
           handled = true;
+          if (on_live_map) on_live_map();
           if (log_event) log_event("wl_shell set_toplevel id=" + std::to_string(oid) + " +fullscreen");
         } else if (op == 7 && sz >= 12) {
           auto rew = detail::build_wl_shell_fullscreen_msg(oid);
@@ -462,9 +572,11 @@ struct WireState {
 
       const uint8_t *msg = in_buf.data() + off;
       bool drop = false;
+      bool handled = false;
       if (oid == 1 && op == 1 && sz >= 12) {
         // wl_display.delete_id(id:u32)
         uint32_t del_id = detail::rd_u32(msg + 8);
+        wl_surfaces.erase(del_id);
         xdg_surfaces.erase(del_id);
         xdg_surf_to_wl_surf.erase(del_id);
         xdg_toplevels.erase(del_id);
@@ -480,7 +592,9 @@ struct WireState {
         uint32_t slen = detail::rd_u32(msg + 12);
         if (slen > 0 && 16u + slen <= sz) {
           std::string iface(reinterpret_cast<const char *>(msg + 16), slen - 1);
-          if (iface == "qt_surface_extension") {
+          if (iface == "wl_compositor") {
+            wl_compositor_global = gname;
+          } else if (iface == "qt_surface_extension") {
             seen_qt_surface_ext = true;
           } else if (iface == "wl_shell") {
             wl_shell_global = gname;
@@ -494,6 +608,14 @@ struct WireState {
             }
           }
         }
+      } else if (wl_shell_surfaces.count(oid) && op == 1 && sz == 20 &&
+                 shell_override_w >= 2 && shell_override_h >= 2) {
+        // wl_shell_surface.configure(edges, w, h): enforce active 5:8 Cover size override
+        uint32_t edges = detail::rd_u32(msg + 8);
+        auto rew = detail::build_wl_shell_configure_msg(oid, edges, shell_override_w,
+                                                        shell_override_h);
+        out_buf.insert(out_buf.end(), rew.begin(), rew.end());
+        handled = true;
       } else if (wl_keyboards.count(oid) && op == 1 && sz >= 16) {
         // wl_keyboard.enter(serial:u32, surface:obj, keys:array)
         notify_focus_surface(detail::rd_u32(msg + 12));
@@ -502,7 +624,7 @@ struct WireState {
         notify_focus_surface(detail::rd_u32(msg + 16));
       }
 
-      if (!drop) {
+      if (!drop && !handled) {
         out_buf.insert(out_buf.end(), msg, msg + sz);
       }
       off += sz;
@@ -517,6 +639,11 @@ class WaylandProxy {
  public:
   struct Shared {
     std::atomic<bool> stop{false};
+    std::atomic<bool> freeze_visuals{false};
+    std::atomic<int32_t> cfg_w{0};
+    std::atomic<int32_t> cfg_h{0};
+    std::atomic<bool> cfg_override{false};
+    std::atomic<uint64_t> cfg_seq{0};
     std::string upstream_path = "/run/display/wayland-0";
     std::string host_user = "defaultuser";
     bool prefer_wl_shell = true;
@@ -524,6 +651,19 @@ class WaylandProxy {
     std::map<std::string, DesktopMatch> key_cache;
     DesktopMatch last_match;
     std::function<void(const std::string &)> on_surface_focus;
+    std::function<void()> on_live_map;
+    std::function<void()> on_live_unmap;
+    std::mutex wake_mu;
+    std::vector<int> wake_fds;
+
+    void notify_clients() {
+      std::lock_guard<std::mutex> lk(wake_mu);
+      char b = 1;
+      for (int fd : wake_fds) {
+        ssize_t wn = ::write(fd, &b, 1);
+        (void)wn;
+      }
+    }
 
     void set_desktop_id(const std::string &pkg, const std::string &desktop_id) {
       DesktopMatch m = lookup_desktop_entry(pkg, host_user);
@@ -570,6 +710,31 @@ class WaylandProxy {
   void set_focus_callback(std::function<void(const std::string &)> cb) {
     std::lock_guard<std::mutex> lk(shared->map_mu);
     shared->on_surface_focus = std::move(cb);
+  }
+
+  void set_map_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_live_map = std::move(cb);
+  }
+
+  void set_unmap_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_live_unmap = std::move(cb);
+  }
+
+  void set_freeze_visuals(bool freeze) {
+    shared->freeze_visuals.store(freeze);
+    shared->notify_clients();
+  }
+
+  // Trigger live dynamic resolution change on Waydroid HWC via wl_shell_surface.configure
+  // (invoking HWC do_hotplug -> SurfaceFlinger resize in-place with zero window recreation).
+  void request_shell_configure(int32_t w, int32_t h, bool persist_override) {
+    shared->cfg_w.store(w);
+    shared->cfg_h.store(h);
+    shared->cfg_override.store(persist_override);
+    shared->cfg_seq.fetch_add(1);
+    shared->notify_clients();
   }
 
   bool start(const std::string &listen_sock_path, const std::string &host_wl_sock,
@@ -659,6 +824,11 @@ class WaylandProxy {
 
     WireState st;
     st.prefer_wl_shell = shared->prefer_wl_shell;
+    st.freeze_visuals = shared->freeze_visuals.load();
+    if (shared->cfg_override.load()) {
+      st.shell_override_w = shared->cfg_w.load();
+      st.shell_override_h = shared->cfg_h.load();
+    }
     st.resolve_entry = [shared](const std::string &k) { return shared->resolve_entry(k); };
     st.on_surface_focus = [shared](const std::string &pkg) {
       std::function<void(const std::string &)> cb;
@@ -668,29 +838,90 @@ class WaylandProxy {
       }
       if (cb) cb(pkg);
     };
+    st.on_live_map = [shared]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_live_map;
+      }
+      if (cb) cb();
+    };
+    st.on_live_unmap = [shared]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_live_unmap;
+      }
+      if (cb) cb();
+    };
     st.log_event = [](const std::string &msg) {
       std::cerr << "SAILDROID_WLPROXY=" << msg << "\n";
     };
 
+    int wpipe[2] = {-1, -1};
+    if (::pipe2(wpipe, O_NONBLOCK | O_CLOEXEC) == 0) {
+      std::lock_guard<std::mutex> lk(shared->wake_mu);
+      shared->wake_fds.push_back(wpipe[1]);
+    }
+    uint64_t last_cfg_seq = shared->cfg_seq.load();
+
     std::vector<uint8_t> c2s_in, c2s_out, s2c_in, s2c_out;
-    std::vector<int> c2s_fds, s2c_fds;
+    std::vector<int> c2s_fds, s2c_fds, no_fds;
 
     while (!shared->stop.load()) {
-      struct pollfd pfds[2] = {{cfd, POLLIN, 0}, {sfd, POLLIN, 0}};
-      int pr = ::poll(pfds, 2, 250);
+      st.freeze_visuals = shared->freeze_visuals.load();
+      uint64_t cur_seq = shared->cfg_seq.load();
+      if (cur_seq != last_cfg_seq) {
+        last_cfg_seq = cur_seq;
+        int32_t tw = shared->cfg_w.load();
+        int32_t th = shared->cfg_h.load();
+        bool ov = shared->cfg_override.load();
+        st.shell_override_w = ov ? tw : 0;
+        st.shell_override_h = ov ? th : 0;
+        if (tw >= 2 && th >= 2 && !st.wl_shell_surfaces.empty()) {
+          auto cfg_ev = st.build_configure_for_all_shells(tw, th);
+          if (!cfg_ev.empty()) {
+            if (st.log_event) {
+              st.log_event("shell_configure " + std::to_string(tw) + "x" + std::to_string(th) +
+                           " override=" + (ov ? "1" : "0") +
+                           " shells=" + std::to_string(st.wl_shell_surfaces.size()));
+            }
+            if (!detail::send_all_with_fds(cfd, cfg_ev.data(), cfg_ev.size(), no_fds)) break;
+          }
+        }
+      }
+
+      struct pollfd pfds[3] = {
+          {cfd, POLLIN, 0},
+          {sfd, POLLIN, 0},
+          {wpipe[0], POLLIN, 0},
+      };
+      int pr = ::poll(pfds, wpipe[0] >= 0 ? 3 : 2, 250);
       if (pr < 0) {
         if (errno == EINTR) continue;
         break;
       }
       if (pr == 0) continue;
 
+      if (wpipe[0] >= 0 && (pfds[2].revents & POLLIN)) {
+        char drain[64];
+        while (::read(wpipe[0], drain, sizeof(drain)) > 0) {}
+      }
+
+      st.freeze_visuals = shared->freeze_visuals.load();
       if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
         ssize_t n = detail::recv_with_fds(cfd, c2s_in, c2s_fds);
         if (n <= 0) break;
         c2s_out.clear();
+        st.synth_s2c.clear();
         st.process_c2s(c2s_in, c2s_out);
         if (!c2s_out.empty()) {
           if (!detail::send_all_with_fds(sfd, c2s_out.data(), c2s_out.size(), c2s_fds)) break;
+        }
+        if (!st.synth_s2c.empty()) {
+          if (!detail::send_all_with_fds(cfd, st.synth_s2c.data(), st.synth_s2c.size(), no_fds)) {
+            break;
+          }
         }
       }
       if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -704,6 +935,16 @@ class WaylandProxy {
       }
     }
 
+    if (!st.wl_shell_surfaces.empty() || !st.xdg_surfaces.empty()) {
+      if (st.on_live_unmap) st.on_live_unmap();
+    }
+    if (wpipe[1] >= 0) {
+      std::lock_guard<std::mutex> lk(shared->wake_mu);
+      auto &wf = shared->wake_fds;
+      wf.erase(std::remove(wf.begin(), wf.end(), wpipe[1]), wf.end());
+      ::close(wpipe[1]);
+    }
+    if (wpipe[0] >= 0) ::close(wpipe[0]);
     for (int f : c2s_fds) ::close(f);
     for (int f : s2c_fds) ::close(f);
     ::close(sfd);

@@ -185,6 +185,74 @@ int main() {
            focused[1] == "org.example.beta");
   }
 
-  std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok\n";
+  // --- Case 3: Visual freeze (attach drop + wl_buffer.release), live shell configure & unmap ---
+  {
+    WireState st;
+    st.registry_id = 2;
+    int map_cnt = 0, unmap_cnt = 0;
+    st.on_live_map = [&]() { ++map_cnt; };
+    st.on_live_unmap = [&]() { ++unmap_cnt; };
+
+    // Bind wl_compositor(id=50) and wl_shell(id=51)
+    auto c2s = make_bind_req(2, 1, "wl_compositor", 3, 50);
+    auto bsh = make_bind_req(2, 14, "wl_shell", 1, 51);
+    c2s.insert(c2s.end(), bsh.begin(), bsh.end());
+    // wl_compositor.create_surface(60), wl_shell.get_shell_surface(61, 60), set_toplevel(61)
+    size_t off = c2s.size();
+    c2s.resize(off + 12 + 16 + 8, 0);
+    wr_u32(c2s.data() + off, 50);
+    wr_u32(c2s.data() + off + 4, (12u << 16) | 0u);
+    wr_u32(c2s.data() + off + 8, 60);
+    wr_u32(c2s.data() + off + 12, 51);
+    wr_u32(c2s.data() + off + 16, (16u << 16) | 0u);
+    wr_u32(c2s.data() + off + 20, 61);
+    wr_u32(c2s.data() + off + 24, 60);
+    wr_u32(c2s.data() + off + 28, 61);
+    wr_u32(c2s.data() + off + 32, (8u << 16) | 3u);
+    std::vector<uint8_t> out;
+    st.process_c2s(c2s, out);
+    assert(st.wl_surfaces.count(60) == 1 && st.wl_shell_surfaces.count(61) == 1 && map_cnt == 1);
+
+    // Live 5:8 Cover configure injection + server configure override
+    auto cfg = st.build_configure_for_all_shells(1080, 1728);
+    assert(cfg.size() == 20 && rd_u32(cfg.data()) == 61 && (rd_u32(cfg.data() + 4) & 0xffffu) == 1u &&
+           static_cast<int32_t>(rd_u32(cfg.data() + 12)) == 1080 &&
+           static_cast<int32_t>(rd_u32(cfg.data() + 16)) == 1728);
+    st.shell_override_w = 1080;
+    st.shell_override_h = 1728;
+    auto srv_cfg = build_wl_shell_configure_msg(61, 0, 1080, 2400);
+    std::vector<uint8_t> sout;
+    st.process_s2c(srv_cfg, sout);
+    assert(sout.size() == 20 && static_cast<int32_t>(rd_u32(sout.data() + 16)) == 1728);
+
+    // Visual freeze: attach(buf=99) dropped + wl_buffer.release(99) synthesized; commit forwarded
+    st.freeze_visuals = true;
+    c2s.assign(20 + 8, 0);
+    wr_u32(c2s.data(), 60);
+    wr_u32(c2s.data() + 4, (20u << 16) | 1u);  // attach(buf=99)
+    wr_u32(c2s.data() + 8, 99);
+    wr_u32(c2s.data() + 20, 60);
+    wr_u32(c2s.data() + 24, (8u << 16) | 6u);  // commit
+    out.clear();
+    st.synth_s2c.clear();
+    st.process_c2s(c2s, out);
+    assert(out.size() == 8 && rd_u32(out.data()) == 60 && (rd_u32(out.data() + 4) & 0xffffu) == 6u);
+    assert(st.synth_s2c.size() == 8 && rd_u32(st.synth_s2c.data()) == 99 &&
+           (rd_u32(st.synth_s2c.data() + 4) & 0xffffu) == 0u);
+
+    // Unmap: attach(0) & destroy() ALWAYS forwarded even while frozen, firing on_live_unmap
+    c2s.assign(20 + 8, 0);
+    wr_u32(c2s.data(), 60);
+    wr_u32(c2s.data() + 4, (20u << 16) | 1u);  // attach(0)
+    wr_u32(c2s.data() + 20, 60);
+    wr_u32(c2s.data() + 24, (8u << 16) | 0u);  // destroy
+    out.clear();
+    st.process_c2s(c2s, out);
+    assert(out.size() == 28 && unmap_cnt == 2 && st.wl_surfaces.count(60) == 0 &&
+           st.wl_shell_surfaces.count(61) == 0);
+  }
+
+  std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok|"
+               "live_cover_cfg=ok|visual_freeze=ok\n";
   return 0;
 }

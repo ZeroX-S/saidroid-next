@@ -75,7 +75,24 @@ int main() {
   SnapshotRgba bad;
   assert(!parse_and_downsample_screencap(raw_p.data(), 100, bad));
 
-  // 5. Verify Qt5/Lipstick QWindow::Visibility classification (Hidden=0, Minimized=3 -> background)
+  // 5. Full-bleed 5:8 aspect-fill crop (zero #101820 pillarboxes) + dimmed-video transition detector
+  SnapshotRgba fill_snap;
+  assert(parse_screencap_cover_fill(raw_p.data(), raw_p.size(), fill_snap));
+  assert(fill_snap.width == 64 && fill_snap.height == 102);
+  assert(fill_snap.xrgb_pixels[0] == 0xff2080e0u);
+  assert(fill_snap.xrgb_pixels[63] == 0xff2080e0u);
+  assert(fill_snap.xrgb_pixels[101 * 64 + 63] == 0xff2080e0u);
+
+  // Video brightness check: bright pre-frame vs dimmed black video center (even with bright bars)
+  SnapshotRgba dim_post = fill_snap;
+  for (int y = 18; y < 80; ++y) {
+    for (int x = 0; x < 64; ++x) dim_post.xrgb_pixels[y * 64 + x] = 0xff040404u;
+  }
+  assert(!is_uniform_blank_frame(dim_post));
+  assert(is_dimmed_video_transition(fill_snap, dim_post));
+  assert(!is_dimmed_video_transition(fill_snap, fill_snap));
+
+  // 6. Verify Qt5/Lipstick QWindow::Visibility classification (Hidden=0, Minimized=3 -> background)
   assert(is_switcher_background_visibility(0));
   assert(is_switcher_background_visibility(3));
   assert(!is_switcher_background_visibility(1));
@@ -84,6 +101,6 @@ int main() {
   assert(!is_switcher_background_visibility(5));
 
   std::cout << "CONTAINER_MULTI_CARDS=PASS|cover_5_8=ok|portrait_fit=ok|landscape_fit=ok|"
-               "bounds_guard=ok|vis_filter=ok\n";
+               "cover_fill=ok|dimmed_video_guard=ok|bounds_guard=ok|vis_filter=ok\n";
   return 0;
 }

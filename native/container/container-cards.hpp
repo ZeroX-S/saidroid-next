@@ -133,6 +133,135 @@ inline bool parse_and_downsample_screencap(const uint8_t *raw, size_t len, Snaps
   return true;
 }
 
+// Full-bleed 5:8 aspect-fill Cover crop (zero black sidebars) from any raw Android
+// screencap. If the source is taller than 5:8 (e.g. 1080x2400) and its bottom region
+// below the 5:8 height is solid black (off-screen re-layout anchored at y=0), crops
+// y=[0..5:8]; otherwise crops around the upper-center video/content band.
+inline bool parse_screencap_cover_fill(const uint8_t *raw, size_t len, SnapshotRgba &out) {
+  if (!raw || len < 16) return false;
+  uint32_t w = 0, h = 0, fmt = 0;
+  std::memcpy(&w, raw + 0, 4);
+  std::memcpy(&h, raw + 4, 4);
+  std::memcpy(&fmt, raw + 8, 4);
+  if (w < 64 || h < 64 || w > 4096 || h > 4096) return false;
+  size_t need = 16u + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+  if (len < need) return false;
+
+  const uint8_t *src = raw + 16;
+  int sw = static_cast<int>(w);
+  int sh = static_cast<int>(h);
+  int dw = 0, dh = 0;
+  cover_buffer_dimensions(sw, sh, dw, dh);
+
+  int crop_x = 0, crop_y = 0, crop_w = sw, crop_h = sh;
+  if (static_cast<int64_t>(sh) * dw > static_cast<int64_t>(sw) * dh) {
+    // Source is taller than 5:8 -> crop vertically to exact 5:8 full-bleed
+    crop_h = static_cast<int>((static_cast<int64_t>(sw) * dh + dw / 2) / dw);
+    crop_h = std::clamp(crop_h, 1, sh);
+    // Detect top-anchored re-layout (bottom padding below crop_h is solid dark)
+    bool bottom_blank = true;
+    int step_x = std::max(1, sw / 16);
+    int step_y = std::max(1, (sh - crop_h) / 8);
+    for (int y = crop_h + step_y / 2; y < sh && bottom_blank; y += step_y) {
+      const uint8_t *row = src + static_cast<size_t>(y) * static_cast<size_t>(sw) * 4u;
+      for (int x = step_x / 2; x < sw; x += step_x) {
+        size_t p = static_cast<size_t>(x) * 4u;
+        if (row[p] > 6 || row[p + 1] > 6 || row[p + 2] > 6) {
+          bottom_blank = false;
+          break;
+        }
+      }
+    }
+    crop_y = bottom_blank ? 0 : ((sh - crop_h) * 35) / 100;
+  } else if (static_cast<int64_t>(sw) * dh > static_cast<int64_t>(sh) * dw) {
+    // Source is wider than 5:8 (landscape) -> crop horizontally around center
+    crop_w = static_cast<int>((static_cast<int64_t>(sh) * dw + dh / 2) / dh);
+    crop_w = std::clamp(crop_w, 1, sw);
+    crop_x = (sw - crop_w) / 2;
+  }
+
+  out.width = dw;
+  out.height = dh;
+  out.buf_scale = 1;
+  out.xrgb_pixels.assign(static_cast<size_t>(dw) * static_cast<size_t>(dh), 0xff000000u);
+  bool swap_rb = (fmt == 5);
+
+  for (int dy = 0; dy < dh; ++dy) {
+    int sy0 = crop_y + static_cast<int>((static_cast<int64_t>(dy) * crop_h) / dh);
+    int sy1 = crop_y + static_cast<int>((static_cast<int64_t>(dy + 1) * crop_h) / dh);
+    if (sy1 <= sy0) sy1 = std::min(crop_y + crop_h, sy0 + 1);
+    uint32_t *dst = out.xrgb_pixels.data() + static_cast<size_t>(dy) * static_cast<size_t>(dw);
+    for (int dx = 0; dx < dw; ++dx) {
+      int sx0 = crop_x + static_cast<int>((static_cast<int64_t>(dx) * crop_w) / dw);
+      int sx1 = crop_x + static_cast<int>((static_cast<int64_t>(dx + 1) * crop_w) / dw);
+      if (sx1 <= sx0) sx1 = std::min(crop_x + crop_w, sx0 + 1);
+      uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+      for (int sy = sy0; sy < sy1; ++sy) {
+        const uint8_t *row = src + static_cast<size_t>(sy) * static_cast<size_t>(sw) * 4u;
+        for (int sx = sx0; sx < sx1; ++sx) {
+          size_t p = static_cast<size_t>(sx) * 4u;
+          sr += row[p + 0];
+          sg += row[p + 1];
+          sb += row[p + 2];
+          ++cnt;
+        }
+      }
+      uint32_t r = static_cast<uint32_t>((sr + cnt / 2) / cnt);
+      uint32_t g = static_cast<uint32_t>((sg + cnt / 2) / cnt);
+      uint32_t b = static_cast<uint32_t>((sb + cnt / 2) / cnt);
+      if (swap_rb) std::swap(r, b);
+      dst[dx] = 0xff000000u | (r << 16) | (g << 8) | b;
+    }
+  }
+  return true;
+}
+
+struct CenterLumaStats {
+  double mean_luma = 0.0;
+  double nonblack_pct = 0.0;
+};
+
+// Sample center content band (y in [18%..76%], x in [5%..95%], excluding top/bottom UI chrome)
+// so video players whose SurfaceView fades black mid-resize are reliably detected.
+inline CenterLumaStats compute_center_luma(const SnapshotRgba &snap) {
+  CenterLumaStats st;
+  if (snap.width < 16 || snap.height < 16 || snap.xrgb_pixels.empty()) return st;
+  int y0 = (snap.height * 18) / 100;
+  int y1 = (snap.height * 76) / 100;
+  int x0 = (snap.width * 5) / 100;
+  int x1 = (snap.width * 95) / 100;
+  int step_y = std::max(1, (y1 - y0) / 24);
+  int step_x = std::max(1, (x1 - x0) / 24);
+  double sum = 0.0;
+  int nonblack = 0;
+  int total = 0;
+  for (int y = y0; y < y1; y += step_y) {
+    for (int x = x0; x < x1; x += step_x) {
+      uint32_t px =
+          snap.xrgb_pixels[static_cast<size_t>(y) * static_cast<size_t>(snap.width) +
+                           static_cast<size_t>(x)];
+      uint32_t r = (px >> 16) & 0xffu;
+      uint32_t g = (px >> 8) & 0xffu;
+      uint32_t b = px & 0xffu;
+      sum += 0.299 * r + 0.587 * g + 0.114 * b;
+      if (std::max({r, g, b}) > 18u) ++nonblack;
+      ++total;
+    }
+  }
+  if (total > 0) {
+    st.mean_luma = sum / total;
+    st.nonblack_pct = static_cast<double>(nonblack) / total;
+  }
+  return st;
+}
+
+inline bool is_dimmed_video_transition(const SnapshotRgba &pre, const SnapshotRgba &post) {
+  auto a = compute_center_luma(pre);
+  if (a.mean_luma < 12.0 || a.nonblack_pct < 0.08) return false;
+  auto b = compute_center_luma(post);
+  return (b.mean_luma < a.mean_luma * 0.50) || (b.nonblack_pct < a.nonblack_pct * 0.45);
+}
+
 // Compute dynamic Android display override dimensions matching Sailfish OS ~5:8 Cover ratio
 // so backgrounded apps genuinely re-layout edge-to-edge (zero black sidebars/pillarboxes).
 inline void cover_display_dimensions(int disp_w, int disp_h, int &out_w, int &out_h) {
@@ -162,7 +291,8 @@ inline bool is_uniform_blank_frame(const SnapshotRgba &snap) {
   return true;
 }
 
-inline bool load_screencap_file(const std::filesystem::path &path, SnapshotRgba &out) {
+inline bool load_screencap_file(const std::filesystem::path &path, SnapshotRgba &out,
+                                bool cover_fill = false) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) return false;
   auto sz = in.tellg();
@@ -170,7 +300,8 @@ inline bool load_screencap_file(const std::filesystem::path &path, SnapshotRgba 
   std::vector<uint8_t> buf(static_cast<size_t>(sz));
   in.seekg(0);
   if (!in.read(reinterpret_cast<char *>(buf.data()), sz)) return false;
-  return parse_and_downsample_screencap(buf.data(), buf.size(), out);
+  return cover_fill ? parse_screencap_cover_fill(buf.data(), buf.size(), out)
+                    : parse_and_downsample_screencap(buf.data(), buf.size(), out);
 }
 
 // Qt5 QWindow::Visibility sent via qt_extended_surface.onscreen_visibility:
@@ -268,6 +399,15 @@ class MultiCardManager {
     return out;
   }
 
+  bool recently_activated(int64_t window_ms = 600) const {
+    int64_t last = last_activate_ms_.load();
+    if (last <= 0) return false;
+    int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+    return (now - last) <= window_ms;
+  }
+
   void shutdown() {
     stop_.store(true);
     wake();
@@ -294,6 +434,7 @@ class MultiCardManager {
 
   std::string sock_path_ = "/run/display/wayland-0";
   std::atomic<bool> stop_{false};
+  std::atomic<int64_t> last_activate_ms_{0};
   int wake_pipe_[2] = {-1, -1};
   std::thread thr_;
   std::mutex mu_;
@@ -361,6 +502,9 @@ class MultiCardManager {
     auto now = std::chrono::steady_clock::now();
     if (card->seen_hidden && now >= card->arm_after && !card->activation_fired) {
       card->activation_fired = true;
+      int64_t now_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+      card->mgr->last_activate_ms_.store(now_ms);
       std::string pkg = card->pkg;
       std::string did = card->desktop_id;
       auto cb = card->mgr->on_activate;
