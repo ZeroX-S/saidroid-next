@@ -99,6 +99,8 @@ int main() {
   assert(!is_switcher_background_visibility(2));
   assert(!is_switcher_background_visibility(4));
   assert(!is_switcher_background_visibility(5));
+  assert(should_ignore_card_kbd_leave(true));
+  assert(!should_ignore_card_kbd_leave(false));
 
   // Case A: Lowered card mapped directly into Switcher (Lipstick never emitted prior Hidden=0/3)
   // MUST activate immediately when tapped at >= arm_after_ms (never lower user's tap back down!)

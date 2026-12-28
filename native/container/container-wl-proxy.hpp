@@ -913,6 +913,7 @@ struct WireState {
   int live_root_buf_commits = 0;
   bool live_has_real_frame = false;
   bool live_vis_fg = false;
+  bool live_ext_occluded = false;
   bool live_presented_fired = false;
   // Server-freed client object IDs swallowed via wl_display.delete_id so the proxy
   // can safely bind qt_surface_extension and attach qt_extended_surface to live
@@ -1425,6 +1426,7 @@ struct WireState {
     live_root_buf_commits = 0;
     live_has_real_frame = false;
     live_vis_fg = false;
+    live_ext_occluded = false;
     live_presented_fired = false;
   }
 
@@ -2094,8 +2096,12 @@ struct WireState {
               log_event("live_ext_vis ext=" + std::to_string(oid) + " vis=" + std::to_string(vis));
             }
             if (vis != 0 && vis != 3 && live_root_surf != 0) {
+              live_ext_occluded = false;
               live_vis_fg = true;
               maybe_fire_live_presented();
+            } else if (vis == 0 || vis == 3) {
+              live_ext_occluded = true;
+              live_vis_fg = false;
             }
             if (on_live_visibility) on_live_visibility(vis);
           } else if (op == 2) {
@@ -2272,7 +2278,7 @@ struct WireState {
           last_input_serial = detail::rd_u32(msg + 8);
           uint32_t entered_surf = detail::rd_u32(msg + 12);
           notify_focus_surface(entered_surf);
-          if (entered_surf == live_root_surf) {
+          if (entered_surf == live_root_surf && !live_ext_occluded) {
             live_vis_fg = true;
             maybe_fire_live_presented();
           }

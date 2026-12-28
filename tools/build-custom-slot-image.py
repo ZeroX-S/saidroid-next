@@ -261,9 +261,10 @@ def patch_vendor_audio_for_sfos(vnd_stage: Path) -> bool:
     1. Inject PULSE_PROP_OVERRIDE=media.role=x-maemo into vendor.audio-hal init RC
        so Sailfish OS module-meego-mainvolume controls Android PulseAudio streams on
        every SFOS device (speaker, wired headset, and Bluetooth A2DP).
-    2. Set AUDIO_STREAM_MUSIC to unity 0 dB gain for all non-zero steps (0 = -96 dB mute)
-       so SFOS MainVolume2 owns the single hardware volume curve without double attenuation,
-       while bidirectional volume sync keeps Android AudioManager volume index aligned.
+    2. Set AUDIO_STREAM_MUSIC to a flat -6.0 dB (-600 mB) plateau for all non-zero steps
+       (0 = -96 dB mute) so SFOS MainVolume2 owns the single hardware volume curve without
+       double attenuation while giving Android AudioMixer 6 dB of headroom before int16_t
+       clamp16 (preventing 44.1->48kHz polyphase resampler clipping distortion).
     """
     changed = False
     audio_rc = vnd_stage / 'etc/init/android.hardware.audio.service.rc'
@@ -289,8 +290,8 @@ def patch_vendor_audio_for_sfos(vnd_stage: Path) -> bool:
         unity_block = (
             '    <volume stream="AUDIO_STREAM_MUSIC" deviceCategory="{cat}">\n'
             '        <point>0,-9600</point>\n'
-            '        <point>1,0</point>\n'
-            '        <point>100,0</point>\n'
+            '        <point>1,-600</point>\n'
+            '        <point>100,-600</point>\n'
             '    </volume>'
         )
         new_raw = raw

@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <set>
 #include <string>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -340,6 +341,11 @@ inline CardVisAction decide_card_visibility(CardVisibilityState &st, int32_t vis
   return CardVisAction::kNone;
 }
 
+// On Sailfish OS Lipstick (qt_extended_surface bound), real onscreen_visibility owns
+// foreground/background card state; wl_keyboard.leave fires mid-fade when the live HWC
+// surface steals keyboard focus before StackLayer.onClosed() finishes and MUST be ignored.
+inline bool should_ignore_card_kbd_leave(bool has_ext_surf) { return has_ext_surf; }
+
 inline CardVisAction sweep_stuck_foreground_card(CardVisibilityState &st, int64_t now_ms) {
   if (!st.currently_foreground) return CardVisAction::kNone;
   if (now_ms < st.arm_after_ms) return CardVisAction::kNone;
@@ -426,6 +432,7 @@ inline std::vector<std::string> plan_switcher_home_minimize(std::vector<std::str
 class MultiCardManager {
  public:
   using PkgCallback = std::function<void(const std::string &pkg, const std::string &desktop_id)>;
+  using OccludedCallback = std::function<void(const std::string &pkg)>;
 
   struct Card {
     MultiCardManager *mgr = nullptr;
@@ -438,11 +445,13 @@ class MultiCardManager {
     wp_viewport *viewport = nullptr;
     wl_buffer *buffer = nullptr;
     bool expanded_fullscreen = false;
+    bool ext_fg = false;
     CardVisibilityState vis;
   };
 
   PkgCallback on_activate;
   PkgCallback on_close;
+  OccludedCallback on_occluded;
 
   bool start(const std::string &wl_sock_path = "/run/display/wayland-0", int disp_w = 1080,
              int disp_h = 2400) {
@@ -544,6 +553,11 @@ class MultiCardManager {
     return std::find(parked_set_.begin(), parked_set_.end(), pkg) != parked_set_.end();
   }
 
+  bool is_card_ext_foreground(const std::string &pkg) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ext_fg_set_.count(pkg) > 0;
+  }
+
   bool recently_activated(int64_t window_ms = 600) const {
     int64_t last = last_activate_ms_.load();
     if (last <= 0) return false;
@@ -568,6 +582,7 @@ class MultiCardManager {
     std::lock_guard<std::mutex> lk(mu_);
     queue_.clear();
     parked_set_.clear();
+    ext_fg_set_.clear();
   }
 
   ~MultiCardManager() { shutdown(); }
@@ -597,6 +612,13 @@ class MultiCardManager {
   bool saw_lower_bounce_ = false;
   std::vector<PendingOp> queue_;
   std::vector<std::string> parked_set_;
+  std::set<std::string> ext_fg_set_;
+
+  void set_card_ext_fg(const std::string &pkg, bool fg) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (fg) ext_fg_set_.insert(pkg);
+    else ext_fg_set_.erase(pkg);
+  }
 
   // Wayland objects (owned exclusively by thr_)
   wl_display *dpy_ = nullptr;
@@ -641,6 +663,7 @@ class MultiCardManager {
     auto *self = static_cast<MultiCardManager *>(data);
     if (!self) return;
     if (Card *card = self->find_card_by_surface(surface)) {
+      if (should_ignore_card_kbd_leave(card->ext_surf != nullptr)) return;
       handle_card_visibility(card, 3, "kbd_leave");
     }
   }
@@ -756,6 +779,8 @@ class MultiCardManager {
     // Expand parked card viewport to full display dimensions in <0.1ms BEFORE handoff so
     // tapping a Switcher card never renders shrunk in the top-left corner while loading!
     if (!card->expanded_fullscreen) set_card_viewport(card, true);
+    card->ext_fg = true;
+    card->mgr->set_card_ext_fg(card->pkg, true);
     card->mgr->last_activate_ms_.store(now_ms);
     std::string pkg = card->pkg;
     std::string did = card->desktop_id;
@@ -770,8 +795,13 @@ class MultiCardManager {
   static void handle_card_visibility(Card *card, int32_t visible, const char *src) {
     if (!card || !card->mgr) return;
     int64_t now_ms = steady_now_ms();
-    if (is_switcher_background_visibility(visible) && card->expanded_fullscreen) {
-      set_card_viewport(card, false);
+    if (is_switcher_background_visibility(visible)) {
+      if (card->expanded_fullscreen) set_card_viewport(card, false);
+      card->ext_fg = false;
+      card->mgr->set_card_ext_fg(card->pkg, false);
+      (void)decide_card_visibility(card->vis, visible, now_ms);
+      if (card->mgr->on_occluded) card->mgr->on_occluded(card->pkg);
+      return;
     }
     CardVisAction act = decide_card_visibility(card->vis, visible, now_ms);
     if (act == CardVisAction::kLowerToSwitcher) {
@@ -781,6 +811,10 @@ class MultiCardManager {
         wl_display_flush(card->mgr->dpy_);
       }
       return;
+    }
+    if (std::strcmp(src, "ext_vis") == 0) {
+      card->ext_fg = true;
+      card->mgr->set_card_ext_fg(card->pkg, true);
     }
     if (act == CardVisAction::kActivate) {
       dispatch_card_activation(card, visible, now_ms, src);
@@ -843,8 +877,13 @@ class MultiCardManager {
     if (c->surf) wl_surface_destroy(c->surf);
     if (c->buffer) wl_buffer_destroy(c->buffer);
     cards_.erase(it);
-    std::lock_guard<std::mutex> lk(mu_);
-    parked_set_.erase(std::remove(parked_set_.begin(), parked_set_.end(), pkg), parked_set_.end());
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      parked_set_.erase(std::remove(parked_set_.begin(), parked_set_.end(), pkg),
+                        parked_set_.end());
+      ext_fg_set_.erase(pkg);
+    }
+    if (on_occluded) on_occluded(pkg);
   }
 
   void create_card_internal(const PendingOp &op) {

@@ -351,6 +351,63 @@ inline std::string sanitize_init_rc_disable_adbd(const std::string &raw) {
   return out.str();
 }
 
+// Enforce digital headroom (default -600 mB = -6.0 dB) on AUDIO_STREAM_MUSIC inside
+// /vendor/etc/audio_policy_volumes.xml so Android AudioMixer's 44.1->48kHz polyphase
+// resampler and multi-track mixing never hard-clip int16_t samples at +/-32767 before
+// Sailfish OS PulseAudio MainVolume2 applies host volume attenuation.
+inline std::string sanitize_audio_policy_volumes_xml(const std::string &raw,
+                                                     int headroom_mb = -600) {
+  static const char *kCategories[] = {
+      "DEVICE_CATEGORY_HEADSET",
+      "DEVICE_CATEGORY_SPEAKER",
+      "DEVICE_CATEGORY_EARPIECE",
+      "DEVICE_CATEGORY_EXT_MEDIA",
+  };
+  std::string out = raw;
+  for (const char *cat : kCategories) {
+    std::string replacement =
+        std::string("    <volume stream=\"AUDIO_STREAM_MUSIC\" deviceCategory=\"") + cat + "\">\n"
+        "        <point>0,-9600</point>\n"
+        "        <point>1," +
+        std::to_string(headroom_mb) +
+        "</point>\n"
+        "        <point>100," +
+        std::to_string(headroom_mb) +
+        "</point>\n"
+        "    </volume>";
+    std::string cat_attr = std::string("deviceCategory=\"") + cat + "\"";
+    size_t pos = 0;
+    while ((pos = out.find("<volume", pos)) != std::string::npos) {
+      size_t tag_end = out.find('>', pos);
+      if (tag_end == std::string::npos) break;
+      std::string tag = out.substr(pos, tag_end - pos + 1);
+      if (tag.find("stream=\"AUDIO_STREAM_MUSIC\"") == std::string::npos ||
+          tag.find(cat_attr) == std::string::npos) {
+        pos = tag_end + 1;
+        continue;
+      }
+      // Include leading horizontal whitespace on the opening line for clean formatting.
+      size_t line_start = pos;
+      while (line_start > 0 && (out[line_start - 1] == ' ' || out[line_start - 1] == '\t')) {
+        --line_start;
+      }
+      size_t block_end = tag_end + 1;
+      bool self_closing = (tag_end > pos && out[tag_end - 1] == '/');
+      if (!self_closing) {
+        size_t close_pos = out.find("</volume>", tag_end + 1);
+        if (close_pos == std::string::npos) {
+          pos = tag_end + 1;
+          continue;
+        }
+        block_end = close_pos + 9;
+      }
+      out.replace(line_start, block_end - line_start, replacement);
+      pos = line_start + replacement.size();
+    }
+  }
+  return out;
+}
+
 inline std::string build_clean_cmdline(const DeviceIdentityProfile &id) {
   return "androidboot.hardware=" + id.platform +
          " androidboot.verifiedbootstate=green"

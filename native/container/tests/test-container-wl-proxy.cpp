@@ -926,6 +926,49 @@ int main() {
       loff += lsz;
     }
     assert(!saw_place_above_on_lipstick);
+
+    // 10e. When Lipstick emits live_ext_vis(0) (StackLayer holding new live surface hidden
+    //      behind a closing card), wl_keyboard.enter MUST NOT prematurely fire live_presented
+    //      until real live_ext_vis(5) arrives from StackLayer.onClosed()!
+    {
+      WireState st2;
+      int pres2 = 0;
+      st2.on_live_presented = [&]() { ++pres2; };
+      st2.wl_surfaces.insert(70);
+      st2.wl_shell_surfaces.insert(71);
+      st2.wl_shell_to_wl_surf[71] = 70;
+      st2.wl_keyboards.insert(72);
+      st2.ext_surfs.insert(73);
+      st2.wl_surf_to_ext[70] = 73;
+      st2.live_root_surf = 70;
+      st2.live_has_real_frame = true;
+
+      // Step 1: Lipstick sends ext_vis=0 -> sets live_ext_occluded
+      std::vector<uint8_t> s2c(12, 0), s2c_out;
+      wr_u32(s2c.data(), 73);
+      wr_u32(s2c.data() + 4, (12u << 16) | 0u);
+      wr_u32(s2c.data() + 8, 0u);
+      st2.process_s2c(s2c, s2c_out);
+      assert(st2.live_ext_occluded && !st2.live_vis_fg && pres2 == 0);
+
+      // Step 2: Lipstick sends wl_keyboard.enter(serial, surf=70, keys=empty) -> MUST NOT fire!
+      s2c.assign(20, 0);
+      wr_u32(s2c.data(), 72);
+      wr_u32(s2c.data() + 4, (20u << 16) | 1u);
+      wr_u32(s2c.data() + 8, 1u);
+      wr_u32(s2c.data() + 12, 70u);
+      wr_u32(s2c.data() + 16, 0u);
+      st2.process_s2c(s2c, s2c_out);
+      assert(pres2 == 0 && !st2.live_vis_fg);
+
+      // Step 3: StackLayer.onClosed() emits ext_vis=5 -> clears live_ext_occluded and fires!
+      s2c.assign(12, 0);
+      wr_u32(s2c.data(), 73);
+      wr_u32(s2c.data() + 4, (12u << 16) | 0u);
+      wr_u32(s2c.data() + 8, 5u);
+      st2.process_s2c(s2c, s2c_out);
+      assert(!st2.live_ext_occluded && st2.live_vis_fg && pres2 == 1);
+    }
   }
 
   std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok|"

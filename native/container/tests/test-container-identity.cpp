@@ -83,6 +83,27 @@ int main() {
   std::string clean_rc = sanitize_init_rc_disable_adbd(rc);
   assert(clean_rc.find("start adbd") == std::string::npos);
 
+  // Verify AUDIO_STREAM_MUSIC -6.0 dB headroom sanitizer handles both self-closing and block tags
+  std::string vol_xml =
+      "<volumes>\n"
+      "    <volume stream=\"AUDIO_STREAM_MUSIC\" deviceCategory=\"DEVICE_CATEGORY_SPEAKER\" ref=\"DEFAULT\"/>\n"
+      "    <volume stream=\"AUDIO_STREAM_MUSIC\" deviceCategory=\"DEVICE_CATEGORY_HEADSET\">\n"
+      "        <point>0,-9600</point>\n"
+      "        <point>1,0</point>\n"
+      "        <point>100,0</point>\n"
+      "    </volume>\n"
+      "    <volume stream=\"AUDIO_STREAM_ALARM\" deviceCategory=\"DEVICE_CATEGORY_SPEAKER\">\n"
+      "        <point>1,0</point>\n"
+      "    </volume>\n"
+      "</volumes>\n";
+  std::string clean_vol = sanitize_audio_policy_volumes_xml(vol_xml, -600);
+  assert(clean_vol.find("ref=\"DEFAULT\"") == std::string::npos);
+  assert(clean_vol.find("<point>1,-600</point>") != std::string::npos);
+  assert(clean_vol.find("<point>100,-600</point>") != std::string::npos);
+  assert(clean_vol.find("AUDIO_STREAM_ALARM") != std::string::npos);
+  // Idempotent on second pass
+  assert(sanitize_audio_policy_volumes_xml(clean_vol, -600) == clean_vol);
+
   std::string cmdline = build_clean_cmdline(id);
   assert(cmdline.find("androidboot.hardware=soc9999") != std::string::npos);
   assert(cmdline.find("androidboot.verifiedbootstate=green") != std::string::npos);

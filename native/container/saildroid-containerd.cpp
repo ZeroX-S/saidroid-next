@@ -1026,6 +1026,28 @@ int container_child_entry(void *arg) {
           log_msg("Sanitized init.waydroid.rc (disabled adbd auto-start)");
         }
       }
+
+      // Apply -6.0 dB (-600 mB) clean digital headroom to AUDIO_STREAM_MUSIC so AudioMixer's
+      // 44.1->48kHz polyphase resampler never hard-clips int16_t PCM before SFOS PulseAudio.
+      fs::path vol_xml = rootfs / "vendor/etc/audio_policy_volumes.xml";
+      if (fs::is_regular_file(vol_xml, ec)) {
+        std::ifstream vin(vol_xml, std::ios::binary);
+        std::string raw((std::istreambuf_iterator<char>(vin)), std::istreambuf_iterator<char>());
+        std::string clean = saildroid::cid::sanitize_audio_policy_volumes_xml(raw, -600);
+        if (clean != raw) {
+          fs::path out_vol = props_dir / "audio_policy_volumes.xml";
+          {
+            std::ofstream vout(out_vol, std::ios::trunc | std::ios::binary);
+            vout << clean;
+          }
+          ::chmod(out_vol.c_str(), 0644);
+          if (::mount(out_vol.c_str(), vol_xml.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+            (void)::mount(nullptr, vol_xml.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY,
+                          nullptr);
+            log_msg("Sanitized /vendor/etc/audio_policy_volumes.xml (AUDIO_STREAM_MUSIC -6.0dB)");
+          }
+        }
+      }
     }
 
     // Bind-mount pure SFOS waydroid.prop onto /vendor/waydroid.prop
@@ -1485,7 +1507,9 @@ struct ActiveSlot {
   std::condition_variable map_cv;
   uint64_t live_map_seq = 0;
   uint64_t live_present_seq = 0;
+  uint64_t live_ext_fg_seq = 0;
   uint64_t live_unmap_seq = 0;
+  std::map<std::string, uint64_t> card_occ_seq;
 
   // SDHB v2 host state memfd + subscribed saildroid-guestd push channel
   saildroid::hal::SdhbStateMemfd state_memfd;
@@ -1570,6 +1594,31 @@ struct ActiveSlot {
     std::unique_lock<std::mutex> lk(map_mu);
     return map_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
                            [&]() { return live_present_seq != prev_seq || stop.load(); });
+  }
+
+  struct CardHandoffResult {
+    bool ext_fg = false;
+    bool card_occ = false;
+  };
+
+  CardHandoffResult wait_for_card_handoff(uint64_t prev_ext_fg_seq, const std::string &pkg,
+                                          uint64_t prev_card_occ_seq, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(map_mu);
+    map_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+      return live_ext_fg_seq != prev_ext_fg_seq || card_occ_seq[pkg] != prev_card_occ_seq ||
+             stop.load();
+    });
+    // If live onscreen_visibility(5) arrived first by a few ms while Lipstick StackLayer.onClosed()
+    // is detaching the previous card on the card Wayland connection, allow up to 30ms for the
+    // card socket to drain its own ext_vis=0 before destroying the parked card.
+    if (live_ext_fg_seq != prev_ext_fg_seq && card_occ_seq[pkg] == prev_card_occ_seq &&
+        !stop.load()) {
+      map_cv.wait_for(lk, std::chrono::milliseconds(30), [&]() {
+        return card_occ_seq[pkg] != prev_card_occ_seq || stop.load();
+      });
+    }
+    return CardHandoffResult{live_ext_fg_seq != prev_ext_fg_seq,
+                             card_occ_seq[pkg] != prev_card_occ_seq};
   }
   std::string active_fg_pkg;
   std::string active_fg_desktop_id;
@@ -2902,7 +2951,14 @@ class ContainerSupervisor {
     // Start native Sailfish OS Switcher multi-app card manager (parks background apps
     // as lightweight viewporter-scaled wl_shm cards with qt_extended_surface resume & close).
     slot->cards.on_activate = [this, slot_id](const std::string &pkg, const std::string &did) {
-      (void)this->handle_launch(slot_id, pkg, "", did);
+      (void)this->handle_launch(slot_id, pkg, "", did, "", "", "", true);
+    };
+    slot->cards.on_occluded = [raw](const std::string &pkg) {
+      {
+        std::lock_guard<std::mutex> lk(raw->map_mu);
+        ++raw->card_occ_seq[pkg];
+      }
+      raw->map_cv.notify_all();
     };
     slot->cards.on_close = [raw, cpid](const std::string &pkg, const std::string &) {
       raw->forget_app(pkg);
@@ -2918,6 +2974,7 @@ class ContainerSupervisor {
     });
     std::string host_uname = host_user.name;
     slot->wl_proxy.set_map_callback([raw]() {
+      raw->live_vis.store(5);
       {
         std::lock_guard<std::mutex> lk(raw->map_mu);
         ++raw->live_map_seq;
@@ -2941,6 +2998,13 @@ class ContainerSupervisor {
     slot->wl_proxy.set_visibility_callback([raw, cpid, slot_id, host_uname](int32_t vis) {
       raw->live_ext_seen.store(true);
       raw->live_vis.store(vis);
+      if (!saildroid::ccards::is_switcher_background_visibility(vis)) {
+        {
+          std::lock_guard<std::mutex> mlk(raw->map_mu);
+          ++raw->live_ext_fg_seq;
+        }
+        raw->map_cv.notify_all();
+      }
       if (raw->in_app_switch.load()) return;
       if (!saildroid::ccards::is_switcher_background_visibility(vis)) {
         raw->fg_seen_topmost.store(true);
@@ -3571,7 +3635,7 @@ class ContainerSupervisor {
   Json handle_launch(const std::string &slot_id, const std::string &pkg,
                      const std::string &apk_path, const std::string &desktop_id = "",
                      const std::string &notif_key = "", const std::string &custom_action = "",
-                     const std::string &custom_data = "") {
+                     const std::string &custom_data = "", bool from_card_activate = false) {
     auto st = handle_status(slot_id);
     bool was_running = st.value("running", false) && st.value("boot_completed", false);
     if (!st.value("running", false)) {
@@ -3892,10 +3956,16 @@ class ContainerSupervisor {
 
     uint64_t m_seq = 0;
     uint64_t p_seq = 0;
+    uint64_t e_seq = 0;
+    uint64_t c_seq = 0;
+    bool card_handoff =
+        had_parked_target && (from_card_activate || raw_slot->cards.is_card_ext_foreground(pkg));
     {
       std::lock_guard<std::mutex> mlk(raw_slot->map_mu);
       m_seq = raw_slot->live_map_seq;
       p_seq = raw_slot->live_present_seq;
+      e_seq = raw_slot->live_ext_fg_seq;
+      c_seq = raw_slot->card_occ_seq[pkg];
     }
 
     // Resolve and cache main launcher Activity component to avoid ~200ms lookup on every switch.
@@ -3970,9 +4040,11 @@ class ContainerSupervisor {
             15);
       }
     }
-    // Wait for live 120Hz surface to map AND actually present its first real foreground
-    // frame on Lipstick (vis==5 + DMA-BUF/frame commit) BEFORE destroying `pkg`'s parked
-    // card, so removing the now-occluded card produces zero close animation or Switcher flash!
+    // Wait for live 120Hz surface to map AND present a real foreground frame. When resuming
+    // from a fullscreen parked Switcher card, ALSO wait for Lipstick StackLayer.onClosed()
+    // (R_live ext_vis=5 and/or R_card ext_vis=0/3) BEFORE destroying the card — destroying a
+    // fullscreen card while StackLayer.closing==true skips _showWindow(R_live) and drops
+    // R_live to vis=0 behind Switcher!
     if (!reuse_live_same_app) {
       if (!raw_slot->wait_for_live_map(m_seq, 1500)) {
         for (int w = 0; w < 8; ++w) {
@@ -3981,11 +4053,26 @@ class ContainerSupervisor {
           ::usleep(80000);
         }
       }
-      (void)raw_slot->wait_for_live_presented(p_seq, had_parked_target ? 900 : 450);
+      (void)raw_slot->wait_for_live_presented(p_seq, card_handoff ? 600 : 450);
+      if (card_handoff) {
+        auto hr = raw_slot->wait_for_card_handoff(e_seq, pkg, c_seq, 950);
+        std::cerr << "SAILDROID_CARDS=handoff_ready|pkg=" << pkg
+                  << "|ext_fg=" << (hr.ext_fg ? 1 : 0)
+                  << "|card_occ=" << (hr.card_occ ? 1 : 0) << "\n";
+      }
     }
     if (had_parked_target) {
       raw_slot->cards.remove_card(pkg);
       raw_slot->cards.sync_barrier(200);
+    }
+    // Belt-and-suspenders guard before SwitchGuard clears in_app_switch: if Lipstick ever
+    // left the newly mapped live window occluded after card cleanup, raise it immediately.
+    if (!reuse_live_same_app && raw_slot->live_ext_seen.load() &&
+        saildroid::ccards::is_switcher_background_visibility(raw_slot->live_vis.load())) {
+      std::cerr << "SAILDROID_CARDS=post_handoff_raise|pkg=" << pkg
+                << "|vis=" << raw_slot->live_vis.load() << "\n";
+      raw_slot->wl_proxy.request_raise_live();
+      ::usleep(60000);
     }
     // CancelLaunchGuard automatically cancels Lipstick's launching splash cover on return.
     return Json{{"ok", lr.exit_code == 0}, {"slot_id", slot_id}, {"package", pkg},
