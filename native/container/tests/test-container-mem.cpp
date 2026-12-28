@@ -96,6 +96,16 @@ int main() {
   const std::string sample_cpu = "usage_usec 20268601\nuser_usec 14693369\n";
   assert(parse_cpu_stat_usage_usec(sample_cpu) == 20268601);
 
-  std::cout << "CONTAINER_MEM_GOVERNOR=PASS|auto=ok|idle_reclaim=ok|pressure=ok|manual=ok|psi=ok\n";
+  // 6. cgroup v2 memory.stat breakdown (anon + kernel = working_set vs reclaimable file cache)
+  const std::string sample_mstat =
+      "anon 1329594368\n"
+      "file 4270850048\n"
+      "kernel 133169152\n"
+      "shmem 25165824\n";
+  auto ms = parse_memory_stat(sample_mstat);
+  assert(ms.anon_mb == 1268 && ms.file_mb == 4073 && ms.kernel_mb == 127 && ms.shmem_mb == 24);
+  assert(ms.working_set_mb() == 1395);
+
+  std::cout << "CONTAINER_MEM_GOVERNOR=PASS|auto=ok|idle_reclaim=ok|pressure=ok|manual=ok|psi=ok|mstat=ok\n";
   return 0;
 }

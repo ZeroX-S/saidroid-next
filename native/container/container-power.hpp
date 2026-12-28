@@ -638,6 +638,7 @@ class ContainerPowerController {
   }
 
   void shutdown() {
+    bool release_mce = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       stop_ = true;
@@ -646,9 +647,10 @@ class ContainerPowerController {
       }
       if (mce_keepalive_held_) {
         mce_keepalive_held_ = false;
-        call_mce_keepalive(false);
+        release_mce = true;
       }
     }
+    if (release_mce) call_mce_keepalive(false);
     cv_.notify_all();
 #ifdef SAILDROID_ENABLE_MALIIT_GDBUS
     {
@@ -1098,6 +1100,19 @@ class ContainerPowerController {
         dispatch_guest_sleep(pe, ge, dec.want_doze, dec.want_sf_off);
         lk.lock();
         if (stop_) break;
+        // Re-verify screen is still dark after re-locking mu_ so a concurrent
+        // notify_wake() or display-on event during sleep IPC can never be frozen!
+        bool still_dark = manual_freeze_forced_ || (display_state_ == SDHB_DISP_OFF) ||
+                          (display_state_ == SDHB_DISP_DIM && tklock_locked_);
+        if (!still_dark) {
+          doze_applied_ = false;
+          sf_off_applied_ = false;
+          cur_power_state_ = SDHB_PWR_AWAKE;
+          publish_state_locked();
+          lk.unlock();
+          dispatch_guest_wake(pe, ge);
+          continue;
+        }
       }
 
       if (dec.want_cgroup_freeze && !is_frozen_) {

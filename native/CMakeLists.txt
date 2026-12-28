@@ -881,4 +881,17 @@ if(SD_TARGET_ARCH STREQUAL "aarch64")
     VERBATIM
   )
   add_custom_target(saildroid-gnss-hal ALL DEPENDS "${SD_GNSS_HAL_OUT}")
+
+  set(SD_VIBRATOR_HAL_OUT "${SD_OUTPUT_DIR}/saildroid-vibrator-hal")
+  add_custom_command(
+    OUTPUT "${SD_VIBRATOR_HAL_OUT}"
+    COMMAND "${CMAKE_C_COMPILER}" -std=c11 -static -Os -pthread -Wall -Wextra -Werror=return-type
+      -Wl,-s "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-vibrator-hal.c" -o "${SD_VIBRATOR_HAL_OUT}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-vibrator-hal.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/sd-hwbinder.h"
+    COMMENT "Building static ARM64 saildroid-vibrator-hal (IVibrator@1.0)"
+    VERBATIM
+  )
+  add_custom_target(saildroid-vibrator-hal ALL DEPENDS "${SD_VIBRATOR_HAL_OUT}")
 endif()

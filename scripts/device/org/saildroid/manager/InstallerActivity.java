@@ -1327,8 +1327,16 @@ public final class InstallerActivity extends Activity {
                         else if ("logs".equals(key)) showAppDiagnosticLogs(app, label, effApi);
                         else if ("aot".equals(key)) compileSingleAppAot(pkg, label);
                         else if ("notif".equals(key)) {
-                            boolean next = !notifOn;
+                            final boolean next = !notifOn;
                             if (writeAppNotificationsEnabled(app, next)) {
+                                if (effApi >= 33) {
+                                    final String sid = ContainerBridge.slotIdForApi(effApi);
+                                    bgExecutor.execute(new Runnable() {
+                                        @Override public void run() {
+                                            ContainerBridge.setAppNotifications(sid, pkg, next);
+                                        }
+                                    });
+                                }
                                 Toast.makeText(InstallerActivity.this,
                                         label + (next ? " 已开启系统通知" : " 已静音系统通知"),
                                         Toast.LENGTH_SHORT).show();
@@ -1958,13 +1966,18 @@ public final class InstallerActivity extends Activity {
         card.addView(head);
 
         if (cgActive && maxMb > 0) {
-            float ratio = Math.min(1f, Math.max(0.03f, (float) curMb / (float) maxMb));
+            long wsMb = cmem.optLong("working_set_mb", 0L);
+            long fileMb = cmem.optLong("file_mb", 0L);
+            long effCurMb = wsMb > 0 ? wsMb : curMb;
+            long hostAvail = cmem.optLong("host_avail_mb", 0L);
+            if (hostAvail <= 0 && report != null) hostAvail = report.memAvailableMb;
+            float ratio = Math.min(1f, Math.max(0.03f, (float) effCurMb / (float) maxMb));
             int barColor = "CRITICAL".equalsIgnoreCase(factor) ? ManagerTheme.ERR_FG
                     : ("LOW".equalsIgnoreCase(factor) ? ManagerTheme.WARN_FG : ManagerTheme.PRIMARY);
             TextView meta = ManagerTheme.label(this,
-                    "容器已用 " + ManagerTheme.formatMb(curMb)
-                            + " / 软上限 " + ManagerTheme.formatMb(highMb)
-                            + " / 硬上限 " + ManagerTheme.formatMb(maxMb),
+                    "实际独占 " + ManagerTheme.formatMb(effCurMb)
+                            + " · 可回收缓存 " + ManagerTheme.formatMb(fileMb)
+                            + " · 上限 " + ManagerTheme.formatMb(maxMb),
                     12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
             meta.setPadding(0, dp(8), 0, dp(6));
             card.addView(meta);
@@ -1973,11 +1986,17 @@ public final class InstallerActivity extends Activity {
             LinearLayout statsRow = new LinearLayout(this);
             statsRow.setOrientation(LinearLayout.HORIZONTAL);
             statsRow.setPadding(0, dp(12), 0, dp(10));
-            ManagerTheme.addSubStatBox(this, statsRow, ManagerTheme.formatMb(curMb), "容器占用", ManagerTheme.PRIMARY, true);
-            ManagerTheme.addSubStatBox(this, statsRow, swapMb + " MB", "容器 Swap", ManagerTheme.ON_SURFACE, true);
-            long hostAvail = report != null ? report.memAvailableMb : 0L;
+            ManagerTheme.addSubStatBox(this, statsRow, ManagerTheme.formatMb(effCurMb), "实际独占", ManagerTheme.PRIMARY, true);
+            ManagerTheme.addSubStatBox(this, statsRow, ManagerTheme.formatMb(fileMb), "文件缓存", ManagerTheme.ON_SURFACE, true);
             ManagerTheme.addSubStatBox(this, statsRow, ManagerTheme.formatMb(hostAvail), "宿主可用", ManagerTheme.OK_FG, false);
             card.addView(statsRow);
+            if (swapMb > 0) {
+                TextView swNote = ManagerTheme.label(this,
+                        "容器 Swap 已用 " + swapMb + " MB · 软阈值 " + ManagerTheme.formatMb(highMb),
+                        11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+                swNote.setPadding(0, 0, 0, dp(4));
+                card.addView(swNote);
+            }
         } else if (report != null) {
             long total = Math.max(1L, report.memTotalMb);
             long used = Math.max(0L, total - report.memAvailableMb);
@@ -2576,15 +2595,76 @@ public final class InstallerActivity extends Activity {
         notifSw.setChecked(readAppNotificationsEnabled(app));
         notifSw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+            public void onCheckedChanged(CompoundButton buttonView, final boolean isChecked) {
                 writeAppNotificationsEnabled(app, isChecked);
+                if (subpagePermApi != 28) {
+                    final String sid = ContainerBridge.slotIdForApi(subpagePermApi);
+                    bgExecutor.execute(new Runnable() {
+                        @Override public void run() {
+                            ContainerBridge.setAppNotifications(sid, pkg, isChecked);
+                        }
+                    });
+                }
                 Toast.makeText(InstallerActivity.this,
-                        label + (isChecked ? " 已允许通知" : " 已静音通知"), Toast.LENGTH_SHORT).show();
+                        label + (isChecked ? " 已允许通知并同步至容器" : " 已静音通知并同步至容器"),
+                        Toast.LENGTH_SHORT).show();
             }
         });
         notifRow.addView(notifSw);
         notifCard.addView(notifRow);
         ManagerTheme.addSpaced(this, body, notifCard, 12);
+
+        if (subpagePermApi != 28) {
+            final String sid = ContainerBridge.slotIdForApi(subpagePermApi);
+            final boolean isKeepAlive = cachedData != null && cachedData.report != null
+                    && ContainerBridge.isPackageKeepAlive(cachedData.report.containerPower, pkg);
+            LinearLayout fusionCard = ManagerTheme.card(this);
+            LinearLayout kaRow = new LinearLayout(this);
+            kaRow.setOrientation(LinearLayout.HORIZONTAL);
+            kaRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout kaInfo = new LinearLayout(this);
+            kaInfo.setOrientation(LinearLayout.VERTICAL);
+            kaInfo.addView(ManagerTheme.label(this, "息屏后台保活豁免", 14.5f, ManagerTheme.ON_SURFACE, true));
+            kaInfo.addView(ManagerTheme.label(this, "开启后息屏时跳过 cgroup 深度冻结，适合消息或导航应用",
+                    12f, ManagerTheme.ON_SURFACE_VARIANT, false));
+            kaRow.addView(kaInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Switch kaSw = new Switch(this);
+            kaSw.setChecked(isKeepAlive);
+            kaSw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                    toggleAppKeepAlive(pkg, label, subpagePermApi, isChecked);
+                }
+            });
+            kaRow.addView(kaSw);
+            fusionCard.addView(kaRow);
+
+            View div = ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            dlp.topMargin = dp(10);
+            dlp.bottomMargin = dp(10);
+            fusionCard.addView(div, dlp);
+
+            fusionCard.addView(ManagerTheme.tonalButton(this, "打开 Android 系统应用详情（通知渠道 / 电池 / 默认打开）",
+                    new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            bgExecutor.execute(new Runnable() {
+                                @Override public void run() {
+                                    final JSONObject res = ContainerBridge.openAppSettings(sid, pkg);
+                                    postSafe(new Runnable() {
+                                        @Override public void run() {
+                                            if (!res.optBoolean("ok", false)) {
+                                                Toast.makeText(InstallerActivity.this,
+                                                        "请先启动容器后再打开系统设置", Toast.LENGTH_SHORT).show();
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    }));
+            ManagerTheme.addSpaced(this, body, fusionCard, 12);
+        }
 
         if (subpagePermLoading) {
             ManagerTheme.addSpaced(this, body, ManagerTheme.loadingCard(this, "正在读取应用权限配置…"), 12);

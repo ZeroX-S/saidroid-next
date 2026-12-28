@@ -91,6 +91,55 @@ PRUNE_RELATIVE_PATHS = (
     'system/priv-app/SharedStorageBackup',
     # Desktop freeform window permission XML (SFOS renders native phone aspect ratio)
     'system/etc/permissions/android.software.freeform_window_management.xml',
+    # Unused LineageOS/AOSP theme, font, icon pack, cutout & launcher overlays
+    'system/product/overlay/TrebuchetOverlay.apk',
+    'system/product/overlay/LineageBlackTheme',
+    'system/product/overlay/LineageNavigationBarNoHint',
+    'system/product/overlay/DisplayCutoutEmulationCorner',
+    'system/product/overlay/DisplayCutoutEmulationDouble',
+    'system/product/overlay/DisplayCutoutEmulationHole',
+    'system/product/overlay/DisplayCutoutEmulationTall',
+    'system/product/overlay/DisplayCutoutEmulationWaterfall',
+    'system/product/overlay/FontLato',
+    'system/product/overlay/FontNotoSerifSource',
+    'system/product/overlay/FontRubik',
+    'system/product/overlay/IconPackCircularAndroid',
+    'system/product/overlay/IconPackCircularLauncher',
+    'system/product/overlay/IconPackCircularSettings',
+    'system/product/overlay/IconPackCircularSystemUI',
+    'system/product/overlay/IconPackFilledAndroid',
+    'system/product/overlay/IconPackFilledLauncher',
+    'system/product/overlay/IconPackFilledSettings',
+    'system/product/overlay/IconPackFilledSystemUI',
+    'system/product/overlay/IconPackKaiAndroid',
+    'system/product/overlay/IconPackKaiLauncher',
+    'system/product/overlay/IconPackKaiSettings',
+    'system/product/overlay/IconPackKaiSystemUI',
+    'system/product/overlay/IconPackRoundedAndroid',
+    'system/product/overlay/IconPackRoundedLauncher',
+    'system/product/overlay/IconPackRoundedSettings',
+    'system/product/overlay/IconPackRoundedSystemUI',
+    'system/product/overlay/IconPackSamAndroid',
+    'system/product/overlay/IconPackSamLauncher',
+    'system/product/overlay/IconPackSamSettings',
+    'system/product/overlay/IconPackSamSystemUI',
+    'system/product/overlay/IconPackVictorAndroid',
+    'system/product/overlay/IconPackVictorLauncher',
+    'system/product/overlay/IconPackVictorSettings',
+    'system/product/overlay/IconPackVictorSystemUI',
+    'system/product/overlay/IconShapePebble',
+    'system/product/overlay/IconShapeRoundedRect',
+    'system/product/overlay/IconShapeSquare',
+    'system/product/overlay/IconShapeSquircle',
+    'system/product/overlay/IconShapeTaperedRect',
+    'system/product/overlay/IconShapeTeardrop',
+    'system/product/overlay/IconShapeVessel',
+    'system/product/overlay/NavigationBarMode2Button',
+    'system/product/overlay/NavigationBarMode3Button',
+    'system/product/overlay/NavigationBarModeGestural',
+    'system/product/overlay/NavigationBarModeGesturalExtraWideBack',
+    'system/product/overlay/NavigationBarModeGesturalNarrowBack',
+    'system/product/overlay/NavigationBarModeGesturalWideBack',
 )
 
 REQUIRED_SYSTEM_PATHS = (
@@ -113,6 +162,10 @@ PRIVAPP_PERMISSIONS_XML = """<?xml version="1.0" encoding="utf-8"?>
 <permissions>
     <privapp-permissions package="org.saildroid.ime">
         <permission name="android.permission.INSTALL_LOCATION_PROVIDER"/>
+        <permission name="android.permission.STATUS_BAR"/>
+        <permission name="android.permission.MEDIA_CONTENT_CONTROL"/>
+        <permission name="android.permission.WRITE_SECURE_SETTINGS"/>
+        <permission name="android.permission.MODIFY_AUDIO_ROUTING"/>
     </privapp-permissions>
 </permissions>
 """
@@ -202,6 +255,63 @@ def sanitize_init_waydroid_rc(rc_path: Path) -> bool:
     return changed
 
 
+def patch_vendor_audio_for_sfos(vnd_stage: Path) -> bool:
+    """Configure Android audio HAL & volume table for native SFOS MainVolume2 integration.
+
+    1. Inject PULSE_PROP_OVERRIDE=media.role=x-maemo into vendor.audio-hal init RC
+       so Sailfish OS module-meego-mainvolume controls Android PulseAudio streams on
+       every SFOS device (speaker, wired headset, and Bluetooth A2DP).
+    2. Set AUDIO_STREAM_MUSIC to unity 0 dB gain for all non-zero steps (0 = -96 dB mute)
+       so SFOS MainVolume2 owns the single hardware volume curve without double attenuation,
+       while bidirectional volume sync keeps Android AudioManager volume index aligned.
+    """
+    changed = False
+    audio_rc = vnd_stage / 'etc/init/android.hardware.audio.service.rc'
+    if audio_rc.is_file():
+        raw = audio_rc.read_text(encoding='utf-8', errors='replace')
+        if 'PULSE_PROP_OVERRIDE' not in raw:
+            lines = raw.splitlines(keepends=True)
+            patched = []
+            inserted = False
+            for ln in lines:
+                patched.append(ln)
+                if not inserted and ln.strip().startswith('class hal'):
+                    patched.append('    setenv PULSE_PROP_OVERRIDE "media.role=x-maemo"\n')
+                    inserted = True
+            if inserted:
+                audio_rc.write_text(''.join(patched), encoding='utf-8')
+                changed = True
+
+    vol_xml = vnd_stage / 'etc/audio_policy_volumes.xml'
+    if vol_xml.is_file():
+        import re as _re
+        raw = vol_xml.read_text(encoding='utf-8', errors='replace')
+        unity_block = (
+            '    <volume stream="AUDIO_STREAM_MUSIC" deviceCategory="{cat}">\n'
+            '        <point>0,-9600</point>\n'
+            '        <point>1,0</point>\n'
+            '        <point>100,0</point>\n'
+            '    </volume>'
+        )
+        new_raw = raw
+        for cat in ('DEVICE_CATEGORY_HEADSET', 'DEVICE_CATEGORY_SPEAKER',
+                    'DEVICE_CATEGORY_EARPIECE', 'DEVICE_CATEGORY_EXT_MEDIA'):
+            pat = _re.compile(
+                rf'^[ \t]*<volume\s+stream="AUDIO_STREAM_MUSIC"\s+deviceCategory="{cat}"[^>]*/>',
+                _re.MULTILINE,
+            )
+            new_raw = pat.sub(unity_block.format(cat=cat), new_raw)
+            pat2 = _re.compile(
+                rf'^[ \t]*<volume\s+stream="AUDIO_STREAM_MUSIC"\s+deviceCategory="{cat}"[^>]*>.*?</volume>',
+                _re.MULTILINE | _re.DOTALL,
+            )
+            new_raw = pat2.sub(unity_block.format(cat=cat), new_raw)
+        if new_raw != raw:
+            vol_xml.write_text(new_raw, encoding='utf-8')
+            changed = True
+    return changed
+
+
 def extract_ext4_image(img: Path, dst_dir: Path) -> None:
     dst_dir.mkdir(parents=True, exist_ok=True)
     mnt = dst_dir.parent / (dst_dir.name + '.mnt')
@@ -286,6 +396,8 @@ def main() -> None:
                    help='Built static ARM64 saildroid-sensors-hal (ISensors@1.0 HIDL)')
     p.add_argument('--gnss-hal', type=Path, default=None,
                    help='Built static ARM64 saildroid-gnss-hal (IGnss@1.0 HIDL)')
+    p.add_argument('--vibrator-hal', type=Path, default=None,
+                   help='Built static ARM64 saildroid-vibrator-hal (IVibrator@1.0 HIDL)')
     p.add_argument('--bridge-apk', type=Path, required=True,
                    help='Built saildroid-ime.apk (Home + Maliit IME + LocationProvider bridge)')
     p.add_argument('--nonav-apk', type=Path, required=True,
@@ -307,6 +419,8 @@ def main() -> None:
         assert a.sensors_hal.is_file(), f'Missing sensors HAL binary: {a.sensors_hal}'
     if a.gnss_hal is not None:
         assert a.gnss_hal.is_file(), f'Missing GNSS HAL binary: {a.gnss_hal}'
+    if a.vibrator_hal is not None:
+        assert a.vibrator_hal.is_file(), f'Missing Vibrator HAL binary: {a.vibrator_hal}'
     assert a.bridge_apk.is_file(), f'Missing bridge APK: {a.bridge_apk}'
     assert a.nonav_apk.is_file(), f'Missing nonav RRO APK: {a.nonav_apk}'
     if out.exists():
@@ -394,13 +508,20 @@ def main() -> None:
         fs_used = pack_image(sys_stage, out_sys, a.fs, 'system')
         os.chmod(out_sys, 0o644)
 
-        # Customize vendor.img with real SFOS ISensors@1.0 + IGnss@1.0 HIDL HALs & VINTF
+        # Customize vendor.img with real SFOS ISensors@1.0 + IGnss@1.0 + IVibrator@1.0 HALs & audio unity
         out_vnd = out / 'vendor.img'
-        need_vendor_patch = (fs_used == 'erofs') or (a.sensors_hal is not None) or (a.gnss_hal is not None)
+        need_vendor_patch = (
+            (fs_used == 'erofs')
+            or (a.sensors_hal is not None)
+            or (a.gnss_hal is not None)
+            or (a.vibrator_hal is not None)
+        )
+        sfos_audio_patched = False
         if need_vendor_patch:
-            print('[5/5] Patching & packing custom vendor.img (ISensors@1.0 + IGnss@1.0 HALs)...')
+            print('[5/5] Patching & packing custom vendor.img (ISensors + IGnss + IVibrator + SFOS Audio)...')
             vnd_stage = work / 'vendor-root'
             extract_ext4_image(vnd_src, vnd_stage)
+            sfos_audio_patched = patch_vendor_audio_for_sfos(vnd_stage)
             if a.sensors_hal is not None:
                 sh_dst = vnd_stage / 'bin/hw/android.hardware.sensors@1.0-service.waydroid'
                 sh_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -431,6 +552,15 @@ def main() -> None:
                 gh_vintf.parent.mkdir(parents=True, exist_ok=True)
                 gh_vintf.write_text(GNSS_VINTF_XML, encoding='utf-8')
                 os.chmod(gh_vintf, 0o644)
+            if a.vibrator_hal is not None:
+                vh_dst = vnd_stage / 'bin/hw/android.hardware.vibrator@1.0-service.waydroid'
+                vh_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(a.vibrator_hal, vh_dst)
+                os.chmod(vh_dst, 0o755)
+                try:
+                    os.chown(vh_dst, 0, 2000)
+                except PermissionError:
+                    pass
             pack_image(vnd_stage, out_vnd, fs_used, 'vendor')
         else:
             shutil.copy2(vnd_src, out_vnd)
@@ -470,6 +600,8 @@ def main() -> None:
             'guestd_version': 2,
             'sensors_hal_baked': a.sensors_hal is not None,
             'gnss_hal_baked': a.gnss_hal is not None,
+            'vibrator_hal_baked': a.vibrator_hal is not None,
+            'sfos_audio_unity': sfos_audio_patched,
             'pruned_count': len(pruned),
             'saved_mb': saved_mb,
             'min_kernel': '4.19',

@@ -13,8 +13,11 @@
 //    notifies containerd to bring that package's Android task to front.
 // 4. Re-opening host /run/display/wayland-0 per client connection so Lipstick
 //    restarts never leave a stale socket inode inside the container.
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -28,12 +31,18 @@
 #include <poll.h>
 #include <set>
 #include <string>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 
 namespace saildroid::wlproxy {
 
@@ -202,6 +211,328 @@ inline std::vector<uint8_t> build_wl_surface_commit_msg(uint32_t wl_surf_id) {
   return out;
 }
 
+inline std::vector<uint8_t> build_ddm_create_source_msg(uint32_t ddm_id, uint32_t src_id) {
+  // wl_data_device_manager.create_data_source(id:new_id): opcode 0, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), ddm_id);
+  wr_u32(out.data() + 4, (12u << 16) | 0u);
+  wr_u32(out.data() + 8, src_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_ddm_get_data_device_msg(uint32_t ddm_id, uint32_t dd_id,
+                                                          uint32_t seat_id) {
+  // wl_data_device_manager.get_data_device(id:new_id, seat:obj): opcode 1, 16 bytes
+  std::vector<uint8_t> out(16, 0);
+  wr_u32(out.data(), ddm_id);
+  wr_u32(out.data() + 4, (16u << 16) | 1u);
+  wr_u32(out.data() + 8, dd_id);
+  wr_u32(out.data() + 12, seat_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_data_source_offer_msg(uint32_t src_id, const std::string &mime) {
+  // wl_data_source.offer(mime_type:string): opcode 0
+  return build_wl_string_msg(src_id, 0u, mime);
+}
+
+inline std::vector<uint8_t> build_data_source_destroy_msg(uint32_t src_id) {
+  // wl_data_source.destroy(): opcode 1, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), src_id);
+  wr_u32(out.data() + 4, (8u << 16) | 1u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_data_device_set_selection_msg(uint32_t dd_id, uint32_t src_id,
+                                                                uint32_t serial) {
+  // wl_data_device.set_selection(source:obj, serial:u32): opcode 1, 16 bytes
+  std::vector<uint8_t> out(16, 0);
+  wr_u32(out.data(), dd_id);
+  wr_u32(out.data() + 4, (16u << 16) | 1u);
+  wr_u32(out.data() + 8, src_id);
+  wr_u32(out.data() + 12, serial);
+  return out;
+}
+
+inline std::vector<uint8_t> build_data_offer_receive_msg(uint32_t offer_id,
+                                                         const std::string &mime) {
+  // wl_data_offer.receive(mime_type:string, fd:fd): opcode 1 (carries 1 SCM_RIGHTS fd)
+  return build_wl_string_msg(offer_id, 1u, mime);
+}
+
+inline std::vector<uint8_t> build_data_offer_destroy_msg(uint32_t offer_id) {
+  // wl_data_offer.destroy(): opcode 2, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), offer_id);
+  wr_u32(out.data() + 4, (8u << 16) | 2u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_compositor_create_surface_msg(uint32_t comp_id,
+                                                                   uint32_t new_surf_id) {
+  // wl_compositor.create_surface(id:new_id): opcode 0, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), comp_id);
+  wr_u32(out.data() + 4, (12u << 16) | 0u);
+  wr_u32(out.data() + 8, new_surf_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_compositor_create_region_msg(uint32_t comp_id,
+                                                                  uint32_t new_reg_id) {
+  // wl_compositor.create_region(id:new_id): opcode 1, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), comp_id);
+  wr_u32(out.data() + 4, (12u << 16) | 1u);
+  wr_u32(out.data() + 8, new_reg_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_region_destroy_msg(uint32_t reg_id) {
+  // wl_region.destroy(): opcode 0, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), reg_id);
+  wr_u32(out.data() + 4, (8u << 16) | 0u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_subcompositor_get_subsurface_msg(uint32_t subcomp_id,
+                                                                      uint32_t new_sub_id,
+                                                                      uint32_t surf_id,
+                                                                      uint32_t parent_id) {
+  // wl_subcompositor.get_subsurface(id:new_id, surface:obj, parent:obj): opcode 1, 20 bytes
+  std::vector<uint8_t> out(20, 0);
+  wr_u32(out.data(), subcomp_id);
+  wr_u32(out.data() + 4, (20u << 16) | 1u);
+  wr_u32(out.data() + 8, new_sub_id);
+  wr_u32(out.data() + 12, surf_id);
+  wr_u32(out.data() + 16, parent_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_subsurface_destroy_msg(uint32_t sub_id) {
+  // wl_subsurface.destroy(): opcode 0, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), sub_id);
+  wr_u32(out.data() + 4, (8u << 16) | 0u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_subsurface_set_position_msg(uint32_t sub_id, int32_t x,
+                                                                 int32_t y) {
+  // wl_subsurface.set_position(x:i32, y:i32): opcode 1, 16 bytes
+  std::vector<uint8_t> out(16, 0);
+  wr_u32(out.data(), sub_id);
+  wr_u32(out.data() + 4, (16u << 16) | 1u);
+  wr_u32(out.data() + 8, static_cast<uint32_t>(x));
+  wr_u32(out.data() + 12, static_cast<uint32_t>(y));
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_subsurface_place_above_msg(uint32_t sub_id,
+                                                                uint32_t sibling_surf_id) {
+  // wl_subsurface.place_above(sibling:obj): opcode 2, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), sub_id);
+  wr_u32(out.data() + 4, (12u << 16) | 2u);
+  wr_u32(out.data() + 8, sibling_surf_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_subsurface_set_desync_msg(uint32_t sub_id) {
+  // wl_subsurface.set_desync(): opcode 5, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), sub_id);
+  wr_u32(out.data() + 4, (8u << 16) | 5u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_shm_create_pool_msg(uint32_t shm_id, uint32_t new_pool_id,
+                                                         int32_t size_bytes) {
+  // wl_shm.create_pool(id:new_id, fd:fd, size:i32): opcode 0, 16 bytes (+1 SCM_RIGHTS fd)
+  std::vector<uint8_t> out(16, 0);
+  wr_u32(out.data(), shm_id);
+  wr_u32(out.data() + 4, (16u << 16) | 0u);
+  wr_u32(out.data() + 8, new_pool_id);
+  wr_u32(out.data() + 12, static_cast<uint32_t>(size_bytes));
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_shm_pool_create_buffer_msg(uint32_t pool_id,
+                                                                uint32_t new_buf_id,
+                                                                int32_t offset, int32_t w,
+                                                                int32_t h, int32_t stride,
+                                                                uint32_t format) {
+  // wl_shm_pool.create_buffer(id, offset, width, height, stride, format): opcode 0, 32 bytes
+  std::vector<uint8_t> out(32, 0);
+  wr_u32(out.data(), pool_id);
+  wr_u32(out.data() + 4, (32u << 16) | 0u);
+  wr_u32(out.data() + 8, new_buf_id);
+  wr_u32(out.data() + 12, static_cast<uint32_t>(offset));
+  wr_u32(out.data() + 16, static_cast<uint32_t>(w));
+  wr_u32(out.data() + 20, static_cast<uint32_t>(h));
+  wr_u32(out.data() + 24, static_cast<uint32_t>(stride));
+  wr_u32(out.data() + 28, format);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_shm_pool_destroy_msg(uint32_t pool_id) {
+  // wl_shm_pool.destroy(): opcode 1, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), pool_id);
+  wr_u32(out.data() + 4, (8u << 16) | 1u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_surface_attach_msg(uint32_t surf_id, uint32_t buf_id,
+                                                        int32_t x, int32_t y) {
+  // wl_surface.attach(buffer:obj, x:i32, y:i32): opcode 1, 20 bytes
+  std::vector<uint8_t> out(20, 0);
+  wr_u32(out.data(), surf_id);
+  wr_u32(out.data() + 4, (20u << 16) | 1u);
+  wr_u32(out.data() + 8, buf_id);
+  wr_u32(out.data() + 12, static_cast<uint32_t>(x));
+  wr_u32(out.data() + 16, static_cast<uint32_t>(y));
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_surface_damage_msg(uint32_t surf_id, int32_t x, int32_t y,
+                                                        int32_t w, int32_t h) {
+  // wl_surface.damage(x:i32, y:i32, width:i32, height:i32): opcode 2, 24 bytes
+  std::vector<uint8_t> out(24, 0);
+  wr_u32(out.data(), surf_id);
+  wr_u32(out.data() + 4, (24u << 16) | 2u);
+  wr_u32(out.data() + 8, static_cast<uint32_t>(x));
+  wr_u32(out.data() + 12, static_cast<uint32_t>(y));
+  wr_u32(out.data() + 16, static_cast<uint32_t>(w));
+  wr_u32(out.data() + 20, static_cast<uint32_t>(h));
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_surface_set_input_region_msg(uint32_t surf_id,
+                                                                  uint32_t reg_id) {
+  // wl_surface.set_input_region(region:obj): opcode 5, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), surf_id);
+  wr_u32(out.data() + 4, (12u << 16) | 5u);
+  wr_u32(out.data() + 8, reg_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_touch_frame_msg(uint32_t touch_id) {
+  // wl_touch.frame(): server->client opcode 3, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), touch_id);
+  wr_u32(out.data() + 4, (8u << 16) | 3u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_touch_cancel_msg(uint32_t touch_id) {
+  // wl_touch.cancel(): server->client opcode 4, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), touch_id);
+  wr_u32(out.data() + 4, (8u << 16) | 4u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_keyboard_key_msg(uint32_t kbd_id, uint32_t serial,
+                                                      uint32_t time_ms, uint32_t keycode,
+                                                      uint32_t state) {
+  // wl_keyboard.key(serial:u32, time:u32, key:u32, state:u32): server->client opcode 3, 24 bytes
+  std::vector<uint8_t> out(24, 0);
+  wr_u32(out.data(), kbd_id);
+  wr_u32(out.data() + 4, (24u << 16) | 3u);
+  wr_u32(out.data() + 8, serial);
+  wr_u32(out.data() + 12, time_ms);
+  wr_u32(out.data() + 16, keycode);
+  wr_u32(out.data() + 20, state);
+  return out;
+}
+
+inline int create_anon_memfd(const char *name) {
+  return static_cast<int>(::syscall(SYS_memfd_create, name, MFD_CLOEXEC));
+}
+
+// 1:1 port of API 28 native/window/sdwindow.c back_ind_render():
+// Renders the curved edge-swipe back chevron pill (84x168 ARGB8888 premultiplied).
+static constexpr int kBackIndW = 84;
+static constexpr int kBackIndH = 168;
+
+inline uint32_t premul_argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
+  uint32_t pr = (static_cast<uint32_t>(r) * a + 127u) / 255u;
+  uint32_t pg = (static_cast<uint32_t>(g) * a + 127u) / 255u;
+  uint32_t pb = (static_cast<uint32_t>(b) * a + 127u) / 255u;
+  return (static_cast<uint32_t>(a) << 24) | (pr << 16) | (pg << 8) | pb;
+}
+
+inline void render_back_indicator_argb(uint32_t *px, int side, float progress, bool armed) {
+  std::memset(px, 0, static_cast<size_t>(kBackIndW) * kBackIndH * 4);
+  progress = std::clamp(progress, 0.05f, 1.0f);
+  float protrude = 26.0f + progress * 48.0f;
+  float half_h = 56.0f;
+  float cy = kBackIndH * 0.5f;
+  float radius = 32.0f;
+  uint8_t bg_r = armed ? 20 : 28;
+  uint8_t bg_g = armed ? 124 : 34;
+  uint8_t bg_b = armed ? 224 : 44;
+  float max_a = armed ? 232.0f : (130.0f + progress * 68.0f);
+
+  float chev_x = (side == 1) ? (protrude * 0.48f) : (kBackIndW - protrude * 0.48f);
+  float chev_dir = (side == 1) ? 1.0f : -1.0f;
+  float chev_arm = 11.5f + progress * 3.5f;
+
+  for (int y = 0; y < kBackIndH; ++y) {
+    float dy = std::fabs((y + 0.5f) - cy);
+    if (dy > half_h + 2.0f) continue;
+    uint32_t *row = px + static_cast<size_t>(y) * kBackIndW;
+    for (int x = 0; x < kBackIndW; ++x) {
+      float edge_d = (side == 1) ? (x + 0.5f) : (kBackIndW - (x + 0.5f));
+      if (edge_d > protrude + 2.0f) continue;
+      float qx = edge_d - (protrude - radius);
+      float qy = dy - (half_h - radius);
+      float dist;
+      if (qx > 0.0f && qy > 0.0f) {
+        dist = std::sqrt(qx * qx + qy * qy) - radius;
+      } else {
+        float mx = edge_d - protrude;
+        float my = dy - half_h;
+        dist = (mx > my) ? mx : my;
+      }
+      if (dist >= 1.5f) continue;
+      float cov = (dist <= -1.0f) ? 1.0f : (1.0f - (dist + 1.0f) / 2.5f);
+      cov = std::clamp(cov, 0.0f, 1.0f);
+
+      float tx = chev_x - chev_dir * (chev_arm * 0.40f);
+      float ex = chev_x + chev_dir * (chev_arm * 0.45f);
+      float sx = (x + 0.5f) - tx;
+      float sy = std::fabs((y + 0.5f) - cy);
+      float vx = ex - tx;
+      float vy = chev_arm;
+      float vlen2 = vx * vx + vy * vy;
+      float t = std::clamp((sx * vx + sy * vy) / (vlen2 > 1e-4f ? vlen2 : 1.0f), 0.0f, 1.0f);
+      float px_c = sx - t * vx;
+      float py_c = sy - t * vy;
+      float cdist = std::sqrt(px_c * px_c + py_c * py_c);
+      float stroke = 2.6f;
+      float arrow_cov = 0.0f;
+      if (cdist < stroke + 1.2f && progress >= 0.15f) {
+        arrow_cov = (cdist <= stroke - 0.5f) ? 1.0f : (stroke + 1.2f - cdist) / 1.7f;
+        arrow_cov = std::clamp(arrow_cov, 0.0f, 1.0f);
+        arrow_cov *= (armed ? 1.0f : (0.55f + 0.45f * progress));
+      }
+      uint8_t a = static_cast<uint8_t>(max_a * cov);
+      uint8_t r = static_cast<uint8_t>(bg_r + (255 - bg_r) * arrow_cov);
+      uint8_t g = static_cast<uint8_t>(bg_g + (255 - bg_g) * arrow_cov);
+      uint8_t b = static_cast<uint8_t>(bg_b + (255 - bg_b) * arrow_cov);
+      if (arrow_cov > 0.05f && a < static_cast<uint8_t>(245.0f * arrow_cov)) {
+        a = static_cast<uint8_t>(245.0f * arrow_cov);
+      }
+      row[x] = premul_argb(a, r, g, b);
+    }
+  }
+}
+
 inline bool send_all_with_fds(int fd, const uint8_t *data, size_t len, std::vector<int> &fds) {
   if (len == 0) return true;
   size_t off = 0;
@@ -324,6 +655,128 @@ inline std::string lookup_desktop_id_for_package(const std::string &pkg,
   return lookup_desktop_entry(pkg, host_user).desktop_id;
 }
 
+// 1:1 port of API 28 scripts/device/SdWindowSession.java BackGesture recognizer:
+// Edge-swipe Back gesture recognizer for Sailfish OS. Starts inside left/right 52dp
+// edge strip below 48dp top exclusion, triggers KEY_BACK (158) on inward horizontal
+// swipe (>=52dp, >=1.8x vertical ratio), supports pull-back (<28dp) to cancel, and
+// coexists cleanly with Sailfish Lipstick bezel minimize-to-Cover swipes.
+struct BackGesture {
+  static constexpr int kSideNone = 0;
+  static constexpr int kSideLeft = 1;
+  static constexpr int kSideRight = 2;
+  static constexpr int kActionPass = 0;
+  static constexpr int kActionArmed = 1;
+  static constexpr int kActionConsume = 2;
+  static constexpr int kActionFire = 3;
+  static constexpr int kActionCanceled = 4;
+
+  static constexpr int kStateIdle = 0;
+  static constexpr int kStateTracking = 1;
+  static constexpr int kStateArmed = 2;
+  static constexpr int kStateRejected = 3;
+  static constexpr uint32_t kMaxArmMs = 800;
+  static constexpr float kHorizontalRatio = 1.8f;
+
+  int state = kStateIdle;
+  int side = kSideNone;
+  int32_t pointer_id = -1;
+  float start_x = 0.0f;
+  float start_y = 0.0f;
+  float last_inward_dx = 0.0f;
+  float last_abs_dy = 0.0f;
+  uint32_t start_time_ms = 0;
+  float trigger_px = 0.0f;
+  float cancel_slop_px = 0.0f;
+  float outward_slop_px = 0.0f;
+  float retract_px = 0.0f;
+
+  bool is_armed() const { return state == kStateArmed; }
+  bool is_active() const { return state == kStateTracking || state == kStateArmed; }
+  float progress() const {
+    if (trigger_px <= 0.0f) return 0.0f;
+    return std::clamp(last_inward_dx / trigger_px, 0.0f, 1.0f);
+  }
+
+  void reset() {
+    state = kStateIdle;
+    side = kSideNone;
+    pointer_id = -1;
+    last_inward_dx = 0.0f;
+    last_abs_dy = 0.0f;
+  }
+
+  int on_down(int32_t id, bool first_pointer, float x, float y, uint32_t time_ms,
+              int32_t display_width, int32_t top_exclusion_px, float density) {
+    if (!first_pointer) {
+      if (state == kStateTracking || state == kStateArmed) state = kStateRejected;
+      return kActionPass;
+    }
+    reset();
+    if (display_width <= 0) return kActionPass;
+    float d = (density > 0.0f) ? density : 1.0f;
+    int32_t edge_px =
+        std::min<int32_t>(static_cast<int32_t>(std::lround(52.0f * d)), display_width / 5);
+    int32_t top_px = std::max<int32_t>(top_exclusion_px, static_cast<int32_t>(std::lround(48.0f * d)));
+    if (y < static_cast<float>(top_px)) return kActionPass;
+    if (x <= static_cast<float>(edge_px)) {
+      side = kSideLeft;
+    } else if (x >= static_cast<float>(display_width - edge_px)) {
+      side = kSideRight;
+    } else {
+      return kActionPass;
+    }
+    state = kStateTracking;
+    pointer_id = id;
+    start_x = x;
+    start_y = y;
+    start_time_ms = time_ms;
+    trigger_px = static_cast<float>(std::lround(52.0f * d));
+    cancel_slop_px = static_cast<float>(std::lround(24.0f * d));
+    outward_slop_px = static_cast<float>(std::lround(12.0f * d));
+    retract_px = static_cast<float>(std::lround(28.0f * d));
+    return kActionPass;
+  }
+
+  int on_move(int32_t id, float x, float y, uint32_t time_ms) {
+    if (state == kStateIdle || state == kStateRejected || id != pointer_id) return kActionPass;
+    float inward_dx = (side == kSideLeft) ? (x - start_x) : (start_x - x);
+    float abs_dy = std::fabs(y - start_y);
+    last_inward_dx = inward_dx;
+    last_abs_dy = abs_dy;
+    if (state == kStateTracking) {
+      uint32_t dt = time_ms - start_time_ms;
+      if (dt > kMaxArmMs || abs_dy > cancel_slop_px || inward_dx < -outward_slop_px) {
+        state = kStateRejected;
+        return kActionPass;
+      }
+      if (inward_dx >= trigger_px && inward_dx >= abs_dy * kHorizontalRatio) {
+        state = kStateArmed;
+        return kActionArmed;
+      }
+      return kActionPass;
+    }
+    return kActionConsume;
+  }
+
+  int on_up(int32_t id) {
+    if (state == kStateIdle) return kActionPass;
+    if (id != pointer_id) return (state == kStateArmed) ? kActionConsume : kActionPass;
+    bool armed = (state == kStateArmed);
+    bool commit = armed && last_inward_dx >= retract_px;
+    int saved_side = side;
+    float saved_dx = last_inward_dx;
+    float saved_dy = last_abs_dy;
+    reset();
+    side = saved_side;
+    last_inward_dx = saved_dx;
+    last_abs_dy = saved_dy;
+    if (!armed) return kActionPass;
+    return commit ? kActionFire : kActionCanceled;
+  }
+
+  void on_cancel() { reset(); }
+};
+
 struct WireState {
   uint32_t registry_id = 0;
   uint32_t wl_compositor_global = 0;
@@ -342,7 +795,59 @@ struct WireState {
   uint32_t wp_viewporter_id = 0;
   uint32_t client_wp_viewporter_id = 0;
   bool client_bound_wp_viewporter = false;
+  // Native Wayland 1.0 wl_data_device bidirectional clipboard state
+  uint32_t wl_ddm_global = 0;
+  uint32_t wl_ddm_id = 0;
+  uint32_t wl_data_device_id = 0;
+  bool client_bound_ddm = false;
+  uint32_t last_input_serial = 0;
+  uint32_t current_selection_offer = 0;
+  uint32_t active_data_source_id = 0;
+  bool own_selection_active = false;
+  std::chrono::steady_clock::time_point own_selection_set_at{};
+  std::string guest_clip_text;
+  std::set<uint32_t> data_source_ids;
+  std::set<uint32_t> retired_data_source_ids;
+  std::map<uint32_t, std::string> offer_best_mime;
+  std::map<uint32_t, int> offer_best_rank;
+  std::set<uint32_t> data_offer_ids;
+  std::vector<int> synth_c2s_fds;
+  // 1:1 API 28 BackGesture + floating Wayland edge chevron pill subsurface
+  bool back_gesture_enabled = true;
+  int32_t disp_w = 1080;
+  int32_t disp_h = 2400;
+  int32_t disp_dpi = 420;
+  BackGesture back_gesture;
+  std::set<int32_t> active_touch_ids;
+  uint32_t touch_surface_id = 0;
+  uint32_t deferred_touch_oid = 0;
+  bool deferred_edge_down = false;
+  bool suppress_next_touch_frame = false;
+  std::vector<uint8_t> deferred_down_msg;
+  std::chrono::steady_clock::time_point deferred_down_at{};
+  uint32_t wl_subcompositor_global = 0;
+  uint32_t wl_shm_global = 0;
+  uint32_t client_wl_subcomp_id = 0;
+  std::map<uint32_t, uint32_t> client_parent_top_child;
+  std::map<uint32_t, uint32_t> client_child_to_parent;
+  uint32_t proxy_wl_subcompositor_id = 0;
+  uint32_t proxy_wl_shm_id = 0;
+  uint32_t back_ind_surf_id = 0;
+  uint32_t back_ind_sub_id = 0;
+  uint32_t back_ind_buf_id = 0;
+  uint32_t back_ind_parent_surf = 0;
+  uint32_t *back_ind_pixels = nullptr;
+  size_t back_ind_size = 0;
+  bool back_ind_visible = false;
   bool cover_vp_active = false;
+
+  ~WireState() {
+    if (back_ind_pixels && back_ind_size > 0) {
+      ::munmap(back_ind_pixels, back_ind_size);
+      back_ind_pixels = nullptr;
+      back_ind_size = 0;
+    }
+  }
   int32_t cover_vp_x = 0;
   int32_t cover_vp_y = 0;
   int32_t cover_vp_w = 0;
@@ -408,12 +913,232 @@ struct WireState {
   // Callbacks from proxy-injected qt_extended_surface on the live HWC surface
   std::function<void(int32_t)> on_live_visibility;
   std::function<void()> on_live_close;
+  // Callback when host SFOS clipboard selection text is received via wl_data_device
+  std::function<void(const std::string &)> on_host_clipboard;
+  // Callbacks for 1:1 API 28 BackGesture haptic tick and fallback KEYCODE_BACK
+  std::function<void()> on_back_haptic;
+  std::function<void(int, float, float)> on_back_fire;
   std::function<void(const std::string &)> log_event;
+
+  float display_density() const {
+    return (disp_dpi > 0) ? (static_cast<float>(disp_dpi) / 160.0f) : 2.625f;
+  }
+
+  void ensure_back_ind_globals(std::vector<uint8_t> &c2s_buf) {
+    if (registry_id == 0) return;
+    if (proxy_wl_subcompositor_id == 0 && wl_subcompositor_global != 0 && !reserved_ids.empty()) {
+      uint32_t id = reserved_ids.back();
+      reserved_ids.pop_back();
+      proxy_wl_subcompositor_id = id;
+      auto bm = detail::build_wl_registry_bind_msg(registry_id, wl_subcompositor_global,
+                                                   "wl_subcompositor", 1u, id);
+      c2s_buf.insert(c2s_buf.end(), bm.begin(), bm.end());
+    }
+    if (proxy_wl_shm_id == 0 && wl_shm_global != 0 && !reserved_ids.empty()) {
+      uint32_t id = reserved_ids.back();
+      reserved_ids.pop_back();
+      proxy_wl_shm_id = id;
+      auto bm = detail::build_wl_registry_bind_msg(registry_id, wl_shm_global, "wl_shm", 1u, id);
+      c2s_buf.insert(c2s_buf.end(), bm.begin(), bm.end());
+    }
+  }
+
+  bool ensure_back_ind_surface(uint32_t parent_surf, std::vector<uint8_t> &c2s_buf,
+                               std::vector<int> &c2s_fds_out) {
+    if (parent_surf == 0 || wl_compositor_id == 0) return false;
+    ensure_back_ind_globals(c2s_buf);
+    if (proxy_wl_subcompositor_id == 0 || proxy_wl_shm_id == 0) return false;
+    // Create shared SHM ARGB8888 buffer (84x168) once
+    if (back_ind_buf_id == 0) {
+      if (reserved_ids.size() < 2) return false;
+      size_t sz = static_cast<size_t>(detail::kBackIndW) * detail::kBackIndH * 4u;
+      int mfd = detail::create_anon_memfd("sd-back-ind");
+      if (mfd < 0) return false;
+      if (::ftruncate(mfd, static_cast<off_t>(sz)) != 0) {
+        ::close(mfd);
+        return false;
+      }
+      void *mem = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+      if (mem == MAP_FAILED) {
+        ::close(mfd);
+        return false;
+      }
+      uint32_t pool_id = reserved_ids.back();
+      reserved_ids.pop_back();
+      uint32_t buf_id = reserved_ids.back();
+      reserved_ids.pop_back();
+      auto cp = detail::build_wl_shm_create_pool_msg(proxy_wl_shm_id, pool_id,
+                                                     static_cast<int32_t>(sz));
+      auto cb = detail::build_wl_shm_pool_create_buffer_msg(
+          pool_id, buf_id, 0, detail::kBackIndW, detail::kBackIndH, detail::kBackIndW * 4, 0u);
+      auto dp = detail::build_wl_shm_pool_destroy_msg(pool_id);
+      c2s_buf.insert(c2s_buf.end(), cp.begin(), cp.end());
+      c2s_fds_out.push_back(mfd);  // transferred to server via sendmsg
+      c2s_buf.insert(c2s_buf.end(), cb.begin(), cb.end());
+      c2s_buf.insert(c2s_buf.end(), dp.begin(), dp.end());
+      back_ind_buf_id = buf_id;
+      back_ind_pixels = static_cast<uint32_t *>(mem);
+      back_ind_size = sz;
+    }
+    // Create overlay wl_surface with empty input region once
+    if (back_ind_surf_id == 0) {
+      if (reserved_ids.size() < 2) return false;
+      uint32_t surf_id = reserved_ids.back();
+      reserved_ids.pop_back();
+      uint32_t reg_id = reserved_ids.back();
+      reserved_ids.pop_back();
+      auto cs = detail::build_wl_compositor_create_surface_msg(wl_compositor_id, surf_id);
+      auto cr = detail::build_wl_compositor_create_region_msg(wl_compositor_id, reg_id);
+      auto ir = detail::build_wl_surface_set_input_region_msg(surf_id, reg_id);
+      auto dr = detail::build_wl_region_destroy_msg(reg_id);
+      c2s_buf.insert(c2s_buf.end(), cs.begin(), cs.end());
+      c2s_buf.insert(c2s_buf.end(), cr.begin(), cr.end());
+      c2s_buf.insert(c2s_buf.end(), ir.begin(), ir.end());
+      c2s_buf.insert(c2s_buf.end(), dr.begin(), dr.end());
+      back_ind_surf_id = surf_id;
+    }
+    // Re-parent subsurface if active surface changed
+    if (back_ind_sub_id != 0 && back_ind_parent_surf != parent_surf) {
+      auto ds = detail::build_wl_subsurface_destroy_msg(back_ind_sub_id);
+      c2s_buf.insert(c2s_buf.end(), ds.begin(), ds.end());
+      back_ind_sub_id = 0;
+      back_ind_parent_surf = 0;
+    }
+    if (back_ind_sub_id == 0) {
+      if (reserved_ids.empty()) return false;
+      uint32_t sub_id = reserved_ids.back();
+      reserved_ids.pop_back();
+      auto gs = detail::build_wl_subcompositor_get_subsurface_msg(
+          proxy_wl_subcompositor_id, sub_id, back_ind_surf_id, parent_surf);
+      auto sd = detail::build_wl_subsurface_set_desync_msg(sub_id);
+      c2s_buf.insert(c2s_buf.end(), gs.begin(), gs.end());
+      c2s_buf.insert(c2s_buf.end(), sd.begin(), sd.end());
+      back_ind_sub_id = sub_id;
+      back_ind_parent_surf = parent_surf;
+    }
+    return back_ind_pixels != nullptr && back_ind_surf_id != 0 && back_ind_sub_id != 0;
+  }
+
+  void hide_back_indicator(std::vector<uint8_t> &c2s_buf) {
+    if (!back_ind_visible || back_ind_surf_id == 0) return;
+    auto at = detail::build_wl_surface_attach_msg(back_ind_surf_id, 0u, 0, 0);
+    auto cm = detail::build_wl_surface_commit_msg(back_ind_surf_id);
+    c2s_buf.insert(c2s_buf.end(), at.begin(), at.end());
+    c2s_buf.insert(c2s_buf.end(), cm.begin(), cm.end());
+    if (back_ind_parent_surf != 0 && wl_surfaces.count(back_ind_parent_surf)) {
+      auto pcm = detail::build_wl_surface_commit_msg(back_ind_parent_surf);
+      c2s_buf.insert(c2s_buf.end(), pcm.begin(), pcm.end());
+    }
+    back_ind_visible = false;
+  }
+
+  void update_back_indicator(uint32_t parent_surf, int side, int32_t y, float progress, bool armed,
+                             std::vector<uint8_t> &c2s_buf, std::vector<int> &c2s_fds_out) {
+    if (side == 0 || cover_vp_active) {
+      hide_back_indicator(c2s_buf);
+      return;
+    }
+    if (!ensure_back_ind_surface(parent_surf, c2s_buf, c2s_fds_out)) return;
+    detail::render_back_indicator_argb(back_ind_pixels, side, progress, armed);
+    int32_t w = (disp_w >= detail::kBackIndW) ? disp_w : 1080;
+    int32_t h = (disp_h >= detail::kBackIndH) ? disp_h : 2400;
+    int32_t px = (side == BackGesture::kSideLeft) ? 0 : (w - detail::kBackIndW);
+    int32_t py = std::clamp(y - detail::kBackIndH / 2, 0, std::max<int32_t>(0, h - detail::kBackIndH));
+    uint32_t top_sibling = parent_surf;
+    if (auto it = client_parent_top_child.find(parent_surf);
+        it != client_parent_top_child.end() && wl_surfaces.count(it->second)) {
+      top_sibling = it->second;
+    }
+    auto pa = detail::build_wl_subsurface_place_above_msg(back_ind_sub_id, top_sibling);
+    auto sp = detail::build_wl_subsurface_set_position_msg(back_ind_sub_id, px, py);
+    auto at = detail::build_wl_surface_attach_msg(back_ind_surf_id, back_ind_buf_id, 0, 0);
+    auto dm =
+        detail::build_wl_surface_damage_msg(back_ind_surf_id, 0, 0, detail::kBackIndW, detail::kBackIndH);
+    auto cm = detail::build_wl_surface_commit_msg(back_ind_surf_id);
+    c2s_buf.insert(c2s_buf.end(), pa.begin(), pa.end());
+    c2s_buf.insert(c2s_buf.end(), sp.begin(), sp.end());
+    c2s_buf.insert(c2s_buf.end(), at.begin(), at.end());
+    c2s_buf.insert(c2s_buf.end(), dm.begin(), dm.end());
+    c2s_buf.insert(c2s_buf.end(), cm.begin(), cm.end());
+    // Per Wayland subsurface spec, get_subsurface / place_above / set_position are
+    // double-buffered on parent_surf; commit parent_surf so static 0-FPS apps immediately
+    // latch and display the sliding chevron pill above all HWC layer subsurfaces!
+    if (wl_surfaces.count(parent_surf)) {
+      auto pcm = detail::build_wl_surface_commit_msg(parent_surf);
+      c2s_buf.insert(c2s_buf.end(), pcm.begin(), pcm.end());
+    }
+    back_ind_visible = true;
+  }
+
+  void flush_deferred_edge_down(std::vector<uint8_t> &s2c_out) {
+    if (!deferred_edge_down) return;
+    deferred_edge_down = false;
+    if (!deferred_down_msg.empty()) {
+      s2c_out.insert(s2c_out.end(), deferred_down_msg.begin(), deferred_down_msg.end());
+      if (deferred_touch_oid != 0) {
+        auto fr = detail::build_wl_touch_frame_msg(deferred_touch_oid);
+        s2c_out.insert(s2c_out.end(), fr.begin(), fr.end());
+      }
+      deferred_down_msg.clear();
+    }
+  }
+
+  bool flush_deferred_edge_down_if_due(std::chrono::steady_clock::time_point now,
+                                       std::vector<uint8_t> &s2c_out) {
+    if (!deferred_edge_down) return false;
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - deferred_down_at).count();
+    if (elapsed < 120) return false;
+    float slop_px = 12.0f * display_density();
+    if (back_gesture.is_active() && !back_gesture.is_armed() &&
+        back_gesture.last_inward_dx < slop_px) {
+      flush_deferred_edge_down(s2c_out);
+      return true;
+    }
+    return false;
+  }
+
+  void cancel_back_gesture_and_hide(std::vector<uint8_t> &c2s_buf) {
+    back_gesture.on_cancel();
+    deferred_edge_down = false;
+    deferred_down_msg.clear();
+    suppress_next_touch_frame = false;
+    hide_back_indicator(c2s_buf);
+  }
+
+  void dispatch_back_key(uint32_t time_ms, std::vector<uint8_t> &s2c_out) {
+    int side = back_gesture.side;
+    float dx = back_gesture.last_inward_dx;
+    float dy = back_gesture.last_abs_dy;
+    if (!wl_keyboards.empty()) {
+      uint32_t kbd_id = *wl_keyboards.begin();
+      uint32_t ser = ++last_input_serial;
+      auto kd = detail::build_wl_keyboard_key_msg(kbd_id, ser, time_ms, 158u /* KEY_BACK */, 1u);
+      auto ku = detail::build_wl_keyboard_key_msg(kbd_id, ser + 1u, time_ms + 1u,
+                                                  158u /* KEY_BACK */, 0u);
+      last_input_serial = ser + 1u;
+      s2c_out.insert(s2c_out.end(), kd.begin(), kd.end());
+      s2c_out.insert(s2c_out.end(), ku.begin(), ku.end());
+      if (log_event) {
+        log_event(std::string("back_gesture fire_wl_key side=") +
+                  (side == BackGesture::kSideLeft ? "left" : "right") +
+                  " dx=" + std::to_string(static_cast<int>(dx)) +
+                  " dy=" + std::to_string(static_cast<int>(dy)));
+      }
+      return;
+    }
+    if (log_event) {
+      log_event(std::string("back_gesture fire_cb side=") +
+                (side == BackGesture::kSideLeft ? "left" : "right") +
+                " dx=" + std::to_string(static_cast<int>(dx)) +
+                " dy=" + std::to_string(static_cast<int>(dy)));
+    }
+    if (on_back_fire) on_back_fire(side, dx, dy);
+  }
 
   bool is_singleton_client_obj(uint32_t id) const {
     return id == registry_id || id == wl_compositor_id || id == xdg_wm_base_id ||
            id == wl_shell_id || id == wl_seat_id || id == client_wp_viewporter_id ||
-           wl_keyboards.count(id) > 0 || wl_touches.count(id) > 0;
+           id == client_wl_subcomp_id || wl_keyboards.count(id) > 0 || wl_touches.count(id) > 0;
   }
 
   void ensure_qt_ext_bound(std::vector<uint8_t> &c2s_buf) {
@@ -555,9 +1280,77 @@ struct WireState {
            !client_wl_surf_to_vp.empty();
   }
 
+  void ensure_ddm_bound(std::vector<uint8_t> &c2s_buf) {
+    if (wl_ddm_global == 0 || registry_id == 0) return;
+    if (wl_ddm_id == 0) {
+      if (reserved_ids.empty()) return;
+      uint32_t id = reserved_ids.back();
+      reserved_ids.pop_back();
+      wl_ddm_id = id;
+      auto bind_msg = detail::build_wl_registry_bind_msg(registry_id, wl_ddm_global,
+                                                         "wl_data_device_manager", 1u, id);
+      c2s_buf.insert(c2s_buf.end(), bind_msg.begin(), bind_msg.end());
+      if (log_event) log_event("proxy_bind wl_data_device_manager id=" + std::to_string(id));
+    }
+    if (wl_ddm_id != 0 && wl_data_device_id == 0 && wl_seat_id != 0 && !reserved_ids.empty()) {
+      uint32_t dd_id = reserved_ids.back();
+      reserved_ids.pop_back();
+      wl_data_device_id = dd_id;
+      auto get_msg = detail::build_ddm_get_data_device_msg(wl_ddm_id, dd_id, wl_seat_id);
+      c2s_buf.insert(c2s_buf.end(), get_msg.begin(), get_msg.end());
+      if (log_event) {
+        log_event("proxy_get_data_device dd=" + std::to_string(dd_id) +
+                  " seat=" + std::to_string(wl_seat_id));
+      }
+    }
+  }
+
+  std::vector<uint8_t> build_set_host_clipboard(const std::string &text) {
+    std::vector<uint8_t> out;
+    if (text.empty() || wl_ddm_id == 0 || wl_data_device_id == 0 || reserved_ids.empty()) {
+      return out;
+    }
+    if (active_data_source_id != 0) {
+      uint32_t old_src = active_data_source_id;
+      active_data_source_id = 0;
+      data_source_ids.erase(old_src);
+      retired_data_source_ids.insert(old_src);
+      auto dm = detail::build_data_source_destroy_msg(old_src);
+      out.insert(out.end(), dm.begin(), dm.end());
+    }
+    uint32_t src_id = reserved_ids.back();
+    reserved_ids.pop_back();
+    active_data_source_id = src_id;
+    data_source_ids.insert(src_id);
+    own_selection_active = true;
+    own_selection_set_at = std::chrono::steady_clock::now();
+    guest_clip_text = text;
+    auto cmsg = detail::build_ddm_create_source_msg(wl_ddm_id, src_id);
+    auto o1 = detail::build_data_source_offer_msg(src_id, "text/plain;charset=utf-8");
+    auto o2 = detail::build_data_source_offer_msg(src_id, "UTF8_STRING");
+    auto o3 = detail::build_data_source_offer_msg(src_id, "text/plain");
+    auto smsg = detail::build_data_device_set_selection_msg(wl_data_device_id, src_id,
+                                                            last_input_serial);
+    out.insert(out.end(), cmsg.begin(), cmsg.end());
+    out.insert(out.end(), o1.begin(), o1.end());
+    out.insert(out.end(), o2.begin(), o2.end());
+    out.insert(out.end(), o3.begin(), o3.end());
+    out.insert(out.end(), smsg.begin(), smsg.end());
+    return out;
+  }
+
+  static int text_mime_rank(const std::string &mime) {
+    if (mime == "text/plain;charset=utf-8" || mime == "text/plain; charset=utf-8") return 3;
+    if (mime == "UTF8_STRING") return 2;
+    if (mime == "text/plain") return 1;
+    return 0;
+  }
+
   void try_bind_and_attach_all(std::vector<uint8_t> &c2s_buf) {
     ensure_qt_ext_bound(c2s_buf);
     ensure_wp_viewporter_bound(c2s_buf);
+    ensure_ddm_bound(c2s_buf);
+    ensure_back_ind_globals(c2s_buf);
     for (const auto &[_, wsurf] : wl_shell_to_wl_surf) {
       attach_ext_surface_for(wsurf, c2s_buf);
       attach_viewport_for(wsurf, c2s_buf);
@@ -694,6 +1487,12 @@ struct WireState {
             if (log_event) log_event("bind wl_shell id=" + std::to_string(new_id));
           } else if (iface == "wl_seat" || (wl_seat_global != 0 && gname == wl_seat_global)) {
             wl_seat_id = new_id;
+          } else if (iface == "wl_data_device_manager" ||
+                     (wl_ddm_global != 0 && gname == wl_ddm_global)) {
+            client_bound_ddm = true;
+          } else if (iface == "wl_subcompositor" ||
+                     (wl_subcompositor_global != 0 && gname == wl_subcompositor_global)) {
+            client_wl_subcomp_id = new_id;
           } else if (iface == "qt_surface_extension" ||
                      (qt_surface_ext_global != 0 && gname == qt_surface_ext_global)) {
             client_bound_qt_surface_ext = true;
@@ -704,6 +1503,12 @@ struct WireState {
             if (log_event) log_event("client_bind wp_viewporter id=" + std::to_string(new_id));
           }
         }
+      } else if (client_wl_subcomp_id != 0 && oid == client_wl_subcomp_id && op == 1 && sz >= 20) {
+        // Client wl_subcompositor.get_subsurface(sub_id, child_surf, parent_surf)
+        uint32_t child_surf = detail::rd_u32(msg + 12);
+        uint32_t parent_surf = detail::rd_u32(msg + 16);
+        client_parent_top_child[parent_surf] = child_surf;
+        client_child_to_parent[child_surf] = parent_surf;
       } else if (client_wp_viewporter_id != 0 && oid == client_wp_viewporter_id && op == 1 &&
                  sz >= 16) {
         // Client itself called wp_viewporter.get_viewport(vp_id, wl_surf_id): track it directly
@@ -768,9 +1573,17 @@ struct WireState {
         wl_surfaces.insert(detail::rd_u32(msg + 8));
       } else if (wl_surfaces.count(oid)) {
         if (op == 0 && sz == 8) {
-          // wl_surface.destroy(): destroy any proxy-attached wp_viewport first, retire
+          // wl_surface.destroy(): destroy any proxy-attached subsurface/wp_viewport first, retire
           // qt_extended_surface, and fire instant unmap if shell-backed.
           bool was_shell = is_shell_backed_surface(oid);
+          if (back_ind_sub_id != 0 && back_ind_parent_surf == oid) {
+            auto sd = detail::build_wl_subsurface_destroy_msg(back_ind_sub_id);
+            out_buf.insert(out_buf.end(), sd.begin(), sd.end());
+            back_ind_sub_id = 0;
+            back_ind_parent_surf = 0;
+            back_ind_visible = false;
+          }
+          if (touch_surface_id == oid) touch_surface_id = 0;
           if (auto vit = wl_surf_to_vp.find(oid); vit != wl_surf_to_vp.end()) {
             uint32_t vp_id = vit->second;
             wl_surf_to_vp.erase(vit);
@@ -786,6 +1599,14 @@ struct WireState {
             retired_ext_surfs.insert(ext_id);
           }
           wl_surfaces.erase(oid);
+          client_parent_top_child.erase(oid);
+          if (auto cit = client_child_to_parent.find(oid); cit != client_child_to_parent.end()) {
+            auto pit = client_parent_top_child.find(cit->second);
+            if (pit != client_parent_top_child.end() && pit->second == oid) {
+              client_parent_top_child.erase(pit);
+            }
+            client_child_to_parent.erase(cit);
+          }
           wl_surf_has_buf.erase(oid);
           wl_surf_to_pkg.erase(oid);
           erase_shell_mappings_for_surface(oid);
@@ -982,9 +1803,17 @@ struct WireState {
     }
   }
 
-  // Inspect server -> client messages: track globals, delete_id, and surface focus events.
-  void process_s2c(std::vector<uint8_t> &in_buf, std::vector<uint8_t> &out_buf) {
+  // Inspect server -> client messages: track globals, delete_id, focus, and clipboard.
+  void process_s2c(std::vector<uint8_t> &in_buf, std::vector<uint8_t> &out_buf,
+                   std::vector<int> *s2c_fds_io = nullptr) {
     size_t off = 0;
+    size_t fd_cursor = 0;
+    std::vector<int> kept_fds;
+    auto take_next_fd = [&]() -> int {
+      if (!s2c_fds_io || fd_cursor >= s2c_fds_io->size()) return -1;
+      int fd = (*s2c_fds_io)[fd_cursor++];
+      return fd;
+    };
     while (off + 8 <= in_buf.size()) {
       uint32_t oid = detail::rd_u32(in_buf.data() + off);
       uint32_t sz_op = detail::rd_u32(in_buf.data() + off + 4);
@@ -1035,14 +1864,35 @@ struct WireState {
           }
           if (del_id == qt_surface_ext_id) qt_surface_ext_id = 0;
           if (del_id == wp_viewporter_id) wp_viewporter_id = 0;
-          if (reserved_ids.size() < 12) {
+          if (del_id == wl_ddm_id) wl_ddm_id = 0;
+          if (del_id == wl_data_device_id) wl_data_device_id = 0;
+          if (del_id == proxy_wl_subcompositor_id) proxy_wl_subcompositor_id = 0;
+          if (del_id == proxy_wl_shm_id) proxy_wl_shm_id = 0;
+          if (del_id == back_ind_sub_id) {
+            back_ind_sub_id = 0;
+            back_ind_parent_surf = 0;
+            back_ind_visible = false;
+          }
+          if (del_id == back_ind_surf_id) {
+            back_ind_surf_id = 0;
+            back_ind_visible = false;
+          }
+          if (del_id == back_ind_buf_id) back_ind_buf_id = 0;
+          if (del_id == active_data_source_id) {
+            active_data_source_id = 0;
+            own_selection_active = false;
+          }
+          data_source_ids.erase(del_id);
+          retired_data_source_ids.erase(del_id);
+          if (reserved_ids.size() < 24) {
             reserved_ids.push_back(del_id);
             try_bind_and_attach_all(synth_c2s);
           }
         } else {
           bool want_ids = ((!client_bound_qt_surface_ext && qt_surface_ext_global != 0) ||
-                           wp_viewporter_global != 0);
-          bool can_reserve = (want_ids && reserved_ids.size() < 8 && del_id >= 2 &&
+                           wp_viewporter_global != 0 || wl_ddm_global != 0 ||
+                           wl_subcompositor_global != 0 || wl_shm_global != 0);
+          bool can_reserve = (want_ids && reserved_ids.size() < 24 && del_id >= 2 &&
                               del_id < 0xff000000u && !is_singleton_client_obj(del_id));
           wl_surfaces.erase(del_id);
           wl_surf_has_buf.erase(del_id);
@@ -1083,6 +1933,125 @@ struct WireState {
             if (on_live_close) on_live_close();
           }
         }
+      } else if (wl_data_device_id != 0 && oid == wl_data_device_id) {
+        // Proxy-owned wl_data_device events: always swallow so HWC never sees unknown IDs.
+        drop = true;
+        if (op == 0 && sz >= 12) {
+          // data_offer(id:new_id)
+          uint32_t offer_id = detail::rd_u32(msg + 8);
+          data_offer_ids.insert(offer_id);
+          offer_best_mime.erase(offer_id);
+          offer_best_rank.erase(offer_id);
+        } else if (op == 5 && sz >= 12) {
+          // selection(id:obj)
+          uint32_t offer_id = detail::rd_u32(msg + 8);
+          if (current_selection_offer != 0 && current_selection_offer != offer_id) {
+            auto dm = detail::build_data_offer_destroy_msg(current_selection_offer);
+            synth_c2s.insert(synth_c2s.end(), dm.begin(), dm.end());
+            data_offer_ids.erase(current_selection_offer);
+            offer_best_mime.erase(current_selection_offer);
+            offer_best_rank.erase(current_selection_offer);
+            current_selection_offer = 0;
+          }
+          if (offer_id == 0) {
+            own_selection_active = false;
+          } else {
+            current_selection_offer = offer_id;
+            // Anti-wedge guard: if set_selection was ignored by compositor without sending
+            // wl_data_source.cancelled, allow host->guest clipboard after 600ms.
+            if (own_selection_active) {
+              auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - own_selection_set_at)
+                                .count();
+              if (age_ms > 600) own_selection_active = false;
+            }
+            auto mit = offer_best_mime.find(offer_id);
+            if (!own_selection_active && mit != offer_best_mime.end() && !mit->second.empty() &&
+                on_host_clipboard) {
+              int pfd[2] = {-1, -1};
+              if (::pipe2(pfd, O_NONBLOCK | O_CLOEXEC) == 0) {
+                auto rmsg = detail::build_data_offer_receive_msg(offer_id, mit->second);
+                auto dmsg = detail::build_data_offer_destroy_msg(offer_id);
+                synth_c2s.insert(synth_c2s.end(), rmsg.begin(), rmsg.end());
+                synth_c2s_fds.push_back(pfd[1]);
+                synth_c2s.insert(synth_c2s.end(), dmsg.begin(), dmsg.end());
+                data_offer_ids.erase(offer_id);
+                offer_best_mime.erase(offer_id);
+                offer_best_rank.erase(offer_id);
+                current_selection_offer = 0;
+                int rfd = pfd[0];
+                auto cb = on_host_clipboard;
+                std::thread([rfd, cb]() {
+                  std::string txt;
+                  char buf[4096];
+                  int waited_ms = 0;
+                  while (txt.size() < 131072 && waited_ms < 1500) {
+                    struct pollfd pf{rfd, POLLIN, 0};
+                    int pr = ::poll(&pf, 1, 100);
+                    if (pr < 0) {
+                      if (errno == EINTR) continue;
+                      break;
+                    }
+                    if (pr == 0) {
+                      waited_ms += 100;
+                      continue;
+                    }
+                    ssize_t n = ::read(rfd, buf, sizeof(buf));
+                    if (n <= 0) break;
+                    txt.append(buf, static_cast<size_t>(n));
+                  }
+                  ::close(rfd);
+                  if (!txt.empty() && cb) cb(txt);
+                }).detach();
+              }
+            }
+          }
+        }
+      } else if (data_offer_ids.count(oid)) {
+        // Proxy-owned wl_data_offer events: swallow and record best text MIME.
+        drop = true;
+        if (op == 0 && sz >= 12) {
+          uint32_t slen = detail::rd_u32(msg + 8);
+          if (slen > 0 && 12u + slen <= sz) {
+            std::string mime(reinterpret_cast<const char *>(msg + 12), slen - 1);
+            int rk = text_mime_rank(mime);
+            if (rk > offer_best_rank[oid]) {
+              offer_best_rank[oid] = rk;
+              offer_best_mime[oid] = std::move(mime);
+            }
+          }
+        }
+      } else if (data_source_ids.count(oid) || retired_data_source_ids.count(oid)) {
+        // Proxy-owned wl_data_source events: always swallow; fulfill send(mime, fd) asynchronously.
+        drop = true;
+        if (op == 1) {
+          // wl_data_source.send(mime_type:string, fd:fd)
+          int target_fd = take_next_fd();
+          if (target_fd >= 0) {
+            std::string payload = guest_clip_text;
+            std::thread([target_fd, payload]() {
+              size_t wr_off = 0;
+              while (wr_off < payload.size()) {
+                ssize_t n = ::write(target_fd, payload.data() + wr_off, payload.size() - wr_off);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                wr_off += static_cast<size_t>(n);
+              }
+              ::close(target_fd);
+            }).detach();
+          }
+        } else if (op == 2) {
+          // wl_data_source.cancelled()
+          if (oid == active_data_source_id) {
+            active_data_source_id = 0;
+            own_selection_active = false;
+          }
+          if (data_source_ids.erase(oid) > 0) {
+            retired_data_source_ids.insert(oid);
+            auto dm = detail::build_data_source_destroy_msg(oid);
+            synth_c2s.insert(synth_c2s.end(), dm.begin(), dm.end());
+          }
+        }
       } else if (registry_id != 0 && oid == registry_id && op == 0 && sz >= 20) {
         uint32_t gname = detail::rd_u32(msg + 8);
         uint32_t slen = detail::rd_u32(msg + 12);
@@ -1095,6 +2064,12 @@ struct WireState {
             qt_surface_ext_global = gname;
           } else if (iface == "wp_viewporter") {
             wp_viewporter_global = gname;
+          } else if (iface == "wl_data_device_manager") {
+            wl_ddm_global = gname;
+          } else if (iface == "wl_subcompositor") {
+            wl_subcompositor_global = gname;
+          } else if (iface == "wl_shm") {
+            wl_shm_global = gname;
           } else if (iface == "wl_shell") {
             wl_shell_global = gname;
           } else if (iface == "wl_seat") {
@@ -1115,18 +2090,161 @@ struct WireState {
                                                         shell_override_h);
         out_buf.insert(out_buf.end(), rew.begin(), rew.end());
         handled = true;
-      } else if (wl_keyboards.count(oid) && op == 1 && sz >= 16) {
-        // wl_keyboard.enter(serial:u32, surface:obj, keys:array)
-        notify_focus_surface(detail::rd_u32(msg + 12));
-      } else if (wl_touches.count(oid) && op == 0 && sz >= 20) {
-        // wl_touch.down(serial:u32, time:u32, surface:obj, id:i32, x:fixed, y:fixed)
-        notify_focus_surface(detail::rd_u32(msg + 16));
+      } else if (wl_keyboards.count(oid)) {
+        if (op == 0) {
+          // wl_keyboard.keymap(format, fd, size): carries 1 FD forwarded to HWC
+          int kfd = take_next_fd();
+          if (kfd >= 0) kept_fds.push_back(kfd);
+        } else if (op == 1 && sz >= 16) {
+          // wl_keyboard.enter(serial:u32, surface:obj, keys:array)
+          last_input_serial = detail::rd_u32(msg + 8);
+          notify_focus_surface(detail::rd_u32(msg + 12));
+        } else if (op == 3 && sz >= 24) {
+          // wl_keyboard.key(serial:u32, time:u32, key:u32, state:u32)
+          // Swallow hardware volume keys (KEY_MUTE=113, KEY_VOLUMEDOWN=114, KEY_VOLUMEUP=115)
+          // because SFOS MainVolume2 owns hardware volume and syncs AudioManager cleanly
+          // with flags=0 (zero duplicate Android VolumeDialog popup!).
+          uint32_t keycode = detail::rd_u32(msg + 16);
+          if (keycode == 113u || keycode == 114u || keycode == 115u) {
+            drop = true;
+          }
+        }
+      } else if (wl_touches.count(oid)) {
+        if (op == 0 && sz >= 32) {
+          // wl_touch.down(serial:u32, time:u32, surface:obj, id:i32, x:fixed, y:fixed)
+          last_input_serial = detail::rd_u32(msg + 8);
+          uint32_t t_ms = detail::rd_u32(msg + 12);
+          uint32_t surf_id = detail::rd_u32(msg + 16);
+          int32_t pid = static_cast<int32_t>(detail::rd_u32(msg + 20));
+          float fx = static_cast<float>(static_cast<int32_t>(detail::rd_u32(msg + 24))) / 256.0f;
+          float fy = static_cast<float>(static_cast<int32_t>(detail::rd_u32(msg + 28))) / 256.0f;
+          notify_focus_surface(surf_id);
+          touch_surface_id = surf_id;
+          bool first_ptr = active_touch_ids.empty();
+          if (!first_ptr) {
+            if (back_gesture.is_active()) hide_back_indicator(synth_c2s);
+            if (deferred_edge_down) flush_deferred_edge_down(out_buf);
+          }
+          active_touch_ids.insert(pid);
+          if (back_gesture_enabled && !cover_vp_active) {
+            back_gesture.on_down(pid, first_ptr, fx, fy, t_ms, disp_w, 0, display_density());
+            if (first_ptr && back_gesture.is_active()) {
+              deferred_edge_down = true;
+              deferred_touch_oid = oid;
+              deferred_down_msg.assign(msg, msg + sz);
+              deferred_down_at = std::chrono::steady_clock::now();
+              suppress_next_touch_frame = true;
+              drop = true;
+            }
+          }
+        } else if (op == 2 && sz >= 24) {
+          // wl_touch.motion(time:u32, id:i32, x:fixed, y:fixed)
+          uint32_t t_ms = detail::rd_u32(msg + 8);
+          int32_t pid = static_cast<int32_t>(detail::rd_u32(msg + 12));
+          float fx = static_cast<float>(static_cast<int32_t>(detail::rd_u32(msg + 16))) / 256.0f;
+          float fy = static_cast<float>(static_cast<int32_t>(detail::rd_u32(msg + 20))) / 256.0f;
+          if (back_gesture_enabled && !cover_vp_active) {
+            int act = back_gesture.on_move(pid, fx, fy, t_ms);
+            if (act == BackGesture::kActionArmed) {
+              if (deferred_edge_down) {
+                deferred_edge_down = false;
+                deferred_down_msg.clear();
+              } else {
+                auto cm = detail::build_wl_touch_cancel_msg(oid);
+                out_buf.insert(out_buf.end(), cm.begin(), cm.end());
+              }
+              if (on_back_haptic) on_back_haptic();
+              update_back_indicator(touch_surface_id, back_gesture.side,
+                                    static_cast<int32_t>(std::lround(fy)), 1.0f, true, synth_c2s,
+                                    synth_c2s_fds);
+              suppress_next_touch_frame = true;
+              drop = true;
+            } else if (act == BackGesture::kActionConsume) {
+              bool commit = (back_gesture.last_inward_dx >= back_gesture.retract_px);
+              update_back_indicator(touch_surface_id, back_gesture.side,
+                                    static_cast<int32_t>(std::lround(fy)), back_gesture.progress(),
+                                    commit, synth_c2s, synth_c2s_fds);
+              suppress_next_touch_frame = true;
+              drop = true;
+            } else if (back_gesture.is_active()) {
+              if (back_gesture.progress() >= 0.25f) {
+                update_back_indicator(touch_surface_id, back_gesture.side,
+                                      static_cast<int32_t>(std::lround(fy)),
+                                      back_gesture.progress(), false, synth_c2s, synth_c2s_fds);
+              } else {
+                hide_back_indicator(synth_c2s);
+              }
+              if (deferred_edge_down) {
+                suppress_next_touch_frame = true;
+                drop = true;
+              }
+            } else {
+              hide_back_indicator(synth_c2s);
+              if (deferred_edge_down) {
+                flush_deferred_edge_down(out_buf);
+              }
+            }
+          }
+        } else if (op == 1 && sz >= 20) {
+          // wl_touch.up(serial:u32, time:u32, id:i32)
+          last_input_serial = detail::rd_u32(msg + 8);
+          uint32_t t_ms = detail::rd_u32(msg + 12);
+          int32_t pid = static_cast<int32_t>(detail::rd_u32(msg + 16));
+          active_touch_ids.erase(pid);
+          if (back_gesture_enabled) {
+            int act = back_gesture.on_up(pid);
+            hide_back_indicator(synth_c2s);
+            if (act == BackGesture::kActionFire || act == BackGesture::kActionCanceled ||
+                act == BackGesture::kActionConsume) {
+              deferred_edge_down = false;
+              deferred_down_msg.clear();
+              suppress_next_touch_frame = true;
+              drop = true;
+              if (act == BackGesture::kActionFire) {
+                dispatch_back_key(t_ms, out_buf);
+              } else if (act == BackGesture::kActionCanceled && log_event) {
+                log_event(std::string("back_gesture canceled side=") +
+                          (back_gesture.side == BackGesture::kSideLeft ? "left" : "right"));
+              }
+            } else if (deferred_edge_down) {
+              flush_deferred_edge_down(out_buf);
+            }
+          }
+        } else if (op == 3 && sz == 8) {
+          // wl_touch.frame()
+          if (suppress_next_touch_frame) {
+            suppress_next_touch_frame = false;
+            drop = true;
+          }
+        } else if (op == 4 && sz == 8) {
+          // wl_touch.cancel(): Lipstick intercepted gesture (e.g. Switcher bezel minimize)
+          active_touch_ids.clear();
+          back_gesture.on_cancel();
+          hide_back_indicator(synth_c2s);
+          suppress_next_touch_frame = false;
+          if (deferred_edge_down) {
+            deferred_edge_down = false;
+            deferred_down_msg.clear();
+            drop = true;
+          }
+        }
+      } else if (proxy_owned_ids.count(oid)) {
+        // Swallow server events addressed to proxy-owned objects (e.g., wl_shm.format,
+        // wl_buffer.release on back_ind_buf_id, wl_surface.enter/leave on back_ind_surf_id)
+        drop = true;
       }
 
       if (!drop && !handled) {
         out_buf.insert(out_buf.end(), msg, msg + sz);
       }
       off += sz;
+    }
+    if (s2c_fds_io) {
+      // Preserve any unconsumed FDs belonging to forwarded messages or partial trailing frames
+      for (; fd_cursor < s2c_fds_io->size(); ++fd_cursor) {
+        kept_fds.push_back((*s2c_fds_io)[fd_cursor]);
+      }
+      *s2c_fds_io = std::move(kept_fds);
     }
     if (off > 0) {
       in_buf.erase(in_buf.begin(), in_buf.begin() + static_cast<std::ptrdiff_t>(off));
@@ -1153,6 +2271,10 @@ class WaylandProxy {
     std::atomic<int32_t> vp_dst_w{0};
     std::atomic<int32_t> vp_dst_h{0};
     std::atomic<uint64_t> vp_seq{0};
+    std::atomic<bool> back_gesture_enabled{true};
+    std::atomic<int32_t> disp_w{1080};
+    std::atomic<int32_t> disp_h{2400};
+    std::atomic<int32_t> disp_dpi{420};
     std::string upstream_path = "/run/display/wayland-0";
     std::string host_user = "defaultuser";
     bool prefer_wl_shell = true;
@@ -1164,6 +2286,12 @@ class WaylandProxy {
     std::function<void()> on_live_unmap;
     std::function<void(int32_t)> on_live_visibility;
     std::function<void()> on_live_close;
+    std::function<void(const std::string &)> on_host_clipboard;
+    std::function<void()> on_back_haptic;
+    std::function<void(int, float, float)> on_back_fire;
+    std::mutex clip_mu;
+    std::string pending_guest_clip;
+    std::atomic<uint64_t> clip_seq{0};
     std::mutex wake_mu;
     std::vector<int> wake_fds;
 
@@ -1241,6 +2369,43 @@ class WaylandProxy {
   void set_close_callback(std::function<void()> cb) {
     std::lock_guard<std::mutex> lk(shared->map_mu);
     shared->on_live_close = std::move(cb);
+  }
+
+  void set_clipboard_callback(std::function<void(const std::string &)> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_host_clipboard = std::move(cb);
+  }
+
+  void set_back_haptic_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_back_haptic = std::move(cb);
+  }
+
+  void set_back_fire_callback(std::function<void(int, float, float)> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_back_fire = std::move(cb);
+  }
+
+  void set_display_metrics(int32_t w, int32_t h, int32_t dpi) {
+    if (w > 0) shared->disp_w.store(w);
+    if (h > 0) shared->disp_h.store(h);
+    if (dpi > 0) shared->disp_dpi.store(dpi);
+    shared->notify_clients();
+  }
+
+  void set_back_gesture_enabled(bool enabled) {
+    shared->back_gesture_enabled.store(enabled);
+    shared->notify_clients();
+  }
+
+  void set_host_clipboard(const std::string &text) {
+    if (text.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(shared->clip_mu);
+      shared->pending_guest_clip = text;
+    }
+    shared->clip_seq.fetch_add(1);
+    shared->notify_clients();
   }
 
   void set_freeze_visuals(bool freeze) {
@@ -1420,6 +2585,41 @@ class WaylandProxy {
       }
       if (cb) cb();
     };
+    st.on_host_clipboard = [shared](const std::string &txt) {
+      std::function<void(const std::string &)> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_host_clipboard;
+      }
+      if (cb) cb(txt);
+    };
+    st.on_back_haptic = [shared]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_back_haptic;
+      }
+      if (cb) cb();
+    };
+    st.on_back_fire = [shared](int side, float dx, float dy) {
+      std::function<void(int, float, float)> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_back_fire;
+      }
+      if (cb) cb(side, dx, dy);
+    };
+    st.disp_w = shared->disp_w.load();
+    st.disp_h = shared->disp_h.load();
+    st.disp_dpi = shared->disp_dpi.load();
+    st.back_gesture_enabled = shared->back_gesture_enabled.load();
+    st.cover_vp_active = shared->vp_cover_active.load();
+    st.cover_vp_x = shared->vp_src_x.load();
+    st.cover_vp_y = shared->vp_src_y.load();
+    st.cover_vp_w = shared->vp_src_w.load();
+    st.cover_vp_h = shared->vp_src_h.load();
+    st.cover_dst_w = shared->vp_dst_w.load();
+    st.cover_dst_h = shared->vp_dst_h.load();
     st.log_event = [](const std::string &msg) {
       std::cerr << "SAILDROID_WLPROXY=" << msg << "\n";
     };
@@ -1432,14 +2632,32 @@ class WaylandProxy {
     uint64_t last_cfg_seq = shared->cfg_seq.load();
     uint64_t last_raise_seq = shared->raise_seq.load();
     uint64_t last_vp_seq = shared->vp_seq.load();
+    uint64_t last_clip_seq = shared->clip_seq.load();
 
     std::vector<uint8_t> c2s_in, c2s_out, s2c_in, s2c_out;
     std::vector<int> c2s_fds, s2c_fds, no_fds;
 
     while (!shared->stop.load()) {
       st.freeze_visuals = shared->freeze_visuals.load();
+      st.disp_w = shared->disp_w.load();
+      st.disp_h = shared->disp_h.load();
+      st.disp_dpi = shared->disp_dpi.load();
+      st.back_gesture_enabled = shared->back_gesture_enabled.load();
       if (st.has_any_viewport() && !shared->vp_supported.load()) {
         shared->vp_supported.store(true);
+      }
+      uint64_t cur_clip_seq = shared->clip_seq.load();
+      if (cur_clip_seq != last_clip_seq) {
+        last_clip_seq = cur_clip_seq;
+        std::string clip_txt;
+        {
+          std::lock_guard<std::mutex> lk(shared->clip_mu);
+          clip_txt = shared->pending_guest_clip;
+        }
+        auto clip_req = st.build_set_host_clipboard(clip_txt);
+        if (!clip_req.empty()) {
+          if (!detail::send_all_with_fds(sfd, clip_req.data(), clip_req.size(), no_fds)) break;
+        }
       }
       uint64_t cur_vp_seq = shared->vp_seq.load();
       if (cur_vp_seq != last_vp_seq) {
@@ -1451,6 +2669,13 @@ class WaylandProxy {
         st.cover_vp_h = shared->vp_src_h.load();
         st.cover_dst_w = shared->vp_dst_w.load();
         st.cover_dst_h = shared->vp_dst_h.load();
+        if (st.cover_vp_active) {
+          std::vector<uint8_t> hide_req;
+          st.cancel_back_gesture_and_hide(hide_req);
+          if (!hide_req.empty()) {
+            if (!detail::send_all_with_fds(sfd, hide_req.data(), hide_req.size(), no_fds)) break;
+          }
+        }
         auto vp_req = st.build_viewport_update_for_all();
         if (!vp_req.empty()) {
           if (st.log_event) {
@@ -1502,10 +2727,27 @@ class WaylandProxy {
           {sfd, POLLIN, 0},
           {wpipe[0], POLLIN, 0},
       };
-      int pr = ::poll(pfds, wpipe[0] >= 0 ? 3 : 2, 250);
+      int poll_ms = 250;
+      if (st.deferred_edge_down) {
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - st.deferred_down_at)
+                           .count();
+        poll_ms = static_cast<int>(std::clamp<int64_t>(120 - elapsed, 5, 120));
+      }
+      int pr = ::poll(pfds, wpipe[0] >= 0 ? 3 : 2, poll_ms);
       if (pr < 0) {
         if (errno == EINTR) continue;
         break;
+      }
+      if (st.deferred_edge_down) {
+        std::vector<uint8_t> deferred_flush;
+        if (st.flush_deferred_edge_down_if_due(std::chrono::steady_clock::now(), deferred_flush) &&
+            !deferred_flush.empty()) {
+          if (!detail::send_all_with_fds(cfd, deferred_flush.data(), deferred_flush.size(),
+                                         no_fds)) {
+            break;
+          }
+        }
       }
       if (pr == 0) continue;
 
@@ -1535,12 +2777,15 @@ class WaylandProxy {
         if (n <= 0) break;
         s2c_out.clear();
         st.synth_c2s.clear();
-        st.process_s2c(s2c_in, s2c_out);
+        for (int f : st.synth_c2s_fds) ::close(f);
+        st.synth_c2s_fds.clear();
+        st.process_s2c(s2c_in, s2c_out, &s2c_fds);
         if (!s2c_out.empty()) {
           if (!detail::send_all_with_fds(cfd, s2c_out.data(), s2c_out.size(), s2c_fds)) break;
         }
         if (!st.synth_c2s.empty()) {
-          if (!detail::send_all_with_fds(sfd, st.synth_c2s.data(), st.synth_c2s.size(), no_fds)) {
+          if (!detail::send_all_with_fds(sfd, st.synth_c2s.data(), st.synth_c2s.size(),
+                                         st.synth_c2s_fds)) {
             break;
           }
         }

@@ -300,6 +300,27 @@ final class ContainerBridge {
         }
     }
 
+    static JSONObject setAppNotifications(String slotId, String pkg, boolean enabled) {
+        try {
+            return call(slotId, new JSONObject()
+                    .put("action", "set_app_notifications")
+                    .put("package", pkg)
+                    .put("enabled", enabled));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject openAppSettings(String slotId, String pkg) {
+        try {
+            return call(slotId, new JSONObject()
+                    .put("action", "open_app_settings")
+                    .put("package", pkg));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
     private static ContainerPermsResult parsePermsResult(JSONObject res) {
         boolean ok = res.optBoolean("ok", false);
         boolean running = res.optBoolean("running", false);

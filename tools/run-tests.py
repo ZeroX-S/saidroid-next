@@ -377,6 +377,12 @@ def main() -> None:
                 'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-cime" '
                 'native/container/tests/test-container-ime.cpp && "$tmp/test-cime"',
             ]),
+            ('container-fusion-bridge', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-cfusion" '
+                'native/container/tests/test-container-fusion.cpp && "$tmp/test-cfusion"',
+            ]),
             ('container-multi-cards', [
                 'bash', '-lc',
                 'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '

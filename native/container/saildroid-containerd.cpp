@@ -55,6 +55,7 @@
 #include <sys/sysmacros.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -124,6 +125,83 @@ fs::path slot_data_dir(const std::string &slot_id) {
   return fs::path("/home/art/containers") / slot_id / "data";
 }
 
+// Pure C++ POSIX ACL xattr builder granting `host_user.uid` full RWX access to
+// Android's `data/media/0` shared storage (and default inherited ACL for new files
+// created by Android apps) while keeping Android's canonical 1023:1023 ownership
+// and MediaProvider intact — zero external `setfacl` binary required!
+inline void set_dir_user_rwx_acl(const fs::path &dir, uid_t host_uid) {
+  struct PosixAclEntry {
+    uint16_t tag;
+    uint16_t perm;
+    uint32_t id;
+  };
+  struct PosixAclHeader {
+    uint32_t version;
+    PosixAclEntry entries[5];
+  };
+  static_assert(sizeof(PosixAclHeader) == 44, "Canonical 5-entry POSIX ACL xattr size");
+  PosixAclHeader acl{};
+  acl.version = 0x0002u;                  // POSIX_ACL_XATTR_VERSION
+  acl.entries[0] = {0x01u, 7u, 0xffffffffu};  // ACL_USER_OBJ (owner 1023): rwx
+  acl.entries[1] = {0x02u, 7u, host_uid};     // ACL_USER (defaultuser): rwx
+  acl.entries[2] = {0x04u, 7u, 0xffffffffu};  // ACL_GROUP_OBJ (1023): rwx
+  acl.entries[3] = {0x10u, 7u, 0xffffffffu};  // ACL_MASK: rwx
+  acl.entries[4] = {0x20u, 0u, 0xffffffffu};  // ACL_OTHER: ---
+  (void)::setxattr(dir.c_str(), "system.posix_acl_access", &acl, sizeof(acl), 0);
+  (void)::setxattr(dir.c_str(), "system.posix_acl_default", &acl, sizeof(acl), 0);
+}
+
+inline void ensure_shared_android_storage(const std::string &slot_id, const HostUser &host_user) {
+  std::error_code ec;
+  fs::path media_root = slot_data_dir(slot_id) / "media";
+  fs::path media_zero = media_root / "0";
+  if (!fs::is_directory(media_zero, ec)) return;
+
+  // Ensure intermediate container dirs are traversable (o+x) by defaultuser
+  for (const fs::path &anc : {fs::path("/home/art"), fs::path("/home/art/containers"),
+                              fs::path("/home/art/containers") / slot_id, slot_data_dir(slot_id)}) {
+    struct stat st{};
+    if (::stat(anc.c_str(), &st) == 0 && (st.st_mode & 0111) != 0111) {
+      (void)::chmod(anc.c_str(), (st.st_mode & 07777) | 0111);
+    }
+  }
+  set_dir_user_rwx_acl(media_root, host_user.uid);
+  set_dir_user_rwx_acl(media_zero, host_user.uid);
+  static const char *kStdDirs[] = {"Pictures", "DCIM",   "Download",   "Documents",
+                                   "Music",    "Movies", "Recordings", "Notifications"};
+  for (const char *sub : kStdDirs) {
+    fs::path p = media_zero / sub;
+    if (!fs::exists(p, ec)) {
+      fs::create_directories(p, ec);
+      if (!ec) {
+        if (::chown(p.c_str(), 1023, 1023) != 0) {}
+        (void)::chmod(p.c_str(), 02770);
+      }
+    }
+    if (fs::is_directory(p, ec)) {
+      set_dir_user_rwx_acl(p, host_user.uid);
+    }
+  }
+  // Bind /home/<user>/android_storage symlink -> active slot data/media/0 (never overwrite real dir)
+  fs::path home_link = fs::path("/home") / host_user.name / "android_storage";
+  struct stat lst{};
+  if (::lstat(home_link.c_str(), &lst) == 0) {
+    if (S_ISLNK(lst.st_mode)) {
+      fs::path cur = fs::read_symlink(home_link, ec);
+      if (cur != media_zero) {
+        ::unlink(home_link.c_str());
+        if (::symlink(media_zero.c_str(), home_link.c_str()) == 0) {
+          if (::lchown(home_link.c_str(), host_user.uid, host_user.gid) != 0) {}
+        }
+      }
+    }
+  } else if (errno == ENOENT) {
+    if (::symlink(media_zero.c_str(), home_link.c_str()) == 0) {
+      if (::lchown(home_link.c_str(), host_user.uid, host_user.gid) != 0) {}
+    }
+  }
+}
+
 fs::path slot_cache_dir(const std::string &slot_id) {
   return slot_data_dir(slot_id).parent_path() / "cache";
 }
@@ -132,12 +210,31 @@ fs::path slot_binder_dir(const std::string &slot_id) {
   return fs::path("/home/art/runtime/binder-slots") / slot_id;
 }
 
+bool is_container_init_pid(pid_t pid) {
+  if (pid <= 1) return false;
+  if (::kill(pid, 0) != 0 && errno != EPERM) return false;
+  std::error_code ec;
+  auto p_ns = fs::read_symlink("/proc/" + std::to_string(pid) + "/ns/pid", ec);
+  auto host_ns = fs::read_symlink("/proc/1/ns/pid", ec);
+  if (!ec && !p_ns.empty() && !host_ns.empty() && p_ns != host_ns) return true;
+  std::ifstream st("/proc/" + std::to_string(pid) + "/stat");
+  std::string line;
+  if (std::getline(st, line)) {
+    auto lp = line.find('(');
+    auto rp = line.rfind(')');
+    if (lp != std::string::npos && rp != std::string::npos && rp > lp + 1) {
+      std::string comm = line.substr(lp + 1, rp - lp - 1);
+      if (comm == "init") return true;
+    }
+  }
+  return false;
+}
+
 pid_t read_pid_file(const fs::path &p) {
   std::ifstream in(p);
   pid_t pid = 0;
   if (!(in >> pid) || pid <= 1) return -1;
-  if (::kill(pid, 0) == 0 || errno == EPERM) return pid;
-  return -1;
+  return is_container_init_pid(pid) ? pid : -1;
 }
 
 void write_pid_file(const fs::path &p, pid_t pid) {
@@ -786,6 +883,9 @@ struct ContainerChildArgs {
   fs::path guestd_bin;
   fs::path sensors_hal_bin;
   fs::path gnss_hal_bin;
+  fs::path vibrator_hal_bin;
+  fs::path ime_apk_host;
+  fs::path privapp_perms_xml;
   fs::path broker_sock;
   fs::path wl_proxy_dir;
   fs::path ime_bridge_dir;
@@ -1195,6 +1295,33 @@ int container_child_entry(void *arg) {
         log_msg("Bound real SFOS IGnss@1.0 HAL -> " + gh_dst.string());
       }
     }
+    if (!cfg->vibrator_hal_bin.empty() && fs::is_regular_file(cfg->vibrator_hal_bin, ec)) {
+      fs::path vh_dst = rootfs / "vendor/bin/hw/android.hardware.vibrator@1.0-service.waydroid";
+      if (fs::exists(vh_dst, ec) &&
+          ::mount(cfg->vibrator_hal_bin.c_str(), vh_dst.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+        (void)::mount(nullptr, vh_dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+        log_msg("Bound real SFOS IVibrator@1.0 HAL -> " + vh_dst.string());
+      }
+    }
+    if (!cfg->ime_apk_host.empty() && fs::is_regular_file(cfg->ime_apk_host, ec)) {
+      fs::path bridge_dst =
+          rootfs / "system/system_ext/priv-app/SailDroidBridge/SailDroidBridge.apk";
+      if (fs::exists(bridge_dst, ec) &&
+          ::mount(cfg->ime_apk_host.c_str(), bridge_dst.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+        (void)::mount(nullptr, bridge_dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY,
+                      nullptr);
+        log_msg("Bound SailDroidBridge.apk -> " + bridge_dst.string());
+      }
+    }
+    if (!cfg->privapp_perms_xml.empty() && fs::is_regular_file(cfg->privapp_perms_xml, ec)) {
+      fs::path pp_dst =
+          rootfs / "system/system_ext/etc/permissions/privapp-permissions-saildroid.xml";
+      if (fs::exists(pp_dst, ec) &&
+          ::mount(cfg->privapp_perms_xml.c_str(), pp_dst.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+        (void)::mount(nullptr, pp_dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+        log_msg("Bound privapp-permissions-saildroid.xml -> " + pp_dst.string());
+      }
+    }
 
     // Persistent /data and /cache
     fs::create_directories(cfg->data_dir, ec);
@@ -1337,8 +1464,11 @@ struct ActiveSlot {
   std::atomic<int32_t> live_vis{0};
   std::atomic<uint64_t> fg_generation{0};
   std::atomic<int> last_topmost_pid{0};
+  std::atomic<int> desired_night_mode{-1};  // -1=unset, 0=light, 1=dark
+  std::atomic<int> applied_night_mode{-1};
   int disp_w = 1080;
   int disp_h = 2400;
+  int disp_dpi = 420;
   std::chrono::steady_clock::time_point fg_launched_at = std::chrono::steady_clock::now();
   std::mutex launch_mu;
   std::mutex snap_mu;
@@ -2105,6 +2235,56 @@ class ContainerSupervisor {
                 {"permissions", perms_arr}};
   }
 
+  Json handle_set_app_notifications(const std::string &slot_id, const std::string &pkg,
+                                    bool enabled) {
+    if (!saildroid::policy::valid_package_name(pkg)) {
+      return Json{{"ok", false}, {"detail", "Invalid package name"}};
+    }
+    pid_t ipid = -1;
+    ActiveSlot *raw = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      auto it = active.find(slot_id);
+      if (it != active.end() && it->second->init_pid > 1) {
+        int st = 0;
+        if (::waitpid(it->second->init_pid, &st, WNOHANG) == 0) {
+          ipid = it->second->init_pid;
+          raw = it->second.get();
+        }
+      }
+    }
+    if (!raw || ipid <= 1) {
+      return Json{{"ok", true}, {"slot_id", slot_id}, {"running", false}, {"applied", false}};
+    }
+    raw->power.notify_wake("set_app_notifications");
+    auto r1 = exec_in_container(
+        ipid,
+        {"/system/bin/cmd", "appops", "set", pkg, "POST_NOTIFICATION",
+         enabled ? "allow" : "ignore"},
+        6);
+    (void)exec_in_container(
+        ipid,
+        {"/system/bin/pm", enabled ? "grant" : "revoke", pkg,
+         "android.permission.POST_NOTIFICATIONS"},
+        6);
+    return Json{{"ok", r1.exit_code == 0},
+                {"slot_id", slot_id},
+                {"running", true},
+                {"package", pkg},
+                {"enabled", enabled},
+                {"applied", r1.exit_code == 0}};
+  }
+
+  Json handle_open_app_settings(const std::string &slot_id, const std::string &pkg) {
+    if (!saildroid::policy::valid_package_name(pkg)) {
+      return Json{{"ok", false}, {"detail", "Invalid package name"}};
+    }
+    // Route through handle_launch so Switcher card parking, active_fg_pkg, wl_proxy
+    // class/focus, and Cover/Home/Close lifecycle remain 100% consistent!
+    return handle_launch(slot_id, "com.android.settings", "", "saildroid", "",
+                         "android.settings.APPLICATION_DETAILS_SETTINGS", "package:" + pkg);
+  }
+
   Json handle_app_logs(const std::string &slot_id, const std::string &pkg) {
     if (!saildroid::policy::valid_package_name(pkg)) {
       return Json{{"ok", false}, {"detail", "Invalid package name"}};
@@ -2381,9 +2561,33 @@ class ContainerSupervisor {
     }
 
     fs::path nonav_apk_host = resolve_share_asset(slot_root, "saildroid-nonav.apk");
+    fs::path ime_apk_host = resolve_share_asset(slot_root, "saildroid-ime.apk");
     fs::path guestd_host = resolve_gpu_overlay(slot_root, "saildroid-guestd");
     fs::path sensors_hal_host = resolve_gpu_overlay(slot_root, "saildroid-sensors-hal");
     fs::path gnss_hal_host = resolve_gpu_overlay(slot_root, "saildroid-gnss-hal");
+    fs::path vibrator_hal_host = resolve_gpu_overlay(slot_root, "saildroid-vibrator-hal");
+    fs::path privapp_xml =
+        fs::path(kDaemonDir) / "containers" / slot_id / "privapp-permissions-saildroid.xml";
+    {
+      fs::create_directories(privapp_xml.parent_path(), ec);
+      std::ofstream px(privapp_xml, std::ios::trunc);
+      px << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<permissions>\n"
+            "  <privapp-permissions package=\"org.saildroid.ime\">\n"
+            "    <permission name=\"android.permission.ACCESS_FINE_LOCATION\"/>\n"
+            "    <permission name=\"android.permission.ACCESS_COARSE_LOCATION\"/>\n"
+            "    <permission name=\"android.permission.ACCESS_BACKGROUND_LOCATION\"/>\n"
+            "    <permission name=\"android.permission.INSTALL_LOCATION_PROVIDER\"/>\n"
+            "    <permission name=\"android.permission.CONTROL_LOCATION_UPDATES\"/>\n"
+            "    <permission name=\"android.permission.STATUS_BAR\"/>\n"
+            "    <permission name=\"android.permission.MEDIA_CONTENT_CONTROL\"/>\n"
+            "    <permission name=\"android.permission.WRITE_SECURE_SETTINGS\"/>\n"
+            "    <permission name=\"android.permission.MODIFY_AUDIO_ROUTING\"/>\n"
+            "  </privapp-permissions>\n"
+            "</permissions>\n";
+      px.close();
+      ::chmod(privapp_xml.c_str(), 0644);
+    }
     normalize_app_desktop_files(host_user);
 
     auto slot = std::make_unique<ActiveSlot>();
@@ -2397,17 +2601,20 @@ class ContainerSupervisor {
       probe_host_display(dw, dh, ddpi);
       slot->disp_w = dw;
       slot->disp_h = dh;
+      slot->disp_dpi = ddpi;
     }
     slot->broker_fd = create_broker_listener(bsock, &host_user);
 
     // Start pure C++17 Wayland wire proxy (multi-window per-app .desktop class rewrite +
-    // Lipstick wl_shell fullscreen + surface focus tracking).
+    // Lipstick wl_shell fullscreen + surface focus tracking + 1:1 API 28 BackGesture +
+    // Wayland 1.0 bidirectional clipboard).
     fs::path wl_dir = fs::path(kDaemonDir) / "containers" / slot_id / "display";
     fs::path wl_sock = wl_dir / "wayland-0";
     if (!slot->wl_proxy.start(wl_sock.string(), "/run/display/wayland-0", host_user.name,
                               host_user.uid, host_user.gid, true)) {
       wl_dir.clear();
     } else {
+      slot->wl_proxy.set_display_metrics(slot->disp_w, slot->disp_h, slot->disp_dpi);
       slot->wl_proxy.request_shell_configure(slot->disp_w, slot->disp_h, false);
     }
 
@@ -2500,8 +2707,8 @@ class ContainerSupervisor {
     // Allocate heap-backed child args & stack (kept alive during clone startup sync)
     auto cfg = std::make_unique<ContainerChildArgs>(ContainerChildArgs{
         slot_id, api, slot_root, mount_root, ddir, cdir, prop_file, no_ff_xml, nonav_apk_host,
-        guestd_host, sensors_hal_host, gnss_hal_host, bsock, wl_dir, ime_dir, log_file, host_user,
-        host_id});
+        guestd_host, sensors_hal_host, gnss_hal_host, vibrator_hal_host, ime_apk_host, privapp_xml,
+        bsock, wl_dir, ime_dir, log_file, host_user, host_id});
     std::vector<char> stack(2 * 1024 * 1024);
 
     // Full namespace isolation including CLONE_NEWNET so guest Android netd can never
@@ -2578,10 +2785,23 @@ class ContainerSupervisor {
         slot_id, &slot->state_memfd,
         [raw](const Json &ev) { return raw->push_guest_event(ev); },
         [cpid](const std::vector<std::string> &argv) { (void)exec_in_container(cpid, argv, 8); },
-        [raw](bool frozen, bool bg_clamp, uint32_t thermal_level) {
+        [raw, cpid](bool frozen, bool bg_clamp, uint32_t thermal_level) {
           raw->mem.set_power_qos(frozen, bg_clamp, thermal_level);
           raw->sensors.set_paused(frozen);
           raw->loc_hub.set_paused(frozen);
+          if (!frozen) {
+            int want_night = raw->desired_night_mode.load();
+            if (want_night != -1 && want_night != raw->applied_night_mode.load()) {
+              std::thread([raw, cpid, want_night]() {
+                if (raw->mem.frozen.load() || ::kill(cpid, 0) != 0) return;
+                if (exec_in_container(
+                        cpid, {"/system/bin/cmd", "uimode", "night", want_night ? "yes" : "no"}, 4)
+                        .exit_code == 0) {
+                  raw->applied_night_mode.store(want_night);
+                }
+              }).detach();
+            }
+          }
         },
         [raw]() -> uint32_t {
           // Trigger optional guest keepalive probe (audio/GPS nav) + query host PulseAudio
@@ -2685,6 +2905,20 @@ class ContainerSupervisor {
           raw->fg_seen_topmost.store(false);
           raw->fg_generation.fetch_add(1);
         }
+      }).detach();
+    });
+    slot->wl_proxy.set_clipboard_callback([raw](const std::string &txt) {
+      if (!txt.empty()) {
+        raw->send_ctrl_json({{"op", "clip_host"}, {"text", txt}});
+      }
+    });
+    slot->wl_proxy.set_back_haptic_callback([raw]() {
+      raw->send_ctrl_json({{"op", "haptic"}, {"effect", 0}, {"strength", 2}, {"ms", 18}});
+    });
+    slot->wl_proxy.set_back_fire_callback([raw, cpid](int /*side*/, float /*dx*/, float /*dy*/) {
+      std::thread([raw, cpid]() {
+        if (raw->mem.frozen.load() || ::kill(cpid, 0) != 0) return;
+        (void)exec_in_container(cpid, {"/system/bin/input", "keyevent", "KEYCODE_BACK"}, 3);
       }).detach();
     });
 
@@ -2825,7 +3059,7 @@ class ContainerSupervisor {
       });
     }
     if (slot->ctrl_fd >= 0) {
-      slot->ctrl_thread = std::thread([raw, cpid, slot_id, host_uname, allowed_uid]() {
+      slot->ctrl_thread = std::thread([this, raw, cpid, slot_id, host_uname, allowed_uid]() {
         const int self_pid = static_cast<int>(::getpid());
         while (!raw->stop.load()) {
           fd_set rfds;
@@ -2876,6 +3110,35 @@ class ContainerSupervisor {
                 }
                 if (mop == "loc_fix") {
                   raw->loc_hub.on_host_fix(msg);
+                  continue;
+                }
+                if (mop == "clip_guest") {
+                  std::string txt = msg.value("text", "");
+                  if (!txt.empty()) raw->wl_proxy.set_host_clipboard(txt);
+                  continue;
+                }
+                if (mop == "notif_open") {
+                  std::string npkg = msg.value("pkg", "");
+                  std::string nkey = msg.value("key", "");
+                  if (saildroid::policy::valid_package_name(npkg)) {
+                    std::thread([this, slot_id, npkg, nkey]() {
+                      (void)this->handle_launch(slot_id, npkg, "", "", nkey);
+                    }).detach();
+                  }
+                  continue;
+                }
+                if (mop == "theme_sync") {
+                  int want_night = msg.value("dark", false) ? 1 : 0;
+                  raw->desired_night_mode.store(want_night);
+                  std::thread([raw, cpid, want_night]() {
+                    if (raw->mem.frozen.load() || ::kill(cpid, 0) != 0) return;
+                    if (exec_in_container(
+                            cpid,
+                            {"/system/bin/cmd", "uimode", "night", want_night ? "yes" : "no"}, 4)
+                            .exit_code == 0) {
+                      raw->applied_night_mode.store(want_night);
+                    }
+                  }).detach();
                   continue;
                 }
                 if (mop != "topmost_pid") continue;
@@ -2965,8 +3228,8 @@ class ContainerSupervisor {
         if (pos != std::string::npos && pos + 9 < s.size()) host_tz = s.substr(pos + 9);
       }
     }
-    fs::path ime_apk_host = resolve_share_asset(slot_root, "saildroid-ime.apk");
-    std::thread([cpid, host_tz, slot_id, ime_apk_host]() {
+    HostUser postboot_user = host_user;
+    std::thread([raw, cpid, host_tz, slot_id, ime_apk_host, postboot_user]() {
       bool lc_done = false;
       for (int i = 0; i < 40; ++i) {
         if (::kill(cpid, 0) != 0) return;
@@ -2994,6 +3257,8 @@ class ContainerSupervisor {
           (void)exec_in_container(cpid, {"/system/bin/setprop", "ctl.start", "installd"}, 3);
           (void)exec_in_container(
               cpid, {"/system/bin/setprop", "ctl.start", "vendor.sensors-hal-1-0"}, 3);
+          (void)exec_in_container(
+              cpid, {"/system/bin/setprop", "ctl.restart", "vendor.vibrator-1-0"}, 3);
           (void)exec_in_container(
               cpid, {"/system/bin/setprop", "ctl.restart", "vendor.gralloc-2-0"}, 3);
           (void)exec_in_container(
@@ -3125,6 +3390,38 @@ class ContainerSupervisor {
               {"/system/bin/device_config", "put", "activity_manager",
                "max_cached_processes", std::to_string(max_cached)},
               4);
+          // Enable Phase 3B SFOS Fusion bridge inside Android:
+          // - Authorize SailDroidNotificationService (StatusBar lockout + Lipstick notifications
+          //   + MPRIS2 media + MainVolume2 bidirectional audio + clipboard relay)
+          // - Grant READ_CLIPBOARD / WRITE_CLIPBOARD appops so clipboard relay works in background
+          // - Suppress redundant Android heads-up banners & lockscreen (SFOS Lipstick owns both)
+          // - Grant POSIX ACL RWX on data/media/0 and bind /home/<user>/android_storage symlink
+          (void)exec_in_container(
+              cpid,
+              {"/system/bin/cmd", "notification", "allow_listener",
+               "org.saildroid.ime/.SailDroidNotificationService"},
+              5);
+          (void)exec_in_container(
+              cpid,
+              {"/system/bin/cmd", "appops", "set", "org.saildroid.ime", "READ_CLIPBOARD", "allow"},
+              4);
+          (void)exec_in_container(
+              cpid,
+              {"/system/bin/cmd", "appops", "set", "org.saildroid.ime", "WRITE_CLIPBOARD", "allow"},
+              4);
+          (void)exec_in_container(
+              cpid,
+              {"/system/bin/settings", "put", "global", "heads_up_notifications_enabled", "0"}, 4);
+          (void)exec_in_container(
+              cpid, {"/system/bin/settings", "put", "secure", "lockscreen.disabled", "1"}, 4);
+          ensure_shared_android_storage(slot_id, postboot_user);
+          if (int want_night = raw->desired_night_mode.load(); want_night != -1) {
+            if (exec_in_container(
+                    cpid, {"/system/bin/cmd", "uimode", "night", want_night ? "yes" : "no"}, 4)
+                    .exit_code == 0) {
+              raw->applied_night_mode.store(want_night);
+            }
+          }
           // Battery & thermal telemetry is now handled event-driven by ContainerPowerController
           // via SDHB v2 SdhbHostStatePage + saildroid-guestd (with zero wakeups when frozen!).
           return;
@@ -3163,7 +3460,9 @@ class ContainerSupervisor {
   }
 
   Json handle_launch(const std::string &slot_id, const std::string &pkg,
-                     const std::string &apk_path, const std::string &desktop_id = "") {
+                     const std::string &apk_path, const std::string &desktop_id = "",
+                     const std::string &notif_key = "", const std::string &custom_action = "",
+                     const std::string &custom_data = "") {
     auto st = handle_status(slot_id);
     bool was_running = st.value("running", false) && st.value("boot_completed", false);
     if (!st.value("running", false)) {
@@ -3180,6 +3479,19 @@ class ContainerSupervisor {
       }
     }
     if (!raw_slot || ipid <= 1) return Json{{"ok", false}, {"detail", "Container init unavailable"}};
+
+    // Guarantee Lipstick's launching splash Cover is canceled on ALL exit paths
+    // (boot timeout, error, or success) so a ghost spinner never lingers!
+    struct CancelLaunchGuard {
+      ActiveSlot *slot;
+      std::string uname;
+      std::string did;
+      ~CancelLaunchGuard() {
+        if (slot && !did.empty()) {
+          slot->send_cancel_launch(uname, did);
+        }
+      }
+    } cancel_launch_guard{raw_slot, host_user.name, desktop_id};
 
     std::lock_guard<std::mutex> lmu(raw_slot->launch_mu);
     struct SwitchGuard {
@@ -3246,7 +3558,7 @@ class ContainerSupervisor {
         if (inst.exit_code != 0) {
           auto dm_fail = saildroid::wlproxy::lookup_desktop_entry(pkg, host_user.name);
           std::string fail_did = !desktop_id.empty() ? desktop_id : dm_fail.desktop_id;
-          raw_slot->send_cancel_launch(host_user.name, fail_did);
+          if (!fail_did.empty()) cancel_launch_guard.did = fail_did;
           return Json{{"ok", false}, {"detail", "pm install failed: " + inst.output}};
         }
       }
@@ -3389,6 +3701,7 @@ class ContainerSupervisor {
 
     auto dm = saildroid::wlproxy::lookup_desktop_entry(pkg, host_user.name);
     std::string eff_did = !desktop_id.empty() ? desktop_id : dm.desktop_id;
+    if (!eff_did.empty()) cancel_launch_guard.did = eff_did;
     std::string eff_title = dm.display_name.empty() ? pkg : dm.display_name;
     raw_slot->save_app_meta(pkg, eff_did, eff_title);
 
@@ -3498,26 +3811,53 @@ class ContainerSupervisor {
       }
     }
 
-    // Strict single-surface full_ui_mode ("Waydroid"): enable HWC window and reorder target
-    // Activity to front in a single container exec (positional arg avoids shell expansion).
+    // Strict single-surface full_ui_mode ("Waydroid"): enable HWC window and bring up
+    // either the deep-link Notification PendingIntent, a custom Intent (e.g. App Details),
+    // or the app's main launcher Activity.
     ExecResult lr;
-    if (!comp.empty()) {
-      lr = exec_in_container(
-          ipid,
-          {"/system/bin/sh", "-c",
-           "/system/bin/setprop waydroid.active_apps Waydroid && "
-           "exec /system/bin/am start --activity-reorder-to-front -n \"$1\"",
-           "_", comp},
-          15);
-    } else {
-      lr = exec_in_container(
-          ipid,
-          {"/system/bin/sh", "-c",
-           "/system/bin/setprop waydroid.active_apps Waydroid && "
-           "exec /system/bin/am start --activity-reorder-to-front -a android.intent.action.MAIN "
-           "-c android.intent.category.LAUNCHER -p \"$1\"",
-           "_", pkg},
-          15);
+    bool fired_notif_pi = false;
+    if (!custom_action.empty()) {
+      std::vector<std::string> cmd = {"/system/bin/sh", "-c",
+                                      "/system/bin/setprop waydroid.active_apps Waydroid && "
+                                      "exec /system/bin/am start -a \"$1\" -d \"$2\" --activity-clear-task",
+                                      "_", custom_action, custom_data};
+      lr = exec_in_container(ipid, cmd, 15);
+    } else if (!notif_key.empty()) {
+      (void)exec_in_container(ipid, {"/system/bin/setprop", "waydroid.active_apps", "Waydroid"}, 4);
+      raw_slot->send_ctrl_json({{"op", "notif_fire"}, {"key", notif_key}, {"pkg", pkg}});
+      fired_notif_pi = true;
+      // Wait briefly for the PendingIntent deep-link Activity to map; fall back to normal
+      // launcher start only if the PendingIntent had expired or did not map a window.
+      bool pi_mapped = reuse_live_same_app || raw_slot->wait_for_live_map(m_seq, 800);
+      if (!pi_mapped) {
+        auto ow_chk = exec_in_container(ipid, {"/system/bin/getprop", "waydroid.open_windows"}, 2);
+        pi_mapped = (sfos::trim_copy(ow_chk.output) != "0");
+      }
+      if (!pi_mapped) {
+        fired_notif_pi = false;
+      } else {
+        lr.exit_code = 0;
+      }
+    }
+    if (custom_action.empty() && !fired_notif_pi) {
+      if (!comp.empty()) {
+        lr = exec_in_container(
+            ipid,
+            {"/system/bin/sh", "-c",
+             "/system/bin/setprop waydroid.active_apps Waydroid && "
+             "exec /system/bin/am start --activity-reorder-to-front -n \"$1\"",
+             "_", comp},
+            15);
+      } else {
+        lr = exec_in_container(
+            ipid,
+            {"/system/bin/sh", "-c",
+             "/system/bin/setprop waydroid.active_apps Waydroid && "
+             "exec /system/bin/am start --activity-reorder-to-front -a android.intent.action.MAIN "
+             "-c android.intent.category.LAUNCHER -p \"$1\"",
+             "_", pkg},
+            15);
+      }
     }
     // Wait instantaneously (<1ms via wl_proxy map callback) for live 120Hz surface to map
     // before removing any parked card for `pkg`.
@@ -3547,8 +3887,7 @@ class ContainerSupervisor {
     } else {
       raw_slot->cards.sync_barrier(200);
     }
-    // Guarantee zero leftover Lipstick launching splash cover alongside the real app window.
-    raw_slot->send_cancel_launch(host_user.name, eff_did);
+    // CancelLaunchGuard automatically cancels Lipstick's launching splash cover on return.
     return Json{{"ok", lr.exit_code == 0}, {"slot_id", slot_id}, {"package", pkg},
                 {"component", comp}, {"output", sfos::trim_copy(lr.output)}};
   }
@@ -3615,6 +3954,8 @@ class ContainerSupervisor {
     ::unlink(slot_pid_file(slot_id).c_str());
     ::unlink(slot_init_pid_file(slot_id).c_str());
     ::unlink(slot_broker_sock(slot_id).c_str());
+    std::error_code rm_ec;
+    fs::remove_all(fs::path(kDaemonDir) / "containers" / slot_id, rm_ec);
   }
 };
 
@@ -3737,6 +4078,11 @@ int run_daemon() {
                                      req.value("grant", false));
         else if (act == "app_logs")
           rep = sup.handle_app_logs(slot, req.value("package", ""));
+        else if (act == "set_app_notifications")
+          rep = sup.handle_set_app_notifications(slot, req.value("package", ""),
+                                                 req.value("enabled", true));
+        else if (act == "open_app_settings")
+          rep = sup.handle_open_app_settings(slot, req.value("package", ""));
         else
           rep = Json{{"ok", false}, {"detail", "Unknown daemon action: " + act}};
       } catch (const std::exception &ex) {

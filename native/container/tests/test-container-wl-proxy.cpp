@@ -515,8 +515,226 @@ int main() {
     assert(exit_req.size() == 48 && static_cast<int32_t>(rd_u32(exit_req.data() + 36)) == 2400);
   }
 
+  // --- Case 7: Hardware volume key swallow (113/114/115) vs normal key forwarding ---
+  {
+    WireState st;
+    st.wl_keyboards.insert(40);
+    std::vector<uint8_t> s2c, sout;
+    auto k1 = build_wl_keyboard_key_msg(40, 1, 100, 115u /* KEY_VOLUMEUP */, 1u);
+    auto k2 = build_wl_keyboard_key_msg(40, 2, 110, 114u /* KEY_VOLUMEDOWN */, 1u);
+    auto k3 = build_wl_keyboard_key_msg(40, 3, 120, 113u /* KEY_MUTE */, 1u);
+    auto k4 = build_wl_keyboard_key_msg(40, 4, 130, 28u /* KEY_ENTER */, 1u);
+    s2c.insert(s2c.end(), k1.begin(), k1.end());
+    s2c.insert(s2c.end(), k2.begin(), k2.end());
+    s2c.insert(s2c.end(), k3.begin(), k3.end());
+    s2c.insert(s2c.end(), k4.begin(), k4.end());
+    st.process_s2c(s2c, sout);
+    assert(sout.size() == 24 && rd_u32(sout.data() + 16) == 28u);
+  }
+
+  // --- Case 8: Wayland 1.0 wl_data_device bidirectional clipboard ---
+  {
+    WireState st;
+    st.registry_id = 2;
+    st.wl_seat_id = 10;
+    auto g = make_global_event(2, 3, "wl_data_device_manager", 1);
+    std::vector<uint8_t> sout;
+    st.process_s2c(g, sout);
+    assert(st.wl_ddm_global == 3);
+    // Recycle 3 IDs so proxy binds wl_data_device_manager + get_data_device + reserves 1 for source
+    auto make_del = [](uint32_t id) {
+      std::vector<uint8_t> m(12, 0);
+      wr_u32(m.data(), 1);
+      wr_u32(m.data() + 4, (12u << 16) | 1u);
+      wr_u32(m.data() + 8, id);
+      return m;
+    };
+    std::vector<uint8_t> dels;
+    for (uint32_t id : {30u, 31u, 32u}) {
+      auto d = make_del(id);
+      dels.insert(dels.end(), d.begin(), d.end());
+    }
+    sout.clear();
+    st.synth_c2s.clear();
+    st.process_s2c(dels, sout);
+    assert(st.wl_ddm_id == 30 && st.wl_data_device_id == 31 && st.reserved_ids.size() == 1);
+
+    // Guest -> Host clipboard creates wl_data_source + 3 offers + set_selection
+    auto clip_req = st.build_set_host_clipboard("Hello SailDroid");
+    assert(!clip_req.empty() && st.active_data_source_id == 32 && st.own_selection_active);
+
+    // Server calls wl_data_source.send(mime, pipe_wfd): proxy writes "Hello SailDroid" to pipe!
+    int pfd[2] = {-1, -1};
+    assert(::pipe(pfd) == 0);
+    auto send_ev = build_wl_string_msg(32, 1u, "text/plain;charset=utf-8");
+    std::vector<int> ev_fds{pfd[1]};
+    sout.clear();
+    st.process_s2c(send_ev, sout, &ev_fds);
+    assert(sout.empty() && ev_fds.empty());
+    char rbuf[64] = {};
+    ssize_t rn = ::read(pfd[0], rbuf, sizeof(rbuf) - 1);
+    ::close(pfd[0]);
+    assert(rn > 0 && std::string(rbuf, static_cast<size_t>(rn)) == "Hello SailDroid");
+  }
+
+  // --- Case 9: 1:1 API 28 BackGesture recognizer + wl_touch wire interception + chevron render ---
+  {
+    auto make_touch_down = [](uint32_t oid, uint32_t ser, uint32_t t, uint32_t surf, int32_t id,
+                              float x, float y) {
+      std::vector<uint8_t> m(32, 0);
+      wr_u32(m.data(), oid);
+      wr_u32(m.data() + 4, (32u << 16) | 0u);
+      wr_u32(m.data() + 8, ser);
+      wr_u32(m.data() + 12, t);
+      wr_u32(m.data() + 16, surf);
+      wr_u32(m.data() + 20, static_cast<uint32_t>(id));
+      wr_u32(m.data() + 24, static_cast<uint32_t>(static_cast<int32_t>(x * 256.0f)));
+      wr_u32(m.data() + 28, static_cast<uint32_t>(static_cast<int32_t>(y * 256.0f)));
+      return m;
+    };
+    auto make_touch_motion = [](uint32_t oid, uint32_t t, int32_t id, float x, float y) {
+      std::vector<uint8_t> m(24, 0);
+      wr_u32(m.data(), oid);
+      wr_u32(m.data() + 4, (24u << 16) | 2u);
+      wr_u32(m.data() + 8, t);
+      wr_u32(m.data() + 12, static_cast<uint32_t>(id));
+      wr_u32(m.data() + 16, static_cast<uint32_t>(static_cast<int32_t>(x * 256.0f)));
+      wr_u32(m.data() + 20, static_cast<uint32_t>(static_cast<int32_t>(y * 256.0f)));
+      return m;
+    };
+    auto make_touch_up = [](uint32_t oid, uint32_t ser, uint32_t t, int32_t id) {
+      std::vector<uint8_t> m(20, 0);
+      wr_u32(m.data(), oid);
+      wr_u32(m.data() + 4, (20u << 16) | 1u);
+      wr_u32(m.data() + 8, ser);
+      wr_u32(m.data() + 12, t);
+      wr_u32(m.data() + 16, static_cast<uint32_t>(id));
+      return m;
+    };
+
+    // 9a. Left edge inward swipe (>=52dp = 137px at 420dpi) -> arms with haptic + injects KEY_BACK
+    WireState st;
+    st.disp_w = 1080;
+    st.disp_h = 2400;
+    st.disp_dpi = 420;
+    st.wl_touches.insert(41);
+    st.wl_keyboards.insert(40);
+    int haptics = 0;
+    st.on_back_haptic = [&]() { ++haptics; };
+
+    std::vector<uint8_t> s2c, sout;
+    auto td = make_touch_down(41, 1, 1000, 60, 0, 30.0f, 1200.0f);
+    auto tf = build_wl_touch_frame_msg(41);
+    auto tm = make_touch_motion(41, 1050, 0, 200.0f, 1210.0f);
+    auto tu = make_touch_up(41, 2, 1080, 0);
+    s2c.insert(s2c.end(), td.begin(), td.end());
+    s2c.insert(s2c.end(), tf.begin(), tf.end());
+    s2c.insert(s2c.end(), tm.begin(), tm.end());
+    s2c.insert(s2c.end(), tf.begin(), tf.end());
+    s2c.insert(s2c.end(), tu.begin(), tu.end());
+    s2c.insert(s2c.end(), tf.begin(), tf.end());
+    st.process_s2c(s2c, sout);
+    // Deferred down was never leaked to HWC; only KEY_BACK (158) down + up (48 bytes) emitted!
+    assert(haptics == 1 && sout.size() == 48);
+    assert(rd_u32(sout.data()) == 40 && rd_u32(sout.data() + 16) == 158u &&
+           rd_u32(sout.data() + 20) == 1u);
+    assert(rd_u32(sout.data() + 24) == 40 && rd_u32(sout.data() + 40) == 158u &&
+           rd_u32(sout.data() + 44) == 0u);
+
+    // 9b. Right edge inward swipe retracted back (<28dp) cancels cleanly with ZERO KEY_BACK
+    s2c.clear();
+    sout.clear();
+    td = make_touch_down(41, 3, 2000, 60, 0, 1050.0f, 1200.0f);
+    tm = make_touch_motion(41, 2040, 0, 880.0f, 1205.0f);
+    auto tm_back = make_touch_motion(41, 2080, 0, 1030.0f, 1205.0f);
+    tu = make_touch_up(41, 4, 2100, 0);
+    s2c.insert(s2c.end(), td.begin(), td.end());
+    s2c.insert(s2c.end(), tm.begin(), tm.end());
+    s2c.insert(s2c.end(), tm_back.begin(), tm_back.end());
+    s2c.insert(s2c.end(), tu.begin(), tu.end());
+    st.process_s2c(s2c, sout);
+    assert(haptics == 2 && sout.empty());
+
+    // 9c. Quick edge tap flushes deferred down + frame BEFORE forwarding up!
+    s2c.clear();
+    sout.clear();
+    td = make_touch_down(41, 5, 3000, 60, 0, 35.0f, 1200.0f);
+    tu = make_touch_up(41, 6, 3040, 0);
+    s2c.insert(s2c.end(), td.begin(), td.end());
+    s2c.insert(s2c.end(), tf.begin(), tf.end());
+    s2c.insert(s2c.end(), tu.begin(), tu.end());
+    s2c.insert(s2c.end(), tf.begin(), tf.end());
+    st.process_s2c(s2c, sout);
+    // Expect: deferred down(32) + synth frame(8) + up(20) + frame(8) = 68 bytes
+    assert(sout.size() == 68 && (rd_u32(sout.data() + 4) & 0xffffu) == 0u &&
+           (rd_u32(sout.data() + 44) & 0xffffu) == 1u);
+
+    // 9d. Top 48dp exclusion passes through untouched (never defers or arms)
+    s2c.clear();
+    sout.clear();
+    td = make_touch_down(41, 7, 4000, 60, 0, 20.0f, 50.0f);
+    tu = make_touch_up(41, 8, 4030, 0);
+    s2c.insert(s2c.end(), td.begin(), td.end());
+    s2c.insert(s2c.end(), tu.begin(), tu.end());
+    st.process_s2c(s2c, sout);
+    assert(sout.size() == 52 && !st.back_gesture.is_active());
+
+    // 9e. Back indicator chevron renderer produces valid non-zero ARGB pixels for both sides
+    std::vector<uint32_t> px(static_cast<size_t>(kBackIndW) * kBackIndH, 0);
+    render_back_indicator_argb(px.data(), BackGesture::kSideLeft, 1.0f, true);
+    int lit_left = 0;
+    for (uint32_t c : px) if ((c >> 24) > 0) ++lit_left;
+    render_back_indicator_argb(px.data(), BackGesture::kSideRight, 0.7f, false);
+    int lit_right = 0;
+    for (uint32_t c : px) if ((c >> 24) > 0) ++lit_right;
+    assert(lit_left > 2000 && lit_right > 1500);
+
+    // 9f. Back indicator subsurface places above HWC child subsurface & commits parent_surf (P0-3)
+    WireState bst;
+    bst.registry_id = 2;
+    bst.wl_compositor_id = 50;
+    bst.wl_surfaces.insert(60);
+    bst.wl_surfaces.insert(65);
+    bst.client_parent_top_child[60] = 65;
+    bst.wl_subcompositor_global = 8;
+    bst.wl_shm_global = 9;
+    for (uint32_t id = 100; id <= 115; ++id) {
+      bst.proxy_owned_ids.insert(id);
+      bst.reserved_ids.push_back(id);
+    }
+    std::vector<uint8_t> bc2s;
+    std::vector<int> bfds;
+    bst.update_back_indicator(60, BackGesture::kSideRight, 1200, 1.0f, true, bc2s, bfds);
+    assert(bst.back_ind_visible && bst.back_ind_sub_id != 0 && bfds.size() == 1);
+    for (int f : bfds) ::close(f);
+    bfds.clear();
+    // Verify wire contains wl_subsurface.place_above(back_ind_sub_id, 65) and trailing commit(60)
+    bool saw_place_above_child = false;
+    bool saw_parent_commit = false;
+    size_t boff = 0;
+    while (boff + 8 <= bc2s.size()) {
+      uint32_t boid = rd_u32(bc2s.data() + boff);
+      uint32_t bsz_op = rd_u32(bc2s.data() + boff + 4);
+      uint32_t bsz = bsz_op >> 16;
+      uint16_t bop = static_cast<uint16_t>(bsz_op & 0xffffu);
+      if (boid == bst.back_ind_sub_id && bop == 2u && bsz == 12u &&
+          rd_u32(bc2s.data() + boff + 8) == 65u) {
+        saw_place_above_child = true;
+      }
+      if (boid == 60u && bop == 6u && bsz == 8u) saw_parent_commit = true;
+      boff += bsz;
+    }
+    assert(saw_place_above_child && saw_parent_commit);
+    bc2s.clear();
+    bst.hide_back_indicator(bc2s);
+    assert(!bst.back_ind_visible);
+    // hide_back_indicator must end with wl_surface.commit(60)
+    assert(bc2s.size() >= 8 && rd_u32(bc2s.data() + bc2s.size() - 8) == 60u &&
+           (rd_u32(bc2s.data() + bc2s.size() - 4) & 0xffffu) == 6u);
+  }
+
   std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok|"
                "live_cover_cfg=ok|visual_freeze=ok|qt_ext_raise=ok|wp_viewport_cover=ok|"
-               "client_wp_vp=ok\n";
+               "client_wp_vp=ok|vol_swallow=ok|clipboard=ok|back_gesture=ok\n";
   return 0;
 }

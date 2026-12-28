@@ -994,6 +994,15 @@ static bool zygote_socket_connectable(const fs::path &sock_path) {
 static void ensure_zygote() {
   if (!zygote_enabled())
     return;
+  // Single-active-slot RAM hygiene: do not pre-spawn the ~150 MB API 28 Zygote
+  // when a high-API container slot (API 33/35) is the sole active global engine.
+  if (!getenv("SAILDROID_FORCE_ZYGOTE")) {
+    auto kc = saildroid::sfos::probe_kernel_caps();
+    auto slots = saildroid::policy::discover_slots(kc);
+    auto pol = saildroid::policy::load_api_policy();
+    if (saildroid::policy::resolve_global_api(pol, slots) != 28)
+      return;
+  }
   if (access((component / "libexec/saildroid-app").c_str(), X_OK) != 0)
     return;
   fs::path sock_path = runtime_dir() / "zygote.sock";
@@ -3645,7 +3654,21 @@ static int32_t stop_all_api28_user_apps() {
     clear_mpris_for_package(pkg);
     pending_host_events.erase(pkg);
   }
-  if (!pkgs.empty()) {
+  // Also terminate idle API 28 Zygote when leaving API 28 so ~150 MB RAM is immediately freed
+  // (org.saildroid.manager & org.saildroid.binder stay intact so Manager keeps responding).
+  fs::path zpid_path = runtime_dir() / "zygote.pid";
+  fs::path zsock_path = runtime_dir() / "zygote.sock";
+  {
+    std::ifstream zin(zpid_path);
+    pid_t zpid = 0;
+    if ((zin >> zpid) && zpid > 1 && kill(zpid, 0) == 0) {
+      kill(zpid, SIGTERM);
+      ++stopped_procs;
+    }
+    unlink(zsock_path.c_str());
+    unlink(zpid_path.c_str());
+  }
+  if (!pkgs.empty() || stopped_procs > 0) {
     std::cerr << "SDHOST_MANAGER=stopped_api28_apps|packages=" << pkgs.size()
               << "|signaled=" << stopped_procs << '\n';
   }
@@ -4360,9 +4383,9 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             ok = true;
             int eff = saildroid::policy::resolve_global_api(pol, slots);
             // Enforce strict single-active-slot mutual exclusion:
-            // stop any non-active container slot, and stop all API 28 user apps
-            // whenever switching to a high-API container slot.
-            stop_other_container_slots(eff, false);
+            // stop any non-active container slot synchronously, and stop all API 28
+            // user apps + idle Zygote whenever switching to a high-API container slot.
+            stop_other_container_slots(eff, true);
             int32_t stopped_28 = (eff != 28) ? stop_all_api28_user_apps() : 0;
             detail = "已切换为单一引擎 API " + std::to_string(eff) +
                      (stopped_28 > 0 ? "（已停止旧 API 28 应用）" : "（已自动互斥清理其他引擎）");
@@ -4495,7 +4518,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
               "status", "apps_status", "memory_status", "memory_set",
               "memory_reclaim", "power_status", "power_set", "power_freeze",
               "power_thaw", "force_stop", "clear_cache", "uninstall",
-              "app_perms", "app_logs", "start", "stop"};
+              "app_perms", "app_logs", "set_app_notifications",
+              "open_app_settings", "start", "stop"};
           if (kAllowed.count(act) == 0) {
             rep = Json{{"ok", false}, {"detail", "Unsupported container action"}};
           } else {

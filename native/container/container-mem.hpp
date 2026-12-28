@@ -60,6 +60,30 @@ inline MemoryPsiStats parse_memory_pressure(const std::string &raw) {
   return st;
 }
 
+struct MemoryStatBreakdown {
+  int64_t anon_mb = 0;
+  int64_t file_mb = 0;
+  int64_t kernel_mb = 0;
+  int64_t shmem_mb = 0;
+  int64_t working_set_mb() const { return anon_mb + kernel_mb; }
+};
+
+inline MemoryStatBreakdown parse_memory_stat(const std::string &raw) {
+  MemoryStatBreakdown b;
+  std::istringstream iss(raw);
+  std::string k;
+  int64_t v = 0;
+  while (iss >> k >> v) {
+    if (v < 0) continue;
+    int64_t mb = v / (1024LL * 1024LL);
+    if (k == "anon") b.anon_mb = mb;
+    else if (k == "file") b.file_mb = mb;
+    else if (k == "kernel") b.kernel_mb = mb;
+    else if (k == "shmem") b.shmem_mb = mb;
+  }
+  return b;
+}
+
 inline int64_t parse_cpu_stat_usage_usec(const std::string &raw) {
   std::istringstream iss(raw);
   std::string k;
@@ -457,11 +481,13 @@ class ContainerMemoryController {
   Json status_json_locked() {
     SdMemInfo host = sd_read_meminfo();
     MemoryPsiStats psi{};
+    MemoryStatBreakdown mstat{};
     int64_t cpu_usec = 0;
     std::string cpuset_eff;
     if (cgroup_ready) {
       last_cur_mb = read_bytes_mb(cgroup_dir / "memory.current");
       last_swap_mb = read_bytes_mb(cgroup_dir / "memory.swap.current");
+      mstat = parse_memory_stat(read_file_text(cgroup_dir / "memory.stat"));
       psi = parse_memory_pressure(read_file_text(cgroup_dir / "memory.pressure"));
       cpu_usec = parse_cpu_stat_usage_usec(read_file_text(cgroup_dir / "cpu.stat"));
       cpuset_eff = read_file_text(cgroup_dir / "cpuset.cpus.effective");
@@ -479,6 +505,11 @@ class ContainerMemoryController {
         {"mode", cfg.mode},
         {"limit_mb", cfg.limit_mb},
         {"current_mb", last_cur_mb},
+        {"anon_mb", mstat.anon_mb},
+        {"file_mb", mstat.file_mb},
+        {"kernel_mb", mstat.kernel_mb},
+        {"shmem_mb", mstat.shmem_mb},
+        {"working_set_mb", mstat.working_set_mb()},
         {"swap_mb", last_swap_mb},
         {"high_mb", live_high},
         {"max_mb", live_max},

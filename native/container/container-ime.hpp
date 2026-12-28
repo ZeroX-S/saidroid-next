@@ -8,6 +8,7 @@
 //    org.saildroid.ime/.SailDroidHostImeService InputMethodService APK.
 // 3. Relays show/hide/updateWidgetInformation/reset -> Maliit and
 //    commitString/updatePreedit/keyEvent/updateInputMethodArea/imInitiatedHide -> Android.
+#include "container-fusion.hpp"
 #include "../host/third_party/json.hpp"
 #include "../ime/maliit-bounds.h"
 #include <algorithm>
@@ -654,9 +655,14 @@ inline gboolean dispatch_cancel_launch(gpointer data) {
 }
 
 inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
-                                    std::string ctrl_sock_path) {
+                                    std::string ctrl_sock_path,
+                                    std::string fusion_sock_path = "") {
   if (ctrl_sock_path.empty()) return;
   std::string bus_path = "/run/user/" + std::to_string(uid) + "/dbus/user_bus_socket";
+  std::string uname = "defaultuser";
+  if (struct passwd *pw = ::getpwuid(uid)) {
+    if (pw->pw_name && pw->pw_name[0]) uname = pw->pw_name;
+  }
   while (!stop->load()) {
     int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (cfd < 0) {
@@ -722,11 +728,31 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
       err = nullptr;
     }
 
-    // Reader thread for host -> session D-Bus commands (e.g. cancel_launch)
+    // Connect PulseAudio D-Bus eagerly so MainVolume2 sync and audio keepalive work from boot
+    {
+      std::string pa_sock = "/run/user/" + std::to_string(uid) + "/pulse/dbus-socket";
+      gchar *pa_esc = g_dbus_address_escape_value(pa_sock.c_str());
+      std::string paddr = std::string("unix:path=") + (pa_esc ? pa_esc : pa_sock);
+      g_free(pa_esc);
+      GError *perr = nullptr;
+      cs.pa_conn = g_dbus_connection_new_for_address_sync(
+          paddr.c_str(), G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, nullptr, nullptr, &perr);
+      if (cs.pa_conn) g_dbus_connection_set_exit_on_close(cs.pa_conn, FALSE);
+      if (perr) g_error_free(perr);
+    }
+
+    // Start unified SFOS Fusion Bridge (Notifications, MPRIS2, MainVolume2, NGFD, URI, Clipboard)
+    saildroid::cfusion::SfosFusionBridge fusion;
+    if (!fusion_sock_path.empty()) {
+      fusion.start(owned, bus, fusion_sock_path, uid, uname,
+                   [&cs](const Json &msg) { cs.send_line(msg); });
+    }
+
+    // Reader thread for host -> session D-Bus commands (e.g. cancel_launch, clip_host)
     std::atomic<bool> reader_done{false};
-    std::thread reader([&cs, &reader_done, cfd]() {
+    std::thread reader([&cs, &fusion, &reader_done, cfd]() {
       std::string buf;
-      char tmp[2048];
+      char tmp[4096];
       while (!cs.stop->load() && !reader_done.load()) {
         struct pollfd pfd{cfd, POLLIN, 0};
         int pr = ::poll(&pfd, 1, 250);
@@ -768,6 +794,13 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
                 g_main_context_invoke(cs.ctx, dispatch_loc_ctrl,
                                       new LocCtrlJob{&cs, false, 0, false});
               }
+            } else if (op == "clip_host") {
+              fusion.forward_host_clipboard(req.value("text", ""));
+            } else if (op == "haptic") {
+              fusion.trigger_haptic(req.value("effect", 0), req.value("strength", 2),
+                                    req.value("ms", 18));
+            } else if (op == "notif_fire") {
+              fusion.trigger_notif_action(req.value("key", ""), req.value("pkg", ""));
             }
           } catch (...) {
           }
@@ -784,6 +817,7 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
       cs.ctrl_fd = -1;
     }
     if (reader.joinable()) reader.join();
+    fusion.shutdown();
     stop_geoclue_session(&cs);
     if (sub) g_dbus_connection_signal_unsubscribe(bus, sub);
     if (cs.pa_conn) {
@@ -913,10 +947,20 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
   std::thread glib_thr(detail::run_maliit_glib_thread, &g_st, maliit_sock);
   std::thread ctrl_thr;
   if (!ctrl_sock_path.empty()) {
-    ctrl_thr = std::thread(detail::run_session_ctrl_thread, &g_st.stop, uid, ctrl_sock_path);
+    std::string fusion_sock =
+        (std::filesystem::path(sock_path).parent_path() / "saildroid_fusion.sock").string();
+    ctrl_thr = std::thread(detail::run_session_ctrl_thread, &g_st.stop, uid, ctrl_sock_path,
+                           fusion_sock);
   }
 
+  const pid_t orig_ppid = ::getppid();
   while (!g_st.stop.load()) {
+    if (::getppid() != orig_ppid) {
+      g_st.stop.store(true);
+      std::lock_guard<std::mutex> lk(g_st.ctx_mu);
+      if (g_st.loop) g_main_loop_quit(g_st.loop);
+      break;
+    }
     struct pollfd pfd{lfd, POLLIN, 0};
     int r = ::poll(&pfd, 1, 250);
     if (r <= 0 || !(pfd.revents & POLLIN)) continue;
@@ -931,6 +975,12 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
     std::string buf;
     char tmp[4096];
     while (!g_st.stop.load()) {
+      if (::getppid() != orig_ppid) {
+        g_st.stop.store(true);
+        std::lock_guard<std::mutex> lk(g_st.ctx_mu);
+        if (g_st.loop) g_main_loop_quit(g_st.loop);
+        break;
+      }
       struct pollfd cp{cfd, POLLIN, 0};
       int cr = ::poll(&cp, 1, 250);
       if (cr < 0) {
