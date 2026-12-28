@@ -188,7 +188,8 @@ inline ContainerMemoryBudget compute_container_budget(const SdMemInfo &host,
 
   // Auto adaptive mode: scale dynamically to host RAM + real-time MemAvailable + Swap
   int64_t hard_cap = std::clamp<int64_t>((ram * 72) / 100, 1536, max_allowed);
-  int64_t active_soft_cap = std::clamp<int64_t>((ram * 55) / 100, 1024, hard_cap);
+  int64_t active_soft_cap = std::clamp<int64_t>((ram * 60) / 100, 1536, hard_cap);
+  int64_t active_floor = std::clamp<int64_t>((ram * 35) / 100, 1280, std::min<int64_t>(4096, active_soft_cap));
   int64_t idle_soft_cap = std::clamp<int64_t>((ram * 22) / 100, 640, 2048);
 
   // Dynamic headroom available to the container while protecting host trim_floor_mb
@@ -204,23 +205,30 @@ inline ContainerMemoryBudget compute_container_budget(const SdMemInfo &host,
       b.reclaim_mb = std::clamp<int64_t>(container_cur_mb - b.high_mb, 128, 512);
     }
   } else {
-    b.high_mb = std::clamp<int64_t>(std::min(active_soft_cap, dynamic_headroom), 768, hard_cap);
     int fg_trim = sd_foreground_trim_level(th);
     if (fg_trim >= 15) {
       b.android_factor = "CRITICAL";
       b.kill_cached = true;
-      b.high_mb = std::min(b.high_mb, std::max<int64_t>(768, (ram * 35) / 100));
+      b.high_mb = std::clamp<int64_t>(
+          std::min(dynamic_headroom, std::max<int64_t>(768, (ram * 35) / 100)), 768, hard_cap);
       if (cfg.zram_reclaim && container_cur_mb > b.high_mb) {
         b.reclaim_mb = std::clamp<int64_t>(container_cur_mb - b.high_mb, 128, 512);
       }
     } else if (fg_trim >= 10) {
       b.android_factor = "LOW";
       b.kill_cached = true;
-      b.high_mb = std::min(b.high_mb, std::max<int64_t>(896, (ram * 45) / 100));
-      if (cfg.zram_reclaim && container_cur_mb > b.high_mb + 64) {
+      b.high_mb = std::clamp<int64_t>(
+          std::min(dynamic_headroom, std::max<int64_t>(1024, (ram * 45) / 100)), 1024, hard_cap);
+      if (cfg.zram_reclaim && container_cur_mb > b.high_mb + 128) {
         b.reclaim_mb = std::clamp<int64_t>(container_cur_mb - b.high_mb, 64, 256);
       }
     } else {
+      // Healthy foreground: prevent memory.high from ever ratcheting down onto
+      // container_cur_mb (which would trigger synchronous kernel throttle stalls
+      // and ZRAM thrashing). Guarantee comfortable headroom above current RSS.
+      int64_t healthy_min = std::min<int64_t>(active_soft_cap, std::max(active_floor, container_cur_mb + 512));
+      b.high_mb = std::clamp<int64_t>(std::max(healthy_min, std::min(active_soft_cap, dynamic_headroom)),
+                                      healthy_min, hard_cap);
       b.android_factor = "NORMAL";
     }
   }

@@ -335,6 +335,12 @@ class ContainerSensorBridge {
     send_json_locked({{"op", "list"}, {"sensors", arr}});
   }
 
+  static int min_poll_period_ms_for_handle(int32_t handle) {
+    if (handle == kHandleLight || handle == kHandleProx) return 500;
+    if (handle == kHandleMag || handle == kHandleOrient) return 100;
+    return 60;  // ~16.7 Hz for accel/gyro/rotvec: smooth UX with 5x lower D-Bus CPU
+  }
+
   void run_accept_loop() {
     while (!stop_.load()) {
       struct pollfd pfd{lfd_, POLLIN, 0};
@@ -384,7 +390,8 @@ class ContainerSensorBridge {
               cv_.notify_all();
             } else if (op == "batch") {
               int32_t h = req.value("handle", 0);
-              int pms = std::clamp(req.value("period_ms", 50), 25, 1000);
+              int floor_ms = min_poll_period_ms_for_handle(h);
+              int pms = std::clamp(req.value("period_ms", floor_ms), floor_ms, 1000);
               {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto it = states_.find(h);
@@ -598,9 +605,10 @@ class ContainerSensorBridge {
           } else if (want && st.sfos_sid >= 0) {
             if (now_ms >= st.next_sample_ms) {
               to_sample.push_back(d);
-              st.next_sample_ms = now_ms + st.period_ms;
+              int eff_period = std::max(st.period_ms, min_poll_period_ms_for_handle(d.handle));
+              st.next_sample_ms = now_ms + eff_period;
             }
-            int rem = static_cast<int>(std::max<int64_t>(10, st.next_sample_ms - now_ms));
+            int rem = static_cast<int>(std::max<int64_t>(20, st.next_sample_ms - now_ms));
             wait_ms = (wait_ms < 0) ? rem : std::min(wait_ms, rem);
           }
         }

@@ -69,12 +69,13 @@ int main() {
   assert(reg.release("org.example.trusted", "audio"));
   assert(reg.active_count(17000) == 0);
 
-  // 7. Thermal severity ladder
-  assert(compute_thermal_level(380, 320) == 0);
-  assert(compute_thermal_level(460, 340) == 1);
-  assert(compute_thermal_level(520, 390) == 2);
-  assert(compute_thermal_level(560, 420) == 3);
-  assert(compute_thermal_level(630, 440) == 4);
+  // 7. Thermal severity ladder (realistic ARM64 SoC die + battery skin thresholds)
+  assert(compute_thermal_level(590, 360) == 0);
+  assert(compute_thermal_level(680, 360) == 1);
+  assert(compute_thermal_level(760, 400) == 2);
+  assert(compute_thermal_level(850, 430) == 3);
+  assert(compute_thermal_level(910, 440) == 4);
+  assert(compute_thermal_level(450, 485) == 4);
 
   // 8. Config round-trip persistence
   cfg.freeze_delay_sec = 25;

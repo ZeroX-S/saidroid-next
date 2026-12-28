@@ -72,6 +72,17 @@ static inline SdMemInfo sd_read_meminfo_from(const char *path) {
     return info;
   if (mem_avail_kb < 0)
     mem_avail_kb = mem_free_kb + buffers_kb + cached_kb;
+  else if (mem_free_kb > mem_avail_kb) {
+    // Some mobile kernels configure a large vm.watermark_scale_factor (reserving
+    // multi-GB zone watermarks), causing /proc/meminfo MemAvailable to report less
+    // than MemFree even when GBs of free + reclaimable cache exist. Compute a
+    // conservative usable RAM floor (keeping 1/12th of total RAM reserved) so
+    // adaptive memory controllers never false-throttle on high-watermark kernels.
+    int64_t conservative_usable_kb =
+        mem_free_kb + (buffers_kb + cached_kb) / 2 - (mem_total_kb / 12);
+    if (conservative_usable_kb > mem_avail_kb)
+      mem_avail_kb = conservative_usable_kb;
+  }
   info.ram_total_mb = mem_total_kb / 1024;
   info.ram_avail_mb = std::max<int64_t>(0, mem_avail_kb / 1024);
   info.swap_total_mb = std::max<int64_t>(0, swap_total_kb / 1024);

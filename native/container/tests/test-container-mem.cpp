@@ -26,6 +26,36 @@ int main() {
   assert(b_crit.android_factor == "CRITICAL");
   assert(b_crit.kill_cached && b_crit.reclaim_mb >= 128);
 
+  // 1b. High-watermark kernel regression (MemFree > MemAvailable) & anti-ratchet guarantee:
+  // A 12 GB phone with 3.5 GB MemFree + 3.2 GB Cached must NEVER ratchet memory.high down
+  // onto container_cur_mb even when /proc/meminfo MemAvailable subtracts multi-GB watermarks.
+  {
+    auto wm_file = std::filesystem::temp_directory_path() / "sd-test-watermark-meminfo.txt";
+    std::ofstream out(wm_file);
+    out << "MemTotal:       11241028 kB\n"
+        << "MemFree:         3575884 kB\n"
+        << "MemAvailable:    1289932 kB\n"
+        << "Buffers:          117372 kB\n"
+        << "Cached:          3279748 kB\n"
+        << "SwapTotal:       2097148 kB\n"
+        << "SwapFree:          68000 kB\n";
+    out.close();
+    SdMemInfo h_wm = sd_read_meminfo_from(wm_file.c_str());
+    std::filesystem::remove(wm_file);
+    assert(h_wm.valid && h_wm.ram_avail_mb >= 4000);
+    auto b_wm = compute_container_budget(h_wm, 1276, false, auto_cfg);
+    assert(b_wm.android_factor == "NORMAL");
+    assert(b_wm.high_mb >= 4000 && b_wm.reclaim_mb == 0);
+  }
+  {
+    // Even if host_avail is just above trim_floor, healthy foreground never ratchets memory.high
+    // down onto container_cur_mb (avoiding synchronous kernel throttle death spiral).
+    SdMemInfo h_edge{10977, 1350, 2048, 600, true};
+    auto b_edge = compute_container_budget(h_edge, 1200, false, auto_cfg);
+    assert(b_edge.android_factor == "NORMAL");
+    assert(b_edge.high_mb >= 3800 && b_edge.reclaim_mb == 0);
+  }
+
   // 2. Manual limit override (2048 MB) dynamically tightens high/max & triggers reclaim
   MemoryPolicyConfig man_cfg;
   man_cfg.mode = "manual";

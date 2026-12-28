@@ -2440,6 +2440,23 @@ class ContainerSupervisor {
           });
     }
 
+    // Clear stale SailDroid system APK package_cache entries before booting /init so
+    // Android PackageManagerService always rescans upgraded SailDroidBridge/NoNavBar APKs.
+    {
+      fs::path pcache = ddir / "system/package_cache";
+      if (fs::is_directory(pcache, ec)) {
+        for (const auto &sub : fs::directory_iterator(pcache, ec)) {
+          if (!sub.is_directory(ec)) continue;
+          for (const auto &ent : fs::directory_iterator(sub.path(), ec)) {
+            std::string fn = ent.path().filename().string();
+            if (fn.rfind("SailDroid", 0) == 0) {
+              fs::remove(ent.path(), ec);
+            }
+          }
+        }
+      }
+    }
+
     // Allocate heap-backed child args & stack (kept alive during clone startup sync)
     auto cfg = std::make_unique<ContainerChildArgs>(ContainerChildArgs{
         slot_id, api, slot_root, mount_root, ddir, cdir, prop_file, no_ff_xml, nonav_apk_host,

@@ -116,10 +116,12 @@ inline uint32_t parse_mce_display_status(const std::string &s) {
 }
 
 inline uint32_t compute_thermal_level(int soc_temp_decic, int bat_temp_decic) {
-  if (soc_temp_decic >= 620 || bat_temp_decic >= 470) return 4;  // CRITICAL
-  if (soc_temp_decic >= 550 || bat_temp_decic >= 440) return 3;  // SEVERE
-  if (soc_temp_decic >= 500 || bat_temp_decic >= 410) return 2;  // MODERATE
-  if (soc_temp_decic >= 450 || bat_temp_decic >= 380) return 1;  // LIGHT
+  // Realistic ARM64 SoC die + battery skin thermal ladder so normal 50-64C active
+  // SoC die temps never prematurely clamp foreground CPU uclamp.max.
+  if (soc_temp_decic >= 900 || bat_temp_decic >= 480) return 4;  // CRITICAL
+  if (soc_temp_decic >= 830 || bat_temp_decic >= 450) return 3;  // SEVERE
+  if (soc_temp_decic >= 750 || bat_temp_decic >= 420) return 2;  // MODERATE
+  if (soc_temp_decic >= 650 || bat_temp_decic >= 390) return 1;  // LIGHT
   return 0;
 }
 
