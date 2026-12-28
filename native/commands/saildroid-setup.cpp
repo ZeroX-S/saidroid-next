@@ -49,10 +49,31 @@ constexpr const char *kStableLauncher = "/home/art/bin/saildroid-open";
 constexpr const char *kManifestRel = "share/packaging/activation-manifest.json";
 constexpr const char *kRegistryJarRel = "share/packaging/setup-registry.jar";
 constexpr const char *kManagerPkg = "org.saildroid.manager";
-constexpr const char *kManagerId = "org.saildroid.app.m01";
+constexpr const char *kLegacyManagerId = "org.saildroid.app.m01";
 
 void require(bool ok, const std::string &msg) {
   if (!ok) throw std::runtime_error(msg);
+}
+
+std::string sha256_str(const std::string &data) {
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+    if (ctx) EVP_MD_CTX_free(ctx);
+    throw std::runtime_error("OpenSSL EVP_sha256 init failed");
+  }
+  EVP_DigestUpdate(ctx, data.data(), data.size());
+  unsigned char md[EVP_MAX_MD_SIZE];
+  unsigned int md_len = 0;
+  EVP_DigestFinal_ex(ctx, md, &md_len);
+  EVP_MD_CTX_free(ctx);
+  std::ostringstream oss;
+  oss << std::hex << std::setfill('0');
+  for (unsigned int i = 0; i < md_len; ++i) oss << std::setw(2) << static_cast<unsigned>(md[i]);
+  return oss.str();
+}
+
+std::string manager_desktop_id() {
+  return "org.saildroid.app.p" + sha256_str(kManagerPkg).substr(0, 20);
 }
 
 std::string sha256_file(const fs::path &p) {
@@ -994,13 +1015,17 @@ class SetupManager {
   }
 
   Json manager_desktop_entry() const {
+    std::string did = manager_desktop_id();
+    std::string app_name = did.substr(std::strlen("org.saildroid.app."));
     std::string text =
         std::string("[Desktop Entry]\nType=Application\nName=SailDroid\nExec=") + kStableRoot +
         "/libexec/saildroid-app --manager --desktop-token org.saildroid.manager %u\nIcon=" +
         kStableRoot +
         "/share/icons/saildroid.png\nMimeType=application/vnd.android.package-archive;\n"
-        "StartupNotify=true\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\n"
-        "Sandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName=m01\n";
+        "StartupNotify=true\nX-Nemo-Single-Instance=no\nX-apkd-packageName=" + did +
+        "\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\n"
+        "Sandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName=" +
+        app_name + "\n";
     return Json{{"data", base64_encode(text)}, {"mode", 0644}};
   }
 
@@ -1055,11 +1080,14 @@ class SetupManager {
           user_env(), &account, nullptr, 120);
       require(res.exit_code == 0, "RefreshLaunchers failed: " + res.err);
 
+      std::string mgr_id = manager_desktop_id();
       Json updates = {
-          {std::string(".local/share/applications/") + kManagerId + ".desktop",
+          {std::string(".local/share/applications/") + mgr_id + ".desktop",
            manager_desktop_entry()},
+          {std::string(".local/share/applications/") + kLegacyManagerId + ".desktop", nullptr},
           {std::string(".local/share/applications/saildroid-") + kManagerPkg + ".desktop", nullptr},
-          {std::string(".local/share/dbus-1/services/") + kManagerId + ".service", nullptr},
+          {std::string(".local/share/dbus-1/services/") + mgr_id + ".service", nullptr},
+          {std::string(".local/share/dbus-1/services/") + kLegacyManagerId + ".service", nullptr},
           {".local/share/dbus-1/services/org.saildroid.HostManager1.service",
            session_service_entry("org.saildroid.HostManager1")},
           {".local/share/dbus-1/services/org.saildroid.HostManager.service",
@@ -1123,10 +1151,13 @@ class SetupManager {
       remove_permissions_service();
       remove_containerd_service();
       if (!fixture) {
+        std::string mgr_id = manager_desktop_id();
         Json cleanup = {
-            {std::string(".local/share/applications/") + kManagerId + ".desktop", nullptr},
+            {std::string(".local/share/applications/") + mgr_id + ".desktop", nullptr},
+            {std::string(".local/share/applications/") + kLegacyManagerId + ".desktop", nullptr},
             {std::string(".local/share/applications/saildroid-") + kManagerPkg + ".desktop", nullptr},
-            {std::string(".local/share/dbus-1/services/") + kManagerId + ".service", nullptr},
+            {std::string(".local/share/dbus-1/services/") + mgr_id + ".service", nullptr},
+            {std::string(".local/share/dbus-1/services/") + kLegacyManagerId + ".service", nullptr},
             {".local/share/dbus-1/services/org.saildroid.HostManager1.service", nullptr},
             {".local/share/dbus-1/services/org.saildroid.HostManager.service", nullptr},
         };
