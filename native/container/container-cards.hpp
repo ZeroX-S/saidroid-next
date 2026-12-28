@@ -427,6 +427,38 @@ inline std::vector<std::string> plan_switcher_home_minimize(std::vector<std::str
   return to_park;
 }
 
+// PersistentSwitcherModel (SAILFISH_RETAIN_COVER + X-apkd-packageName) Switcher order planner.
+// When every SailDroid row is registered via Lipstick LauncherModel.notifyLaunching() so
+// item->launcherItem != nullptr (with X-apkd-packageName == desktop_id), Lipstick's
+// PersistentSwitcherModel binds every subsequent live surface or parked card IN PLACE into
+// that app's permanent slot index regardless of switch direction:
+//   - Any switch (prev_pkg -> next_pkg, prev_pkg != next_pkg): set SAILFISH_RETAIN_COVER=true
+//     on prev_pkg's live surface before unmapping so Lipstick retains prev_pkg's slot at its
+//     exact index; next_pkg's live surface binds in-place into next_pkg's slot; on vis==3,
+//     prev_pkg's parked card binds directly into prev_pkg's retained slot with zero re-parks!
+struct DeferredSwitcherPlan {
+  bool retain_prev_live = false;
+  bool need_repark_after = false;
+};
+
+inline DeferredSwitcherPlan plan_deferred_switcher_switch(std::vector<std::string> &app_order,
+                                                          const std::string &prev_pkg,
+                                                          const std::string &next_pkg) {
+  DeferredSwitcherPlan out;
+  if (next_pkg.empty()) return out;
+  if (!prev_pkg.empty() &&
+      std::find(app_order.begin(), app_order.end(), prev_pkg) == app_order.end()) {
+    app_order.push_back(prev_pkg);
+  }
+  if (std::find(app_order.begin(), app_order.end(), next_pkg) == app_order.end()) {
+    app_order.push_back(next_pkg);
+  }
+  if (!prev_pkg.empty() && prev_pkg != next_pkg) {
+    out.retain_prev_live = true;
+  }
+  return out;
+}
+
 #ifdef SAILDROID_ENABLE_CARD_WAYLAND
 
 class MultiCardManager {
@@ -446,6 +478,8 @@ class MultiCardManager {
     wl_buffer *buffer = nullptr;
     bool expanded_fullscreen = false;
     bool ext_fg = false;
+    bool unmapped_retained = false;
+    bool retain_armed = false;
     CardVisibilityState vis;
   };
 
@@ -531,6 +565,43 @@ class MultiCardManager {
     wake();
   }
 
+  void set_retain_cover(const std::string &pkg, bool retain) {
+    if (pkg.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      PendingOp op;
+      op.kind = PendingOp::kSetRetain;
+      op.pkg = pkg;
+      op.retain_val = retain;
+      queue_.push_back(std::move(op));
+    }
+    wake();
+  }
+
+  // Unmap `pkg`'s parked card via attach(NULL)+commit WITHOUT wl_surface_destroy() and wait for
+  // a Lipstick roundtrip so PersistentSwitcherModel retains `pkg`'s Switcher slot in-place for
+  // immediate atomic takeover by the newly mapped live HWC surface.
+  void unmap_card_retain(const std::string &pkg, int timeout_ms = 250) {
+    if (pkg.empty()) return;
+    uint64_t target = 0;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      PendingOp uop;
+      uop.kind = PendingOp::kUnmapRetain;
+      uop.pkg = pkg;
+      queue_.push_back(std::move(uop));
+      target = ++sync_req_seq_;
+      PendingOp sop;
+      sop.kind = PendingOp::kSync;
+      sop.sync_seq = target;
+      queue_.push_back(std::move(sop));
+    }
+    wake();
+    std::unique_lock<std::mutex> lk(mu_);
+    sync_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                      [&]() { return sync_done_seq_ >= target || stop_.load(); });
+  }
+
   void clear_all() {
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -589,12 +660,13 @@ class MultiCardManager {
 
  private:
   struct PendingOp {
-    enum Kind { kPark, kRemove, kRaise, kClearAll, kSync } kind = kRemove;
+    enum Kind { kPark, kRemove, kRaise, kSetRetain, kUnmapRetain, kClearAll, kSync } kind = kRemove;
     std::string pkg;
     std::string desktop_id;
     std::string title;
     SnapshotRgba snap;
     bool lower_to_switcher = false;
+    bool retain_val = false;
     uint64_t sync_seq = 0;
   };
 
@@ -776,17 +848,41 @@ class MultiCardManager {
 
   static void dispatch_card_activation(Card *card, int32_t visible, int64_t now_ms,
                                        const char *src = "ext_vis") {
-    // Expand parked card viewport to full display dimensions in <0.1ms BEFORE handoff so
-    // tapping a Switcher card never renders shrunk in the top-left corner while loading!
-    if (!card->expanded_fullscreen) set_card_viewport(card, true);
-    card->ext_fg = true;
-    card->mgr->set_card_ext_fg(card->pkg, true);
-    card->mgr->last_activate_ms_.store(now_ms);
+    // Instant zero-bounce Switcher slot handoff: every parked card has post-map
+    // SAILFISH_RETAIN_COVER=true latched in Lipstick QML. Unmap the static card via
+    // attach(NULL)+commit IMMEDIATELY at t=0ms (during Lipstick's 150ms StackLayer
+    // delayAnimation, BEFORE FadeAnimator ever brings the static card fullscreen!).
+    // Keep wl_surface alive (do NOT call wl_surface_destroy here!) until A_live binds
+    // into this retained slot, so Lipstick never fires clientDestroyedSurface() on the
+    // retained row and preserves item->launcherItem + canonical slot index forever!
     std::string pkg = card->pkg;
     std::string did = card->desktop_id;
-    auto cb = card->mgr->on_activate;
+    auto *mgr = card->mgr;
+    if (card->surf && !card->unmapped_retained) {
+      if (card->viewport) {
+        wp_viewport_destroy(card->viewport);
+        card->viewport = nullptr;
+      }
+      wl_surface_attach(card->surf, nullptr, 0, 0);
+      wl_surface_commit(card->surf);
+      if (mgr->dpy_) wl_display_flush(mgr->dpy_);
+      card->unmapped_retained = true;
+    }
+    card->vis.currently_foreground = false;
+    card->ext_fg = false;
+    mgr->set_card_ext_fg(pkg, false);
+    mgr->last_activate_ms_.store(now_ms);
+    {
+      std::lock_guard<std::mutex> lk(mgr->mu_);
+      PendingOp sop;
+      sop.kind = PendingOp::kSync;
+      sop.sync_seq = ++mgr->sync_req_seq_;
+      mgr->queue_.push_back(std::move(sop));
+    }
+    mgr->wake();
+    auto cb = mgr->on_activate;
     std::cerr << "SAILDROID_CARDS=activate|pkg=" << pkg << "|desktop_id=" << did
-              << "|vis=" << visible << "|src=" << src << "\n";
+              << "|vis=" << visible << "|src=" << src << "|unmap_retain=1\n";
     if (cb) {
       std::thread([cb, pkg, did]() { cb(pkg, did); }).detach();
     }
@@ -827,9 +923,25 @@ class MultiCardManager {
 
   static void on_ext_prop(void *, qt_extended_surface *, const char *, wl_array *) {}
 
+  static void set_card_retain_cover(Card *card, bool retain) {
+    if (!card || !card->ext_surf) return;
+    // Qt5 QDataStream QVariant(bool): 6 bytes {0,0,0,1, 0, val}
+    uint8_t buf[6] = {0x00u, 0x00u, 0x00u, 0x01u, 0x00u,
+                      static_cast<uint8_t>(retain ? 0x01u : 0x00u)};
+    wl_array arr{};
+    arr.size = sizeof(buf);
+    arr.alloc = sizeof(buf);
+    arr.data = buf;
+    qt_extended_surface_update_generic_property(card->ext_surf, "SAILFISH_RETAIN_COVER", &arr);
+    if (card->mgr && card->mgr->dpy_) wl_display_flush(card->mgr->dpy_);
+  }
+
   static void on_ext_close(void *data, qt_extended_surface *) {
     auto *card = static_cast<Card *>(data);
     if (!card || !card->mgr) return;
+    // Explicitly clear SAILFISH_RETAIN_COVER=false before closing so a card that bound into
+    // a previously retained slot never leaves behind a ghost retained placeholder.
+    set_card_retain_cover(card, false);
     std::string pkg = card->pkg;
     std::string did = card->desktop_id;
     auto cb = card->mgr->on_close;
@@ -871,11 +983,18 @@ class MultiCardManager {
     auto it = cards_.find(pkg);
     if (it == cards_.end()) return;
     auto &c = it->second;
+    // Clear SAILFISH_RETAIN_COVER=false before destroying a live parked card surface so
+    // PersistentSwitcherModel never leaves an orphan retained slot on close/removal.
+    // (Skip when already unmapped for in-place slot handoff to live HWC surface.)
+    if (!c->unmapped_retained) {
+      set_card_retain_cover(c.get(), false);
+    }
     if (c->viewport) wp_viewport_destroy(c->viewport);
     if (c->ext_surf) qt_extended_surface_destroy(c->ext_surf);
     if (c->shell_surf) wl_shell_surface_destroy(c->shell_surf);
     if (c->surf) wl_surface_destroy(c->surf);
     if (c->buffer) wl_buffer_destroy(c->buffer);
+    if (dpy_) wl_display_flush(dpy_);
     cards_.erase(it);
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -915,6 +1034,11 @@ class MultiCardManager {
       if (card->ext_surf) {
         qt_extended_surface_add_listener(card->ext_surf, &kExtL, card.get());
         qt_extended_surface_set_content_orientation_mask(card->ext_surf, 1);
+        // Send initial SAILFISH_RETAIN_COVER=false BEFORE map so Switcher.qml's
+        // WindowProperty resets from a previously retained slot's `true` -> `false`.
+        // Post-map (after roundtrip), run_loop toggles `false -> true` so QML's
+        // onValueChanged ALWAYS fires switcherModel.setRetainCover(index, true)!
+        set_card_retain_cover(card.get(), false);
       }
     }
     card->shell_surf = wl_shell_get_shell_surface(shell_, card->surf);
@@ -1105,6 +1229,34 @@ class MultiCardManager {
               qt_extended_surface_raise(c->ext_surf);
               wl_display_flush(dpy_);
             }
+          } else if (op.kind == PendingOp::kSetRetain) {
+            auto it = cards_.find(op.pkg);
+            if (it != cards_.end() && it->second->ext_surf && !it->second->unmapped_retained) {
+              set_card_retain_cover(it->second.get(), op.retain_val);
+            }
+          } else if (op.kind == PendingOp::kUnmapRetain) {
+            auto it = cards_.find(op.pkg);
+            if (it != cards_.end() && it->second->surf && !it->second->unmapped_retained) {
+              auto *c = it->second.get();
+              if (!c->retain_armed && c->ext_surf) {
+                set_card_retain_cover(c, true);
+                c->retain_armed = true;
+                (void)roundtrip_bounded(150);
+                ::usleep(20000);
+              }
+              if (c->viewport) {
+                wp_viewport_destroy(c->viewport);
+                c->viewport = nullptr;
+              }
+              wl_surface_attach(c->surf, nullptr, 0, 0);
+              wl_surface_commit(c->surf);
+              wl_display_flush(dpy_);
+              c->unmapped_retained = true;
+              c->vis.currently_foreground = false;
+              c->ext_fg = false;
+              set_card_ext_fg(op.pkg, false);
+              std::cerr << "SAILDROID_CARDS=unmap_retain|pkg=" << op.pkg << "\n";
+            }
           } else if (op.kind == PendingOp::kClearAll) {
             std::vector<std::string> ks;
             for (const auto &[k, _] : cards_) ks.push_back(k);
@@ -1139,9 +1291,20 @@ class MultiCardManager {
         if (!conn_ok) break;
 
         // Sweep any parked card stuck foreground (e.g. tapped within the 250ms arm window)
+        // and arm post-map SAILFISH_RETAIN_COVER=true (~70ms after creation) so QML
+        // WindowProperty always observes a clean `false -> true` transition before any tap!
         bool any_fg = false;
+        bool need_retain_arm = false;
         int64_t now_ms = steady_now_ms();
         for (auto &[_, c] : cards_) {
+          if (!c->retain_armed && !c->unmapped_retained && c->ext_surf) {
+            if (now_ms >= c->vis.arm_after_ms - 180) {
+              set_card_retain_cover(c.get(), true);
+              c->retain_armed = true;
+            } else {
+              need_retain_arm = true;
+            }
+          }
           if (c->vis.currently_foreground) {
             any_fg = true;
             if (sweep_stuck_foreground_card(c->vis, now_ms) == CardVisAction::kActivate) {
@@ -1165,7 +1328,8 @@ class MultiCardManager {
           break;
         }
         struct pollfd pfds[2] = {{wl_fd, POLLIN, 0}, {wake_pipe_[0], POLLIN, 0}};
-        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1, any_fg ? 80 : 250);
+        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1,
+                        (any_fg || need_retain_arm) ? 50 : 250);
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
           if (wl_display_read_events(dpy_) < 0 || wl_display_dispatch_pending(dpy_) < 0) break;
         } else {

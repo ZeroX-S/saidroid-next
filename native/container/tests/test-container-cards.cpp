@@ -209,8 +209,153 @@ int main() {
     assert((app_order == std::vector<std::string>{"org.example.a", "org.example.d"}));
   }
 
+  // 8. Exhaustive simulation of real Lipstick PersistentSwitcherModel (notifyLaunching +
+  //    X-apkd-packageName in-place slot binding + SAILFISH_RETAIN_COVER) across N=1..4 apps,
+  //    forward/backward/middle switches, back-to-back switches, home minimize, and close!
+  {
+    struct Slot {
+      std::string pkg;
+      bool has_launcher_item = false;
+      bool running = false;  // false => pending/retained cover placeholder
+      int win_id = 0;        // 0 => inactive; >0 => bound Wayland surface id
+      bool is_live = false;
+    };
+    std::vector<std::string> app_order;
+    std::vector<Slot> model;
+    std::map<std::string, int> parked_win_ids;
+    int next_win_id = 1;
+    int live_win_id = 0;
+    std::string live_pkg;
+
+    auto current_names = [&]() {
+      std::vector<std::string> out;
+      for (const auto &s : model) out.push_back(s.pkg);
+      return out;
+    };
+    auto notify_launching = [&](const std::string &p) {
+      // Lipstick LauncherModel::notifyLaunching -> Switcher.activateWindowFor ->
+      // findInactiveCover or switcherModel.append(launcherItem).
+      for (const auto &s : model) {
+        if (s.pkg == p && !s.running) return;
+      }
+      model.push_back(Slot{p, true, false, 0, false});
+    };
+    auto map_surface = [&](const std::string &p, bool is_live) -> int {
+      int wid = next_win_id++;
+      // Lipstick PersistentSwitcherModel::handleRowsInserted calls findByApkdPackageName
+      // (matching ANY row with launcherItem != nullptr and matching X-apkd-packageName).
+      for (auto &s : model) {
+        if (s.has_launcher_item && s.pkg == p) {
+          s.running = true;
+          s.win_id = wid;
+          s.is_live = is_live;
+          return wid;
+        }
+      }
+      model.push_back(Slot{p, false, true, wid, is_live});
+      return wid;
+    };
+    auto unmap_surface = [&](int wid, bool retain) {
+      // Lipstick PersistentSwitcherModel::handleRowsRemoved matches by active window/sourceRow
+      // and retains ONLY when item->launcherItem != nullptr && item->retainCover == true!
+      for (auto it = model.begin(); it != model.end(); ++it) {
+        if (it->running && it->win_id == wid) {
+          if (retain && it->has_launcher_item) {
+            it->running = false;
+            it->win_id = 0;
+            it->is_live = false;
+          } else {
+            model.erase(it);
+          }
+          return;
+        }
+      }
+    };
+    auto sim_switch = [&](const std::string &next_pkg) {
+      if (live_pkg == next_pkg) return;
+      bool known = std::find(app_order.begin(), app_order.end(), next_pkg) != app_order.end();
+      if (!known) notify_launching(next_pkg);
+      auto plan = plan_deferred_switcher_switch(app_order, live_pkg, next_pkg);
+      assert(!plan.need_repark_after);
+      if (!live_pkg.empty()) {
+        assert(plan.retain_prev_live);
+        unmap_surface(live_win_id, plan.retain_prev_live);
+        live_win_id = 0;
+      }
+      int old_card_wid = parked_win_ids.count(next_pkg) ? parked_win_ids[next_pkg] : 0;
+      live_win_id = map_surface(next_pkg, true);
+      if (old_card_wid > 0) {
+        // Card destroyed AFTER live maps (StackLayer handoff): row already points to live_win_id!
+        unmap_surface(old_card_wid, false);
+        parked_win_ids.erase(next_pkg);
+      }
+      live_pkg = next_pkg;
+    };
+    auto sim_vis3 = [&]() {
+      for (const auto &p : app_order) {
+        if (p == live_pkg || parked_win_ids.count(p)) continue;
+        parked_win_ids[p] = map_surface(p, false);
+      }
+      assert(current_names() == app_order);
+      for (const auto &s : model) {
+        assert(s.has_launcher_item);
+        assert(s.running && s.win_id > 0);
+      }
+    };
+    auto sim_home = [&]() {
+      if (!live_pkg.empty()) {
+        unmap_surface(live_win_id, true);
+        live_win_id = 0;
+        live_pkg.clear();
+      }
+      sim_vis3();
+    };
+    auto sim_close = [&](const std::string &p) {
+      if (p == live_pkg) {
+        unmap_surface(live_win_id, false);
+        live_win_id = 0;
+        live_pkg.clear();
+      } else if (parked_win_ids.count(p)) {
+        unmap_surface(parked_win_ids[p], false);
+        parked_win_ids.erase(p);
+      }
+      app_order.erase(std::remove(app_order.begin(), app_order.end(), p), app_order.end());
+      sim_vis3();
+    };
+
+    sim_switch("org.example.a");
+    sim_vis3();
+    sim_switch("org.example.b");
+    sim_vis3();
+    sim_switch("org.example.c");
+    sim_vis3();
+    sim_switch("org.example.d");
+    sim_vis3();
+    for (const char *seq : {"org.example.a", "org.example.d", "org.example.b", "org.example.c",
+                            "org.example.a", "org.example.b", "org.example.a", "org.example.d",
+                            "org.example.c", "org.example.b", "org.example.a"}) {
+      sim_switch(seq);
+      sim_vis3();
+    }
+    // Back-to-back switches without entering vis==3 in between
+    sim_switch("org.example.c");
+    sim_switch("org.example.b");
+    sim_vis3();
+    sim_switch("org.example.d");
+    sim_switch("org.example.a");
+    sim_vis3();
+    // Home minimize and close must preserve order of remaining apps with zero ghosts
+    sim_home();
+    sim_switch("org.example.b");
+    sim_vis3();
+    sim_close("org.example.c");
+    sim_close("org.example.b");
+    assert((app_order == std::vector<std::string>{"org.example.a", "org.example.d"}));
+    assert(current_names() == app_order);
+  }
+
   std::cout << "CONTAINER_MULTI_CARDS=PASS|cover_5_8=ok|portrait_fit=ok|landscape_fit=ok|"
                "cover_fill=ok|dimmed_video_guard=ok|bounds_guard=ok|vis_filter=ok|card_fsm=ok|"
-               "switcher_order=ok\n";
+               "switcher_order=ok|retain_cover_order=ok\n";
   return 0;
 }

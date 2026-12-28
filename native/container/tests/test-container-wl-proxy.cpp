@@ -969,6 +969,103 @@ int main() {
       st2.process_s2c(s2c, s2c_out);
       assert(!st2.live_ext_occluded && st2.live_vis_fg && pres2 == 1);
     }
+
+    // 10f. Verify qt_extended_surface.update_generic_property("SAILFISH_RETAIN_COVER", bool)
+    //      wire encoding (opcode 0, padded string, 6-byte Qt5 QDataStream QVariant(bool)).
+    {
+      WireState st3;
+      st3.ext_surfs.insert(77);
+      auto msg_t = st3.build_retain_cover_for_all_ext(true);
+      assert(msg_t.size() == 8 + 4 + 24 + 4 + 8);
+      assert(rd_u32(msg_t.data()) == 77u);
+      assert((rd_u32(msg_t.data() + 4) & 0xffffu) == 0u);
+      assert((rd_u32(msg_t.data() + 4) >> 16) == msg_t.size());
+      assert(rd_u32(msg_t.data() + 8) == 22u);  // strlen("SAILFISH_RETAIN_COVER") + 1
+      assert(std::string(reinterpret_cast<const char *>(msg_t.data() + 12)) ==
+             "SAILFISH_RETAIN_COVER");
+      size_t aoff = 12 + 24;
+      assert(rd_u32(msg_t.data() + aoff) == 6u);
+      assert(msg_t[aoff + 4 + 3] == 1u && msg_t[aoff + 4 + 4] == 0u && msg_t[aoff + 4 + 5] == 1u);
+      auto msg_f = st3.build_retain_cover_for_all_ext(false);
+      assert(msg_f[aoff + 4 + 5] == 0u);
+    }
+
+    // 10g. Deferred wl_surface.destroy when retain_cover_active==true + one-shot
+    //      on_before_first_attach hook for atomic Switcher slot takeover.
+    {
+      WireState st4;
+      int unmap4 = 0;
+      int before_attach4 = 0;
+      int first_commit4 = 0;
+      st4.on_live_unmap = [&]() { ++unmap4; };
+      st4.on_before_first_attach = [&]() { ++before_attach4; };
+      st4.on_live_first_commit = [&]() { ++first_commit4; };
+      st4.wl_surfaces.insert(80);
+      st4.wl_shell_surfaces.insert(81);
+      st4.wl_shell_to_wl_surf[81] = 80;
+      st4.wl_surf_to_pkg[80] = "com.example.alpha";
+      st4.ext_surfs.insert(82);
+      st4.wl_surf_to_ext[80] = 82;
+      st4.live_root_surf = 80;
+
+      // First non-null attach fires on_before_first_attach ONCE; first commit fires
+      // on_live_first_commit ONCE; subsequent attach/commit do NOT re-fire either hook.
+      auto make_att = [](uint32_t s, uint32_t b) {
+        std::vector<uint8_t> m(28, 0);
+        wr_u32(m.data(), s);
+        wr_u32(m.data() + 4, (20u << 16) | 1u);
+        wr_u32(m.data() + 8, b);
+        wr_u32(m.data() + 20, s);
+        wr_u32(m.data() + 24, (8u << 16) | 6u);
+        return m;
+      };
+      std::vector<uint8_t> a1 = make_att(80, 90), aout;
+      st4.process_c2s(a1, aout);
+      assert(before_attach4 == 1 && first_commit4 == 1 && aout.size() == 28);
+      std::vector<uint8_t> a2 = make_att(80, 91);
+      aout.clear();
+      st4.process_c2s(a2, aout);
+      assert(before_attach4 == 1 && first_commit4 == 1 && aout.size() == 28);
+
+      // Arm SAILFISH_RETAIN_COVER=true -> wl_surface.destroy(80) MUST be rewritten into
+      // attach(80, 0, 0, 0) [20B] + commit(80) [8B] = 28B, fire on_live_unmap, and queue 80.
+      auto rmsg = st4.build_retain_cover_for_all_ext(true);
+      assert(!rmsg.empty() && st4.retain_cover_active);
+      std::vector<uint8_t> dreq(8, 0), dout;
+      wr_u32(dreq.data(), 80);
+      wr_u32(dreq.data() + 4, (8u << 16) | 0u);
+      st4.process_c2s(dreq, dout);
+      assert(!st4.retain_cover_active && unmap4 == 1);
+      assert(dout.size() == 28);
+      assert(rd_u32(dout.data()) == 80u && (rd_u32(dout.data() + 4) & 0xffffu) == 1u &&
+             rd_u32(dout.data() + 8) == 0u);
+      assert(rd_u32(dout.data() + 20) == 80u && (rd_u32(dout.data() + 24) & 0xffffu) == 6u);
+      assert(st4.deferred_destroy_by_pkg["com.example.alpha"].size() == 1 &&
+             st4.deferred_destroy_by_pkg["com.example.alpha"][0] == 80u);
+
+      // flush_deferred_destroys_for emits exact 8-byte wl_surface.destroy(80) and clears queue.
+      auto fmsg = st4.flush_deferred_destroys_for("com.example.alpha");
+      assert(fmsg.size() == 8 && rd_u32(fmsg.data()) == 80u &&
+             rd_u32(fmsg.data() + 4) == ((8u << 16) | 0u));
+      assert(st4.deferred_destroy_by_pkg.empty());
+
+      // When retain_cover_active==false, wl_surface.destroy(85) passes straight through (8B).
+      st4.wl_surfaces.insert(85);
+      st4.wl_shell_surfaces.insert(86);
+      st4.wl_shell_to_wl_surf[86] = 85;
+      st4.ext_surfs.insert(87);
+      st4.wl_surf_to_ext[85] = 87;
+      (void)st4.build_retain_cover_for_all_ext(false);
+      assert(!st4.retain_cover_active);
+      dreq.assign(8, 0);
+      wr_u32(dreq.data(), 85);
+      wr_u32(dreq.data() + 4, (8u << 16) | 0u);
+      dout.clear();
+      st4.process_c2s(dreq, dout);
+      assert(dout.size() == 8 && rd_u32(dout.data()) == 85u &&
+             rd_u32(dout.data() + 4) == ((8u << 16) | 0u));
+      assert(st4.deferred_destroy_by_pkg.empty() && unmap4 == 2);
+    }
   }
 
   std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok|"

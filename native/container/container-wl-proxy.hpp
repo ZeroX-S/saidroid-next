@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -168,6 +169,30 @@ inline std::vector<uint8_t> build_qt_ext_raise_msg(uint32_t ext_id) {
   return out;
 }
 
+inline std::vector<uint8_t> build_qt_ext_update_bool_prop_msg(uint32_t ext_id,
+                                                              const std::string &name,
+                                                              bool value) {
+  // qt_extended_surface.update_generic_property(name:string, value:array): opcode 0
+  // Qt5 QDataStream serialization for QVariant(bool): 6 bytes {0,0,0,1, 0, val}.
+  uint32_t slen = static_cast<uint32_t>(name.size() + 1u);
+  uint32_t spad = (slen + 3u) & ~3u;
+  constexpr uint32_t kAlen = 6u;
+  constexpr uint32_t kApad = 8u;
+  uint32_t total = 8u + 4u + spad + 4u + kApad;
+  std::vector<uint8_t> out(total, 0);
+  wr_u32(out.data(), ext_id);
+  wr_u32(out.data() + 4, (total << 16) | 0u);
+  wr_u32(out.data() + 8, slen);
+  std::memcpy(out.data() + 12, name.data(), name.size());
+  out[12 + name.size()] = '\0';
+  size_t aoff = 12u + spad;
+  wr_u32(out.data() + aoff, kAlen);
+  out[aoff + 4 + 3] = 0x01u;  // QMetaType::Bool (big-endian uint32 = 1)
+  out[aoff + 4 + 4] = 0x00u;  // is_null = 0
+  out[aoff + 4 + 5] = value ? 0x01u : 0x00u;
+  return out;
+}
+
 inline std::vector<uint8_t> build_wp_get_viewport_msg(uint32_t vp_mgr_id, uint32_t new_vp_id,
                                                       uint32_t wl_surf_id) {
   // wp_viewporter.get_viewport(id:new_id, surface:obj): opcode 1, 16 bytes
@@ -219,6 +244,14 @@ inline std::vector<uint8_t> build_wl_surface_commit_msg(uint32_t wl_surf_id) {
   std::vector<uint8_t> out(8, 0);
   wr_u32(out.data(), wl_surf_id);
   wr_u32(out.data() + 4, (8u << 16) | 6u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_surface_destroy_msg(uint32_t wl_surf_id) {
+  // wl_surface.destroy(): opcode 0, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), wl_surf_id);
+  wr_u32(out.data() + 4, (8u << 16) | 0u);
   return out;
 }
 
@@ -915,6 +948,15 @@ struct WireState {
   bool live_vis_fg = false;
   bool live_ext_occluded = false;
   bool live_presented_fired = false;
+  bool live_first_attach_done = false;
+  bool live_first_commit_fired = false;
+  // PersistentSwitcherModel retain-cover guard: QtWayland::Surface::surface_destroy invokes
+  // QWaylandSurface::clientDestroyedSurface(), which tells Lipstick to discard the Switcher
+  // slot even when SAILFISH_RETAIN_COVER=true. When retain_cover_active is armed, rewrite
+  // wl_surface.destroy(oid) into wl_surface.attach(NULL)+commit (unmapping WITHOUT
+  // clientDestroyedSurface) and defer wl_surface.destroy(oid) until slot takeover / close.
+  bool retain_cover_active = false;
+  std::map<std::string, std::vector<uint32_t>> deferred_destroy_by_pkg;
   // Server-freed client object IDs swallowed via wl_display.delete_id so the proxy
   // can safely bind qt_surface_extension and attach qt_extended_surface to live
   // HWC wl_surfaces without any client-ID rewriting or collision risk.
@@ -946,6 +988,8 @@ struct WireState {
   std::function<void(const std::string &)> on_surface_focus;
   // Callbacks when live shell surface maps, presents a real foreground frame, or unmaps
   std::function<void()> on_live_map;
+  std::function<void()> on_before_first_attach;
+  std::function<void()> on_live_first_commit;
   std::function<void()> on_live_presented;
   std::function<void()> on_live_unmap;
   // Callbacks from proxy-injected qt_extended_surface on the live HWC surface
@@ -1205,8 +1249,12 @@ struct WireState {
     ext_surfs.insert(ext_id);
     auto get_msg = detail::build_qt_get_ext_surface_msg(qt_surface_ext_id, ext_id, wl_surf_id);
     auto ori_msg = detail::build_qt_ext_orientation_mask_msg(ext_id, 1);
+    auto ret_msg =
+        detail::build_qt_ext_update_bool_prop_msg(ext_id, "SAILFISH_RETAIN_COVER", false);
+    retain_cover_active = false;
     c2s_buf.insert(c2s_buf.end(), get_msg.begin(), get_msg.end());
     c2s_buf.insert(c2s_buf.end(), ori_msg.begin(), ori_msg.end());
+    c2s_buf.insert(c2s_buf.end(), ret_msg.begin(), ret_msg.end());
     if (pending_raise) {
       auto raise_msg = detail::build_qt_ext_raise_msg(ext_id);
       c2s_buf.insert(c2s_buf.end(), raise_msg.begin(), raise_msg.end());
@@ -1411,6 +1459,41 @@ struct WireState {
     return out;
   }
 
+  std::vector<uint8_t> build_retain_cover_for_all_ext(bool retain) {
+    std::vector<uint8_t> out;
+    retain_cover_active = retain && !ext_surfs.empty();
+    for (uint32_t ext_id : ext_surfs) {
+      auto msg = detail::build_qt_ext_update_bool_prop_msg(ext_id, "SAILFISH_RETAIN_COVER", retain);
+      out.insert(out.end(), msg.begin(), msg.end());
+    }
+    return out;
+  }
+
+  std::vector<uint8_t> flush_deferred_destroys_for(const std::string &pkg) {
+    std::vector<uint8_t> out;
+    auto emit_key = [&](const std::string &key) {
+      auto it = deferred_destroy_by_pkg.find(key);
+      if (it == deferred_destroy_by_pkg.end()) return;
+      for (uint32_t sid : it->second) {
+        auto dm = detail::build_wl_surface_destroy_msg(sid);
+        out.insert(out.end(), dm.begin(), dm.end());
+        if (log_event) {
+          log_event("flush_surf_destroy surf=" + std::to_string(sid) + " pkg=" + key);
+        }
+      }
+      deferred_destroy_by_pkg.erase(it);
+    };
+    if (pkg.empty()) {
+      std::vector<std::string> keys;
+      for (const auto &[k, _] : deferred_destroy_by_pkg) keys.push_back(k);
+      for (const auto &k : keys) emit_key(k);
+    } else {
+      emit_key(pkg);
+      emit_key("");
+    }
+    return out;
+  }
+
   bool is_shell_backed_surface(uint32_t wl_surf_id) const {
     for (const auto &[ss, ws] : wl_shell_to_wl_surf) {
       if (ws == wl_surf_id) return true;
@@ -1428,6 +1511,8 @@ struct WireState {
     live_vis_fg = false;
     live_ext_occluded = false;
     live_presented_fired = false;
+    live_first_attach_done = false;
+    live_first_commit_fired = false;
   }
 
   void maybe_fire_live_presented() {
@@ -1699,8 +1784,14 @@ struct WireState {
       } else if (wl_surfaces.count(oid)) {
         if (op == 0 && sz == 8) {
           // wl_surface.destroy(): destroy any proxy-attached subsurface/wp_viewport first, retire
-          // qt_extended_surface, and fire instant unmap if shell-backed.
+          // qt_extended_surface, and fire instant unmap if shell-backed. When retain_cover_active
+          // is armed, rewrite destroy into attach(NULL)+commit and defer wl_surface.destroy so
+          // Lipstick retains the app's Switcher slot in-place without clientDestroyedSurface().
           bool was_shell = is_shell_backed_surface(oid);
+          std::string surf_pkg;
+          if (auto pit = wl_surf_to_pkg.find(oid); pit != wl_surf_to_pkg.end()) {
+            surf_pkg = pit->second;
+          }
           if (back_ind_sub_id != 0 && back_ind_parent_surf == oid) {
             auto sd = detail::build_wl_subsurface_destroy_msg(back_ind_sub_id);
             out_buf.insert(out_buf.end(), sd.begin(), sd.end());
@@ -1735,6 +1826,24 @@ struct WireState {
           wl_surf_has_buf.erase(oid);
           wl_surf_to_pkg.erase(oid);
           erase_shell_mappings_for_surface(oid);
+          if (was_shell && retain_cover_active) {
+            retain_cover_active = false;
+            if (auto cvit = client_wl_surf_to_vp.find(oid); cvit != client_wl_surf_to_vp.end()) {
+              auto sm = detail::build_wp_viewport_set_source_msg(cvit->second, -1, -1, -1, -1);
+              auto dm = detail::build_wp_viewport_set_dest_msg(cvit->second, -1, -1);
+              out_buf.insert(out_buf.end(), sm.begin(), sm.end());
+              out_buf.insert(out_buf.end(), dm.begin(), dm.end());
+            }
+            auto at = detail::build_wl_surface_attach_msg(oid, 0u, 0, 0);
+            auto cm = detail::build_wl_surface_commit_msg(oid);
+            out_buf.insert(out_buf.end(), at.begin(), at.end());
+            out_buf.insert(out_buf.end(), cm.begin(), cm.end());
+            deferred_destroy_by_pkg[surf_pkg].push_back(oid);
+            handled = true;
+            if (log_event) {
+              log_event("defer_surf_destroy surf=" + std::to_string(oid) + " pkg=" + surf_pkg);
+            }
+          }
           if (was_shell && on_live_unmap) on_live_unmap();
         } else if (op == 1 && sz >= 20) {
           // wl_surface.attach(buffer:obj, x:i32, y:i32)
@@ -1759,6 +1868,11 @@ struct WireState {
             if (is_shell_backed_surface(oid) && on_live_unmap) on_live_unmap();
           } else {
             wl_surf_has_buf.insert(oid);
+            if (!live_first_attach_done &&
+                (oid == live_root_surf || is_shell_backed_surface(oid))) {
+              live_first_attach_done = true;
+              if (on_before_first_attach) on_before_first_attach();
+            }
             if (freeze_visuals) {
               // Retain existing frozen front buffer on Lipstick while releasing the new
               // buffer back to HWC immediately so SurfaceFlinger never stalls.
@@ -1768,10 +1882,14 @@ struct WireState {
             }
           }
         } else if (op == 6 && sz == 8) {
-          // wl_surface.commit(): track real app frame presentation (ignoring window::create's
-          // 1x1 SHM probe commit #1 and 1x1 black background commit #2 unless a child layer
-          // subsurface already has a DMA-BUF attached).
+          // wl_surface.commit(): track first non-null buffer commit (so Lipstick windowAdded
+          // binds the new live surface into its retained Switcher slot before old detached card
+          // wl_surface.destroy is flushed) and real app frame presentation.
           if (oid == live_root_surf && wl_surf_has_buf.count(oid)) {
+            if (!live_first_commit_fired) {
+              live_first_commit_fired = true;
+              if (on_live_first_commit) on_live_first_commit();
+            }
             ++live_root_buf_commits;
             bool has_child_buf = false;
             for (const auto &[ch, par] : client_child_to_parent) {
@@ -2452,6 +2570,15 @@ class WaylandProxy {
     std::atomic<bool> cfg_override{false};
     std::atomic<uint64_t> cfg_seq{0};
     std::atomic<uint64_t> raise_seq{0};
+    std::atomic<bool> retain_cover_val{false};
+    std::atomic<uint64_t> retain_cover_seq{0};
+    std::mutex retain_mu;
+    std::condition_variable retain_cv;
+    uint64_t retain_done_seq = 0;
+    std::mutex flush_mu;
+    std::vector<std::pair<uint64_t, std::string>> pending_flush_pkgs;
+    std::atomic<uint64_t> flush_seq{0};
+    std::function<void()> pre_first_attach_cb;
     std::atomic<bool> vp_supported{false};
     std::atomic<bool> vp_cover_active{false};
     std::atomic<int32_t> vp_src_x{0};
@@ -2473,6 +2600,7 @@ class WaylandProxy {
     DesktopMatch last_match;
     std::function<void(const std::string &)> on_surface_focus;
     std::function<void()> on_live_map;
+    std::function<void()> on_live_first_commit;
     std::function<void()> on_live_presented;
     std::function<void()> on_live_unmap;
     std::function<void(int32_t)> on_live_visibility;
@@ -2547,6 +2675,11 @@ class WaylandProxy {
     shared->on_live_map = std::move(cb);
   }
 
+  void set_first_commit_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_live_first_commit = std::move(cb);
+  }
+
   void set_presented_callback(std::function<void()> cb) {
     std::lock_guard<std::mutex> lk(shared->map_mu);
     shared->on_live_presented = std::move(cb);
@@ -2615,6 +2748,44 @@ class WaylandProxy {
   void request_raise_live() {
     shared->raise_seq.fetch_add(1);
     shared->notify_clients();
+  }
+
+  // Toggle Lipstick's PersistentSwitcherModel SAILFISH_RETAIN_COVER property on the active
+  // live HWC surface (synchronous flush barrier so the property arrives BEFORE unmap).
+  void set_retain_cover(bool retain, int wait_ms = 80) {
+    if (!shared) return;
+    shared->retain_cover_val.store(retain);
+    uint64_t target = shared->retain_cover_seq.fetch_add(1) + 1;
+    shared->notify_clients();
+    if (wait_ms > 0) {
+      std::unique_lock<std::mutex> lk(shared->retain_mu);
+      shared->retain_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
+        return shared->retain_done_seq >= target || shared->stop.load();
+      });
+    }
+  }
+
+  // Flush any withheld wl_surface.destroy() requests for `pkg` (or all if empty) once its
+  // retained PersistentSwitcherModel slot has been taken over by a parked card or new live surface.
+  void flush_deferred_destroy(const std::string &pkg) {
+    if (!shared) return;
+    {
+      std::lock_guard<std::mutex> lk(shared->flush_mu);
+      uint64_t s = shared->flush_seq.fetch_add(1) + 1;
+      shared->pending_flush_pkgs.push_back({s, pkg});
+      if (shared->pending_flush_pkgs.size() > 64) {
+        shared->pending_flush_pkgs.erase(shared->pending_flush_pkgs.begin());
+      }
+    }
+    shared->notify_clients();
+  }
+
+  // Arm (or clear) a one-shot synchronous hook executed immediately before the next live
+  // wl_surface's first non-null wl_surface.attach() is forwarded to Lipstick.
+  void set_pre_first_attach(std::function<void()> cb) {
+    if (!shared) return;
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->pre_first_attach_cb = std::move(cb);
   }
 
   // Instant zero-hotplug GPU Cover aspect-ratio switch via proxy-attached wp_viewport:
@@ -2757,6 +2928,23 @@ class WaylandProxy {
       }
       if (cb) cb();
     };
+    st.on_before_first_attach = [shared]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = std::move(shared->pre_first_attach_cb);
+        shared->pre_first_attach_cb = nullptr;
+      }
+      if (cb) cb();
+    };
+    st.on_live_first_commit = [shared]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_live_first_commit;
+      }
+      if (cb) cb();
+    };
     st.on_live_presented = [shared]() {
       std::function<void()> cb;
       {
@@ -2835,6 +3023,8 @@ class WaylandProxy {
     }
     uint64_t last_cfg_seq = shared->cfg_seq.load();
     uint64_t last_raise_seq = shared->raise_seq.load();
+    uint64_t last_retain_seq = shared->retain_cover_seq.load();
+    uint64_t last_flush_seq = shared->flush_seq.load();
     uint64_t last_vp_seq = shared->vp_seq.load();
     uint64_t last_clip_seq = shared->clip_seq.load();
 
@@ -2923,6 +3113,46 @@ class WaylandProxy {
             st.log_event("live_ext_raise exts=" + std::to_string(st.ext_surfs.size()));
           }
           if (!detail::send_all_with_fds(sfd, raise_req.data(), raise_req.size(), no_fds)) break;
+        }
+      }
+
+      uint64_t cur_ret_seq = shared->retain_cover_seq.load();
+      if (cur_ret_seq != last_retain_seq) {
+        last_retain_seq = cur_ret_seq;
+        bool ret_val = shared->retain_cover_val.load();
+        auto ret_req = st.build_retain_cover_for_all_ext(ret_val);
+        if (!ret_req.empty()) {
+          if (st.log_event) {
+            st.log_event(std::string("live_retain_cover ") + (ret_val ? "1" : "0") +
+                         " exts=" + std::to_string(st.ext_surfs.size()));
+          }
+          if (!detail::send_all_with_fds(sfd, ret_req.data(), ret_req.size(), no_fds)) break;
+        }
+        {
+          std::lock_guard<std::mutex> rlk(shared->retain_mu);
+          if (cur_ret_seq > shared->retain_done_seq) shared->retain_done_seq = cur_ret_seq;
+        }
+        shared->retain_cv.notify_all();
+      }
+
+      uint64_t cur_fseq = shared->flush_seq.load();
+      if (cur_fseq != last_flush_seq) {
+        std::vector<std::string> pkgs_to_flush;
+        {
+          std::lock_guard<std::mutex> flk(shared->flush_mu);
+          for (const auto &ev : shared->pending_flush_pkgs) {
+            if (ev.first > last_flush_seq) pkgs_to_flush.push_back(ev.second);
+          }
+          cur_fseq = shared->flush_seq.load();
+        }
+        last_flush_seq = cur_fseq;
+        std::vector<uint8_t> flush_req;
+        for (const auto &fp : pkgs_to_flush) {
+          auto part = st.flush_deferred_destroys_for(fp);
+          flush_req.insert(flush_req.end(), part.begin(), part.end());
+        }
+        if (!flush_req.empty()) {
+          if (!detail::send_all_with_fds(sfd, flush_req.data(), flush_req.size(), no_fds)) break;
         }
       }
 

@@ -395,6 +395,12 @@ def main() -> None:
                 'g++ -std=c++17 -O2 -Wall -Wextra -Werror -o "$tmp/test-cid" '
                 'native/container/tests/test-container-identity.cpp && "$tmp/test-cid"',
             ]),
+            ('container-cutout', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -o "$tmp/test-ccutout" '
+                'native/container/tests/test-container-cutout.cpp -lcrypto && "$tmp/test-ccutout"',
+            ]),
             ('container-egl-gpu-norm', [
                 'bash', '-lc',
                 'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '

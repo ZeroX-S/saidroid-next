@@ -7,7 +7,9 @@
 // with SO_PEERCRED-authenticated Unix socket control for unprivileged clients.
 #define SAILDROID_ENABLE_MALIIT_GDBUS 1
 #define SAILDROID_ENABLE_CARD_WAYLAND 1
+#define SAILDROID_ENABLE_CUTOUT_APK_SIGN 1
 #include "container-cards.hpp"
+#include "container-cutout.hpp"
 #include "container-identity.hpp"
 #include "container-ime.hpp"
 #include "container-location.hpp"
@@ -880,6 +882,7 @@ struct ContainerChildArgs {
   fs::path prop_file;
   fs::path no_freeform_xml;
   fs::path nonav_overlay_apk;
+  fs::path cutout_overlay_apk;
   fs::path guestd_bin;
   fs::path sensors_hal_bin;
   fs::path gnss_hal_bin;
@@ -1069,9 +1072,17 @@ int container_child_entry(void *arg) {
       }
     }
 
-    // Mount static RRO overlay disabling Android's bottom navigation bar (matching API 28 UX)
-    // without setting qemu.hw.mainkeys, preserving full edge-to-edge display & clean identity.
-    if (!cfg->nonav_overlay_apk.empty() && fs::is_regular_file(cfg->nonav_overlay_apk, ec)) {
+    // Mount static RRO overlays into /system/product/overlay/:
+    //   1. SailDroidNoNavBar.apk (priority 999): hides Android bottom navigation bar &
+    //      binds Geoclue location providers (zero qemu.* props).
+    //   2. SailDroidDisplayCutout.apk (priority 1000, generated dynamically from SFOS Silica
+    //      cutouts & rounded_corners): injects exact hardware notch/punch-hole DisplayCutout
+    //      & safe top inset when present (absent on flat screens -> 0dp edge-to-edge!).
+    bool has_nonav =
+        !cfg->nonav_overlay_apk.empty() && fs::is_regular_file(cfg->nonav_overlay_apk, ec);
+    bool has_cutout =
+        !cfg->cutout_overlay_apk.empty() && fs::is_regular_file(cfg->cutout_overlay_apk, ec);
+    if (has_nonav || has_cutout) {
       fs::path ov_dst = rootfs / "system/product/overlay";
       if (!fs::is_directory(ov_dst, ec)) ov_dst = rootfs / "product/overlay";
       fs::path ov_stage = cfg->prop_file.parent_path() / "product-overlay-stage";
@@ -1079,6 +1090,16 @@ int container_child_entry(void *arg) {
       if (fs::is_directory(ov_dst, ec) &&
           ::mount("tmpfs", ov_stage.c_str(), "tmpfs", MS_NOSUID | MS_NODEV,
                   "mode=0755,size=2m") == 0) {
+        auto bind_overlay_ro = [&](const fs::path &src, const fs::path &dst) -> bool {
+          int fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+          if (fd >= 0) ::close(fd);
+          if (::mount(src.c_str(), dst.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+            (void)::mount(nullptr, dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY,
+                          nullptr);
+            return true;
+          }
+          return false;
+        };
         for (const auto &ent : fs::directory_iterator(ov_dst, ec)) {
           fs::path dst_entry = ov_stage / ent.path().filename();
           if (ent.is_directory(ec)) {
@@ -1086,24 +1107,23 @@ int container_child_entry(void *arg) {
             (void)::mount(ent.path().c_str(), dst_entry.c_str(), nullptr, MS_BIND | MS_REC,
                           nullptr);
           } else if (ent.is_regular_file(ec)) {
-            int fd = ::open(dst_entry.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-            if (fd >= 0) ::close(fd);
-            if (::mount(ent.path().c_str(), dst_entry.c_str(), nullptr, MS_BIND, nullptr) == 0) {
-              (void)::mount(nullptr, dst_entry.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY,
-                            nullptr);
-            }
+            (void)bind_overlay_ro(ent.path(), dst_entry);
           }
         }
-        fs::path rro_dst = ov_stage / "SailDroidNoNavBar.apk";
-        int rfd = ::open(rro_dst.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-        if (rfd >= 0) ::close(rfd);
-        if (::mount(cfg->nonav_overlay_apk.c_str(), rro_dst.c_str(), nullptr, MS_BIND, nullptr) ==
-            0) {
-          (void)::mount(nullptr, rro_dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY,
-                        nullptr);
+        if (has_nonav) {
+          (void)bind_overlay_ro(cfg->nonav_overlay_apk, ov_stage / "SailDroidNoNavBar.apk");
+        }
+        if (has_cutout) {
+          (void)bind_overlay_ro(cfg->cutout_overlay_apk, ov_stage / "SailDroidDisplayCutout.apk");
         }
         if (::mount(ov_stage.c_str(), ov_dst.c_str(), nullptr, MS_MOVE, nullptr) == 0) {
-          log_msg("Mounted static no-navbar RRO overlay: " + cfg->nonav_overlay_apk.string());
+          if (has_nonav) {
+            log_msg("Mounted static no-navbar RRO overlay: " + cfg->nonav_overlay_apk.string());
+          }
+          if (has_cutout) {
+            log_msg("Mounted dynamic display-cutout RRO overlay: " +
+                    cfg->cutout_overlay_apk.string());
+          }
         } else {
           (void)::umount2(ov_stage.c_str(), MNT_DETACH);
         }
@@ -1490,6 +1510,8 @@ struct ActiveSlot {
   std::atomic<bool> wm_size_overridden{false};
   std::atomic<bool> live_ext_seen{false};
   std::atomic<int32_t> live_vis{0};
+  std::atomic<bool> switcher_order_dirty{false};
+  std::atomic<bool> need_repark_after{false};
   std::atomic<uint64_t> fg_generation{0};
   std::atomic<int> last_topmost_pid{0};
   std::atomic<int> home_compositor_pid{0};
@@ -1506,6 +1528,7 @@ struct ActiveSlot {
   std::mutex map_mu;
   std::condition_variable map_cv;
   uint64_t live_map_seq = 0;
+  uint64_t live_first_commit_seq = 0;
   uint64_t live_present_seq = 0;
   uint64_t live_ext_fg_seq = 0;
   uint64_t live_unmap_seq = 0;
@@ -1526,6 +1549,12 @@ struct ActiveSlot {
   std::condition_variable audio_q_cv;
   uint64_t audio_q_seq = 0;
   uint32_t last_pa_active_streams = 0;
+
+  // Synchronous Lipstick LauncherModel.notifyLaunching() handshake via host-ctrl.sock
+  std::mutex notify_q_mu;
+  std::condition_variable notify_q_cv;
+  uint64_t notify_q_seq = 0;
+  uint64_t notify_ack_seq = 0;
 
   bool push_guest_event(const Json &ev) {
     std::lock_guard<std::mutex> lk(guestd_mu);
@@ -1578,6 +1607,32 @@ struct ActiveSlot {
     audio_q_cv.notify_all();
   }
 
+  void notify_launch_acked(uint64_t seq) {
+    {
+      std::lock_guard<std::mutex> nlk(notify_q_mu);
+      if (seq > notify_ack_seq) notify_ack_seq = seq;
+    }
+    notify_q_cv.notify_all();
+  }
+
+  bool send_notify_launch_sync(const std::string &host_uname, const std::string &desktop_id,
+                               int timeout_ms = 500) {
+    if (desktop_id.empty()) return false;
+    std::string df = "/home/" + host_uname + "/.local/share/applications/" + desktop_id + ".desktop";
+    uint64_t seq = 0;
+    {
+      std::lock_guard<std::mutex> nlk(notify_q_mu);
+      seq = ++notify_q_seq;
+    }
+    send_ctrl_json({{"op", "notify_launch"}, {"desktop_file", df}, {"seq", seq}});
+    std::unique_lock<std::mutex> nlk(notify_q_mu);
+    bool acked = notify_q_cv.wait_for(nlk, std::chrono::milliseconds(timeout_ms),
+                                      [&]() { return notify_ack_seq >= seq || stop.load(); });
+    std::cerr << "SAILDROID_CARDS=notify_launch|did=" << desktop_id
+              << "|acked=" << (acked ? 1 : 0) << "\n";
+    return acked;
+  }
+
   bool wait_for_live_unmap(uint64_t prev_seq, int timeout_ms) {
     std::unique_lock<std::mutex> lk(map_mu);
     return map_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
@@ -1588,6 +1643,12 @@ struct ActiveSlot {
     std::unique_lock<std::mutex> lk(map_mu);
     return map_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
                            [&]() { return live_map_seq != prev_seq || stop.load(); });
+  }
+
+  bool wait_for_live_first_commit(uint64_t prev_seq, int timeout_ms) {
+    std::unique_lock<std::mutex> lk(map_mu);
+    return map_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                           [&]() { return live_first_commit_seq != prev_seq || stop.load(); });
   }
 
   bool wait_for_live_presented(uint64_t prev_seq, int timeout_ms) {
@@ -1628,6 +1689,7 @@ struct ActiveSlot {
   bool cached_snap_is_cover = false;
   std::vector<std::string> app_order;
   std::vector<std::string> pending_park_pkgs;
+  std::set<std::string> retained_pkgs;
   std::map<std::string, ParkedAppMeta> app_meta;
   std::map<std::string, std::string> comp_cache;
   saildroid::cnet::SlotNetwork net;
@@ -1646,6 +1708,7 @@ struct ActiveSlot {
     pending_park_pkgs.erase(
         std::remove(pending_park_pkgs.begin(), pending_park_pkgs.end(), pkg),
         pending_park_pkgs.end());
+    retained_pkgs.erase(pkg);
     app_meta.erase(pkg);
   }
 
@@ -1679,25 +1742,41 @@ struct ActiveSlot {
   }
 
   void flush_pending_parks(const std::string &host_uname) {
-    std::vector<std::string> to_park;
     std::string fg;
     {
       std::lock_guard<std::mutex> slk(snap_mu);
       fg = active_fg_pkg;
     }
+    std::vector<std::string> order;
+    std::vector<std::string> pending;
+    std::set<std::string> retained;
     {
       std::lock_guard<std::mutex> olk(order_mu);
-      if (pending_park_pkgs.empty()) return;
-      to_park.swap(pending_park_pkgs);
+      order = app_order;
+      pending.swap(pending_park_pkgs);
+      retained.swap(retained_pkgs);
     }
+    need_repark_after.store(false);
+    // Every tracked app holds a permanent PersistentSwitcherModel row bound via
+    // LauncherModel.notifyLaunching() + X-apkd-packageName == desktop_id. Simply park
+    // every missing non-foreground app ONCE in canonical `app_order` — Lipstick binds each
+    // parked card directly into its retained slot in-place with zero order shift or churn!
+    std::set<std::string> queued;
     bool parked_any = false;
-    for (const auto &p : to_park) {
-      if (p.empty() || p == fg || cards.has_card(p)) continue;
+    auto try_park = [&](const std::string &p) {
+      if (p.empty() || p == fg || cards.has_card(p) || !queued.insert(p).second) return;
       park_from_meta(p, host_uname, true);
       parked_any = true;
-    }
+    };
+    for (const auto &p : order) try_park(p);
+    for (const auto &p : pending) try_park(p);
     if (parked_any) {
       cards.sync_barrier(400);
+    }
+    // Now that every parked card has bound into its retained PersistentSwitcherModel slot,
+    // flush any deferred wl_surface.destroy() requests for those packages cleanly!
+    for (const auto &p : queued) {
+      wl_proxy.flush_deferred_destroy(p);
     }
   }
 
@@ -2208,6 +2287,7 @@ class ContainerSupervisor {
     }
     raw->power.notify_wake("force_stop");
     raw->cards.remove_card(pkg);
+    raw->wl_proxy.flush_deferred_destroy(pkg);
     raw->forget_app(pkg);
     {
       std::lock_guard<std::mutex> lk(raw->launch_mu);
@@ -2256,6 +2336,7 @@ class ContainerSupervisor {
     }
     raw->power.notify_wake("uninstall");
     raw->cards.remove_card(pkg);
+    raw->wl_proxy.flush_deferred_destroy(pkg);
     raw->forget_app(pkg);
     {
       std::lock_guard<std::mutex> olk(raw->order_mu);
@@ -2806,6 +2887,31 @@ class ContainerSupervisor {
           });
     }
 
+    // Dynamically probe Sailfish OS Silica display cutout & rounded corners (zero hardcoding)
+    // and synthesize a 4-byte-aligned APK Sig v2 static RRO APK when cutout/corners exist.
+    fs::path cutout_apk_host =
+        fs::path(kDaemonDir) / "containers" / slot_id / "SailDroidDisplayCutout.apk";
+    {
+      auto cprof = saildroid::ccutout::probe_sfos_display_cutout(slot->disp_w, slot->disp_h,
+                                                                 slot->disp_dpi);
+      std::vector<uint8_t> apk_bytes;
+      if (cprof.needs_overlay() &&
+          saildroid::ccutout::build_display_cutout_rro_apk(cprof, apk_bytes, 1000u)) {
+        fs::create_directories(cutout_apk_host.parent_path(), ec);
+        std::ofstream co(cutout_apk_host, std::ios::binary | std::ios::trunc);
+        co.write(reinterpret_cast<const char *>(apk_bytes.data()),
+                 static_cast<std::streamsize>(apk_bytes.size()));
+        co.close();
+        ::chmod(cutout_apk_host.c_str(), 0644);
+        std::cerr << "SAILDROID_CONTAINERD=cutout_rro|safe_top=" << cprof.safe_top
+                  << "|corners=" << cprof.top_corner_px << "," << cprof.bottom_corner_px
+                  << "|bytes=" << apk_bytes.size() << "|spec=" << cprof.cutout_spec << "\n";
+      } else {
+        fs::remove(cutout_apk_host, ec);
+        cutout_apk_host.clear();
+      }
+    }
+
     // Clear stale SailDroid system APK package_cache entries before booting /init so
     // Android PackageManagerService always rescans upgraded SailDroidBridge/NoNavBar APKs.
     {
@@ -2826,8 +2932,8 @@ class ContainerSupervisor {
     // Allocate heap-backed child args & stack (kept alive during clone startup sync)
     auto cfg = std::make_unique<ContainerChildArgs>(ContainerChildArgs{
         slot_id, api, slot_root, mount_root, ddir, cdir, prop_file, no_ff_xml, nonav_apk_host,
-        guestd_host, sensors_hal_host, gnss_hal_host, vibrator_hal_host, ime_apk_host, privapp_xml,
-        bsock, wl_dir, ime_dir, log_file, host_user, host_id});
+        cutout_apk_host, guestd_host, sensors_hal_host, gnss_hal_host, vibrator_hal_host,
+        ime_apk_host, privapp_xml, bsock, wl_dir, ime_dir, log_file, host_user, host_id});
     std::vector<char> stack(2 * 1024 * 1024);
 
     // Full namespace isolation including CLONE_NEWNET so guest Android netd can never
@@ -2961,6 +3067,7 @@ class ContainerSupervisor {
       raw->map_cv.notify_all();
     };
     slot->cards.on_close = [raw, cpid](const std::string &pkg, const std::string &) {
+      raw->wl_proxy.flush_deferred_destroy(pkg);
       raw->forget_app(pkg);
       if (::kill(cpid, 0) == 0) {
         raw->power.notify_wake("card_close");
@@ -2978,6 +3085,13 @@ class ContainerSupervisor {
       {
         std::lock_guard<std::mutex> lk(raw->map_mu);
         ++raw->live_map_seq;
+      }
+      raw->map_cv.notify_all();
+    });
+    slot->wl_proxy.set_first_commit_callback([raw]() {
+      {
+        std::lock_guard<std::mutex> lk(raw->map_mu);
+        ++raw->live_first_commit_seq;
       }
       raw->map_cv.notify_all();
     });
@@ -3019,7 +3133,9 @@ class ContainerSupervisor {
         if (top_pid > 0 && top_pid != static_cast<int>(::getpid())) {
           raw->home_compositor_pid.store(top_pid);
         }
-        if (!raw->pending_park_snapshot().empty()) {
+        // One-shot dirty gate prevents a transient 3->0->3 visibility bounce during re-park
+        // from re-triggering flush_pending_parks in a loop.
+        if (raw->switcher_order_dirty.exchange(false) || !raw->pending_park_snapshot().empty()) {
           std::thread([raw, host_uname]() {
             if (raw->stop.load() || raw->in_app_switch.load()) return;
             if (!is_host_display_active_and_unlocked()) return;
@@ -3053,6 +3169,7 @@ class ContainerSupervisor {
         if (raw->in_app_switch.load() || raw->active_fg_pkg.empty()) return;
         std::string pkg = raw->active_fg_pkg;
         std::cerr << "SAILDROID_CARDS=live_close|pkg=" << pkg << "\n";
+        raw->wl_proxy.set_retain_cover(false, 50);
         raw->apply_live_cover_mode(false, "live_close");
         if (::kill(cpid, 0) == 0) {
           (void)exec_in_container(
@@ -3060,6 +3177,7 @@ class ContainerSupervisor {
           (void)exec_in_container(cpid, {"/system/bin/am", "force-stop", pkg}, 8);
         }
         raw->forget_app(pkg);
+        raw->wl_proxy.flush_deferred_destroy(pkg);
         {
           std::lock_guard<std::mutex> lk(raw->snap_mu);
           raw->active_fg_pkg.clear();
@@ -3108,10 +3226,16 @@ class ContainerSupervisor {
               {
                 std::lock_guard<std::mutex> lk(raw->snap_mu);
                 fg = raw->active_fg_pkg;
+                auto now = std::chrono::steady_clock::now();
+                auto fg_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     now - raw->fg_launched_at)
+                                     .count();
                 auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::steady_clock::now() - raw->cached_snap_at)
+                                  now - raw->cached_snap_at)
                                   .count();
-                if (!fg.empty() &&
+                // Wait >= 4s after launch before pre-caching so we capture the real app UI
+                // rather than an early cold-start splash logo.
+                if (!fg.empty() && fg_age_ms >= 4000 &&
                     (raw->cached_snap_pkg != fg || raw->cached_snap.xrgb_pixels.empty() ||
                      age_ms >= 15000)) {
                   should_cap = true;
@@ -3180,6 +3304,8 @@ class ContainerSupervisor {
               std::error_code sec;
               fs::remove(sc_host, sec);
             }
+            raw->wl_proxy.set_retain_cover(true, 80);
+            ::usleep(15000);
             raw->apply_live_cover_mode(false, "home_minimize");
             raw->save_app_meta(prev_pkg, prev_did, prev_title, &snap);
             raw->queue_pending_park(prev_pkg);
@@ -3262,6 +3388,10 @@ class ContainerSupervisor {
                 if (mop == "audio_state") {
                   raw->notify_audio_state(
                       static_cast<uint32_t>(std::max(0, msg.value("active_streams", 0))));
+                  continue;
+                }
+                if (mop == "notify_launch_ack") {
+                  raw->notify_launch_acked(msg.value("seq", uint64_t{0}));
                   continue;
                 }
                 if (mop == "loc_fix") {
@@ -3653,18 +3783,20 @@ class ContainerSupervisor {
     }
     if (!raw_slot || ipid <= 1) return Json{{"ok", false}, {"detail", "Container init unavailable"}};
 
-    // Guarantee Lipstick's launching splash Cover is canceled on ALL exit paths
-    // (boot timeout, error, or success) so a ghost spinner never lingers!
+    // Guarantee Lipstick's launching splash Cover is canceled on failure/timeout exit paths
+    // so a ghost spinner never lingers; disarmed once the live surface maps into its slot so
+    // an async cancelNotifyLaunching can never race with PersistentSwitcherModel::handleRowsInserted.
     struct CancelLaunchGuard {
       ActiveSlot *slot;
       std::string uname;
       std::string did;
+      bool disarmed = false;
       ~CancelLaunchGuard() {
-        if (slot && !did.empty()) {
+        if (!disarmed && slot && !did.empty()) {
           slot->send_cancel_launch(uname, did);
         }
       }
-    } cancel_launch_guard{raw_slot, host_user.name, desktop_id};
+    } cancel_launch_guard{raw_slot, host_user.name, desktop_id, false};
 
     std::lock_guard<std::mutex> lmu(raw_slot->launch_mu);
     struct SwitchGuard {
@@ -3876,29 +4008,60 @@ class ContainerSupervisor {
     std::string eff_title = dm.display_name.empty() ? pkg : dm.display_name;
     raw_slot->save_app_meta(pkg, eff_did, eff_title);
     raw_slot->erase_pending_park(pkg);
+    {
+      std::lock_guard<std::mutex> olk(raw_slot->order_mu);
+      raw_slot->retained_pkgs.erase(pkg);
+    }
     bool had_parked_target = raw_slot->cards.has_card(pkg);
+    bool already_in_switcher = had_parked_target || reuse_live_same_app;
+    if (!already_in_switcher) {
+      std::lock_guard<std::mutex> olk(raw_slot->order_mu);
+      already_in_switcher =
+          (std::find(raw_slot->app_order.begin(), raw_slot->app_order.end(), pkg) !=
+           raw_slot->app_order.end());
+    }
 
     if (!reuse_live_same_app) {
+      // Register every brand-new app in Lipstick PersistentSwitcherModel via
+      // LauncherModel.notifyLaunching() BEFORE mapping its Wayland surface so
+      // item->launcherItem != nullptr (with X-apkd-packageName == desktop_id).
+      // Idempotent when launched from Sailfish App Grid (findInactiveCover matches the
+      // pending row), and mandatory for CLI/Manager/notification launches so
+      // SAILFISH_RETAIN_COVER pins each app's Cover slot permanently in-place!
+      if (!already_in_switcher && !eff_did.empty()) {
+        (void)raw_slot->send_notify_launch_sync(host_user.name, eff_did, 500);
+      }
+
+      saildroid::ccards::DeferredSwitcherPlan sw_plan;
       {
         std::lock_guard<std::mutex> olk(raw_slot->order_mu);
-        if (!prev_pkg.empty() &&
-            std::find(raw_slot->app_order.begin(), raw_slot->app_order.end(), prev_pkg) ==
-                raw_slot->app_order.end()) {
-          raw_slot->app_order.push_back(prev_pkg);
-        }
-        if (std::find(raw_slot->app_order.begin(), raw_slot->app_order.end(), pkg) ==
-            raw_slot->app_order.end()) {
-          raw_slot->app_order.push_back(pkg);
+        sw_plan = saildroid::ccards::plan_deferred_switcher_switch(raw_slot->app_order, prev_pkg,
+                                                                   pkg);
+      }
+
+      if (had_parked_target) {
+        // Unmap the parked card via attach(NULL)+commit BEFORE am start (if not already
+        // unmapped at t=0ms by dispatch_card_activation), keeping wl_surface alive until
+        // A_live binds into this retained Switcher slot so Lipstick never destroys the row!
+        if (!from_card_activate) {
+          raw_slot->cards.unmap_card_retain(pkg, 250);
+        } else {
+          raw_slot->cards.sync_barrier(200);
         }
       }
 
       if (had_open) {
         // Restore cover state before unmapping; with wp_viewport Android never changed
         // resolution so zero 60ms display-resize wait is needed!
+        // Pin prev_pkg's Switcher slot in-place via Lipstick SAILFISH_RETAIN_COVER=true
+        // BEFORE unmapping so prev_pkg's parked card re-binds into its exact original slot
+        // on vis==3 without swapping Cover card positions!
         freeze_guard.lock();
         bool was_cover = raw_slot->cover_mode.load();
         bool used_vp = raw_slot->wl_proxy.has_cover_viewport();
         raw_slot->apply_live_cover_mode(false, "switch_out");
+        raw_slot->wl_proxy.set_retain_cover(sw_plan.retain_prev_live, 80);
+        if (sw_plan.retain_prev_live) ::usleep(15000);
         if (was_cover && !used_vp) ::usleep(60000);
         uint64_t u_seq = 0;
         {
@@ -3924,6 +4087,10 @@ class ContainerSupervisor {
           // Home — creating a new wl_shell_surface + lower() mid-switch forces Lipstick's
           // StackLayer to drop topmostWindow to Home, causing an open->close->restore flash!
           raw_slot->queue_pending_park(prev_pkg);
+          if (sw_plan.retain_prev_live) {
+            std::lock_guard<std::mutex> olk(raw_slot->order_mu);
+            raw_slot->retained_pkgs.insert(prev_pkg);
+          }
           // Non-blocking background trim so the parked app immediately releases video
           // decoders, Skia/HWUI image caches, and dmabuf textures (0ms switch overhead).
           std::thread([ipid, prev_pkg]() {
@@ -3932,6 +4099,13 @@ class ContainerSupervisor {
                 ipid, {"/system/bin/am", "send-trim-memory", prev_pkg, "COMPLETE"}, 4);
           }).detach();
         }
+      }
+      if (sw_plan.need_repark_after) {
+        raw_slot->need_repark_after.store(true);
+      }
+      if (sw_plan.retain_prev_live || sw_plan.need_repark_after ||
+          !raw_slot->pending_park_snapshot().empty()) {
+        raw_slot->switcher_order_dirty.store(true);
       }
     }
 
@@ -3955,6 +4129,7 @@ class ContainerSupervisor {
     }
 
     uint64_t m_seq = 0;
+    uint64_t fc_seq = 0;
     uint64_t p_seq = 0;
     uint64_t e_seq = 0;
     uint64_t c_seq = 0;
@@ -3963,6 +4138,7 @@ class ContainerSupervisor {
     {
       std::lock_guard<std::mutex> mlk(raw_slot->map_mu);
       m_seq = raw_slot->live_map_seq;
+      fc_seq = raw_slot->live_first_commit_seq;
       p_seq = raw_slot->live_present_seq;
       e_seq = raw_slot->live_ext_fg_seq;
       c_seq = raw_slot->card_occ_seq[pkg];
@@ -3995,6 +4171,29 @@ class ContainerSupervisor {
     // Strict single-surface full_ui_mode ("Waydroid"): enable HWC window and bring up
     // either the deep-link Notification PendingIntent, a custom Intent (e.g. App Details),
     // or the app's main launcher Activity.
+    struct PreAttachGuard {
+      saildroid::wlproxy::WaylandProxy &proxy;
+      bool armed = false;
+      explicit PreAttachGuard(saildroid::wlproxy::WaylandProxy &p) : proxy(p) {}
+      void arm(std::function<void()> cb) {
+        proxy.set_pre_first_attach(std::move(cb));
+        armed = true;
+      }
+      void disarm() {
+        if (armed) {
+          proxy.set_pre_first_attach(nullptr);
+          armed = false;
+        }
+      }
+      ~PreAttachGuard() { disarm(); }
+    } pre_attach_guard(raw_slot->wl_proxy);
+    bool card_unmapped_already = false;
+    if (had_parked_target && !reuse_live_same_app) {
+      // Card was already unmapped (with wl_surface kept alive) before am start so Lipstick
+      // retained its Switcher slot in-place; wait for A_live's first commit, then destroy card!
+      card_unmapped_already = true;
+    }
+
     ExecResult lr;
     bool fired_notif_pi = false;
     if (!custom_action.empty()) {
@@ -4045,25 +4244,61 @@ class ContainerSupervisor {
     // (R_live ext_vis=5 and/or R_card ext_vis=0/3) BEFORE destroying the card — destroying a
     // fullscreen card while StackLayer.closing==true skips _showWindow(R_live) and drops
     // R_live to vis=0 behind Switcher!
+    bool live_mapped = reuse_live_same_app;
+    bool card_removed_early = false;
     if (!reuse_live_same_app) {
-      if (!raw_slot->wait_for_live_map(m_seq, 1500)) {
+      live_mapped = raw_slot->wait_for_live_map(m_seq, 1500);
+      if (!live_mapped) {
         for (int w = 0; w < 8; ++w) {
           auto chk_w = exec_in_container(ipid, {"/system/bin/getprop", "waydroid.open_windows"}, 3);
-          if (sfos::trim_copy(chk_w.output) != "0") break;
+          if (sfos::trim_copy(chk_w.output) != "0") {
+            live_mapped = true;
+            break;
+          }
           ::usleep(80000);
         }
       }
-      (void)raw_slot->wait_for_live_presented(p_seq, card_handoff ? 600 : 450);
-      if (card_handoff) {
+      if (live_mapped) {
+        cancel_launch_guard.disarmed = true;
+      }
+      if (had_parked_target && live_mapped) {
+        // Wait for HWC's first non-null buffer commit (which triggers Lipstick onWindowAdded
+        // and binds A_live directly into the retained Switcher slot!), then immediately destroy
+        // the old detached parked card so Lipstick clears appLayer cleanly with zero slot loss!
+        (void)raw_slot->wait_for_live_first_commit(fc_seq, 400);
+        pre_attach_guard.disarm();
+        if (card_unmapped_already) {
+          ::usleep(15000);
+          raw_slot->cards.remove_card(pkg);
+          raw_slot->cards.sync_barrier(200);
+          card_removed_early = true;
+        }
+      } else {
+        pre_attach_guard.disarm();
+      }
+      (void)raw_slot->wait_for_live_presented(p_seq, card_handoff && !card_removed_early ? 600 : 450);
+      if (card_handoff && !card_removed_early && !card_unmapped_already) {
         auto hr = raw_slot->wait_for_card_handoff(e_seq, pkg, c_seq, 950);
         std::cerr << "SAILDROID_CARDS=handoff_ready|pkg=" << pkg
                   << "|ext_fg=" << (hr.ext_fg ? 1 : 0)
                   << "|card_occ=" << (hr.card_occ ? 1 : 0) << "\n";
       }
+    } else {
+      cancel_launch_guard.disarmed = true;
+      pre_attach_guard.disarm();
     }
-    if (had_parked_target) {
-      raw_slot->cards.remove_card(pkg);
-      raw_slot->cards.sync_barrier(200);
+    if (live_mapped) {
+      raw_slot->wl_proxy.flush_deferred_destroy(pkg);
+      if (had_parked_target && !card_removed_early) {
+        raw_slot->cards.remove_card(pkg);
+        raw_slot->cards.sync_barrier(200);
+      }
+    } else if (had_parked_target) {
+      if (card_unmapped_already) {
+        raw_slot->cards.remove_card(pkg);
+      } else {
+        raw_slot->cards.set_retain_cover(pkg, false);
+      }
     }
     // Belt-and-suspenders guard before SwitchGuard clears in_app_switch: if Lipstick ever
     // left the newly mapped live window occluded after card cleanup, raise it immediately.

@@ -421,6 +421,12 @@ struct CancelLaunchJob {
   std::string desktop_file;
 };
 
+struct NotifyLaunchJob {
+  SessionCtrlState *cs = nullptr;
+  std::string desktop_file;
+  uint64_t seq = 0;
+};
+
 struct LocCtrlJob {
   SessionCtrlState *cs = nullptr;
   bool start = false;
@@ -662,6 +668,30 @@ inline gboolean dispatch_cancel_launch(gpointer data) {
   return G_SOURCE_REMOVE;
 }
 
+inline gboolean dispatch_notify_launch(gpointer data) {
+  auto *job = static_cast<NotifyLaunchJob *>(data);
+  bool ok = false;
+  if (job->cs && job->cs->bus && !g_dbus_connection_is_closed(job->cs->bus) &&
+      !job->desktop_file.empty()) {
+    GError *err = nullptr;
+    GVariant *r = g_dbus_connection_call_sync(
+        job->cs->bus, "org.nemomobile.lipstick", "/LauncherModel",
+        "org.nemomobile.lipstick.LauncherModel", "notifyLaunching",
+        g_variant_new("(s)", job->desktop_file.c_str()), nullptr, G_DBUS_CALL_FLAGS_NONE, 1500,
+        nullptr, &err);
+    if (r) {
+      ok = true;
+      g_variant_unref(r);
+    }
+    if (err) g_error_free(err);
+  }
+  if (job->cs) {
+    job->cs->send_line({{"op", "notify_launch_ack"}, {"seq", job->seq}, {"ok", ok}});
+  }
+  delete job;
+  return G_SOURCE_REMOVE;
+}
+
 inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
                                     std::string ctrl_sock_path,
                                     std::string fusion_sock_path = "") {
@@ -785,6 +815,15 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
               if (!df.empty() && cs.ctx) {
                 g_main_context_invoke(cs.ctx, dispatch_cancel_launch,
                                       new CancelLaunchJob{&cs, std::move(df)});
+              }
+            } else if (op == "notify_launch") {
+              std::string df = req.value("desktop_file", "");
+              uint64_t seq = req.value("seq", uint64_t{0});
+              if (!df.empty() && cs.ctx) {
+                g_main_context_invoke(cs.ctx, dispatch_notify_launch,
+                                      new NotifyLaunchJob{&cs, std::move(df), seq});
+              } else {
+                cs.send_line({{"op", "notify_launch_ack"}, {"seq", seq}, {"ok", false}});
               }
             } else if (op == "query_audio") {
               if (cs.ctx) {

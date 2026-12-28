@@ -774,11 +774,13 @@ target_include_directories(saildroid-containerd PRIVATE "${SD_GENERATED_DIR}")
 target_compile_definitions(saildroid-containerd PRIVATE
   SAILDROID_ENABLE_MALIIT_GDBUS=1
   SAILDROID_ENABLE_CARD_WAYLAND=1
+  SAILDROID_ENABLE_CUTOUT_APK_SIGN=1
 )
 target_compile_options(saildroid-containerd PRIVATE -O2 -Wall -Wextra -Werror=return-type)
 target_link_libraries(saildroid-containerd PRIVATE
   PkgConfig::GIO_UNIX
   PkgConfig::WAYLAND_CLIENT
+  PkgConfig::LIBCRYPTO
   Threads::Threads
 )
 
