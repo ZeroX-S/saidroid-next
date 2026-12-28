@@ -1,17 +1,19 @@
 /*
- * egl-gpu-norm.c — Freestanding ARM64 Android EGL/GLES hardware string normalizer.
+ * egl-gpu-norm.c — Freestanding ARM64 Android EGL/GLES hardware string normalizer
+ * and ANGLE Vulkan window-surface compatibility shim.
  *
- * Normalizes virtualized/translation layer GL identification strings (ANGLE / Mesa /
- * Turnip / Zink) to the underlying hardware GPU strings (matching SailDroid API 28's
- * runtime-egl-host.c behavior) with zero LD_PRELOAD, zero glibc dependencies, and
- * zero frame-rate overhead:
+ * 1. Normalizes virtualized/translation layer GL identification strings (ANGLE / Mesa /
+ *    Turnip / Zink) to the underlying hardware GPU strings (matching SailDroid API 28's
+ *    runtime-egl-host.c behavior) with zero LD_PRELOAD, zero glibc dependencies, and
+ *    zero frame-rate overhead.
+ * 2. Remaps multisampled EGL window/context configs (EGL_SAMPLES > 0) to their exact
+ *    single-sampled sibling config (preserving R/G/B/A/Depth/Stencil bit widths) so
+ *    apps requesting MSAA default framebuffers render full 32-bit color instead of
+ *    black frames on ANGLE Vulkan Android swapchains (where MSAA swapchain resolve
+ *    into linear DMA-BUF ANativeWindow buffers produces black output).
  * - Built as tiny DT_NEEDED shims (`libEGL_gpu.so`, `libGLESv2_gpu.so`,
  *   `libGLESv1_CM_gpu.so`) referencing the underlying ANGLE/Mesa vendor libraries.
- * - All GLES draw/state/texture calls resolve directly in Bionic's linker from
- *   DT_NEEDED; only `glGetString`, `eglGetProcAddress("glGetString")`, and
- *   `eglQueryString(dpy, EGL_VENDOR)` pass through this normalizer.
- * - Zero hardcoded device or GPU model numbers: extracts hardware GPU identity
- *   dynamically from the driver's own renderer string.
+ * - Zero hardcoded device, app, or GPU model names.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -20,6 +22,21 @@
 #define GL_RENDERER 0x1F01U
 #define GL_VERSION 0x1F02U
 #define GL_SHADING_LANGUAGE_VERSION 0x8B8CU
+
+#define EGL_ALPHA_SIZE 0x3021
+#define EGL_BLUE_SIZE 0x3022
+#define EGL_GREEN_SIZE 0x3023
+#define EGL_RED_SIZE 0x3024
+#define EGL_DEPTH_SIZE 0x3025
+#define EGL_STENCIL_SIZE 0x3026
+#define EGL_CONFIG_CAVEAT 0x3027
+#define EGL_SAMPLES 0x3031
+#define EGL_SAMPLE_BUFFERS 0x3032
+#define EGL_SURFACE_TYPE 0x3033
+#define EGL_NONE 0x3038
+#define EGL_LUMINANCE_SIZE 0x303D
+#define EGL_COLOR_BUFFER_TYPE 0x303F
+#define EGL_RENDERABLE_TYPE 0x3040
 #define EGL_VENDOR 0x3053
 
 #define SD_RTLD_LOCAL 0
@@ -280,6 +297,96 @@ static int sd_classify_caller_dso(const char *path) {
   return 0;
 }
 
+#if defined(SD_EGL_ROLE_EGL) || defined(SD_EGL_TEST_HOST)
+typedef unsigned int SdEGLBoolean;
+typedef int SdEGLint;
+typedef void *SdEGLDisplay;
+typedef void *SdEGLConfig;
+typedef void *SdEGLContext;
+typedef void *SdEGLSurface;
+typedef SdEGLBoolean (*sd_eglGetConfigs_fn)(SdEGLDisplay dpy, SdEGLConfig *configs,
+                                            SdEGLint config_size, SdEGLint *num_config);
+typedef SdEGLBoolean (*sd_eglGetConfigAttrib_fn)(SdEGLDisplay dpy, SdEGLConfig config,
+                                                 SdEGLint attribute, SdEGLint *value);
+
+/* Map a multisampled EGLConfig (EGL_SAMPLES > 0 || EGL_SAMPLE_BUFFERS > 0) to its
+ * exact single-sampled sibling config (same R/G/B/A/Depth/Stencil/ColorBufferType,
+ * compatible RenderableType/SurfaceType bitmasks, EGL_SAMPLES == 0).
+ * Non-MSAA configs and EGL_NO_CONFIG_KHR (NULL) return immediately untouched. */
+static SdEGLConfig sd_resolve_single_sample_config(SdEGLDisplay dpy, SdEGLConfig cfg,
+                                                   sd_eglGetConfigs_fn get_configs,
+                                                   sd_eglGetConfigAttrib_fn get_attrib) {
+  if (!cfg || !get_configs || !get_attrib) return cfg;
+  SdEGLint req_samples = 0, req_sb = 0;
+  if (!get_attrib(dpy, cfg, EGL_SAMPLES, &req_samples)) return cfg;
+  (void)get_attrib(dpy, cfg, EGL_SAMPLE_BUFFERS, &req_sb);
+  if (req_samples <= 0 && req_sb <= 0) return cfg;
+
+  SdEGLint req_r = 0, req_g = 0, req_b = 0, req_a = 0, req_d = 0, req_s = 0;
+  SdEGLint req_rt = 0, req_st = 0, req_cbt = 0, req_lum = 0, req_cav = EGL_NONE;
+  get_attrib(dpy, cfg, EGL_RED_SIZE, &req_r);
+  get_attrib(dpy, cfg, EGL_GREEN_SIZE, &req_g);
+  get_attrib(dpy, cfg, EGL_BLUE_SIZE, &req_b);
+  get_attrib(dpy, cfg, EGL_ALPHA_SIZE, &req_a);
+  get_attrib(dpy, cfg, EGL_DEPTH_SIZE, &req_d);
+  get_attrib(dpy, cfg, EGL_STENCIL_SIZE, &req_s);
+  get_attrib(dpy, cfg, EGL_RENDERABLE_TYPE, &req_rt);
+  get_attrib(dpy, cfg, EGL_SURFACE_TYPE, &req_st);
+  get_attrib(dpy, cfg, EGL_COLOR_BUFFER_TYPE, &req_cbt);
+  get_attrib(dpy, cfg, EGL_LUMINANCE_SIZE, &req_lum);
+  get_attrib(dpy, cfg, EGL_CONFIG_CAVEAT, &req_cav);
+
+  SdEGLConfig all[128];
+  SdEGLint count = 0;
+  if (!get_configs(dpy, all, 128, &count) || count <= 0) return cfg;
+  if (count > 128) count = 128;
+
+  SdEGLConfig best = NULL;
+  int best_score = -1;
+  for (SdEGLint i = 0; i < count; ++i) {
+    SdEGLConfig c = all[i];
+    SdEGLint ms = 0, sb = 0;
+    if (!get_attrib(dpy, c, EGL_SAMPLES, &ms)) continue;
+    (void)get_attrib(dpy, c, EGL_SAMPLE_BUFFERS, &sb);
+    if (ms != 0 || sb != 0) continue;
+
+    SdEGLint r = 0, g = 0, b = 0, a = 0, d = 0, s = 0;
+    SdEGLint rt = 0, st = 0, cbt = 0, lum = 0, cav = EGL_NONE;
+    get_attrib(dpy, c, EGL_RED_SIZE, &r);
+    get_attrib(dpy, c, EGL_GREEN_SIZE, &g);
+    get_attrib(dpy, c, EGL_BLUE_SIZE, &b);
+    get_attrib(dpy, c, EGL_ALPHA_SIZE, &a);
+    if (r != req_r || g != req_g || b != req_b || a != req_a) continue;
+
+    get_attrib(dpy, c, EGL_COLOR_BUFFER_TYPE, &cbt);
+    get_attrib(dpy, c, EGL_LUMINANCE_SIZE, &lum);
+    if (cbt != req_cbt || lum != req_lum) continue;
+
+    get_attrib(dpy, c, EGL_RENDERABLE_TYPE, &rt);
+    get_attrib(dpy, c, EGL_SURFACE_TYPE, &st);
+    if ((rt & req_rt) != req_rt || (st & req_st) != req_st) continue;
+
+    get_attrib(dpy, c, EGL_DEPTH_SIZE, &d);
+    get_attrib(dpy, c, EGL_STENCIL_SIZE, &s);
+    if (d < req_d || s < req_s) continue;
+
+    get_attrib(dpy, c, EGL_CONFIG_CAVEAT, &cav);
+    int score = 0;
+    if (d == req_d) score += 8;
+    if (s == req_s) score += 4;
+    if (cav == req_cav) score += 2;
+    else if (cav == EGL_NONE) score += 1;
+
+    if (score > best_score) {
+      best_score = score;
+      best = c;
+      if (score == 14) break; /* exact match on all attributes */
+    }
+  }
+  return best ? best : cfg;
+}
+#endif
+
 #ifndef SD_EGL_TEST_HOST
 /* Walk ARM64 frame pointer chain past Android's libGLESv2.so trampoline (`blr`)
  * to identify whether the real caller is Android Skia/HWUI/SurfaceFlinger or an app. */
@@ -348,27 +455,150 @@ __attribute__((visibility("default"))) const unsigned char *glGetString(unsigned
 #ifdef SD_EGL_ROLE_EGL
 typedef void *(*sd_eglGetProcAddress_fn)(const char *procname);
 typedef const char *(*sd_eglQueryString_fn)(void *dpy, int name);
+typedef SdEGLContext (*sd_eglCreateContext_fn)(SdEGLDisplay dpy, SdEGLConfig cfg,
+                                               SdEGLContext share, const SdEGLint *al);
+typedef SdEGLSurface (*sd_eglCreateWindowSurface_fn)(SdEGLDisplay dpy, SdEGLConfig cfg, void *win,
+                                                     const SdEGLint *al);
+typedef SdEGLSurface (*sd_eglCreatePbufferSurface_fn)(SdEGLDisplay dpy, SdEGLConfig cfg,
+                                                      const SdEGLint *al);
+typedef SdEGLSurface (*sd_eglCreatePixmapSurface_fn)(SdEGLDisplay dpy, SdEGLConfig cfg, void *pix,
+                                                     const SdEGLint *al);
+typedef SdEGLSurface (*sd_eglCreatePbufferFromClientBuffer_fn)(SdEGLDisplay dpy,
+                                                               unsigned int buftype, void *buf,
+                                                               SdEGLConfig cfg, const SdEGLint *al);
+typedef SdEGLSurface (*sd_eglCreatePlatformSurface_fn)(SdEGLDisplay dpy, SdEGLConfig cfg,
+                                                       void *native_obj, const intptr_t *al);
+typedef SdEGLSurface (*sd_eglCreatePlatformSurfaceEXT_fn)(SdEGLDisplay dpy, SdEGLConfig cfg,
+                                                          void *native_obj, const SdEGLint *al);
 
+static int g_egl_init_lock = 0;
+static int g_egl_inited = 0;
 static sd_eglGetProcAddress_fn g_real_gpa = NULL;
 static sd_eglQueryString_fn g_real_qs = NULL;
+static sd_eglGetConfigs_fn g_real_get_configs = NULL;
+static sd_eglGetConfigAttrib_fn g_real_get_attrib = NULL;
+static sd_eglCreateContext_fn g_real_create_ctx = NULL;
+static sd_eglCreateWindowSurface_fn g_real_create_win = NULL;
+static sd_eglCreatePbufferSurface_fn g_real_create_pbuf = NULL;
+static sd_eglCreatePixmapSurface_fn g_real_create_pix = NULL;
+static sd_eglCreatePbufferFromClientBuffer_fn g_real_create_pbuf_cb = NULL;
+static sd_eglCreatePlatformSurface_fn g_real_create_plat_win = NULL;
+static sd_eglCreatePlatformSurface_fn g_real_create_plat_pix = NULL;
+static sd_eglCreatePlatformSurfaceEXT_fn g_real_create_plat_win_ext = NULL;
+static sd_eglCreatePlatformSurfaceEXT_fn g_real_create_plat_pix_ext = NULL;
 static sd_glGetString_fn g_real_gl_via_gpa = NULL;
 
 static void sd_init_egl_ptrs(void) {
-  if (__atomic_load_n(&g_real_gpa, __ATOMIC_ACQUIRE)) return;
-  void *h = dlopen("libEGL_angle.so", SD_RTLD_NOW | SD_RTLD_LOCAL);
-  if (!h) return;
-  sd_eglGetProcAddress_fn gpa = (sd_eglGetProcAddress_fn)dlsym(h, "eglGetProcAddress");
-  sd_eglQueryString_fn qs = (sd_eglQueryString_fn)dlsym(h, "eglQueryString");
-  if (qs) __atomic_store_n(&g_real_qs, qs, __ATOMIC_RELEASE);
-  if (gpa) __atomic_store_n(&g_real_gpa, gpa, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&g_egl_inited, __ATOMIC_ACQUIRE)) return;
+  sd_spin_lock(&g_egl_init_lock);
+  if (!__atomic_load_n(&g_egl_inited, __ATOMIC_RELAXED)) {
+    void *h = dlopen("libEGL_angle.so", SD_RTLD_NOW | SD_RTLD_LOCAL);
+    if (h) {
+      g_real_gpa = (sd_eglGetProcAddress_fn)dlsym(h, "eglGetProcAddress");
+      g_real_qs = (sd_eglQueryString_fn)dlsym(h, "eglQueryString");
+      g_real_get_configs = (sd_eglGetConfigs_fn)dlsym(h, "eglGetConfigs");
+      g_real_get_attrib = (sd_eglGetConfigAttrib_fn)dlsym(h, "eglGetConfigAttrib");
+      g_real_create_ctx = (sd_eglCreateContext_fn)dlsym(h, "eglCreateContext");
+      g_real_create_win = (sd_eglCreateWindowSurface_fn)dlsym(h, "eglCreateWindowSurface");
+      g_real_create_pbuf = (sd_eglCreatePbufferSurface_fn)dlsym(h, "eglCreatePbufferSurface");
+      g_real_create_pix = (sd_eglCreatePixmapSurface_fn)dlsym(h, "eglCreatePixmapSurface");
+      g_real_create_pbuf_cb =
+          (sd_eglCreatePbufferFromClientBuffer_fn)dlsym(h, "eglCreatePbufferFromClientBuffer");
+      g_real_create_plat_win =
+          (sd_eglCreatePlatformSurface_fn)dlsym(h, "eglCreatePlatformWindowSurface");
+      g_real_create_plat_pix =
+          (sd_eglCreatePlatformSurface_fn)dlsym(h, "eglCreatePlatformPixmapSurface");
+      if (g_real_gpa) {
+        g_real_create_plat_win_ext =
+            (sd_eglCreatePlatformSurfaceEXT_fn)g_real_gpa("eglCreatePlatformWindowSurfaceEXT");
+        g_real_create_plat_pix_ext =
+            (sd_eglCreatePlatformSurfaceEXT_fn)g_real_gpa("eglCreatePlatformPixmapSurfaceEXT");
+      }
+      __atomic_store_n(&g_egl_inited, 1, __ATOMIC_RELEASE);
+    }
+  }
+  sd_spin_unlock(&g_egl_init_lock);
+}
+
+static SdEGLConfig sd_remap_cfg(SdEGLDisplay dpy, SdEGLConfig cfg) {
+  return sd_resolve_single_sample_config(dpy, cfg, g_real_get_configs, g_real_get_attrib);
+}
+
+__attribute__((visibility("default"))) SdEGLContext eglCreateContext(SdEGLDisplay dpy,
+                                                                     SdEGLConfig cfg,
+                                                                     SdEGLContext share,
+                                                                     const SdEGLint *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_ctx) return NULL;
+  return g_real_create_ctx(dpy, sd_remap_cfg(dpy, cfg), share, al);
+}
+
+__attribute__((visibility("default"))) SdEGLSurface eglCreateWindowSurface(SdEGLDisplay dpy,
+                                                                           SdEGLConfig cfg,
+                                                                           void *win,
+                                                                           const SdEGLint *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_win) return NULL;
+  return g_real_create_win(dpy, sd_remap_cfg(dpy, cfg), win, al);
+}
+
+__attribute__((visibility("default"))) SdEGLSurface eglCreatePbufferSurface(SdEGLDisplay dpy,
+                                                                            SdEGLConfig cfg,
+                                                                            const SdEGLint *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_pbuf) return NULL;
+  return g_real_create_pbuf(dpy, sd_remap_cfg(dpy, cfg), al);
+}
+
+__attribute__((visibility("default"))) SdEGLSurface eglCreatePixmapSurface(SdEGLDisplay dpy,
+                                                                           SdEGLConfig cfg,
+                                                                           void *pix,
+                                                                           const SdEGLint *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_pix) return NULL;
+  return g_real_create_pix(dpy, sd_remap_cfg(dpy, cfg), pix, al);
+}
+
+__attribute__((visibility("default"))) SdEGLSurface eglCreatePbufferFromClientBuffer(
+    SdEGLDisplay dpy, unsigned int buftype, void *buf, SdEGLConfig cfg, const SdEGLint *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_pbuf_cb) return NULL;
+  return g_real_create_pbuf_cb(dpy, buftype, buf, sd_remap_cfg(dpy, cfg), al);
+}
+
+__attribute__((visibility("default"))) SdEGLSurface eglCreatePlatformWindowSurface(
+    SdEGLDisplay dpy, SdEGLConfig cfg, void *native_win, const intptr_t *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_plat_win) return NULL;
+  return g_real_create_plat_win(dpy, sd_remap_cfg(dpy, cfg), native_win, al);
+}
+
+__attribute__((visibility("default"))) SdEGLSurface eglCreatePlatformPixmapSurface(
+    SdEGLDisplay dpy, SdEGLConfig cfg, void *native_pix, const intptr_t *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_plat_pix) return NULL;
+  return g_real_create_plat_pix(dpy, sd_remap_cfg(dpy, cfg), native_pix, al);
+}
+
+static SdEGLSurface sd_eglCreatePlatformWindowSurfaceEXT(SdEGLDisplay dpy, SdEGLConfig cfg,
+                                                         void *native_win, const SdEGLint *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_plat_win_ext) return NULL;
+  return g_real_create_plat_win_ext(dpy, sd_remap_cfg(dpy, cfg), native_win, al);
+}
+
+static SdEGLSurface sd_eglCreatePlatformPixmapSurfaceEXT(SdEGLDisplay dpy, SdEGLConfig cfg,
+                                                         void *native_pix, const SdEGLint *al) {
+  sd_init_egl_ptrs();
+  if (!g_real_create_plat_pix_ext) return NULL;
+  return g_real_create_plat_pix_ext(dpy, sd_remap_cfg(dpy, cfg), native_pix, al);
 }
 
 static const unsigned char *sd_glGetString_trampoline(unsigned int name) {
   sd_glGetString_fn fn = __atomic_load_n(&g_real_gl_via_gpa, __ATOMIC_ACQUIRE);
   if (!fn) {
     sd_init_egl_ptrs();
-    sd_eglGetProcAddress_fn gpa = __atomic_load_n(&g_real_gpa, __ATOMIC_ACQUIRE);
-    if (gpa) fn = (sd_glGetString_fn)gpa("glGetString");
+    if (g_real_gpa) fn = (sd_glGetString_fn)g_real_gpa("glGetString");
     if (fn) __atomic_store_n(&g_real_gl_via_gpa, fn, __ATOMIC_RELEASE);
   }
   if (!fn) return NULL;
@@ -380,17 +610,38 @@ static const unsigned char *sd_glGetString_trampoline(unsigned int name) {
 
 __attribute__((visibility("default"))) void *eglGetProcAddress(const char *procname) {
   sd_init_egl_ptrs();
-  if (procname && sd_strcmp(procname, "glGetString") == 0) {
-    return (void *)&sd_glGetString_trampoline;
+  if (procname) {
+    if (sd_strcmp(procname, "glGetString") == 0) return (void *)&sd_glGetString_trampoline;
+    if (sd_strcmp(procname, "eglCreateContext") == 0) return (void *)&eglCreateContext;
+    if (sd_strcmp(procname, "eglCreateWindowSurface") == 0) return (void *)&eglCreateWindowSurface;
+    if (sd_strcmp(procname, "eglCreatePbufferSurface") == 0) {
+      return (void *)&eglCreatePbufferSurface;
+    }
+    if (sd_strcmp(procname, "eglCreatePixmapSurface") == 0) return (void *)&eglCreatePixmapSurface;
+    if (sd_strcmp(procname, "eglCreatePbufferFromClientBuffer") == 0) {
+      return (void *)&eglCreatePbufferFromClientBuffer;
+    }
+    if (sd_strcmp(procname, "eglCreatePlatformWindowSurface") == 0) {
+      return (void *)&eglCreatePlatformWindowSurface;
+    }
+    if (sd_strcmp(procname, "eglCreatePlatformPixmapSurface") == 0) {
+      return (void *)&eglCreatePlatformPixmapSurface;
+    }
+    if (sd_strcmp(procname, "eglCreatePlatformWindowSurfaceEXT") == 0 &&
+        g_real_create_plat_win_ext) {
+      return (void *)&sd_eglCreatePlatformWindowSurfaceEXT;
+    }
+    if (sd_strcmp(procname, "eglCreatePlatformPixmapSurfaceEXT") == 0 &&
+        g_real_create_plat_pix_ext) {
+      return (void *)&sd_eglCreatePlatformPixmapSurfaceEXT;
+    }
   }
-  sd_eglGetProcAddress_fn gpa = __atomic_load_n(&g_real_gpa, __ATOMIC_ACQUIRE);
-  return gpa ? gpa(procname) : NULL;
+  return g_real_gpa ? g_real_gpa(procname) : NULL;
 }
 
 __attribute__((visibility("default"))) const char *eglQueryString(void *dpy, int name) {
   sd_init_egl_ptrs();
-  sd_eglQueryString_fn qs = __atomic_load_n(&g_real_qs, __ATOMIC_ACQUIRE);
-  const char *raw = qs ? qs(dpy, name) : NULL;
+  const char *raw = g_real_qs ? g_real_qs(dpy, name) : NULL;
   if (name == EGL_VENDOR && raw &&
       !sd_caller_is_system_compositor(__builtin_frame_address(0), __builtin_return_address(0)) &&
       (sd_strstr(raw, "Google") != NULL || sd_strstr(raw, "Mesa") != NULL)) {

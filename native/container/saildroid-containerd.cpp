@@ -228,6 +228,52 @@ int attach_loop_ro(const fs::path &img_path, std::string &loop_dev_out) {
   return loop_fd;
 }
 
+bool proc_filesystems_has(const std::string &fs_name) {
+  std::ifstream in("/proc/filesystems");
+  std::string line;
+  while (std::getline(in, line)) {
+    std::istringstream iss(line);
+    std::string tok;
+    while (iss >> tok) {
+      if (tok == fs_name) return true;
+    }
+  }
+  return false;
+}
+
+// Ensure kernel filesystem support (e.g. "fuse" for Android 11+ MediaProvider
+// emulated external storage /storage/emulated/0) is loaded before booting the
+// container, using direct execv(modprobe) with zero shell invocation.
+void ensure_host_kernel_fs_module(const char *fs_name, const char *mod_name) {
+  if (!fs_name || !mod_name || proc_filesystems_has(fs_name)) return;
+  const char *mp_bin = nullptr;
+  for (const char *cand : {"/sbin/modprobe", "/usr/sbin/modprobe", "/bin/modprobe"}) {
+    if (::access(cand, X_OK) == 0) {
+      mp_bin = cand;
+      break;
+    }
+  }
+  if (!mp_bin) return;
+  pid_t pid = ::fork();
+  if (pid == 0) {
+    int dn = ::open("/dev/null", O_RDWR);
+    if (dn >= 0) {
+      ::dup2(dn, STDIN_FILENO);
+      ::dup2(dn, STDOUT_FILENO);
+      ::dup2(dn, STDERR_FILENO);
+      if (dn > 2) ::close(dn);
+    }
+    char *argv[] = {const_cast<char *>(mp_bin), const_cast<char *>("-q"),
+                    const_cast<char *>(mod_name), nullptr};
+    ::execv(mp_bin, argv);
+    ::_exit(127);
+  }
+  if (pid > 0) {
+    int st = 0;
+    (void)::waitpid(pid, &st, 0);
+  }
+}
+
 void allocate_binderfs_node(const fs::path &binderfs_dir, const std::string &name) {
   fs::path node = binderfs_dir / name;
   struct stat st{};
@@ -1879,6 +1925,10 @@ class ContainerSupervisor {
       }
       cleanup_slot_locked(slot_id);
     }
+
+    // Ensure host kernel FUSE module is loaded so Android 11+ MediaProvider/vold
+    // mounts /storage/emulated/0 cleanly (instead of marking emulated;0 UNMOUNTABLE).
+    ensure_host_kernel_fs_module("fuse", "fuse");
 
     int api = info.at("api").get<int>();
     fs::path slot_root(info.at("root_path").get<std::string>());

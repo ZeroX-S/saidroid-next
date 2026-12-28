@@ -23,6 +23,67 @@ static void reset_norm(void) {
   g_vendor[0] = g_renderer[0] = g_version[0] = g_glsl[0] = '\0';
 }
 
+typedef struct {
+  int id;
+  int r, g, b, a, d, s, sb, ms, rt, st, cbt, lum, cav;
+} MockCfg;
+
+static MockCfg g_mock_cfgs[] = {
+    /* id=4: RGBA 8888 D24 S8 MS=0 (window+pbuffer, ES3) */
+    {4, 8, 8, 8, 8, 24, 8, 0, 0, 0x45, 0x5, 0x308E, 0, EGL_NONE},
+    /* id=5: RGBA 8888 D24 S8 MS=2 */
+    {5, 8, 8, 8, 8, 24, 8, 1, 2, 0x45, 0x5, 0x308E, 0, EGL_NONE},
+    /* id=13: RGBA 8888 D0 S8 MS=0 (HWUI) */
+    {13, 8, 8, 8, 8, 0, 8, 0, 0, 0x45, 0x5, 0x308E, 0, EGL_NONE},
+    /* id=18: RGBX 8880 D24 S8 MS=0 pbuffer-only (must NOT be chosen for window+pbuffer) */
+    {18, 8, 8, 8, 0, 24, 8, 0, 0, 0x45, 0x1, 0x308E, 0, EGL_NONE},
+    /* id=19: RGBX 8880 D24 S8 MS=0 (window+pbuffer, ES3) */
+    {19, 8, 8, 8, 0, 24, 8, 0, 0, 0x45, 0x5, 0x308E, 0, EGL_NONE},
+    /* id=20: RGBX 8880 D24 S8 MS=2 (window+pbuffer, ES3) */
+    {20, 8, 8, 8, 0, 24, 8, 1, 2, 0x45, 0x5, 0x308E, 0, EGL_NONE},
+    /* id=21: RGBX 8880 D24 S8 MS=4 */
+    {21, 8, 8, 8, 0, 24, 8, 1, 4, 0x45, 0x5, 0x308E, 0, EGL_NONE},
+    /* id=34: RGB 5650 D24 S8 MS=0 (must NOT be chosen for 8/8/8/0!) */
+    {34, 5, 6, 5, 0, 24, 8, 0, 0, 0x45, 0x5, 0x308E, 0, EGL_NONE},
+    /* id=99: Exotic 10-bit MS=2 with no MS=0 sibling (must fall back to original) */
+    {99, 10, 10, 10, 2, 24, 8, 1, 2, 0x45, 0x5, 0x308E, 0, EGL_NONE},
+};
+
+static SdEGLBoolean mock_eglGetConfigs(SdEGLDisplay dpy, SdEGLConfig *cfgs, SdEGLint sz,
+                                       SdEGLint *num) {
+  (void)dpy;
+  int total = (int)(sizeof(g_mock_cfgs) / sizeof(g_mock_cfgs[0]));
+  int n = (cfgs && sz < total) ? sz : total;
+  if (cfgs) {
+    for (int i = 0; i < n; ++i) cfgs[i] = &g_mock_cfgs[i];
+  }
+  if (num) *num = n;
+  return 1;
+}
+
+static SdEGLBoolean mock_eglGetConfigAttrib(SdEGLDisplay dpy, SdEGLConfig cfg, SdEGLint attr,
+                                            SdEGLint *val) {
+  (void)dpy;
+  if (!cfg || !val) return 0;
+  const MockCfg *c = (const MockCfg *)cfg;
+  switch (attr) {
+    case EGL_RED_SIZE: *val = c->r; return 1;
+    case EGL_GREEN_SIZE: *val = c->g; return 1;
+    case EGL_BLUE_SIZE: *val = c->b; return 1;
+    case EGL_ALPHA_SIZE: *val = c->a; return 1;
+    case EGL_DEPTH_SIZE: *val = c->d; return 1;
+    case EGL_STENCIL_SIZE: *val = c->s; return 1;
+    case EGL_SAMPLE_BUFFERS: *val = c->sb; return 1;
+    case EGL_SAMPLES: *val = c->ms; return 1;
+    case EGL_RENDERABLE_TYPE: *val = c->rt; return 1;
+    case EGL_SURFACE_TYPE: *val = c->st; return 1;
+    case EGL_COLOR_BUFFER_TYPE: *val = c->cbt; return 1;
+    case EGL_LUMINANCE_SIZE: *val = c->lum; return 1;
+    case EGL_CONFIG_CAVEAT: *val = c->cav; return 1;
+    default: *val = 0; return 1;
+  }
+}
+
 int main(void) {
   /* Case 1: ANGLE + Turnip Vulkan on Qualcomm Adreno */
   reset_norm();
@@ -64,6 +125,28 @@ int main(void) {
   assert(sd_classify_caller_dso("/system/lib64/libandroid_runtime.so") == 0);
   assert(sd_classify_caller_dso("/data/app/example/lib/arm64/libapp.so") == 0);
 
-  printf("CONTAINER_EGL_GPU_NORM=PASS|adreno=ok|mali=ok|passthrough=ok|caller_filter=ok\n");
+  /* Case 5: Single-sampled EGL config remap for ANGLE Vulkan swapchain compatibility */
+  /* 5a: EGL_NO_CONFIG_KHR (NULL) & already non-MSAA configs pass through untouched */
+  assert(sd_resolve_single_sample_config(NULL, NULL, mock_eglGetConfigs, mock_eglGetConfigAttrib) == NULL);
+  assert(sd_resolve_single_sample_config(NULL, &g_mock_cfgs[2], mock_eglGetConfigs, mock_eglGetConfigAttrib) ==
+         &g_mock_cfgs[2]);
+  /* 5b: RGBX 8880 D24 S8 MS=2 (id=20) & MS=4 (id=21) -> exact 32-bit MS=0 sibling (id=19),
+   *     skipping pbuffer-only id=18 and never degrading to 16-bit RGB565 id=34 */
+  const MockCfg *r20 = (const MockCfg *)sd_resolve_single_sample_config(
+      NULL, &g_mock_cfgs[5], mock_eglGetConfigs, mock_eglGetConfigAttrib);
+  assert(r20 && r20->id == 19 && r20->ms == 0 && r20->r == 8 && r20->a == 0);
+  const MockCfg *r21 = (const MockCfg *)sd_resolve_single_sample_config(
+      NULL, &g_mock_cfgs[6], mock_eglGetConfigs, mock_eglGetConfigAttrib);
+  assert(r21 && r21->id == 19 && r21->ms == 0);
+  /* 5c: RGBA 8888 D24 S8 MS=2 (id=5) -> exact RGBA 8888 D24 S8 MS=0 sibling (id=4) */
+  const MockCfg *r5 = (const MockCfg *)sd_resolve_single_sample_config(
+      NULL, &g_mock_cfgs[1], mock_eglGetConfigs, mock_eglGetConfigAttrib);
+  assert(r5 && r5->id == 4 && r5->ms == 0 && r5->a == 8);
+  /* 5d: Exotic config with no MS=0 sibling gracefully returns original config */
+  const MockCfg *r99 = (const MockCfg *)sd_resolve_single_sample_config(
+      NULL, &g_mock_cfgs[8], mock_eglGetConfigs, mock_eglGetConfigAttrib);
+  assert(r99 && r99->id == 99);
+
+  printf("CONTAINER_EGL_GPU_NORM=PASS|adreno=ok|mali=ok|passthrough=ok|caller_filter=ok|msaa_remap=ok\n");
   return 0;
 }
