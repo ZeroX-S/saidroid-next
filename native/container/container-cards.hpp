@@ -157,24 +157,10 @@ inline bool parse_screencap_cover_fill(const uint8_t *raw, size_t len, SnapshotR
 
   int crop_x = 0, crop_y = 0, crop_w = sw, crop_h = sh;
   if (static_cast<int64_t>(sh) * dw > static_cast<int64_t>(sw) * dh) {
-    // Source is taller than 5:8 -> crop vertically to exact 5:8 full-bleed
+    // Source is taller than 5:8 -> top-anchored full-bleed 5:8 crop matching wp_viewport
     crop_h = static_cast<int>((static_cast<int64_t>(sw) * dh + dw / 2) / dw);
     crop_h = std::clamp(crop_h, 1, sh);
-    // Detect top-anchored re-layout (bottom padding below crop_h is solid dark)
-    bool bottom_blank = true;
-    int step_x = std::max(1, sw / 16);
-    int step_y = std::max(1, (sh - crop_h) / 8);
-    for (int y = crop_h + step_y / 2; y < sh && bottom_blank; y += step_y) {
-      const uint8_t *row = src + static_cast<size_t>(y) * static_cast<size_t>(sw) * 4u;
-      for (int x = step_x / 2; x < sw; x += step_x) {
-        size_t p = static_cast<size_t>(x) * 4u;
-        if (row[p] > 6 || row[p + 1] > 6 || row[p + 2] > 6) {
-          bottom_blank = false;
-          break;
-        }
-      }
-    }
-    crop_y = bottom_blank ? 0 : ((sh - crop_h) * 35) / 100;
+    crop_y = 0;
   } else if (static_cast<int64_t>(sw) * dh > static_cast<int64_t>(sh) * dw) {
     // Source is wider than 5:8 (landscape) -> crop horizontally around center
     crop_w = static_cast<int>((static_cast<int64_t>(sh) * dw + dh / 2) / dh);

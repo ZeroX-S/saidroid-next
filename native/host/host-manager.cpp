@@ -3610,6 +3610,67 @@ static int32_t force_stop_package_on_host(const std::string &pkg) {
   return static_cast<int32_t>(targets.size());
 }
 
+// Stop all user apps running on the lightweight API 28 process engine (preserving
+// internal SailDroid host services like org.saildroid.manager / org.saildroid.binder)
+// so only one Android API engine is ever active at a time.
+static int32_t stop_all_api28_user_apps() {
+  std::set<std::string> pkgs;
+  for (const auto &[k, e] : entries) {
+    if (e.cleaned) continue;
+    std::string pkg = e.record.value("package", "");
+    if (!pkg.empty() && pkg.rfind("org.saildroid.", 0) != 0) {
+      pkgs.insert(pkg);
+    }
+  }
+  int32_t stopped_procs = 0;
+  for (const auto &pkg : pkgs) {
+    thaw_family(pkg, "api-slot-switch", false);
+    std::vector<std::string> targets;
+    for (const auto &[k, e] : entries) {
+      if (!e.cleaned && e.record.value("package", "") == pkg) {
+        targets.push_back(k);
+      }
+    }
+    for (const auto &k : targets) {
+      auto it = entries.find(k);
+      if (it == entries.end() || it->second.cleaned) continue;
+      if (alive(it->second.record)) {
+        signal_owned(it->second.record, SIGCONT);
+        signal_owned(it->second.record, SIGTERM);
+        stopped_procs++;
+      }
+      retire_entry(k);
+    }
+    cancel_all_host_notifications(pkg);
+    clear_mpris_for_package(pkg);
+    pending_host_events.erase(pkg);
+  }
+  if (!pkgs.empty()) {
+    std::cerr << "SDHOST_MANAGER=stopped_api28_apps|packages=" << pkgs.size()
+              << "|signaled=" << stopped_procs << '\n';
+  }
+  return stopped_procs;
+}
+
+static void stop_other_container_slots(int keep_api, bool wait_exit) {
+  fs::path contd = component / "libexec/saildroid-containerd";
+  if (!fs::is_regular_file(contd)) return;
+  for (const char *other : {"api33", "api35"}) {
+    if (saildroid::policy::api_for_slot_id(other) != keep_api &&
+        saildroid::policy::is_container_slot_running(other)) {
+      pid_t cp = fork();
+      if (cp == 0) {
+        execl(contd.c_str(), contd.c_str(), "--slot", other, "--stop", nullptr);
+        _exit(127);
+      }
+      if (cp > 0 && wait_exit) {
+        int st = 0;
+        waitpid(cp, &st, 0);
+      }
+    }
+  }
+}
+
 static std::string fetch_cross_app_payload(const std::string &token) {
   if (!valid_cross_token(token))
     return "";
@@ -4294,24 +4355,17 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         if (eligible) {
           pol.global_mode = mode;
           if (mode == "manual") pol.manual_api = req_api;
+          pol.per_app.clear();
           if (saildroid::policy::save_api_policy(pol)) {
             ok = true;
             int eff = saildroid::policy::resolve_global_api(pol, slots);
-            detail = "已切换全局默认档位至 API " + std::to_string(eff);
-            // Stop the non-active container slot if switching between api33 and api35.
-            for (const char *other : {"api33", "api35"}) {
-              if (saildroid::policy::api_for_slot_id(other) != eff &&
-                  saildroid::policy::is_container_slot_running(other)) {
-                fs::path contd = component / "libexec/saildroid-containerd";
-                if (fs::is_regular_file(contd)) {
-                  pid_t cp = fork();
-                  if (cp == 0) {
-                    execl(contd.c_str(), contd.c_str(), "--slot", other, "--stop", nullptr);
-                    _exit(127);
-                  }
-                }
-              }
-            }
+            // Enforce strict single-active-slot mutual exclusion:
+            // stop any non-active container slot, and stop all API 28 user apps
+            // whenever switching to a high-API container slot.
+            stop_other_container_slots(eff, false);
+            int32_t stopped_28 = (eff != 28) ? stop_all_api28_user_apps() : 0;
+            detail = "已切换为单一引擎 API " + std::to_string(eff) +
+                     (stopped_28 > 0 ? "（已停止旧 API 28 应用）" : "（已自动互斥清理其他引擎）");
             out = Json{{"event", "api_policy_changed"}, {"effective_global_api", eff}};
           } else {
             detail = "Failed writing api-policy.json";
@@ -4333,49 +4387,23 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       auto kc = saildroid::sfos::probe_kernel_caps();
       auto slots = saildroid::policy::discover_slots(kc);
       auto pol = saildroid::policy::load_api_policy();
+      int eff = saildroid::policy::resolve_global_api(pol, slots);
       bool ok = false;
       std::string detail;
       if (!saildroid::policy::valid_package_name(pkg)) {
         detail = "Invalid package name";
-      } else if (ov == "auto") {
-        pol.per_app.erase(pkg);
+      } else if (ov == "auto" || std::atoi(ov.c_str()) == eff) {
+        pol.per_app.clear();
         ok = saildroid::policy::save_api_policy(pol);
+        detail = ok ? ("当前已统一使用全局 API " + std::to_string(eff))
+                    : "Failed writing api-policy.json";
         if (ok) {
-          (void)force_stop_package_on_host(pkg);
-          detail = "已恢复跟随全局默认 API";
           out = Json{{"event", "app_api_changed"}, {"package", pkg}, {"override", "auto"}};
-        } else {
-          detail = "Failed writing api-policy.json";
         }
       } else {
-        int api = std::atoi(ov.c_str());
-        if (!saildroid::policy::is_supported_api(api)) {
-          detail = "Unsupported API override (expected auto|28|33|35)";
-        } else {
-          bool eligible = true;
-          for (const auto &s : slots) {
-            if (s.spec.api == api) {
-              if (!s.kernel_eligible) {
-                eligible = false;
-                detail = s.block_reason;
-              } else if (!s.installed) {
-                eligible = false;
-                detail = "槽位 " + std::string(s.spec.slot_id) + " 尚未安装";
-              }
-            }
-          }
-          if (eligible) {
-            pol.per_app[pkg] = api;
-            ok = saildroid::policy::save_api_policy(pol);
-            if (ok) {
-              (void)force_stop_package_on_host(pkg);
-              detail = "已指定应用使用 API " + std::to_string(api);
-              out = Json{{"event", "app_api_changed"}, {"package", pkg}, {"api", api}};
-            } else {
-              detail = "Failed writing api-policy.json";
-            }
-          }
-        }
+        ok = false;
+        detail = "当前仅允许同时启用一个 API 引擎（API " + std::to_string(eff) +
+                 "），请在「引擎」页统一切换全局 API";
       }
       g_dbus_method_invocation_return_value(
           reply, g_variant_new("(bs)", ok ? TRUE : FALSE, detail.c_str()));
@@ -4417,19 +4445,16 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
         }
         if (ready) {
           if (action == "start") {
-            // Mutual exclusion: stop the other high-API container slot before starting.
-            std::string other = (slot_id == "api33") ? "api35" : "api33";
-            if (saildroid::policy::is_container_slot_running(other)) {
-              pid_t sp = fork();
-              if (sp == 0) {
-                execl(contd.c_str(), contd.c_str(), "--slot", other.c_str(), "--stop", nullptr);
-                _exit(127);
-              }
-              if (sp > 0) {
-                int st = 0;
-                waitpid(sp, &st, 0);
-              }
-            }
+            // Strict single-active-slot mutual exclusion: stop any other container
+            // slot and all running API 28 user apps, and align global API to this slot.
+            stop_other_container_slots(api, true);
+            (void)stop_all_api28_user_apps();
+            auto pol = saildroid::policy::load_api_policy();
+            pol.global_mode = "manual";
+            pol.manual_api = api;
+            pol.per_app.clear();
+            (void)saildroid::policy::save_api_policy(pol);
+            out = Json{{"event", "api_policy_changed"}, {"effective_global_api", api}};
           }
           pid_t cp = fork();
           if (cp == 0) {
@@ -4441,13 +4466,15 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             int st = 0;
             waitpid(cp, &st, 0);
             ok = (WIFEXITED(st) && WEXITSTATUS(st) == 0);
-            detail = ok ? (action == "start" ? "容器槽位已启动" : "容器槽位已停止")
+            detail = ok ? (action == "start" ? "容器槽位已启动并设为唯一生效引擎" : "容器槽位已停止")
                         : ("容器槽位操作失败 (rc=" + std::to_string(WEXITSTATUS(st)) + ")");
           }
         }
       }
       g_dbus_method_invocation_return_value(
           reply, g_variant_new("(bs)", ok ? TRUE : FALSE, detail.c_str()));
+      if (!out.is_null())
+        notify_state_changed("api_policy");
       return;
     } else if (m == "ContainerControl") {
       const char *slot_c = "", *req_c = "";

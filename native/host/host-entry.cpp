@@ -1313,29 +1313,17 @@ int sd_host_post_fork_setup(
                     << "|engine=aosp-container\n";
           std::string apk_path = app.value("apk", "");
           state("container-routed");
-          if (pol.global_mode == "auto") {
-            pid_t cpid = fork();
-            if (cpid == 0) {
-              execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
-                    "--launch", package.c_str(), "--apk", apk_path.c_str(),
-                    "--desktop-id", id.c_str(), nullptr);
-              _exit(127);
-            } else if (cpid > 0) {
-              int wst = 0;
-              while (waitpid(cpid, &wst, 0) < 0 && errno == EINTR) {}
-              if (WIFEXITED(wst) && WEXITSTATUS(wst) == 0) _exit(0);
-              std::cerr << "SDHOST=slot_route_fallback|slot=" << slot_id
-                        << "|rc=" << (WIFEXITED(wst) ? WEXITSTATUS(wst) : -1)
-                        << "|fallback=api28\n";
-            }
-          } else {
-            execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
-                  "--launch", package.c_str(), "--apk", apk_path.c_str(),
-                  "--desktop-id", id.c_str(), nullptr);
-            std::cerr << "SDHOST=slot_route_fallback|slot=" << slot_id
-                      << "|errno=" << errno << '\n';
-          }
+          // Single-active-slot enforcement: never silently fall back to API 28 when
+          // a container slot is selected, preventing dual-runtime memory/state conflicts.
+          execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
+                "--launch", package.c_str(), "--apk", apk_path.c_str(),
+                "--desktop-id", id.c_str(), nullptr);
+          std::cerr << "SDHOST=slot_route_failed|slot=" << slot_id
+                    << "|errno=" << errno << '\n';
+          _exit(127);
         }
+        std::cerr << "SDHOST=slot_route_missing_daemon|slot=" << slot_id << '\n';
+        _exit(127);
       }
     }
     fs::path data = app.at("data").get<std::string>();
@@ -2104,29 +2092,17 @@ int main(int argc, char **argv) {
                     << "|engine=aosp-container\n";
           std::string apk_path = app.value("apk", "");
           state("container-routed");
-          if (pol.global_mode == "auto") {
-            pid_t cpid = fork();
-            if (cpid == 0) {
-              execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
-                    "--launch", package.c_str(), "--apk", apk_path.c_str(),
-                    "--desktop-id", id.c_str(), nullptr);
-              _exit(127);
-            } else if (cpid > 0) {
-              int wst = 0;
-              while (waitpid(cpid, &wst, 0) < 0 && errno == EINTR) {}
-              if (WIFEXITED(wst) && WEXITSTATUS(wst) == 0) _exit(0);
-              std::cerr << "SDHOST=slot_route_fallback|slot=" << slot_id
-                        << "|rc=" << (WIFEXITED(wst) ? WEXITSTATUS(wst) : -1)
-                        << "|fallback=api28\n";
-            }
-          } else {
-            execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
-                  "--launch", package.c_str(), "--apk", apk_path.c_str(),
-                  "--desktop-id", id.c_str(), nullptr);
-            std::cerr << "SDHOST=slot_route_fallback|slot=" << slot_id
-                      << "|errno=" << errno << '\n';
-          }
+          // Single-active-slot enforcement: never silently fall back to API 28 when
+          // a container slot is selected, preventing dual-runtime memory/state conflicts.
+          execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
+                "--launch", package.c_str(), "--apk", apk_path.c_str(),
+                "--desktop-id", id.c_str(), nullptr);
+          std::cerr << "SDHOST=slot_route_failed|slot=" << slot_id
+                    << "|errno=" << errno << '\n';
+          _exit(127);
         }
+        std::cerr << "SDHOST=slot_route_missing_daemon|slot=" << slot_id << '\n';
+        _exit(127);
       }
     }
     fs::path data = app.at("data").get<std::string>();

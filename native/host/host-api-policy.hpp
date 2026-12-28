@@ -1,6 +1,6 @@
 #pragma once
 // Multi-API runtime slot discovery, kernel-tier eligibility evaluation, and
-// persistent global/per-app API policy (/home/art/data/settings/api-policy.json).
+// persistent single-active-slot API policy (/home/art/data/settings/api-policy.json).
 
 #include "host-sfos-identity.hpp"
 #include "third_party/json.hpp"
@@ -216,13 +216,9 @@ inline ApiPolicy load_api_policy(const fs::path &path = default_policy_path()) {
     if (mode == "auto" || mode == "manual") p.global_mode = mode;
     int m = j.value("manual_api", 33);
     if (is_supported_api(m)) p.manual_api = m;
-    if (j.contains("per_app") && j["per_app"].is_object()) {
-      for (const auto &[k, v] : j["per_app"].items()) {
-        if (valid_package_name(k) && v.is_number_integer() && is_supported_api(v.get<int>())) {
-          p.per_app[k] = v.get<int>();
-        }
-      }
-    }
+    // Single-active-slot enforcement: ignore legacy per-app API overrides so two
+    // Android engines (e.g. API 28 + API 33) never run concurrently and bloat RAM.
+    p.per_app.clear();
   } catch (...) {
   }
   return p;
@@ -233,9 +229,10 @@ inline bool save_api_policy(const ApiPolicy &p, const fs::path &path = default_p
   fs::create_directories(path.parent_path(), ec);
   Json j = {
       {"schema", kPolicySchema},
+      {"single_slot_only", true},
       {"global_mode", p.global_mode},
       {"manual_api", p.manual_api},
-      {"per_app", p.per_app},
+      {"per_app", Json::object()},
   };
   std::string body = j.dump(2) + "\n";
   std::string tmpl = (path.parent_path() / ".api-policy-XXXXXX").string();
@@ -286,14 +283,9 @@ inline int resolve_global_api(const ApiPolicy &pol, const std::vector<TierEligib
   return recommended_api(slots, true);
 }
 
-inline int resolve_app_api(const std::string &pkg, const ApiPolicy &pol,
+inline int resolve_app_api(const std::string & /*pkg*/, const ApiPolicy &pol,
                            const std::vector<TierEligibility> &slots) {
-  auto it = pol.per_app.find(pkg);
-  if (it != pol.per_app.end()) {
-    for (const auto &s : slots) {
-      if (s.spec.api == it->second && s.kernel_eligible && s.installed) return it->second;
-    }
-  }
+  // Strict single-active-slot routing: all user apps follow the single active global API tier.
   return resolve_global_api(pol, slots);
 }
 
@@ -322,12 +314,14 @@ inline Json build_policy_snapshot_json(const sfos::KernelCaps &kc,
   int eff_global = resolve_global_api(pol, slots);
   return Json{
       {"schema", kPolicySchema},
+      {"single_slot_only", true},
       {"kernel", sfos::kernel_caps_to_json(kc)},
       {"recommended_api", rec_hw},
       {"global_mode", pol.global_mode},
       {"manual_api", pol.manual_api},
       {"effective_global_api", eff_global},
-      {"per_app", pol.per_app},
+      {"active_api", eff_global},
+      {"per_app", Json::object()},
       {"slots", arr},
   };
 }

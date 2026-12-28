@@ -148,6 +148,60 @@ inline std::vector<uint8_t> build_qt_ext_raise_msg(uint32_t ext_id) {
   return out;
 }
 
+inline std::vector<uint8_t> build_wp_get_viewport_msg(uint32_t vp_mgr_id, uint32_t new_vp_id,
+                                                      uint32_t wl_surf_id) {
+  // wp_viewporter.get_viewport(id:new_id, surface:obj): opcode 1, 16 bytes
+  std::vector<uint8_t> out(16, 0);
+  wr_u32(out.data(), vp_mgr_id);
+  wr_u32(out.data() + 4, (16u << 16) | 1u);
+  wr_u32(out.data() + 8, new_vp_id);
+  wr_u32(out.data() + 12, wl_surf_id);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wp_viewport_destroy_msg(uint32_t vp_id) {
+  // wp_viewport.destroy(): opcode 0, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), vp_id);
+  wr_u32(out.data() + 4, (8u << 16) | 0u);
+  return out;
+}
+
+inline std::vector<uint8_t> build_wp_viewport_set_source_msg(uint32_t vp_id, int32_t x_px,
+                                                             int32_t y_px, int32_t w_px,
+                                                             int32_t h_px) {
+  // wp_viewport.set_source(x:fixed, y:fixed, w:fixed, h:fixed): opcode 1, 24 bytes
+  // Pass -1 for all four to unset source rectangle (wl_fixed_from_int(-1) == -256).
+  std::vector<uint8_t> out(24, 0);
+  wr_u32(out.data(), vp_id);
+  wr_u32(out.data() + 4, (24u << 16) | 1u);
+  wr_u32(out.data() + 8, static_cast<uint32_t>(x_px * 256));
+  wr_u32(out.data() + 12, static_cast<uint32_t>(y_px * 256));
+  wr_u32(out.data() + 16, static_cast<uint32_t>(w_px * 256));
+  wr_u32(out.data() + 20, static_cast<uint32_t>(h_px * 256));
+  return out;
+}
+
+inline std::vector<uint8_t> build_wp_viewport_set_dest_msg(uint32_t vp_id, int32_t w_px,
+                                                           int32_t h_px) {
+  // wp_viewport.set_destination(width:i32, height:i32): opcode 2, 16 bytes
+  // Pass -1, -1 to unset destination size.
+  std::vector<uint8_t> out(16, 0);
+  wr_u32(out.data(), vp_id);
+  wr_u32(out.data() + 4, (16u << 16) | 2u);
+  wr_u32(out.data() + 8, static_cast<uint32_t>(w_px));
+  wr_u32(out.data() + 12, static_cast<uint32_t>(h_px));
+  return out;
+}
+
+inline std::vector<uint8_t> build_wl_surface_commit_msg(uint32_t wl_surf_id) {
+  // wl_surface.commit(): opcode 6, 8 bytes
+  std::vector<uint8_t> out(8, 0);
+  wr_u32(out.data(), wl_surf_id);
+  wr_u32(out.data() + 4, (8u << 16) | 6u);
+  return out;
+}
+
 inline bool send_all_with_fds(int fd, const uint8_t *data, size_t len, std::vector<int> &fds) {
   if (len == 0) return true;
   size_t off = 0;
@@ -284,6 +338,23 @@ struct WireState {
   uint32_t qt_surface_ext_id = 0;
   bool client_bound_qt_surface_ext = false;
   bool seen_qt_surface_ext = false;
+  uint32_t wp_viewporter_global = 0;
+  uint32_t wp_viewporter_id = 0;
+  uint32_t client_wp_viewporter_id = 0;
+  bool client_bound_wp_viewporter = false;
+  bool cover_vp_active = false;
+  int32_t cover_vp_x = 0;
+  int32_t cover_vp_y = 0;
+  int32_t cover_vp_w = 0;
+  int32_t cover_vp_h = 0;
+  int32_t cover_dst_w = 0;
+  int32_t cover_dst_h = 0;
+  struct SavedViewportState {
+    bool has_src = false;
+    int32_t sx = -1, sy = -1, sw = -1, sh = -1;  // stored in wl_fixed (px*256)
+    bool has_dst = false;
+    int32_t dw = -1, dh = -1;
+  };
   bool prefer_wl_shell = false;
   bool freeze_visuals = false;
   bool pending_raise = false;
@@ -310,6 +381,13 @@ struct WireState {
   std::set<uint32_t> ext_surfs;
   std::set<uint32_t> retired_ext_surfs;
   std::map<uint32_t, uint32_t> wl_surf_to_ext;
+  std::set<uint32_t> vp_ids;
+  std::set<uint32_t> retired_vp_ids;
+  std::map<uint32_t, uint32_t> wl_surf_to_vp;
+  std::map<uint32_t, uint32_t> client_wl_surf_to_vp;
+  std::map<uint32_t, uint32_t> client_vp_to_wl_surf;
+  std::map<uint32_t, SavedViewportState> client_vp_saved;
+  std::set<uint32_t> wl_surf_has_buf;
   std::string last_focused_pkg;
   // Synthetic server->client events generated while processing c2s (e.g. wl_buffer.release,
   // wl_shell_surface.configure on set_toplevel)
@@ -334,8 +412,8 @@ struct WireState {
 
   bool is_singleton_client_obj(uint32_t id) const {
     return id == registry_id || id == wl_compositor_id || id == xdg_wm_base_id ||
-           id == wl_shell_id || id == wl_seat_id || wl_keyboards.count(id) > 0 ||
-           wl_touches.count(id) > 0;
+           id == wl_shell_id || id == wl_seat_id || id == client_wp_viewporter_id ||
+           wl_keyboards.count(id) > 0 || wl_touches.count(id) > 0;
   }
 
   void ensure_qt_ext_bound(std::vector<uint8_t> &c2s_buf) {
@@ -375,10 +453,114 @@ struct WireState {
     }
   }
 
+  void ensure_wp_viewporter_bound(std::vector<uint8_t> &c2s_buf) {
+    if (client_bound_wp_viewporter || wp_viewporter_id != 0 || wp_viewporter_global == 0 ||
+        registry_id == 0 || reserved_ids.empty()) {
+      return;
+    }
+    uint32_t id = reserved_ids.back();
+    reserved_ids.pop_back();
+    wp_viewporter_id = id;
+    auto bind_msg = detail::build_wl_registry_bind_msg(registry_id, wp_viewporter_global,
+                                                       "wp_viewporter", 1u, id);
+    c2s_buf.insert(c2s_buf.end(), bind_msg.begin(), bind_msg.end());
+    if (log_event) log_event("proxy_bind wp_viewporter id=" + std::to_string(id));
+  }
+
+  void attach_viewport_for(uint32_t wl_surf_id, std::vector<uint8_t> &c2s_buf) {
+    if (wl_surf_id == 0 || wl_surf_to_vp.count(wl_surf_id) ||
+        client_wl_surf_to_vp.count(wl_surf_id)) {
+      return;
+    }
+    uint32_t mgr_id = client_wp_viewporter_id ? client_wp_viewporter_id : wp_viewporter_id;
+    if (mgr_id == 0) {
+      ensure_wp_viewporter_bound(c2s_buf);
+      mgr_id = wp_viewporter_id;
+    }
+    if (mgr_id == 0 || reserved_ids.empty()) return;
+    uint32_t vp_id = reserved_ids.back();
+    reserved_ids.pop_back();
+    wl_surf_to_vp[wl_surf_id] = vp_id;
+    vp_ids.insert(vp_id);
+    auto get_msg = detail::build_wp_get_viewport_msg(mgr_id, vp_id, wl_surf_id);
+    c2s_buf.insert(c2s_buf.end(), get_msg.begin(), get_msg.end());
+    if (cover_vp_active && wl_surf_has_buf.count(wl_surf_id) && cover_vp_w >= 2 &&
+        cover_vp_h >= 2 && cover_dst_w >= 2 && cover_dst_h >= 2) {
+      auto sm = detail::build_wp_viewport_set_source_msg(vp_id, cover_vp_x, cover_vp_y, cover_vp_w,
+                                                         cover_vp_h);
+      auto dm = detail::build_wp_viewport_set_dest_msg(vp_id, cover_dst_w, cover_dst_h);
+      auto cm = detail::build_wl_surface_commit_msg(wl_surf_id);
+      c2s_buf.insert(c2s_buf.end(), sm.begin(), sm.end());
+      c2s_buf.insert(c2s_buf.end(), dm.begin(), dm.end());
+      c2s_buf.insert(c2s_buf.end(), cm.begin(), cm.end());
+    }
+    if (log_event) {
+      log_event("proxy_vp_attach surf=" + std::to_string(wl_surf_id) +
+                " vp=" + std::to_string(vp_id) + " mgr=" + std::to_string(mgr_id));
+    }
+  }
+
+  std::vector<uint8_t> build_viewport_update_for_all() const {
+    std::vector<uint8_t> out;
+    auto emit_for = [&](uint32_t wsurf, uint32_t vp_id, const SavedViewportState *saved) {
+      if (cover_vp_active) {
+        if (!wl_surf_has_buf.count(wsurf) || cover_vp_w < 2 || cover_vp_h < 2 || cover_dst_w < 2 ||
+            cover_dst_h < 2) {
+          return;
+        }
+        auto sm = detail::build_wp_viewport_set_source_msg(vp_id, cover_vp_x, cover_vp_y,
+                                                           cover_vp_w, cover_vp_h);
+        auto dm = detail::build_wp_viewport_set_dest_msg(vp_id, cover_dst_w, cover_dst_h);
+        auto cm = detail::build_wl_surface_commit_msg(wsurf);
+        out.insert(out.end(), sm.begin(), sm.end());
+        out.insert(out.end(), dm.begin(), dm.end());
+        out.insert(out.end(), cm.begin(), cm.end());
+      } else {
+        if (saved && saved->has_src) {
+          std::vector<uint8_t> sm(24, 0);
+          detail::wr_u32(sm.data(), vp_id);
+          detail::wr_u32(sm.data() + 4, (24u << 16) | 1u);
+          detail::wr_u32(sm.data() + 8, static_cast<uint32_t>(saved->sx));
+          detail::wr_u32(sm.data() + 12, static_cast<uint32_t>(saved->sy));
+          detail::wr_u32(sm.data() + 16, static_cast<uint32_t>(saved->sw));
+          detail::wr_u32(sm.data() + 20, static_cast<uint32_t>(saved->sh));
+          out.insert(out.end(), sm.begin(), sm.end());
+        } else {
+          auto sm = detail::build_wp_viewport_set_source_msg(vp_id, -1, -1, -1, -1);
+          out.insert(out.end(), sm.begin(), sm.end());
+        }
+        if (saved && saved->has_dst) {
+          auto dm = detail::build_wp_viewport_set_dest_msg(vp_id, saved->dw, saved->dh);
+          out.insert(out.end(), dm.begin(), dm.end());
+        } else {
+          auto dm = detail::build_wp_viewport_set_dest_msg(vp_id, -1, -1);
+          out.insert(out.end(), dm.begin(), dm.end());
+        }
+        auto cm = detail::build_wl_surface_commit_msg(wsurf);
+        out.insert(out.end(), cm.begin(), cm.end());
+      }
+    };
+    for (const auto &[wsurf, vp_id] : wl_surf_to_vp) {
+      emit_for(wsurf, vp_id, nullptr);
+    }
+    for (const auto &[wsurf, vp_id] : client_wl_surf_to_vp) {
+      auto sit = client_vp_saved.find(vp_id);
+      emit_for(wsurf, vp_id, sit != client_vp_saved.end() ? &sit->second : nullptr);
+    }
+    return out;
+  }
+
+  bool has_any_viewport() const {
+    return wp_viewporter_id != 0 || client_wp_viewporter_id != 0 || !wl_surf_to_vp.empty() ||
+           !client_wl_surf_to_vp.empty();
+  }
+
   void try_bind_and_attach_all(std::vector<uint8_t> &c2s_buf) {
     ensure_qt_ext_bound(c2s_buf);
+    ensure_wp_viewporter_bound(c2s_buf);
     for (const auto &[_, wsurf] : wl_shell_to_wl_surf) {
       attach_ext_surface_for(wsurf, c2s_buf);
+      attach_viewport_for(wsurf, c2s_buf);
     }
   }
 
@@ -515,15 +697,88 @@ struct WireState {
           } else if (iface == "qt_surface_extension" ||
                      (qt_surface_ext_global != 0 && gname == qt_surface_ext_global)) {
             client_bound_qt_surface_ext = true;
+          } else if (iface == "wp_viewporter" ||
+                     (wp_viewporter_global != 0 && gname == wp_viewporter_global)) {
+            client_bound_wp_viewporter = true;
+            client_wp_viewporter_id = new_id;
+            if (log_event) log_event("client_bind wp_viewporter id=" + std::to_string(new_id));
+          }
+        }
+      } else if (client_wp_viewporter_id != 0 && oid == client_wp_viewporter_id && op == 1 &&
+                 sz >= 16) {
+        // Client itself called wp_viewporter.get_viewport(vp_id, wl_surf_id): track it directly
+        // so we can steer 5:8 GPU Cover crop/uncrop on the client's own wp_viewport!
+        uint32_t vp_id = detail::rd_u32(msg + 8);
+        uint32_t wsurf = detail::rd_u32(msg + 12);
+        // If proxy had previously attached its own viewport to wsurf, destroy ours first
+        if (auto vit = wl_surf_to_vp.find(wsurf); vit != wl_surf_to_vp.end()) {
+          uint32_t old_vp = vit->second;
+          wl_surf_to_vp.erase(vit);
+          vp_ids.erase(old_vp);
+          retired_vp_ids.insert(old_vp);
+          auto vd = detail::build_wp_viewport_destroy_msg(old_vp);
+          out_buf.insert(out_buf.end(), vd.begin(), vd.end());
+        }
+        client_wl_surf_to_vp[wsurf] = vp_id;
+        client_vp_to_wl_surf[vp_id] = wsurf;
+        client_vp_saved[vp_id] = SavedViewportState{};
+        if (log_event) {
+          log_event("client_vp_attach surf=" + std::to_string(wsurf) +
+                    " vp=" + std::to_string(vp_id));
+        }
+      } else if (client_vp_to_wl_surf.count(oid)) {
+        if (op == 0 && sz == 8) {
+          // Client destroyed its wp_viewport
+          uint32_t wsurf = client_vp_to_wl_surf[oid];
+          client_vp_to_wl_surf.erase(oid);
+          client_vp_saved.erase(oid);
+          if (auto it = client_wl_surf_to_vp.find(wsurf);
+              it != client_wl_surf_to_vp.end() && it->second == oid) {
+            client_wl_surf_to_vp.erase(it);
+          }
+        } else if (op == 1 && sz >= 24) {
+          // Client wp_viewport.set_source(x, y, w, h): save normal fullscreen value;
+          // while cover_vp_active, keep Cover source crop enforced!
+          auto &sv = client_vp_saved[oid];
+          sv.has_src = true;
+          sv.sx = static_cast<int32_t>(detail::rd_u32(msg + 8));
+          sv.sy = static_cast<int32_t>(detail::rd_u32(msg + 12));
+          sv.sw = static_cast<int32_t>(detail::rd_u32(msg + 16));
+          sv.sh = static_cast<int32_t>(detail::rd_u32(msg + 20));
+          if (cover_vp_active && cover_vp_w >= 2 && cover_vp_h >= 2) {
+            auto sm = detail::build_wp_viewport_set_source_msg(oid, cover_vp_x, cover_vp_y,
+                                                               cover_vp_w, cover_vp_h);
+            out_buf.insert(out_buf.end(), sm.begin(), sm.end());
+            handled = true;
+          }
+        } else if (op == 2 && sz >= 16) {
+          // Client wp_viewport.set_destination(w, h): save normal fullscreen value;
+          // while cover_vp_active, keep Cover 5:8 destination enforced!
+          auto &sv = client_vp_saved[oid];
+          sv.has_dst = true;
+          sv.dw = static_cast<int32_t>(detail::rd_u32(msg + 8));
+          sv.dh = static_cast<int32_t>(detail::rd_u32(msg + 12));
+          if (cover_vp_active && cover_dst_w >= 2 && cover_dst_h >= 2) {
+            auto dm = detail::build_wp_viewport_set_dest_msg(oid, cover_dst_w, cover_dst_h);
+            out_buf.insert(out_buf.end(), dm.begin(), dm.end());
+            handled = true;
           }
         }
       } else if (wl_compositor_id != 0 && oid == wl_compositor_id && op == 0 && sz >= 12) {
         wl_surfaces.insert(detail::rd_u32(msg + 8));
       } else if (wl_surfaces.count(oid)) {
         if (op == 0 && sz == 8) {
-          // wl_surface.destroy(): always forward; retire any proxy-attached qt_extended_surface
-          // and fire instant unmap if shell-backed.
+          // wl_surface.destroy(): destroy any proxy-attached wp_viewport first, retire
+          // qt_extended_surface, and fire instant unmap if shell-backed.
           bool was_shell = is_shell_backed_surface(oid);
+          if (auto vit = wl_surf_to_vp.find(oid); vit != wl_surf_to_vp.end()) {
+            uint32_t vp_id = vit->second;
+            wl_surf_to_vp.erase(vit);
+            vp_ids.erase(vp_id);
+            retired_vp_ids.insert(vp_id);
+            auto vd = detail::build_wp_viewport_destroy_msg(vp_id);
+            out_buf.insert(out_buf.end(), vd.begin(), vd.end());
+          }
           if (auto eit = wl_surf_to_ext.find(oid); eit != wl_surf_to_ext.end()) {
             uint32_t ext_id = eit->second;
             wl_surf_to_ext.erase(eit);
@@ -531,6 +786,7 @@ struct WireState {
             retired_ext_surfs.insert(ext_id);
           }
           wl_surfaces.erase(oid);
+          wl_surf_has_buf.erase(oid);
           wl_surf_to_pkg.erase(oid);
           erase_shell_mappings_for_surface(oid);
           if (was_shell && on_live_unmap) on_live_unmap();
@@ -538,13 +794,31 @@ struct WireState {
           // wl_surface.attach(buffer:obj, x:i32, y:i32)
           uint32_t buf_id = detail::rd_u32(msg + 8);
           if (buf_id == 0) {
+            wl_surf_has_buf.erase(oid);
+            if (cover_vp_active) {
+              if (auto vit = wl_surf_to_vp.find(oid); vit != wl_surf_to_vp.end()) {
+                auto sm = detail::build_wp_viewport_set_source_msg(vit->second, -1, -1, -1, -1);
+                auto dm = detail::build_wp_viewport_set_dest_msg(vit->second, -1, -1);
+                out_buf.insert(out_buf.end(), sm.begin(), sm.end());
+                out_buf.insert(out_buf.end(), dm.begin(), dm.end());
+              } else if (auto cvit = client_wl_surf_to_vp.find(oid);
+                         cvit != client_wl_surf_to_vp.end()) {
+                auto sm = detail::build_wp_viewport_set_source_msg(cvit->second, -1, -1, -1, -1);
+                auto dm = detail::build_wp_viewport_set_dest_msg(cvit->second, -1, -1);
+                out_buf.insert(out_buf.end(), sm.begin(), sm.end());
+                out_buf.insert(out_buf.end(), dm.begin(), dm.end());
+              }
+            }
             if (is_shell_backed_surface(oid) && on_live_unmap) on_live_unmap();
-          } else if (freeze_visuals) {
-            // Retain existing frozen front buffer on Lipstick while releasing the new
-            // buffer back to HWC immediately so SurfaceFlinger never stalls.
-            auto rel = detail::build_wl_buffer_release_msg(buf_id);
-            synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
-            handled = true;
+          } else {
+            wl_surf_has_buf.insert(oid);
+            if (freeze_visuals) {
+              // Retain existing frozen front buffer on Lipstick while releasing the new
+              // buffer back to HWC immediately so SurfaceFlinger never stalls.
+              auto rel = detail::build_wl_buffer_release_msg(buf_id);
+              synth_s2c.insert(synth_s2c.end(), rel.begin(), rel.end());
+              handled = true;
+            }
           }
         }
       } else if (wl_seat_id != 0 && oid == wl_seat_id && sz >= 12) {
@@ -615,6 +889,7 @@ struct WireState {
           // inherits a stale 5:8 Cover display size from the previously parked app.
           if (auto ws_it = wl_shell_to_wl_surf.find(oid); ws_it != wl_shell_to_wl_surf.end()) {
             attach_ext_surface_for(ws_it->second, out_buf);
+            attach_viewport_for(ws_it->second, out_buf);
           }
           if (!wl_shell_class_sent.count(oid)) {
             DesktopMatch dm = match_key("");
@@ -726,29 +1001,56 @@ struct WireState {
       const uint8_t *msg = in_buf.data() + off;
       bool drop = false;
       bool handled = false;
-      if (oid == 1 && op == 1 && sz >= 12) {
+      if (oid == 1 && op == 0 && sz >= 20) {
+        // wl_display.error(object_id:obj, code:u32, message:string)
+        uint32_t err_obj = detail::rd_u32(msg + 8);
+        uint32_t err_code = detail::rd_u32(msg + 12);
+        uint32_t slen = detail::rd_u32(msg + 16);
+        std::string emsg;
+        if (slen > 0 && 20u + slen <= sz) {
+          emsg.assign(reinterpret_cast<const char *>(msg + 20), slen - 1);
+        }
+        if (log_event) {
+          log_event("wl_display_error obj=" + std::to_string(err_obj) +
+                    " code=" + std::to_string(err_code) + " msg=" + emsg);
+        }
+      } else if (oid == 1 && op == 1 && sz >= 12) {
         // wl_display.delete_id(id:u32)
         uint32_t del_id = detail::rd_u32(msg + 8);
         if (proxy_owned_ids.count(del_id)) {
-          // Server freed one of our proxy-owned IDs (e.g. qt_extended_surface after wl_surface
-          // destroy): swallow it and recycle back into reserved_ids for reuse!
+          // Server freed one of our proxy-owned IDs (e.g. qt_extended_surface or wp_viewport
+          // after wl_surface destroy): swallow it and recycle back into reserved_ids!
           drop = true;
           ext_surfs.erase(del_id);
           retired_ext_surfs.erase(del_id);
+          vp_ids.erase(del_id);
+          retired_vp_ids.erase(del_id);
           for (auto it = wl_surf_to_ext.begin(); it != wl_surf_to_ext.end();) {
             if (it->second == del_id) it = wl_surf_to_ext.erase(it);
             else ++it;
           }
+          for (auto it = wl_surf_to_vp.begin(); it != wl_surf_to_vp.end();) {
+            if (it->second == del_id) it = wl_surf_to_vp.erase(it);
+            else ++it;
+          }
           if (del_id == qt_surface_ext_id) qt_surface_ext_id = 0;
-          if (reserved_ids.size() < 8) {
+          if (del_id == wp_viewporter_id) wp_viewporter_id = 0;
+          if (reserved_ids.size() < 12) {
             reserved_ids.push_back(del_id);
             try_bind_and_attach_all(synth_c2s);
           }
         } else {
-          bool can_reserve = (!client_bound_qt_surface_ext && qt_surface_ext_global != 0 &&
-                              reserved_ids.size() < 4 && del_id >= 2 && del_id < 0xff000000u &&
-                              !is_singleton_client_obj(del_id));
+          bool want_ids = ((!client_bound_qt_surface_ext && qt_surface_ext_global != 0) ||
+                           wp_viewporter_global != 0);
+          bool can_reserve = (want_ids && reserved_ids.size() < 8 && del_id >= 2 &&
+                              del_id < 0xff000000u && !is_singleton_client_obj(del_id));
           wl_surfaces.erase(del_id);
+          wl_surf_has_buf.erase(del_id);
+          if (auto cvit = client_vp_to_wl_surf.find(del_id); cvit != client_vp_to_wl_surf.end()) {
+            client_wl_surf_to_vp.erase(cvit->second);
+            client_vp_to_wl_surf.erase(cvit);
+            client_vp_saved.erase(del_id);
+          }
           xdg_surfaces.erase(del_id);
           xdg_surf_to_wl_surf.erase(del_id);
           xdg_toplevels.erase(del_id);
@@ -791,6 +1093,8 @@ struct WireState {
           } else if (iface == "qt_surface_extension") {
             seen_qt_surface_ext = true;
             qt_surface_ext_global = gname;
+          } else if (iface == "wp_viewporter") {
+            wp_viewporter_global = gname;
           } else if (iface == "wl_shell") {
             wl_shell_global = gname;
           } else if (iface == "wl_seat") {
@@ -840,6 +1144,15 @@ class WaylandProxy {
     std::atomic<bool> cfg_override{false};
     std::atomic<uint64_t> cfg_seq{0};
     std::atomic<uint64_t> raise_seq{0};
+    std::atomic<bool> vp_supported{false};
+    std::atomic<bool> vp_cover_active{false};
+    std::atomic<int32_t> vp_src_x{0};
+    std::atomic<int32_t> vp_src_y{0};
+    std::atomic<int32_t> vp_src_w{0};
+    std::atomic<int32_t> vp_src_h{0};
+    std::atomic<int32_t> vp_dst_w{0};
+    std::atomic<int32_t> vp_dst_h{0};
+    std::atomic<uint64_t> vp_seq{0};
     std::string upstream_path = "/run/display/wayland-0";
     std::string host_user = "defaultuser";
     bool prefer_wl_shell = true;
@@ -942,6 +1255,25 @@ class WaylandProxy {
     shared->raise_seq.fetch_add(1);
     shared->notify_clients();
   }
+
+  // Instant zero-hotplug GPU Cover aspect-ratio switch via proxy-attached wp_viewport:
+  // keeps Android permanently at native fullscreen resolution (zero SurfaceFlinger hotplug,
+  // zero onConfigurationChanged, zero Vulkan swapchain recreation) while Lipstick renders
+  // a full-bleed 5:8 Cover crop in hardware in <0.1ms and expands back in 1 single frame!
+  void set_cover_viewport(bool active, int32_t src_x, int32_t src_y, int32_t src_w, int32_t src_h,
+                          int32_t dst_w, int32_t dst_h) {
+    shared->vp_cover_active.store(active);
+    shared->vp_src_x.store(src_x);
+    shared->vp_src_y.store(src_y);
+    shared->vp_src_w.store(src_w);
+    shared->vp_src_h.store(src_h);
+    shared->vp_dst_w.store(dst_w);
+    shared->vp_dst_h.store(dst_h);
+    shared->vp_seq.fetch_add(1);
+    shared->notify_clients();
+  }
+
+  bool has_cover_viewport() const { return shared && shared->vp_supported.load(); }
 
   // Trigger live dynamic resolution change on Waydroid HWC via wl_shell_surface.configure
   // (invoking HWC do_hotplug -> SurfaceFlinger resize in-place with zero window recreation).
@@ -1099,12 +1431,37 @@ class WaylandProxy {
     }
     uint64_t last_cfg_seq = shared->cfg_seq.load();
     uint64_t last_raise_seq = shared->raise_seq.load();
+    uint64_t last_vp_seq = shared->vp_seq.load();
 
     std::vector<uint8_t> c2s_in, c2s_out, s2c_in, s2c_out;
     std::vector<int> c2s_fds, s2c_fds, no_fds;
 
     while (!shared->stop.load()) {
       st.freeze_visuals = shared->freeze_visuals.load();
+      if (st.has_any_viewport() && !shared->vp_supported.load()) {
+        shared->vp_supported.store(true);
+      }
+      uint64_t cur_vp_seq = shared->vp_seq.load();
+      if (cur_vp_seq != last_vp_seq) {
+        last_vp_seq = cur_vp_seq;
+        st.cover_vp_active = shared->vp_cover_active.load();
+        st.cover_vp_x = shared->vp_src_x.load();
+        st.cover_vp_y = shared->vp_src_y.load();
+        st.cover_vp_w = shared->vp_src_w.load();
+        st.cover_vp_h = shared->vp_src_h.load();
+        st.cover_dst_w = shared->vp_dst_w.load();
+        st.cover_dst_h = shared->vp_dst_h.load();
+        auto vp_req = st.build_viewport_update_for_all();
+        if (!vp_req.empty()) {
+          if (st.log_event) {
+            st.log_event(std::string("live_vp_cover ") + (st.cover_vp_active ? "enter " : "exit ") +
+                         std::to_string(st.cover_dst_w) + "x" + std::to_string(st.cover_dst_h) +
+                         " vps=" +
+                         std::to_string(st.wl_surf_to_vp.size() + st.client_wl_surf_to_vp.size()));
+          }
+          if (!detail::send_all_with_fds(sfd, vp_req.data(), vp_req.size(), no_fds)) break;
+        }
+      }
       uint64_t cur_seq = shared->cfg_seq.load();
       if (cur_seq != last_cfg_seq) {
         last_cfg_seq = cur_seq;

@@ -742,6 +742,7 @@ int cmd_api(const std::vector<std::string> &args) {
     }
     pol.global_mode = mode;
     if (mode == "manual") pol.manual_api = api;
+    pol.per_app.clear();
     if (!policy::save_api_policy(pol, ppath)) return 1;
     Json snap = policy::build_policy_snapshot_json(kc, pol, slots);
     std::cout << (as_json ? snap.dump(2) : snap.dump()) << "\n";
@@ -771,8 +772,16 @@ int cmd_api(const std::vector<std::string> &args) {
       if (err) g_error_free(err);
       g_object_unref(bus);
     }
-    if (ov == "auto") pol.per_app.erase(pkg);
-    else pol.per_app[pkg] = std::atoi(ov.c_str());
+    int eff = policy::resolve_global_api(pol, slots);
+    if (ov != "auto" && std::atoi(ov.c_str()) != eff) {
+      Json out = {{"ok", false},
+                  {"single_slot_only", true},
+                  {"effective_global_api", eff},
+                  {"detail", "Single-active-slot mode: switch global API via 'saildroidctl api set <api>'"}};
+      std::cout << (as_json ? out.dump(2) : out.dump()) << "\n";
+      return 1;
+    }
+    pol.per_app.clear();
     if (!policy::save_api_policy(pol, ppath)) return 1;
     Json snap = policy::build_policy_snapshot_json(kc, pol, slots);
     std::cout << (as_json ? snap.dump(2) : snap.dump()) << "\n";

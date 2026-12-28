@@ -13,7 +13,13 @@ int main() {
   auto b_act = compute_container_budget(h12, 2200, false, auto_cfg);
   assert(b_act.android_factor == "NORMAL");
   assert(b_act.high_mb >= 4000 && b_act.max_mb > b_act.high_mb);
-  assert(b_act.reclaim_mb == 0);
+  assert(b_act.reclaim_mb == 0 && !b_act.kill_cached);
+
+  // High container RSS in healthy foreground proactively sweeps empty CEM zombies
+  // without ratcheting memory.high or forcing kernel reclaim stalls.
+  auto b_heavy = compute_container_budget(h12, 4200, false, auto_cfg);
+  assert(b_heavy.android_factor == "NORMAL");
+  assert(b_heavy.high_mb >= 4700 && b_heavy.reclaim_mb == 0 && b_heavy.kill_cached);
 
   auto b_idle = compute_container_budget(h12, 3200, true, auto_cfg);
   assert(b_idle.high_mb < b_act.high_mb);

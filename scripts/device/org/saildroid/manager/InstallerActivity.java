@@ -733,9 +733,8 @@ public final class InstallerActivity extends Activity {
                                          ContainerBridge.ContainerAppsSnapshot cApps) {
         String pkg = app.optString("package", "");
         int effGlobal = apiPolicy != null ? apiPolicy.optInt("effective_global_api", 28) : 28;
-        JSONObject perApp = apiPolicy != null ? apiPolicy.optJSONObject("per_app") : null;
-        boolean pinned = perApp != null && perApp.has(pkg);
-        int effApi = pinned ? perApp.optInt(pkg, effGlobal) : effGlobal;
+        boolean pinned = false;
+        int effApi = effGlobal;
         boolean hasLauncher = !app.isNull("launchActivity") && !app.optString("launchActivity", "").isEmpty();
 
         boolean aotReady = (effApi == 28) && CompatStatusProbe.isAppAotReady(app);
@@ -766,8 +765,8 @@ public final class InstallerActivity extends Activity {
                 runFg = ManagerTheme.NEUTRAL_FG;
             }
         }
-        // Check API 28 process state as well (for API 28 apps or auto-fallback apps)
-        if (!isRunning) {
+        // Only query API 28 host process state when API 28 is the active single engine.
+        if (effApi == 28 && !isRunning) {
             try {
                 String raw = NativeHost.state(pkg);
                 if (raw != null && !raw.isEmpty()) {
@@ -1292,8 +1291,6 @@ public final class InstallerActivity extends Activity {
         final List<String> itemLabels = new ArrayList<String>();
         final List<String> itemKeys = new ArrayList<String>();
 
-        itemLabels.add("切换运行引擎 (Android 13 / Android 9)");
-        itemKeys.add("engine");
         itemLabels.add("强制停止运行");
         itemKeys.add("stop");
         itemLabels.add("清理应用缓存");
@@ -1325,8 +1322,7 @@ public final class InstallerActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         String key = itemKeys.get(which);
-                        if ("engine".equals(key)) showAppApiSelectorDialog(pkg, label);
-                        else if ("stop".equals(key)) forceStopApp(pkg, label, effApi);
+                        if ("stop".equals(key)) forceStopApp(pkg, label, effApi);
                         else if ("cache".equals(key)) clearAppCache(app, label, effApi);
                         else if ("logs".equals(key)) showAppDiagnosticLogs(app, label, effApi);
                         else if ("aot".equals(key)) compileSingleAppAot(pkg, label);
@@ -1343,63 +1339,6 @@ public final class InstallerActivity extends Activity {
                         } else if ("perms".equals(key)) openPermissionsSubpage(app, effApi);
                         else if ("keepalive".equals(key)) toggleAppKeepAlive(pkg, label, effApi, !isKeepAlive);
                         else if ("uninstall".equals(key)) confirmUninstall(pkg, label);
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private void showAppApiSelectorDialog(final String pkg, final String label) {
-        JSONObject pol = (cachedData != null && cachedData.report != null) ? cachedData.report.apiPolicy : null;
-        int effGlobal = pol != null ? pol.optInt("effective_global_api", 33) : 33;
-        JSONObject perApp = pol != null ? pol.optJSONObject("per_app") : null;
-        int currentOverride = (perApp != null && perApp.has(pkg)) ? perApp.optInt(pkg, 0) : 0;
-
-        final List<String> opts = new ArrayList<String>();
-        final List<String> vals = new ArrayList<String>();
-        opts.add((currentOverride == 0 ? "● " : "") + "跟随全局默认 (当前 API " + effGlobal + ")");
-        vals.add("auto");
-        if (isSlotInstalled(pol, 33)) {
-            opts.add((currentOverride == 33 ? "● " : "") + "Android 13 原生容器 (API 33 · 推荐)");
-            vals.add("33");
-        }
-        opts.add((currentOverride == 28 ? "● " : "") + "Android 9 轻量引擎 (API 28 · 零常驻)");
-        vals.add("28");
-        if (isSlotInstalled(pol, 35)) {
-            opts.add((currentOverride == 35 ? "● " : "") + "Android 15 原生容器 (API 35)");
-            vals.add("35");
-        }
-
-        dismissActiveDialog();
-        activeDialog = new AlertDialog.Builder(this)
-                .setTitle(label + " · 运行引擎")
-                .setItems(opts.toArray(new String[0]), new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, final int which) {
-                        final String chosen = vals.get(which);
-                        bgExecutor.execute(new Runnable() {
-                            @Override
-                            public void run() {
-                                final String raw = NativeHost.setAppApiOverrideSafe(pkg, chosen);
-                                postSafe(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        boolean ok = false;
-                                        String msg = "切换失败";
-                                        if (raw != null && !raw.isEmpty()) {
-                                            try {
-                                                JSONObject res = new JSONObject(raw);
-                                                ok = res.optBoolean("ok", false);
-                                                msg = res.optString("detail", ok ? "已切换" : "切换失败");
-                                            } catch (Throwable ignored) {
-                                            }
-                                        }
-                                        Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_LONG).show();
-                                        if (ok) requestDashboardRefresh(false);
-                                    }
-                                });
-                            }
-                        });
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -1820,12 +1759,16 @@ public final class InstallerActivity extends Activity {
         List<JSONObject> apps = cachedData != null ? cachedData.apps : Collections.<JSONObject>emptyList();
 
         renderMultiApiEngineCard(body, report);
-        renderContainerMemoryCard(body, report);
-        renderContainerPowerCard(body, report);
+        if (report == null || report.containerPrimary) {
+            renderContainerMemoryCard(body, report);
+            renderContainerPowerCard(body, report);
+        }
         if (cApps != null && cApps.running && cApps.activeTaskCount() > 0) {
             renderActiveContainerTasksCard(body, apps, cApps);
         }
-        renderApi28MaintenanceCard(body, apps, report);
+        if (report != null && !report.containerPrimary) {
+            renderApi28MaintenanceCard(body, apps, report);
+        }
     }
 
     private void renderMultiApiEngineCard(LinearLayout body, CompatStatusProbe.Report report) {
@@ -1835,46 +1778,48 @@ public final class InstallerActivity extends Activity {
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.addView(ManagerTheme.label(this, "运行时引擎与槽位调度", 16f, ManagerTheme.ON_SURFACE, true),
+        head.addView(ManagerTheme.label(this, "运行引擎版本（单选互斥）", 16f, ManagerTheme.ON_SURFACE, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         int effGlobal = pol != null ? pol.optInt("effective_global_api", 28) : 28;
         int recApi = pol != null ? pol.optInt("recommended_api", 28) : 28;
-        String globalMode = pol != null ? pol.optString("global_mode", "auto") : "auto";
-        head.addView(ManagerTheme.semanticPill(this, "生效 API " + effGlobal, CompatStatusProbe.LEVEL_OK));
+        head.addView(ManagerTheme.semanticPill(this, "当前 API " + effGlobal, CompatStatusProbe.LEVEL_OK));
         card.addView(head);
 
-        String kernelInfo = "优先使用 Android 13 原生容器，不兼容旧 APK 自动回退至 API 28";
+        String kernelInfo = "同一时间仅启用一个 API 引擎，切换时自动停止旧引擎并释放内存";
         if (pol != null && pol.optJSONObject("kernel") != null) {
             JSONObject k = pol.optJSONObject("kernel");
             kernelInfo = "内核 " + k.optString("release", "Linux")
-                    + " · binderfs:" + (k.optBoolean("binderfs", false) ? "就绪" : "无")
-                    + " · Cgroup v2:" + (k.optBoolean("cgroup_v2", false) ? "就绪" : "无")
-                    + " · 推荐 API " + recApi;
+                    + " · 推荐 API " + recApi
+                    + " · 单引擎互斥运行（切换时自动停止旧引擎）";
         }
         TextView sub = ManagerTheme.label(this, kernelInfo, 12f, ManagerTheme.ON_SURFACE_VARIANT, false);
+        sub.setLineSpacing(dp(2), 1.0f);
         sub.setPadding(0, dp(6), 0, dp(10));
         card.addView(sub);
 
-        // Global policy segmented chips (only show installed/applicable tiers!)
+        // Strict single-select API radio chips (only installed tiers shown; exactly one active).
         HorizontalScrollView modeScroll = new HorizontalScrollView(this);
         modeScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout modeRow = new LinearLayout(this);
         modeRow.setOrientation(LinearLayout.HORIZONTAL);
 
         List<String> labels = new ArrayList<String>();
-        List<String> modes = new ArrayList<String>();
         List<Integer> apis = new ArrayList<Integer>();
-        labels.add("自动匹配 (推荐)"); modes.add("auto"); apis.add(recApi);
-        if (isSlotInstalled(pol, 33)) { labels.add("Android 13"); modes.add("manual"); apis.add(33); }
-        labels.add("Android 9 (轻量)"); modes.add("manual"); apis.add(28);
-        if (isSlotInstalled(pol, 35)) { labels.add("Android 15"); modes.add("manual"); apis.add(35); }
+        if (isSlotInstalled(pol, 33)) {
+            labels.add(recApi == 33 ? "Android 13 (推荐)" : "Android 13");
+            apis.add(33);
+        }
+        if (isSlotInstalled(pol, 35)) {
+            labels.add(recApi == 35 ? "Android 15 (推荐)" : "Android 15");
+            apis.add(35);
+        }
+        labels.add(recApi == 28 ? "Android 9 (轻量 · 推荐)" : "Android 9 (轻量)");
+        apis.add(28);
 
         for (int i = 0; i < labels.size(); i++) {
-            final String targetMode = modes.get(i);
             final int targetApi = apis.get(i);
-            boolean selected = ("auto".equals(targetMode) && "auto".equals(globalMode))
-                    || ("manual".equals(targetMode) && "manual".equals(globalMode) && effGlobal == targetApi);
-            TextView chip = ManagerTheme.label(this, labels.get(i), 12.5f,
+            boolean selected = (effGlobal == targetApi);
+            TextView chip = ManagerTheme.label(this, (selected ? "● " : "") + labels.get(i), 12.5f,
                     selected ? ManagerTheme.ON_PRIMARY : ManagerTheme.PRIMARY, true);
             chip.setBackground(ManagerTheme.stateBg(this,
                     selected ? ManagerTheme.PRIMARY : ManagerTheme.SECONDARY_CONTAINER,
@@ -1884,7 +1829,11 @@ public final class InstallerActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (i > 0) clp.leftMargin = dp(8);
             chip.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { applyGlobalApiPolicy(targetMode, targetApi); }
+                @Override public void onClick(View v) {
+                    if (effGlobal != targetApi) {
+                        applyGlobalApiPolicy("manual", targetApi);
+                    }
+                }
             });
             modeRow.addView(chip, clp);
         }
@@ -1909,6 +1858,7 @@ public final class InstallerActivity extends Activity {
                 final boolean eligible = s.optBoolean("kernel_eligible", false);
                 final boolean installed = s.optBoolean("installed", false);
                 final boolean running = s.optBoolean("running", false);
+                final boolean isSelected = (sApi == effGlobal);
                 // Skip uninstalled experimental slots (e.g. API 35 when not installed) to keep UI crisp
                 if (sApi == 35 && !installed) continue;
 
@@ -1926,14 +1876,28 @@ public final class InstallerActivity extends Activity {
                 String detailLine;
                 if (!eligible) detailLine = "不可用: " + s.optString("block_reason", "内核不满足条件");
                 else if (!installed) detailLine = "尚未安装 saildroid-slot-" + slotId + " 槽位包";
-                else if (sApi == 28) detailLine = "按需启动 · 后台零常驻 · 自动兜底不兼容 APK";
-                else detailLine = running
-                        ? "容器运行中 · 支持 5:8 实时封面与多应用切换"
-                        : "容器已就绪 · 点击桌面应用或右侧按钮秒级唤醒";
+                else if (sApi == 28) detailLine = isSelected
+                        ? "当前启用 · 按需启动且后台零常驻"
+                        : "未启用 · 切换至此引擎将自动停止高版本容器";
+                else detailLine = isSelected
+                        ? (running ? "当前启用 · 容器运行中，支持实时 5:8 封面"
+                                   : "当前启用 · 点击桌面应用或右侧按钮秒级唤醒")
+                        : "未启用 · 切换至此引擎将自动停止其他槽位";
                 infoCol.addView(ManagerTheme.label(this, detailLine, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false));
                 row.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-                if (sApi != 28 && eligible && installed) {
+                if (!eligible || !installed) {
+                    row.addView(ManagerTheme.semanticPill(this, !eligible ? "受限" : "未安装",
+                            !eligible ? CompatStatusProbe.LEVEL_ERR : CompatStatusProbe.LEVEL_WARN));
+                } else if (!isSelected) {
+                    TextView swChip = ManagerTheme.label(this, "切换启用", 12f, ManagerTheme.PRIMARY, true);
+                    swChip.setBackground(ManagerTheme.stateBg(this, ManagerTheme.SECONDARY_CONTAINER, ManagerTheme.SECONDARY_PRESSED, 12, 0, 0));
+                    swChip.setPadding(dp(11), dp(6), dp(11), dp(6));
+                    swChip.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) { applyGlobalApiPolicy("manual", sApi); }
+                    });
+                    row.addView(swChip);
+                } else if (sApi != 28) {
                     if (running) {
                         TextView stopChip = ManagerTheme.label(this, "停止", 12f, ManagerTheme.ERR_FG, true);
                         stopChip.setBackground(ManagerTheme.stateBg(this, ManagerTheme.ERR_BG, ManagerTheme.PRESS_LIGHT, 12, 0, 0));
@@ -1952,9 +1916,7 @@ public final class InstallerActivity extends Activity {
                         row.addView(startChip);
                     }
                 } else {
-                    int lvl = !eligible ? CompatStatusProbe.LEVEL_ERR
-                            : (installed ? CompatStatusProbe.LEVEL_OK : CompatStatusProbe.LEVEL_WARN);
-                    row.addView(ManagerTheme.semanticPill(this, !eligible ? "受限" : (installed ? "就绪" : "未安装"), lvl));
+                    row.addView(ManagerTheme.semanticPill(this, "已启用", CompatStatusProbe.LEVEL_OK));
                 }
                 card.addView(row);
             }

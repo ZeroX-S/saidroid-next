@@ -225,11 +225,17 @@ inline ContainerMemoryBudget compute_container_budget(const SdMemInfo &host,
     } else {
       // Healthy foreground: prevent memory.high from ever ratcheting down onto
       // container_cur_mb (which would trigger synchronous kernel throttle stalls
-      // and ZRAM thrashing). Guarantee comfortable headroom above current RSS.
+      // and ZRAM thrashing). Guarantee comfortable headroom above current RSS,
+      // while proactively sweeping empty cached (CEM) zombie processes once
+      // container RSS crosses 55% of active_soft_cap.
       int64_t healthy_min = std::min<int64_t>(active_soft_cap, std::max(active_floor, container_cur_mb + 512));
       b.high_mb = std::clamp<int64_t>(std::max(healthy_min, std::min(active_soft_cap, dynamic_headroom)),
                                       healthy_min, hard_cap);
       b.android_factor = "NORMAL";
+      int64_t cem_sweep_mb = std::max<int64_t>(2048, (active_soft_cap * 55) / 100);
+      if (container_cur_mb >= cem_sweep_mb) {
+        b.kill_cached = true;
+      }
     }
   }
   return b;
@@ -512,6 +518,7 @@ class ContainerMemoryController {
   void run_loop() {
     int idle_ticks = 0;
     int reclaim_cooldown = 0;
+    auto started_at = std::chrono::steady_clock::now();
     while (!stop.load()) {
       {
         std::unique_lock<std::mutex> lk(mu);
@@ -529,13 +536,16 @@ class ContainerMemoryController {
       if (frozen.load()) continue;
       if (wake_active.exchange(false)) idle_ticks = 0;
 
+      auto uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now() - started_at)
+                            .count();
       int open_w = query_open_windows ? query_open_windows() : 1;
       int idle_sec_cfg = 20;
       {
         std::lock_guard<std::mutex> lk(mu);
         idle_sec_cfg = cfg.idle_reclaim_sec;
       }
-      if (open_w == 0) {
+      if (open_w == 0 && uptime_sec >= 45) {
         idle_ticks += 3;
       } else {
         idle_ticks = 0;
@@ -559,14 +569,16 @@ class ContainerMemoryController {
           want_factor = last_budget.android_factor;
           last_applied_factor = want_factor;
         }
-        // Only run `am kill-all` on entering idle or when actively reclaiming under
-        // memory pressure, gated by reclaim_cooldown so an idle container below budget
-        // never forks `am kill-all` in a tight 3-second loop.
-        bool trigger_kill = last_budget.kill_cached &&
-                            ((now_idle && !was_idle) ||
-                             (do_reclaim && (last_budget.reclaim_mb > 0 || !now_idle)));
+        // Run `am kill-all` (reaps empty cached CEM processes only; never kills active
+        // foreground apps) on idle entry, high swap buildup, or budget pressure,
+        // rate-limited by reclaim_cooldown to avoid tight fork loops.
+        bool high_swap_sweep = (!now_idle && do_reclaim && last_swap_mb >= 256);
+        bool trigger_kill = (last_budget.kill_cached &&
+                             ((now_idle && !was_idle) ||
+                              (do_reclaim && (last_budget.reclaim_mb > 0 || !now_idle)))) ||
+                            high_swap_sweep;
         if (trigger_kill || (do_reclaim && last_budget.reclaim_mb > 0)) {
-          reclaim_cooldown = now_idle ? 60 : 15;
+          reclaim_cooldown = now_idle ? 60 : (last_budget.reclaim_mb > 0 ? 15 : 45);
         }
         want_kill_cached = trigger_kill;
         exec_copy = guest_exec;

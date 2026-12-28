@@ -347,11 +347,6 @@ final class InstallAot {
             String raw = NativeHost.apiPolicySafe();
             if (raw == null || raw.isEmpty()) return fallbackApi;
             JSONObject pol = new JSONObject(raw);
-            JSONObject perApp = pol.optJSONObject("per_app");
-            if (perApp != null && perApp.has(packageName)) {
-                int ov = perApp.optInt(packageName, fallbackApi);
-                if (ov == 28 || ov == 33 || ov == 35) return ov;
-            }
             int eff = pol.optInt("effective_global_api", fallbackApi);
             return (eff == 28 || eff == 33 || eff == 35) ? eff : fallbackApi;
         } catch (Throwable ignored) {

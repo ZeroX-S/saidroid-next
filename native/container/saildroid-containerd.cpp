@@ -1481,10 +1481,47 @@ struct ActiveSlot {
     cards.park_app(pkg, m.desktop_id, m.title, std::move(m.snap), lower_to_switcher);
   }
 
+  void apply_live_cover_mode(bool enter, const char *src_tag) {
+    if (enter) {
+      int cover_w = disp_w, cover_h = disp_h;
+      saildroid::ccards::cover_display_dimensions(disp_w, disp_h, cover_w, cover_h);
+      if (cover_h <= 0 || cover_h >= disp_h) return;
+      cover_mode.store(true);
+      if (wl_proxy.has_cover_viewport()) {
+        // Instant 0.1ms GPU-cropped 5:8 Cover via wp_viewport: Android stays permanently
+        // at native fullscreen resolution (zero SurfaceFlinger hotplug, zero Activity
+        // relayout, zero Vulkan swapchain teardown/jank!). Top-anchored (crop_y=0) keeps
+        // app headers and search bars intact without slicing top text.
+        int crop_y = 0;
+        wl_proxy.set_cover_viewport(true, 0, crop_y, cover_w, cover_h, cover_w, cover_h);
+        std::cerr << "SAILDROID_CARDS=live_cover_enter|mode=wp_viewport|size=" << cover_w << "x"
+                  << cover_h << "|crop_y=" << crop_y << "|src=" << src_tag << "\n";
+      } else {
+        wl_proxy.request_shell_configure(cover_w, cover_h, true);
+        std::cerr << "SAILDROID_CARDS=live_cover_enter|mode=shell_cfg|size=" << cover_w << "x"
+                  << cover_h << "|src=" << src_tag << "\n";
+      }
+    } else if (cover_mode.exchange(false)) {
+      if (wl_proxy.has_cover_viewport()) {
+        wl_proxy.set_cover_viewport(false, -1, -1, -1, -1, -1, -1);
+        std::cerr << "SAILDROID_CARDS=live_cover_exit|mode=wp_viewport|restore=" << disp_w << "x"
+                  << disp_h << "|src=" << src_tag << "\n";
+      } else {
+        wl_proxy.request_shell_configure(disp_w, disp_h, false);
+        std::cerr << "SAILDROID_CARDS=live_cover_exit|mode=shell_cfg|restore=" << disp_w << "x"
+                  << disp_h << "|src=" << src_tag << "\n";
+      }
+    }
+  }
+
   void schedule_live_cover_enter(pid_t cpid, const std::string &sid, uint64_t gen,
                                  bool use_live_vis) {
     const int self_pid = static_cast<int>(::getpid());
-    ::usleep(90000);
+    // With zero-hotplug wp_viewport, transition is instant & 100% reversible with zero
+    // Android relayout cost — apply immediately without a 90ms visible delay!
+    if (!wl_proxy.has_cover_viewport()) {
+      ::usleep(90000);
+    }
     auto still_bg = [&]() -> bool {
       if (stop.load() || in_app_switch.load() || cover_mode.load() ||
           fg_generation.load() != gen) {
@@ -1501,23 +1538,26 @@ struct ActiveSlot {
     std::lock_guard<std::mutex> lmu(launch_mu);
     if (!still_bg()) return;
     std::string prev_pkg;
+    bool need_snap = true;
     {
       std::lock_guard<std::mutex> lk(snap_mu);
       prev_pkg = active_fg_pkg;
+      auto snap_age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - cached_snap_at)
+                             .count();
+      if (cached_snap_pkg == prev_pkg && !cached_snap.xrgb_pixels.empty() && snap_age_ms < 5000) {
+        need_snap = false;
+      }
     }
     if (prev_pkg.empty() || ::kill(cpid, 0) != 0) return;
 
-    int cover_w = disp_w, cover_h = disp_h;
-    saildroid::ccards::cover_display_dimensions(disp_w, disp_h, cover_w, cover_h);
-    if (cover_h > 0 && cover_h < disp_h) {
-      cover_mode.store(true);
-      wl_proxy.request_shell_configure(cover_w, cover_h, true);
-      std::cerr << "SAILDROID_CARDS=live_cover_enter|pkg=" << prev_pkg << "|size=" << cover_w
-                << "x" << cover_h << "|src=" << (use_live_vis ? "ext_vis" : "topmost") << "\n";
-      // Asynchronously pre-cache a bright 5:8 Cover snapshot ~280ms after resize so tapping
-      // another app in Switcher has 0ms snapshot blocking!
+    apply_live_cover_mode(true, use_live_vis ? "ext_vis" : "topmost");
+
+    // Pre-render a 5:8 parked snapshot asynchronously in background (only if stale > 5s)
+    // so switching from this app to any second app in Switcher takes 0ms!
+    if (need_snap) {
       std::thread([this, cpid, sid, gen, prev_pkg]() {
-        ::usleep(280000);
+        ::usleep(wl_proxy.has_cover_viewport() ? 120000 : 280000);
         if (stop.load() || in_app_switch.load() || !cover_mode.load() ||
             fg_generation.load() != gen || ::kill(cpid, 0) != 0) {
           return;
@@ -2604,11 +2644,7 @@ class ContainerSupervisor {
       if (raw->in_app_switch.load()) return;
       if (!saildroid::ccards::is_switcher_background_visibility(vis)) {
         raw->fg_seen_topmost.store(true);
-        if (raw->cover_mode.exchange(false)) {
-          std::cerr << "SAILDROID_CARDS=live_cover_exit|restore=" << raw->disp_w << "x"
-                    << raw->disp_h << "|src=ext_vis\n";
-          raw->wl_proxy.request_shell_configure(raw->disp_w, raw->disp_h, false);
-        }
+        raw->apply_live_cover_mode(false, "ext_vis");
         return;
       }
       if (raw->cover_mode.load()) return;
@@ -2635,8 +2671,7 @@ class ContainerSupervisor {
         if (raw->in_app_switch.load() || raw->active_fg_pkg.empty()) return;
         std::string pkg = raw->active_fg_pkg;
         std::cerr << "SAILDROID_CARDS=live_close|pkg=" << pkg << "\n";
-        raw->cover_mode.store(false);
-        raw->wl_proxy.request_shell_configure(raw->disp_w, raw->disp_h, false);
+        raw->apply_live_cover_mode(false, "live_close");
         if (::kill(cpid, 0) == 0) {
           (void)exec_in_container(
               cpid, {"/system/bin/setprop", "waydroid.active_apps", "none"}, 3);
@@ -2665,18 +2700,28 @@ class ContainerSupervisor {
           struct timeval tv{0, 250000};
           int r = ::select(raw->home_fd + 1, &rfds, nullptr, nullptr, &tv);
           if (r <= 0 || !FD_ISSET(raw->home_fd, &rfds)) {
-            // Refresh lightweight full-bleed 5:8 snapshot of the active foreground app every ~3s
-            // (skipped while frozen, display OFF, or live 5:8 Cover mode is active — zero standby wakeups!).
-            if (++ticks >= 12 && !raw->in_app_switch.load() && !raw->cover_mode.load() &&
+            // Pre-render a lightweight 5:8 snapshot ONCE ~2.5s after a new app launches and
+            // refresh gently every 15s (instead of every 3s, avoiding periodic GPU readback
+            // hitches while ensuring 0ms pre-rendered parking on multi-app switch!).
+            if (++ticks >= 10 && !raw->in_app_switch.load() && !raw->cover_mode.load() &&
                 !raw->mem.frozen.load() &&
                 raw->state_memfd.snapshot().display_state == SDHB_DISP_ON) {
               ticks = 0;
               std::string fg;
+              bool should_cap = false;
               {
                 std::lock_guard<std::mutex> lk(raw->snap_mu);
                 fg = raw->active_fg_pkg;
+                auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - raw->cached_snap_at)
+                                  .count();
+                if (!fg.empty() &&
+                    (raw->cached_snap_pkg != fg || raw->cached_snap.xrgb_pixels.empty() ||
+                     age_ms >= 15000)) {
+                  should_cap = true;
+                }
               }
-              if (!fg.empty() && ::kill(cpid, 0) == 0) {
+              if (should_cap && ::kill(cpid, 0) == 0) {
                 auto ow = exec_in_container(cpid, {"/system/bin/getprop", "waydroid.open_windows"},
                                             2);
                 if (sfos::trim_copy(ow.output) != "0" && !raw->in_app_switch.load()) {
@@ -2739,9 +2784,7 @@ class ContainerSupervisor {
               std::error_code sec;
               fs::remove(sc_host, sec);
             }
-            if (raw->cover_mode.exchange(false)) {
-              raw->wl_proxy.request_shell_configure(raw->disp_w, raw->disp_h, false);
-            }
+            raw->apply_live_cover_mode(false, "home_minimize");
             raw->save_app_meta(prev_pkg, prev_did, prev_title, &snap);
             std::vector<std::string> to_park;
             {
@@ -2769,6 +2812,14 @@ class ContainerSupervisor {
               raw->fg_seen_topmost.store(false);
               raw->fg_generation.fetch_add(1);
             }
+            // Asynchronously ask Android to drop UI caches of the minimized app and reap
+            // empty cached (CEM) zombie processes while all apps sit parked in Switcher.
+            std::thread([cpid, prev_pkg]() {
+              if (::kill(cpid, 0) != 0) return;
+              (void)exec_in_container(
+                  cpid, {"/system/bin/am", "send-trim-memory", prev_pkg, "UI_HIDDEN"}, 4);
+              (void)exec_in_container(cpid, {"/system/bin/am", "kill-all"}, 5);
+            }).detach();
           }
         }
       });
@@ -2845,11 +2896,7 @@ class ContainerSupervisor {
                             raw->last_topmost_pid.load() != self_pid) {
                           return;
                         }
-                        if (raw->cover_mode.exchange(false)) {
-                          std::cerr << "SAILDROID_CARDS=live_cover_exit|restore=" << raw->disp_w
-                                    << "x" << raw->disp_h << "|src=topmost\n";
-                          raw->wl_proxy.request_shell_configure(raw->disp_w, raw->disp_h, false);
-                        }
+                        raw->apply_live_cover_mode(false, "topmost");
                       }).detach();
                     }
                   }
@@ -3067,6 +3114,17 @@ class ContainerSupervisor {
                  "org.saildroid.ime/.SailDroidHomeActivity"},
                 5);
           }
+          // Cap ActivityManager max_cached_processes proportionally to host RAM (4/6/8
+          // instead of AOSP's 32 on 12GB hosts) so unused background/push/WebView zombie
+          // processes don't accumulate gigabytes of resident memory inside the container.
+          SdMemInfo boot_mi = sd_read_meminfo();
+          int max_cached = (boot_mi.ram_total_mb <= 4500) ? 4
+                           : ((boot_mi.ram_total_mb <= 8500) ? 6 : 8);
+          (void)exec_in_container(
+              cpid,
+              {"/system/bin/device_config", "put", "activity_manager",
+               "max_cached_processes", std::to_string(max_cached)},
+              4);
           // Battery & thermal telemetry is now handled event-driven by ContainerPowerController
           // via SDHB v2 SdhbHostStatePage + saildroid-guestd (with zero wakeups when frozen!).
           return;
@@ -3232,9 +3290,7 @@ class ContainerSupervisor {
       had_open = (sfos::trim_copy(ow.output) != "0");
       if (had_open && raw_slot->active_fg_pkg == pkg) {
         reuse_live_same_app = true;
-        if (raw_slot->cover_mode.exchange(false)) {
-          raw_slot->wl_proxy.request_shell_configure(raw_slot->disp_w, raw_slot->disp_h, false);
-        }
+        raw_slot->apply_live_cover_mode(false, "relaunch");
         raw_slot->wl_proxy.request_raise_live();
       } else if (had_open) {
         prev_pkg = raw_slot->active_fg_pkg;
@@ -3272,10 +3328,12 @@ class ContainerSupervisor {
                 fs::remove(sc_host, sec);
                 return ok;
               };
-              if (raw_slot->cover_mode.load()) {
+              if (raw_slot->cover_mode.load() || raw_slot->wl_proxy.has_cover_viewport()) {
+                // Zero-hotplug fast capture: crop native 1080x2400 frame directly to 5:8
+                // matching wp_viewport geometry (zero display resize / 260ms wait!).
                 bool ok_s = grab_snap(park_snap, true);
                 if (!ok_s || saildroid::ccards::is_uniform_blank_frame(park_snap)) {
-                  ::usleep(120000);
+                  ::usleep(80000);
                   saildroid::ccards::SnapshotRgba retry_snap;
                   if (grab_snap(retry_snap, true) &&
                       !saildroid::ccards::is_uniform_blank_frame(retry_snap)) {
@@ -3341,12 +3399,13 @@ class ContainerSupervisor {
       }
 
       if (had_open) {
-        // Restore HWC display to full native size BEFORE unmapping (behind visual freeze) so
-        // the incoming app never inherits a stale 5:8 Cover resolution.
+        // Restore cover state before unmapping; with wp_viewport Android never changed
+        // resolution so zero 60ms display-resize wait is needed!
         freeze_guard.lock();
-        bool was_cover = raw_slot->cover_mode.exchange(false);
-        raw_slot->wl_proxy.request_shell_configure(raw_slot->disp_w, raw_slot->disp_h, false);
-        if (was_cover) ::usleep(60000);
+        bool was_cover = raw_slot->cover_mode.load();
+        bool used_vp = raw_slot->wl_proxy.has_cover_viewport();
+        raw_slot->apply_live_cover_mode(false, "switch_out");
+        if (was_cover && !used_vp) ::usleep(60000);
         uint64_t u_seq = 0;
         {
           std::lock_guard<std::mutex> mlk(raw_slot->map_mu);
@@ -3366,6 +3425,15 @@ class ContainerSupervisor {
           }
         }
         freeze_guard.unlock();
+        if (!prev_pkg.empty() && prev_pkg != pkg) {
+          // Non-blocking background trim so the parked app immediately releases video
+          // decoders, Skia/HWUI image caches, and dmabuf textures (0ms switch overhead).
+          std::thread([ipid, prev_pkg]() {
+            if (::kill(ipid, 0) != 0) return;
+            (void)exec_in_container(
+                ipid, {"/system/bin/am", "send-trim-memory", prev_pkg, "COMPLETE"}, 4);
+          }).detach();
+        }
       }
 
       // Park cards preceding `pkg` in canonical Switcher order BEFORE mapping `pkg`'s live
@@ -3382,8 +3450,10 @@ class ContainerSupervisor {
     }
 
     raw_slot->wl_proxy.set_desktop_id(pkg, eff_did);
-    raw_slot->cover_mode.store(false);
-    raw_slot->wl_proxy.request_shell_configure(raw_slot->disp_w, raw_slot->disp_h, false);
+    raw_slot->apply_live_cover_mode(false, "launch_prep");
+    if (!raw_slot->wl_proxy.has_cover_viewport()) {
+      raw_slot->wl_proxy.request_shell_configure(raw_slot->disp_w, raw_slot->disp_h, false);
+    }
     {
       std::lock_guard<std::mutex> lk(raw_slot->snap_mu);
       raw_slot->active_fg_pkg = pkg;

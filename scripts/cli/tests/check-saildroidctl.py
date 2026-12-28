@@ -251,10 +251,11 @@ def main() -> int:
             if ctl_override:
                 ap0 = json.loads(run_ctl('api', 'status', '--json'))
                 assert ap0['schema'] == 'saildroid-api-policy-v1' and len(ap0['slots']) == 3, ap0
+                assert ap0.get('single_slot_only') is True, ap0
                 ap1 = json.loads(run_ctl('api', 'set', '28', '--json'))
                 assert ap1['global_mode'] == 'manual' and ap1['manual_api'] == 28, ap1
                 ap2 = json.loads(run_ctl('api', 'app', 'com.example.demo', '28', '--json'))
-                assert ap2['per_app']['com.example.demo'] == 28, ap2
+                assert ap2['per_app'] == {} and ap2['effective_global_api'] == 28, ap2
                 ap3 = json.loads(run_ctl('api', 'set', 'auto', '--json'))
                 assert ap3['global_mode'] == 'auto', ap3
                 sl = json.loads(run_ctl('slot', 'list', '--json'))

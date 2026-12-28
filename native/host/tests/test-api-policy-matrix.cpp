@@ -102,22 +102,28 @@ int main() {
     pol.per_app["org.example.nextgen"] = 35;
     assert(policy::save_api_policy(pol, pol_path));
 
+    // Single-active-slot enforcement: legacy per_app overrides are ignored so only
+    // one Android engine runs at a time across all apps.
     auto reloaded = policy::load_api_policy(pol_path);
+    assert(reloaded.per_app.empty());
     assert(policy::resolve_global_api(reloaded, slots) == 33);
     assert(policy::resolve_app_api("org.example.normal", reloaded, slots) == 33);
-    assert(policy::resolve_app_api("org.example.legacy", reloaded, slots) == 28);
-    assert(policy::resolve_app_api("org.example.nextgen", reloaded, slots) == 35);
+    assert(policy::resolve_app_api("org.example.legacy", reloaded, slots) == 33);
+    assert(policy::resolve_app_api("org.example.nextgen", reloaded, slots) == 33);
 
-    // Switch global manual mode to API 35 -> normal apps move to 35, legacy stays pinned on 28.
+    // Switch global manual mode to API 35 -> all apps uniformly route to API 35.
     reloaded.global_mode = "manual";
     reloaded.manual_api = 35;
     assert(policy::resolve_global_api(reloaded, slots) == 35);
     assert(policy::resolve_app_api("org.example.normal", reloaded, slots) == 35);
-    assert(policy::resolve_app_api("org.example.legacy", reloaded, slots) == 28);
+    assert(policy::resolve_app_api("org.example.legacy", reloaded, slots) == 35);
 
     auto snap = policy::build_policy_snapshot_json(kc, reloaded, slots);
+    assert(snap["single_slot_only"] == true);
     assert(snap["effective_global_api"] == 35);
+    assert(snap["active_api"] == 35);
     assert(snap["recommended_api"] == 33);
+    assert(snap["per_app"].empty());
     assert(snap["slots"].size() == 3);
   }
 
@@ -135,6 +141,6 @@ int main() {
   }
 
   fs::remove_all(tmp);
-  std::cout << "API_POLICY_MATRIX=PASS|legacy49=28|mid419=33|modern72=28_33_35|per_app=ok\n";
+  std::cout << "API_POLICY_MATRIX=PASS|legacy49=28|mid419=33|modern72=28_33_35|single_slot_only=ok\n";
   return 0;
 }
