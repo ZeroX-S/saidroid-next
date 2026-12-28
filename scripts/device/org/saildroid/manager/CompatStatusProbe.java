@@ -77,6 +77,7 @@ public final class CompatStatusProbe {
         public JSONObject apiPolicy;
         public JSONObject containerStatus;
         public JSONObject containerMemory;
+        public JSONObject containerPower;
         public int activeEngineApi = 28;
         public String activeSlotId = "api28";
         public boolean containerPrimary = false;
@@ -148,6 +149,7 @@ public final class CompatStatusProbe {
 
         JSONObject containerStatus = null;
         JSONObject containerMem = null;
+        JSONObject containerPower = null;
         boolean containerRunning = false;
         boolean containerBootCompleted = false;
         boolean daemonOnline = false;
@@ -159,6 +161,7 @@ public final class CompatStatusProbe {
                 containerRunning = st.optBoolean("running", false);
                 containerBootCompleted = st.optBoolean("boot_completed", false);
                 containerMem = st.optJSONObject("memory");
+                containerPower = st.optJSONObject("power");
             } else if (st != null && !st.optBoolean("daemon_offline", false)) {
                 containerStatus = st;
             }
@@ -253,6 +256,26 @@ public final class CompatStatusProbe {
             }
             int mLvl = ("CRITICAL".equalsIgnoreCase(factor) && containerRunning) ? LEVEL_WARN : LEVEL_OK;
             engineItems.add(new StatusItem("动态容器内存治理 (Cgroup v2)", mBadge, mDetail, mLvl));
+
+            // SFOS MCE Power-Saving, cgroup.freeze & SDHB v2 Guest Fusion Telemetry
+            boolean guestdConn = containerStatus != null && containerStatus.optBoolean("guestd_connected", false);
+            boolean customImg = containerStatus != null && containerStatus.optBoolean("custom_image", false);
+            String imgFs = containerStatus != null ? containerStatus.optString("image_fs", "ext4") : "ext4";
+            String pwrState = containerPower != null ? containerPower.optString("power_state", "stopped") : "stopped";
+            boolean frzSupp = containerPower != null && containerPower.optBoolean("freeze_supported", false);
+            long frzCount = containerPower != null ? containerPower.optLong("freeze_count", 0L) : 0L;
+            long frzSec = containerPower != null ? containerPower.optLong("frozen_total_sec", 0L) : 0L;
+            double socC = containerPower != null ? containerPower.optDouble("soc_temp_c", 0.0) : 0.0;
+            String pBadge = !containerRunning ? "待命省电"
+                    : ("frozen".equals(pwrState) ? "深度冻结"
+                    : ("doze_exempt".equals(pwrState) ? "智能豁免"
+                    : ("doze".equals(pwrState) ? "Doze 休眠" : "MCE 联动中")));
+            String pDetail = "息屏冻结: " + (frzSupp || !containerRunning ? "Cgroup v2 支持" : "仅 Doze")
+                    + " · SDHB v2 桥接: " + (containerRunning ? (guestdConn ? "已连接" : "兼容回退") : "按需启动")
+                    + " · 镜像: " + (customImg ? ("SailDroid 精简定制 (" + imgFs + ")") : ("标准镜像 (" + imgFs + ")"))
+                    + " · 累计冻结 " + frzCount + " 次 (" + frzSec + "s)"
+                    + (socC > 1.0 ? String.format(Locale.US, " · SoC %.1f°C", socC) : "");
+            engineItems.add(new StatusItem("SFOS 息屏省电与 SDHB v2 融合", pBadge, pDetail, LEVEL_OK));
         }
 
         // Pure SFOS host & kernel capabilities (prefer real host uname from HostManager1 over API 28 spoofed os.version)
@@ -508,6 +531,7 @@ public final class CompatStatusProbe {
         outReport.apiPolicy = apiPolicyObj;
         outReport.containerStatus = containerStatus;
         outReport.containerMemory = containerMem;
+        outReport.containerPower = containerPower;
         outReport.activeEngineApi = effGlobalApi;
         outReport.activeSlotId = activeSlotId;
         outReport.containerPrimary = containerPrimary;

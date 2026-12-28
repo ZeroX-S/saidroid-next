@@ -49,6 +49,17 @@ int main() {
   assert(loaded.mode == "manual" && loaded.limit_mb == 2048);
   std::filesystem::remove(tmp);
 
-  std::cout << "CONTAINER_MEM_GOVERNOR=PASS|auto=ok|idle_reclaim=ok|pressure=ok|manual=ok\n";
+  // 5. PSI memory.pressure & cpu.stat parsing
+  const std::string sample_psi =
+      "some avg10=1.25 avg60=0.50 avg300=0.10 total=9999\n"
+      "full avg10=0.40 avg60=0.15 avg300=0.05 total=4444\n";
+  auto psi = parse_memory_pressure(sample_psi);
+  assert(psi.some_avg10 > 1.24 && psi.some_avg10 < 1.26);
+  assert(psi.full_avg10 > 0.39 && psi.full_avg10 < 0.41);
+
+  const std::string sample_cpu = "usage_usec 20268601\nuser_usec 14693369\n";
+  assert(parse_cpu_stat_usage_usec(sample_cpu) == 20268601);
+
+  std::cout << "CONTAINER_MEM_GOVERNOR=PASS|auto=ok|idle_reclaim=ok|pressure=ok|manual=ok|psi=ok\n";
   return 0;
 }

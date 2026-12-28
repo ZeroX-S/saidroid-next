@@ -1308,6 +1308,13 @@ public final class InstallerActivity extends Activity {
         itemKeys.add("notif");
         itemLabels.add("权限与通知管理");
         itemKeys.add("perms");
+        final boolean isKeepAlive = effApi >= 33
+                && cachedData != null && cachedData.report != null
+                && ContainerBridge.isPackageKeepAlive(cachedData.report.containerPower, pkg);
+        if (effApi >= 33) {
+            itemLabels.add(isKeepAlive ? "移出息屏保活白名单（允许深度冻结）" : "加入息屏防冻结保活白名单");
+            itemKeys.add("keepalive");
+        }
         itemLabels.add("卸载应用（同步清理容器数据）");
         itemKeys.add("uninstall");
 
@@ -1334,6 +1341,7 @@ public final class InstallerActivity extends Activity {
                                 Toast.makeText(InstallerActivity.this, "无法写入通知策略", Toast.LENGTH_SHORT).show();
                             }
                         } else if ("perms".equals(key)) openPermissionsSubpage(app, effApi);
+                        else if ("keepalive".equals(key)) toggleAppKeepAlive(pkg, label, effApi, !isKeepAlive);
                         else if ("uninstall".equals(key)) confirmUninstall(pkg, label);
                     }
                 })
@@ -1813,6 +1821,7 @@ public final class InstallerActivity extends Activity {
 
         renderMultiApiEngineCard(body, report);
         renderContainerMemoryCard(body, report);
+        renderContainerPowerCard(body, report);
         if (cApps != null && cApps.running && cApps.activeTaskCount() > 0) {
             renderActiveContainerTasksCard(body, apps, cApps);
         }
@@ -2066,6 +2075,128 @@ public final class InstallerActivity extends Activity {
         rlp.topMargin = dp(12);
         card.addView(reclaimBtn, rlp);
         ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private void renderContainerPowerCard(LinearLayout body, final CompatStatusProbe.Report report) {
+        final String slotId = (report != null && report.containerPrimary) ? report.activeSlotId : "api33";
+        JSONObject pwr = report != null ? report.containerPower : null;
+        JSONObject pol = pwr != null ? pwr.optJSONObject("policy") : null;
+        boolean running = report != null && report.containerRunning;
+        String state = pwr != null ? pwr.optString("power_state", running ? "awake" : "stopped") : "stopped";
+        final boolean autoFreeze = pol == null || pol.optBoolean("auto_freeze_enabled", true);
+        final int delaySec = pol != null ? pol.optInt("freeze_delay_sec", 15) : 15;
+        long freezeCount = pwr != null ? pwr.optLong("freeze_count", 0L) : 0L;
+        long frozenSec = pwr != null ? pwr.optLong("frozen_total_sec", 0L) : 0L;
+        double socTemp = pwr != null ? pwr.optDouble("soc_temp_c", 0.0) : 0.0;
+        String exempt = pwr != null ? pwr.optString("exemption_reason", "") : "";
+        JSONArray wl = pol != null ? pol.optJSONArray("keepalive_whitelist") : null;
+        int wlCount = wl != null ? wl.length() : 0;
+
+        LinearLayout card = ManagerTheme.card(this);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(ManagerTheme.label(this, "SFOS 息屏省电与深度冻结", 16f, ManagerTheme.ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        String badge = !running ? "待命 0 功耗"
+                : ("frozen".equals(state) ? "已深度冻结"
+                : ("doze_exempt".equals(state) ? "智能豁免"
+                : ("doze".equals(state) ? "Doze 休眠" : "前台活跃")));
+        int lvl = "frozen".equals(state) ? CompatStatusProbe.LEVEL_OK
+                : ("doze_exempt".equals(state) ? CompatStatusProbe.LEVEL_WARN : CompatStatusProbe.LEVEL_OK);
+        head.addView(ManagerTheme.semanticPill(this, badge, lvl));
+        card.addView(head);
+
+        String subTxt = "MCE 息屏自动触发 Doze + Cgroup v2 冻结（0% CPU 唤醒），智能豁免后台音乐、导航与白名单应用（已保活 "
+                + wlCount + " 个）" + (!exempt.isEmpty() ? (" · 当前豁免: " + exempt) : "");
+        TextView sub = ManagerTheme.label(this, subTxt, 12f, ManagerTheme.ON_SURFACE_VARIANT, false);
+        sub.setPadding(0, dp(6), 0, dp(10));
+        card.addView(sub);
+
+        LinearLayout statsRow = new LinearLayout(this);
+        statsRow.setOrientation(LinearLayout.HORIZONTAL);
+        statsRow.setPadding(0, 0, 0, dp(10));
+        ManagerTheme.addSubStatBox(this, statsRow, freezeCount + " 次", "累计冻结", ManagerTheme.PRIMARY, true);
+        ManagerTheme.addSubStatBox(this, statsRow, frozenSec + " 秒", "累计深休眠", ManagerTheme.OK_FG, true);
+        String thermStr = socTemp > 1.0 ? String.format(Locale.US, "%.1f°C", socTemp) : "--";
+        ManagerTheme.addSubStatBox(this, statsRow, thermStr, "SoC 温度", ManagerTheme.ON_SURFACE, false);
+        card.addView(statsRow);
+
+        TextView polLbl = ManagerTheme.label(this, "息屏深度冻结策略", 12f, ManagerTheme.ON_SURFACE_VARIANT, true);
+        polLbl.setPadding(0, dp(2), 0, dp(8));
+        card.addView(polLbl);
+
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+
+        final String[] labels = new String[]{"关闭冻结", "5 秒极速", "15 秒推荐", "30 秒平衡", "60 秒宽松"};
+        final boolean[] enFlags = new boolean[]{false, true, true, true, true};
+        final int[] delays = new int[]{15, 5, 15, 30, 60};
+        for (int i = 0; i < labels.length; i++) {
+            final boolean en = enFlags[i];
+            final int dl = delays[i];
+            boolean sel = (!en && !autoFreeze) || (en && autoFreeze && delaySec == dl);
+            TextView chip = ManagerTheme.label(this, labels[i], 12f,
+                    sel ? ManagerTheme.ON_PRIMARY : ManagerTheme.PRIMARY, true);
+            chip.setBackground(ManagerTheme.stateBg(this,
+                    sel ? ManagerTheme.PRIMARY : ManagerTheme.SECONDARY_CONTAINER,
+                    sel ? ManagerTheme.PRIMARY_PRESSED : ManagerTheme.SECONDARY_PRESSED, 12, 0, 0));
+            chip.setPadding(dp(11), dp(6), dp(11), dp(6));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (row.getChildCount() > 0) clp.leftMargin = dp(8);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { applyContainerPowerPolicy(slotId, en, dl); }
+            });
+            row.addView(chip, clp);
+        }
+        scroll.addView(row);
+        card.addView(scroll);
+
+        ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private void applyContainerPowerPolicy(final String slotId, final boolean autoFreeze, final int delaySec) {
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject res = ContainerBridge.setPowerAutoFreeze(slotId, autoFreeze, delaySec);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean ok = res != null && res.optBoolean("ok", false);
+                        Toast.makeText(InstallerActivity.this,
+                                ok ? (autoFreeze ? ("已开启息屏 " + delaySec + " 秒深度冻结") : "已关闭息屏自动深度冻结")
+                                   : "电源策略更新失败",
+                                Toast.LENGTH_SHORT).show();
+                        if (ok) requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
+    }
+
+    private void toggleAppKeepAlive(final String pkg, final String label, final int effApi, final boolean keepAlive) {
+        final String slotId = ContainerBridge.slotIdForApi(effApi);
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject res = ContainerBridge.setPackageKeepAlive(slotId, pkg, keepAlive);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean ok = res != null && res.optBoolean("ok", false);
+                        Toast.makeText(InstallerActivity.this,
+                                ok ? (label + (keepAlive ? " 已加入息屏保活白名单" : " 已移出息屏保活白名单"))
+                                   : "更新保活白名单失败",
+                                Toast.LENGTH_SHORT).show();
+                        if (ok) requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
     }
 
     private void renderActiveContainerTasksCard(LinearLayout body, List<JSONObject> apps,

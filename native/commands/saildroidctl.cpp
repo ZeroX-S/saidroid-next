@@ -868,6 +868,50 @@ int cmd_slot(const std::vector<std::string> &args) {
     if (pid > 0) ::waitpid(pid, &st, 0);
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
   }
+  if (sub == "power" && args.size() >= 2) {
+    std::string slot_id = args[1];
+    if (policy::api_for_slot_id(slot_id) == 0) return 2;
+    fs::path contd = runtime_root() / "libexec/saildroid-containerd";
+    if (!fs::is_regular_file(contd)) {
+      std::cerr << "saildroid-containerd binary not found: " << contd << "\n";
+      return 1;
+    }
+    std::vector<std::string> cmd = {contd.string(), "--slot", slot_id};
+    bool has_op = false;
+    for (size_t i = 2; i < args.size(); ++i) {
+      if (args[i] == "--freeze") {
+        cmd.push_back("--power-freeze");
+        has_op = true;
+      } else if (args[i] == "--thaw") {
+        cmd.push_back("--power-thaw");
+        has_op = true;
+      } else if (args[i] == "--auto-freeze" && i + 1 < args.size()) {
+        cmd.push_back("--power-auto-freeze");
+        cmd.push_back(args[++i]);
+        has_op = true;
+      } else if (args[i] == "--delay" && i + 1 < args.size()) {
+        cmd.push_back("--power-delay");
+        cmd.push_back(args[++i]);
+        has_op = true;
+      } else if (args[i] == "--keepalive" && i + 1 < args.size()) {
+        cmd.push_back("--power-keepalive");
+        cmd.push_back(args[++i]);
+        has_op = true;
+      }
+    }
+    if (!has_op) cmd.push_back("--power-status");
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      std::vector<char *> c_argv;
+      for (auto &s : cmd) c_argv.push_back(s.data());
+      c_argv.push_back(nullptr);
+      ::execv(contd.c_str(), c_argv.data());
+      _exit(127);
+    }
+    int st = 0;
+    if (pid > 0) ::waitpid(pid, &st, 0);
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+  }
   return 2;
 }
 }  // namespace

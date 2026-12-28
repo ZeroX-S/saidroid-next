@@ -192,6 +192,58 @@ final class ContainerBridge {
         }
     }
 
+    static JSONObject powerStatus(String slotId) {
+        try {
+            return call(slotId, new JSONObject().put("action", "power_status"));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject setPowerAutoFreeze(String slotId, boolean enabled, int delaySec) {
+        try {
+            JSONObject req = new JSONObject()
+                    .put("action", "power_set")
+                    .put("auto_freeze_enabled", enabled);
+            if (delaySec >= 3) req.put("freeze_delay_sec", delaySec);
+            return call(slotId, req);
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject setPackageKeepAlive(String slotId, String pkg, boolean keepAlive) {
+        try {
+            JSONObject req = new JSONObject()
+                    .put("action", "power_set")
+                    .put("whitelist_package", pkg)
+                    .put("keepalive", keepAlive);
+            return call(slotId, req);
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject setManualFreeze(String slotId, boolean freeze) {
+        try {
+            return call(slotId, new JSONObject().put("action", freeze ? "power_freeze" : "power_thaw"));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static boolean isPackageKeepAlive(JSONObject powerJson, String pkg) {
+        if (powerJson == null || pkg == null || pkg.isEmpty()) return false;
+        JSONObject pol = powerJson.optJSONObject("policy");
+        if (pol == null) return false;
+        JSONArray wl = pol.optJSONArray("keepalive_whitelist");
+        if (wl == null) return false;
+        for (int i = 0; i < wl.length(); i++) {
+            if (pkg.equals(wl.optString(i, ""))) return true;
+        }
+        return false;
+    }
+
     static JSONObject forceStop(String slotId, String pkg) {
         try {
             return call(slotId, new JSONObject().put("action", "force_stop").put("package", pkg));

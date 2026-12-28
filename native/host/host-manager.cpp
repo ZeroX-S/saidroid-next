@@ -4466,7 +4466,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           std::string act = req.value("action", "");
           static const std::set<std::string> kAllowed = {
               "status", "apps_status", "memory_status", "memory_set",
-              "memory_reclaim", "force_stop", "clear_cache", "uninstall",
+              "memory_reclaim", "power_status", "power_set", "power_freeze",
+              "power_thaw", "force_stop", "clear_cache", "uninstall",
               "app_perms", "app_logs", "start", "stop"};
           if (kAllowed.count(act) == 0) {
             rep = Json{{"ok", false}, {"detail", "Unsupported container action"}};

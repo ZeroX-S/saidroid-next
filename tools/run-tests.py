@@ -350,6 +350,21 @@ def main() -> None:
                 'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-cmem" '
                 'native/container/tests/test-container-mem.cpp && "$tmp/test-cmem"',
             ]),
+            ('container-power-governor', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-cpower" '
+                'native/container/tests/test-container-power.cpp && "$tmp/test-cpower"',
+            ]),
+            ('container-guestd-protocol', [
+                'bash', '-lc',
+                'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '
+                'gcc -std=c11 -O2 -Wall -Wextra -Werror -o "$tmp/saildroid-guestd" '
+                'native/container/saildroid-guestd.c && '
+                'g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test-guestd" '
+                'native/container/tests/test-guestd-protocol.cpp && '
+                '"$tmp/test-guestd" "$tmp/saildroid-guestd"',
+            ]),
             ('container-ime-maliit', [
                 'bash', '-lc',
                 'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; '

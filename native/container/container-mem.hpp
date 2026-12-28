@@ -7,15 +7,18 @@
 //   (`--memory-reclaim [MB]`) persisted in /home/art/data/settings/container-memory.json.
 // - Computes dynamic Dalvik VM heap properties for container boot from host RAM.
 #include "../host/host-memory-policy.hpp"
+#include "../host/sched-policy.hpp"
 #include "../host/third_party/json.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -24,6 +27,48 @@
 namespace saildroid::cmem {
 
 using Json = nlohmann::json;
+
+struct MemoryPsiStats {
+  double some_avg10 = 0.0;
+  double some_avg60 = 0.0;
+  double full_avg10 = 0.0;
+  double full_avg60 = 0.0;
+};
+
+inline MemoryPsiStats parse_memory_pressure(const std::string &raw) {
+  MemoryPsiStats st;
+  std::istringstream iss(raw);
+  std::string line;
+  while (std::getline(iss, line)) {
+    bool is_some = (line.rfind("some ", 0) == 0);
+    bool is_full = (line.rfind("full ", 0) == 0);
+    if (!is_some && !is_full) continue;
+    std::istringstream ls(line);
+    std::string tok;
+    while (ls >> tok) {
+      if (tok.rfind("avg10=", 0) == 0) {
+        double v = std::atof(tok.c_str() + 6);
+        if (is_some) st.some_avg10 = v;
+        else st.full_avg10 = v;
+      } else if (tok.rfind("avg60=", 0) == 0) {
+        double v = std::atof(tok.c_str() + 6);
+        if (is_some) st.some_avg60 = v;
+        else st.full_avg60 = v;
+      }
+    }
+  }
+  return st;
+}
+
+inline int64_t parse_cpu_stat_usage_usec(const std::string &raw) {
+  std::istringstream iss(raw);
+  std::string k;
+  int64_t v = 0;
+  while (iss >> k >> v) {
+    if (k == "usage_usec") return v;
+  }
+  return 0;
+}
 
 struct MemoryPolicyConfig {
   std::string mode = "auto";  // "auto" or "manual"
@@ -191,17 +236,30 @@ class ContainerMemoryController {
   std::filesystem::path cgroup_dir;
   std::atomic<bool> stop{false};
   std::atomic<bool> wake_active{false};
+  std::atomic<bool> frozen{false};
+  std::condition_variable loop_cv;
   std::thread gov_thread;
   std::mutex mu;
   MemoryPolicyConfig cfg;
   ContainerMemoryBudget last_budget;
   std::string last_applied_factor = "NORMAL";
+  std::string cpu_qos_tier = "foreground";
   int64_t last_cur_mb = 0;
   int64_t last_swap_mb = 0;
   bool cgroup_ready = false;
   bool in_idle_mode = false;
+  bool bg_cpu_clamped = false;
+  uint32_t last_thermal_level = 0;
   ExecFn guest_exec;
   OpenWinFn query_open_windows;
+
+  static std::string read_file_text(const std::filesystem::path &p) {
+    std::ifstream in(p);
+    if (!in) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  }
 
   static int64_t read_bytes_mb(const std::filesystem::path &p) {
     std::ifstream in(p);
@@ -240,6 +298,10 @@ class ContainerMemoryController {
       if (cgroup_ready && init_pid > 1) {
         (void)write_text(cgroup_dir / "cgroup.procs", std::to_string(init_pid));
       }
+      frozen.store(false);
+      bg_cpu_clamped = false;
+      last_thermal_level = 0;
+      apply_cpu_qos_locked(false, 0);
       apply_step_locked(false, true);
     }
 
@@ -247,13 +309,31 @@ class ContainerMemoryController {
     return cgroup_ready;
   }
 
+  void set_power_qos(bool is_frozen, bool bg_clamp, uint32_t thermal_level) {
+    bool was_frozen = frozen.exchange(is_frozen);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      bg_cpu_clamped = bg_clamp;
+      last_thermal_level = thermal_level;
+      if (!is_frozen) {
+        apply_cpu_qos_locked(bg_clamp || in_idle_mode, thermal_level);
+      }
+    }
+    if (was_frozen != is_frozen) loop_cv.notify_all();
+  }
+
   void notify_active() {
     wake_active.store(true);
-    std::lock_guard<std::mutex> lk(mu);
-    if (in_idle_mode) {
-      in_idle_mode = false;
-      apply_step_locked(false, true);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (in_idle_mode || bg_cpu_clamped) {
+        in_idle_mode = false;
+        bg_cpu_clamped = false;
+        apply_cpu_qos_locked(false, last_thermal_level);
+        apply_step_locked(false, true);
+      }
     }
+    loop_cv.notify_all();
   }
 
   Json set_policy(const std::string &mode, int64_t limit_mb) {
@@ -319,6 +399,7 @@ class ContainerMemoryController {
 
   void shutdown() {
     stop.store(true);
+    loop_cv.notify_all();
     if (gov_thread.joinable()) gov_thread.join();
     std::lock_guard<std::mutex> lk(mu);
     if (!cgroup_dir.empty()) {
@@ -332,12 +413,50 @@ class ContainerMemoryController {
   ~ContainerMemoryController() { shutdown(); }
 
  private:
+  void apply_cpu_qos_locked(bool clamp_bg, uint32_t thermal_level) {
+    if (!cgroup_ready) return;
+    const SdCpuTopology &topo = sd_sched_cached_topology();
+    std::string cpus_str;
+    std::string cpu_max_str = "max 100000";
+    std::string uclamp_max = "max";
+    if (clamp_bg) {
+      cpu_qos_tier = "background";
+      cpus_str = sd_sched_format_cpu_list(topo.bg_mask);
+      cpu_max_str = "150000 100000";  // cap background/exempt-doze at 1.5 cores
+      uclamp_max = "512";
+    } else if (thermal_level >= 3) {
+      cpu_qos_tier = "thermal_throttled";
+      cpus_str = sd_sched_format_cpu_list(topo.all_online);
+      cpu_max_str = "max 100000";
+      uclamp_max = (thermal_level >= 4) ? "550" : "720";
+    } else {
+      cpu_qos_tier = "foreground";
+      cpus_str = sd_sched_format_cpu_list(topo.all_online);
+      cpu_max_str = "max 100000";
+      uclamp_max = "max";
+    }
+    if (!cpus_str.empty()) (void)write_text(cgroup_dir / "cpuset.cpus", cpus_str);
+    (void)write_text(cgroup_dir / "cpu.max", cpu_max_str);
+    (void)write_text(cgroup_dir / "cpu.uclamp.max", uclamp_max);
+  }
+
   Json status_json_locked() {
     SdMemInfo host = sd_read_meminfo();
+    MemoryPsiStats psi{};
+    int64_t cpu_usec = 0;
+    std::string cpuset_eff;
     if (cgroup_ready) {
       last_cur_mb = read_bytes_mb(cgroup_dir / "memory.current");
       last_swap_mb = read_bytes_mb(cgroup_dir / "memory.swap.current");
+      psi = parse_memory_pressure(read_file_text(cgroup_dir / "memory.pressure"));
+      cpu_usec = parse_cpu_stat_usage_usec(read_file_text(cgroup_dir / "cpu.stat"));
+      cpuset_eff = read_file_text(cgroup_dir / "cpuset.cpus.effective");
+      while (!cpuset_eff.empty() &&
+             (cpuset_eff.back() == '\n' || cpuset_eff.back() == '\r' || cpuset_eff.back() == ' ')) {
+        cpuset_eff.pop_back();
+      }
     }
+    const SdCpuTopology &topo = sd_sched_cached_topology();
     int64_t live_high = cgroup_ready ? read_bytes_mb(cgroup_dir / "memory.high") : last_budget.high_mb;
     int64_t live_max = cgroup_ready ? read_bytes_mb(cgroup_dir / "memory.max") : last_budget.max_mb;
     return Json{
@@ -350,7 +469,14 @@ class ContainerMemoryController {
         {"high_mb", live_high},
         {"max_mb", live_max},
         {"idle_mode", in_idle_mode},
+        {"frozen", frozen.load()},
         {"memory_factor", last_applied_factor},
+        {"psi_some_avg10", psi.some_avg10},
+        {"psi_full_avg10", psi.full_avg10},
+        {"cpu_usage_ms", cpu_usec / 1000LL},
+        {"cpu_qos_tier", cpu_qos_tier},
+        {"cpuset_effective", cpuset_eff},
+        {"cpu_bg_mask", sd_sched_format_cpu_list(topo.bg_mask)},
         {"host_total_mb", host.ram_total_mb},
         {"host_avail_mb", host.ram_avail_mb},
         {"host_swap_free_mb", host.swap_free_mb},
@@ -379,10 +505,20 @@ class ContainerMemoryController {
     int idle_ticks = 0;
     int reclaim_cooldown = 0;
     while (!stop.load()) {
-      for (int i = 0; i < 12 && !stop.load() && !wake_active.load(); ++i) {
-        ::usleep(250000);
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        if (frozen.load()) {
+          // True zero-wakeup standby while container is kernel-frozen!
+          loop_cv.wait(lk, [this]() { return stop.load() || !frozen.load(); });
+          if (stop.load()) break;
+          continue;
+        }
+        loop_cv.wait_for(lk, std::chrono::seconds(3), [this]() {
+          return stop.load() || wake_active.load() || frozen.load();
+        });
       }
       if (stop.load()) break;
+      if (frozen.load()) continue;
       if (wake_active.exchange(false)) idle_ticks = 0;
 
       int open_w = query_open_windows ? query_open_windows() : 1;
@@ -406,6 +542,9 @@ class ContainerMemoryController {
         std::lock_guard<std::mutex> lk(mu);
         bool was_idle = in_idle_mode;
         in_idle_mode = now_idle;
+        if (was_idle != now_idle) {
+          apply_cpu_qos_locked(now_idle || bg_cpu_clamped, last_thermal_level);
+        }
         bool do_reclaim = (reclaim_cooldown <= 0);
         apply_step_locked(now_idle, do_reclaim);
         if (last_budget.android_factor != last_applied_factor) {

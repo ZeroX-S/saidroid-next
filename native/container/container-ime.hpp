@@ -297,9 +297,11 @@ inline void on_maliit_closed(GDBusConnection *, gboolean, GError *, gpointer uda
 
 struct SessionCtrlState {
   std::atomic<bool> *stop = nullptr;
+  uid_t uid = 100000;
   std::mutex fd_mu;
   int ctrl_fd = -1;
   GDBusConnection *bus = nullptr;
+  GDBusConnection *pa_conn = nullptr;
   GMainContext *ctx = nullptr;
   GMainLoop *loop = nullptr;
 
@@ -316,6 +318,80 @@ struct SessionCtrlState {
     }
   }
 };
+
+// Zero-fork peer-to-peer PulseAudio D-Bus query for active (non-corked) playback streams.
+// Runs inside the unprivileged defaultuser worker thread so containerd's freezer knows
+// instantly if background music/media is playing before engaging cgroup.freeze=1.
+inline gboolean dispatch_query_audio(gpointer data) {
+  auto *cs = static_cast<SessionCtrlState *>(data);
+  if (!cs) return G_SOURCE_REMOVE;
+  int active = 0;
+  int total = 0;
+  if (cs->pa_conn && g_dbus_connection_is_closed(cs->pa_conn)) {
+    g_object_unref(cs->pa_conn);
+    cs->pa_conn = nullptr;
+  }
+  if (!cs->pa_conn) {
+    std::string pa_sock = "/run/user/" + std::to_string(cs->uid) + "/pulse/dbus-socket";
+    gchar *esc = g_dbus_address_escape_value(pa_sock.c_str());
+    std::string paddr = std::string("unix:path=") + (esc ? esc : pa_sock);
+    g_free(esc);
+    GError *err = nullptr;
+    cs->pa_conn = g_dbus_connection_new_for_address_sync(
+        paddr.c_str(), G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, nullptr, nullptr, &err);
+    if (err) g_error_free(err);
+    if (cs->pa_conn) g_dbus_connection_set_exit_on_close(cs->pa_conn, FALSE);
+  }
+  if (cs->pa_conn && !g_dbus_connection_is_closed(cs->pa_conn)) {
+    GError *err = nullptr;
+    GVariant *res = g_dbus_connection_call_sync(
+        cs->pa_conn, nullptr, "/org/pulseaudio/core1", "org.freedesktop.DBus.Properties", "Get",
+        g_variant_new("(ss)", "org.PulseAudio.Core1", "PlaybackStreams"), G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &err);
+    if (err) {
+      g_error_free(err);
+      err = nullptr;
+    }
+    if (res) {
+      GVariant *inner = nullptr;
+      g_variant_get(res, "(v)", &inner);
+      if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE("ao"))) {
+        gsize n = g_variant_n_children(inner);
+        total = static_cast<int>(n);
+        for (gsize i = 0; i < n; ++i) {
+          const gchar *obj_path = nullptr;
+          g_variant_get_child(inner, i, "&o", &obj_path);
+          if (!obj_path) continue;
+          // Check Corked property on stream; uncorked = actively playing audio!
+          GError *serr = nullptr;
+          GVariant *sr = g_dbus_connection_call_sync(
+              cs->pa_conn, nullptr, obj_path, "org.freedesktop.DBus.Properties", "Get",
+              g_variant_new("(ss)", "org.PulseAudio.Core1.Stream", "Corked"),
+              G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 500, nullptr, &serr);
+          if (serr) g_error_free(serr);
+          if (sr) {
+            GVariant *cv = nullptr;
+            g_variant_get(sr, "(v)", &cv);
+            gboolean corked = FALSE;
+            if (cv && g_variant_is_of_type(cv, G_VARIANT_TYPE_BOOLEAN)) {
+              corked = g_variant_get_boolean(cv);
+            }
+            if (!corked) ++active;
+            if (cv) g_variant_unref(cv);
+            g_variant_unref(sr);
+          } else {
+            // If stream exists and Corked query unavailable, conservatively treat as active
+            ++active;
+          }
+        }
+      }
+      if (inner) g_variant_unref(inner);
+      g_variant_unref(res);
+    }
+  }
+  cs->send_line({{"op", "audio_state"}, {"active_streams", active}, {"total_streams", total}});
+  return G_SOURCE_REMOVE;
+}
 
 inline void on_topmost_pid_signal(GDBusConnection *, const gchar *, const gchar *, const gchar *,
                                   const gchar *, GVariant *params, gpointer udata) {
@@ -392,6 +468,7 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
 
     SessionCtrlState cs;
     cs.stop = stop;
+    cs.uid = uid;
     cs.ctrl_fd = cfd;
     cs.bus = bus;
     cs.ctx = owned;
@@ -440,11 +517,16 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
           if (line.empty()) continue;
           try {
             Json req = Json::parse(line);
-            if (req.value("op", "") == "cancel_launch") {
+            std::string op = req.value("op", "");
+            if (op == "cancel_launch") {
               std::string df = req.value("desktop_file", "");
               if (!df.empty() && cs.ctx) {
                 g_main_context_invoke(cs.ctx, dispatch_cancel_launch,
                                       new CancelLaunchJob{&cs, std::move(df)});
+              }
+            } else if (op == "query_audio") {
+              if (cs.ctx) {
+                g_main_context_invoke(cs.ctx, dispatch_query_audio, &cs);
               }
             }
           } catch (...) {
@@ -463,6 +545,10 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
     }
     if (reader.joinable()) reader.join();
     if (sub) g_dbus_connection_signal_unsubscribe(bus, sub);
+    if (cs.pa_conn) {
+      g_object_unref(cs.pa_conn);
+      cs.pa_conn = nullptr;
+    }
     g_main_loop_unref(cs.loop);
     g_object_unref(bus);
     g_main_context_pop_thread_default(owned);

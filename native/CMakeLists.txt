@@ -839,4 +839,19 @@ if(SD_TARGET_ARCH STREQUAL "aarch64")
     VERBATIM
   )
   add_custom_target(egl-gpu-norm ALL DEPENDS ${SD_EGL_OUT_LIST})
+
+  # Static zero-dependency ARM64 guest privileged fusion daemon (runs inside
+  # AOSP 13/15 containers via SDHB v2 without Bionic/glibc dynamic linker deps).
+  set(SD_GUESTD_OUT "${SD_OUTPUT_DIR}/saildroid-guestd")
+  add_custom_command(
+    OUTPUT "${SD_GUESTD_OUT}"
+    COMMAND "${CMAKE_C_COMPILER}" -std=c11 -static -Os -Wall -Wextra -Werror=return-type
+      -Wl,-s "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-guestd.c" -o "${SD_GUESTD_OUT}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-guestd.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/sdhb-state-abi.h"
+    COMMENT "Building static ARM64 saildroid-guestd container fusion daemon"
+    VERBATIM
+  )
+  add_custom_target(saildroid-guestd ALL DEPENDS "${SD_GUESTD_OUT}")
 endif()
