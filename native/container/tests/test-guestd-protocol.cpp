@@ -124,6 +124,122 @@ int main(int argc, char **argv) {
   ::unlink(sock_path.c_str());
 
   assert(got_hello && got_state_req && got_sub && got_ack);
-  std::cout << "SAILDROID_GUESTD_PROTOCOL=PASS|hello=ok|state_fd=ok|subscribe=ok|push_ack=ok\n";
+
+  // Sub-test 2: Verify real-time EventLog stream parsing + draw-gate release + proc_died push
+  auto ev_file = std::filesystem::temp_directory_path() /
+                 ("sd-guestd-events-" + std::to_string(::getpid()) + ".log");
+  {
+    FILE *fp = ::fopen(ev_file.c_str(), "w");
+    assert(fp != nullptr);
+    std::fputs(
+        "I/wm_create_activity( 6665): [0,61717561,812,com.example.shop/.MainActivity,NULL,NULL,NULL,268435456]\n"
+        "I/input_focus( 6665): [Focus entering a1b2c3 Splash Screen com.example.shop (server),reason=test]\n"
+        "I/input_focus( 6665): [Focus entering b33bdd com.example.shop/com.example.shop.MainActivity (server),reason=UpdateInputWindows]\n"
+        "I/wm_on_stop_called(21806): [61717561,com.example.shop.MainActivity,STOP_ACTIVITY_ITEM]\n"
+        "I/am_proc_died( 6665): [0,25376,com.example.shop,700,16]\n"
+        "I/wm_task_removed( 6665): [812,removeChild]\n",
+        fp);
+    ::fclose(fp);
+  }
+  int lfd2 = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  assert(lfd2 >= 0);
+  assert(::bind(lfd2, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+  assert(::listen(lfd2, 4) == 0);
+
+  int lifecycle_ev_cnt = 0;
+  bool saw_task_812 = false;
+  bool saw_drawn_real_only = false;
+  bool saw_stopped = false;
+  bool saw_died = false;
+  bool saw_task_removed = false;
+
+  std::thread srv2([&]() {
+    int cfd = ::accept4(lfd2, nullptr, nullptr, SOCK_CLOEXEC);
+    assert(cfd >= 0);
+    saildroid::hal::SdhbHeader hdr{};
+    std::vector<uint8_t> payload;
+    std::vector<int> fds;
+
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_HELLO);
+    saildroid::hal::SdhbHeader rep{};
+    rep.magic = saildroid::hal::kSdhbMagic;
+    rep.version = saildroid::hal::kSdhbVersionV2;
+    rep.op = static_cast<uint16_t>(hdr.op | saildroid::hal::SDHB_OP_REPLY);
+    rep.seq = hdr.seq;
+    const char ok_s[] = "{\"ok\":true}";
+    rep.payload_len = sizeof(ok_s) - 1;
+    assert(saildroid::hal::sdhb_send_msg(cfd, rep, ok_s));
+
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_GET_STATE_FD);
+    int ro_fd = state_memfd.dup_readonly_fd();
+    rep.op = static_cast<uint16_t>(hdr.op | saildroid::hal::SDHB_OP_REPLY);
+    rep.seq = hdr.seq;
+    assert(saildroid::hal::sdhb_send_msg(cfd, rep, ok_s, &ro_fd, 1));
+    ::close(ro_fd);
+
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_SUBSCRIBE_EVENTS);
+    rep.op = static_cast<uint16_t>(hdr.op | saildroid::hal::SDHB_OP_REPLY);
+    rep.seq = hdr.seq;
+    assert(saildroid::hal::sdhb_send_msg(cfd, rep, ok_s));
+
+    // Receive all 5 structured lifecycle events (Splash Screen focus MUST be filtered out!)
+    while (lifecycle_ev_cnt < 5 && saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds)) {
+      assert(hdr.op == saildroid::hal::SDHB_OP_GUEST_LIFECYCLE_EVENT);
+      std::string s(payload.begin(), payload.end());
+      assert(s.find("Splash Screen") == std::string::npos);
+      if (s.find("\"activity_task\"") != std::string::npos &&
+          s.find("\"task_id\":812") != std::string::npos) {
+        saw_task_812 = true;
+      } else if (s.find("\"window_drawn\"") != std::string::npos &&
+                 s.find("com.example.shop.MainActivity") != std::string::npos) {
+        saw_drawn_real_only = true;
+      } else if (s.find("\"activity_stopped\"") != std::string::npos) {
+        saw_stopped = true;
+      } else if (s.find("\"proc_died\"") != std::string::npos &&
+                 s.find("\"oom_adj\":700") != std::string::npos) {
+        saw_died = true;
+      } else if (s.find("\"task_removed\"") != std::string::npos) {
+        saw_task_removed = true;
+      }
+      ++lifecycle_ev_cnt;
+    }
+
+    // Send final launch_app dry-run event to exit --once cleanly
+    saildroid::hal::SdhbHeader ev{};
+    ev.magic = saildroid::hal::kSdhbMagic;
+    ev.version = saildroid::hal::kSdhbVersionV2;
+    ev.op = static_cast<uint16_t>(saildroid::hal::SDHB_OP_HOST_EVENT |
+                                  saildroid::hal::SDHB_OP_EVENT_PUSH);
+    ev.seq = 888;
+    const char launch_json[] =
+        "{\"event\":\"launch_app\",\"pkg\":\"com.example.shop\",\"comp\":\"com.example.shop/.MainActivity\",\"gate_draw\":true}";
+    ev.payload_len = sizeof(launch_json) - 1;
+    assert(saildroid::hal::sdhb_send_msg(cfd, ev, launch_json));
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_POWER_STATE_ACK && hdr.seq == 888);
+    ::close(cfd);
+  });
+
+  pid_t child2 = ::fork();
+  if (child2 == 0) {
+    ::execl(guestd_bin.c_str(), guestd_bin.c_str(), "--sock", sock_path.c_str(), "--events-file",
+            ev_file.c_str(), "--dry-run", "--once", nullptr);
+    ::_exit(127);
+  }
+  assert(child2 > 0);
+  int st2 = 0;
+  assert(::waitpid(child2, &st2, 0) == child2);
+  assert(WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+  srv2.join();
+  ::close(lfd2);
+  ::unlink(sock_path.c_str());
+  ::unlink(ev_file.c_str());
+
+  assert(lifecycle_ev_cnt == 5 && saw_task_812 && saw_drawn_real_only && saw_stopped && saw_died &&
+         saw_task_removed);
+  std::cout << "SAILDROID_GUESTD_PROTOCOL=PASS|hello=ok|state_fd=ok|subscribe=ok|push_ack=ok|eventlog_bus=ok\n";
   return 0;
 }

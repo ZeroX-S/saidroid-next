@@ -96,12 +96,14 @@ typedef struct {
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ev_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_list_cv = PTHREAD_COND_INITIALIZER;
 static SensorDesc g_sensors[MAX_SENSORS];
 static int g_sensor_count = 0;
 static HidlSensorEvent g_ring[EVENT_RING_CAP];
 static int g_ring_head = 0;
 static int g_ring_tail = 0;
 static int g_sock_fd = -1;
+static int g_stop_efd = -1;
 static volatile sig_atomic_t g_stop = 0;
 
 static void push_event_locked(const HidlSensorEvent *ev) {
@@ -179,6 +181,7 @@ static void parse_sensor_list(const char *line) {
   pthread_mutex_lock(&g_mu);
   memcpy(g_sensors, parsed, (size_t)cnt * sizeof(SensorDesc));
   g_sensor_count = cnt;
+  pthread_cond_broadcast(&g_list_cv);
   pthread_mutex_unlock(&g_mu);
 }
 
@@ -230,7 +233,7 @@ static void *host_reader_thread(void *arg) {
   while (!g_stop) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-      usleep(500000);
+      hwb_wait_for_socket_event(NULL, g_stop_efd, 500);
       continue;
     }
     struct sockaddr_un addr;
@@ -239,7 +242,7 @@ static void *host_reader_thread(void *arg) {
     strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
       close(fd);
-      usleep(300000);
+      hwb_wait_for_socket_event(sock_path, g_stop_efd, 300);
       continue;
     }
     pthread_mutex_lock(&g_mu);
@@ -249,7 +252,7 @@ static void *host_reader_thread(void *arg) {
     size_t used = 0;
     while (!g_stop) {
       struct pollfd pfd = {fd, POLLIN, 0};
-      int pr = poll(&pfd, 1, 500);
+      int pr = poll(&pfd, 1, -1);
       if (pr < 0) {
         if (errno == EINTR) continue;
         break;
@@ -278,7 +281,7 @@ static void *host_reader_thread(void *arg) {
     if (g_sock_fd == fd) g_sock_fd = -1;
     pthread_mutex_unlock(&g_mu);
     close(fd);
-    usleep(300000);
+    if (!g_stop) hwb_wait_for_socket_event(sock_path, g_stop_efd, 300);
   }
   return NULL;
 }
@@ -461,7 +464,13 @@ static void *worker_looper(void *arg) {
 static void on_sig(int sig) {
   (void)sig;
   g_stop = 1;
+  if (g_stop_efd >= 0) {
+    uint64_t one = 1;
+    ssize_t wn = write(g_stop_efd, &one, sizeof(one));
+    (void)wn;
+  }
   pthread_cond_broadcast(&g_ev_cv);
+  pthread_cond_broadcast(&g_list_cv);
 }
 
 int main(int argc, char **argv) {
@@ -469,6 +478,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
   }
+  g_stop_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   signal(SIGPIPE, SIG_IGN);
   signal(SIGTERM, on_sig);
   signal(SIGINT, on_sig);
@@ -476,13 +486,16 @@ int main(int argc, char **argv) {
   pthread_t rthr;
   pthread_create(&rthr, NULL, host_reader_thread, (void *)sock_path);
 
-  // Brief wait up to 2s for host sensor catalog to arrive before registering HIDL service
-  for (int i = 0; i < 40; ++i) {
+  // Event-driven condvar wait (up to 2s) for host sensor catalog before registering HIDL service
+  {
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 2;
     pthread_mutex_lock(&g_mu);
-    int n = g_sensor_count;
+    while (g_sensor_count <= 0 && !g_stop) {
+      if (pthread_cond_timedwait(&g_list_cv, &g_mu, &dl) == ETIMEDOUT) break;
+    }
     pthread_mutex_unlock(&g_mu);
-    if (n > 0) break;
-    usleep(50000);
   }
 
   HwbState hwb;

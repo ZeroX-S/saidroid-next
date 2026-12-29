@@ -180,7 +180,7 @@ int main(int argc, char **argv) {
       reg_ok = true;
       break;
     }
-    usleep(200000);
+    hwb_wait_prop_change_futex(200);
   }
   if (!reg_ok) {
     fprintf(stderr, "saildroid-vibrator-hal: failed registering IVibrator/default\n");

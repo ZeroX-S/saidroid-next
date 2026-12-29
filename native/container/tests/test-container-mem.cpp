@@ -185,12 +185,77 @@ int main() {
     assert(should_freeze_background_app("org.example.video", 700, snap));  // silent parked app still freezes!
     snap.audio_active = false;
     assert(should_freeze_background_app("org.example.music", 200, snap));  // paused -> freezes!
-    // Post-switch 3s grace window blocks premature freezing
+    // Post-switch 3s grace window blocks premature freezing when an active fg_pkg exists
     snap.fg_age_ms = 1500;
     assert(!should_freeze_background_app("org.example.video", 700, snap));
+    // Untracked orphan background apps freeze immediately when freeze_untracked_orphans=true
+    snap.fg_age_ms = 4000;
+    assert(!should_freeze_background_app("com.orphan.widget", 250, snap));
+    snap.freeze_untracked_orphans = true;
+    assert(should_freeze_background_app("com.orphan.widget", 250, snap));
+    // When fg_pkg is empty (all apps minimized), freeze_untracked_orphans applies without 3s wait
+    snap.fg_pkg.clear();
+    snap.fg_age_ms = 200;
+    assert(should_freeze_background_app("com.orphan.widget", 250, snap));
+  }
+
+  // 8. 4-Tier LRU Task-Preserving Cold Eviction & packages.list UID Mapping across 18 apps
+  {
+    auto cat = parse_packages_list_catalog(
+        "com.android.systemui 10107 0 /data/user/0/com.android.systemui platform:privapp:targetSdkVersion=33 none 0 33 1 @system\n"
+        "com.android.providers.media.module 10121 0 /data/user/0/com.android.providers.media.module media:privapp:targetSdkVersion=33 1065 0 33 1 @system\n"
+        "org.vendor.romconfig 10109 0 /data/user/0/org.vendor.romconfig platform:targetSdkVersion=33 none 0 33 1 @system\n"
+        "org.saildroid.ime 10128 0 /data/user/0/org.saildroid.ime default:privapp:targetSdkVersion=29 3003 0 4 1 @system\n"
+        "com.google.android.gms 10099 0 /data/user/0/com.google.android.gms\n"
+        "com.example.shop 10135 0 /data/user/0/com.example.shop default:targetSdkVersion=35 3003 0 100 1 @null\n"
+        "com.example.shortvid 10136 0 /data/user/0/com.example.shortvid default:targetSdkVersion=34 3003 0 200 1 com.android.packageinstaller\n");
+    assert(cat.user_uid_to_pkg.size() == 2);
+    assert(cat.user_uid_to_pkg[10135] == "com.example.shop");
+    assert(cat.user_uid_to_pkg[10136] == "com.example.shortvid");
+    assert(cat.system_uids.count(10121) == 1 && cat.system_uids.count(10109) == 1);
+    assert(extract_android_base_pkg_from_cmdline("android.process.media").empty());
+    assert(extract_android_base_pkg_from_cmdline("android.process.acore").empty());
+
+    assert(compute_max_hot_frozen_apps(11200) == 23);
+    assert(compute_max_hot_frozen_apps(8000) == 16);
+    assert(compute_max_hot_frozen_apps(6000) == 12);
+    assert(compute_max_hot_frozen_apps(2000) == 4);
+
+    // Verify foreground_boost sets uclamp_min_pct="55" for instant cold/OOM-recovery CPU ramp
+    SdCpuTopology boost_topo = sd_sched_cached_topology();
+    auto boost_plan = compute_cpu_qos_plan(boost_topo, false, 0, true);
+    assert(boost_plan.tier == "foreground_boost" && boost_plan.uclamp_max_pct == "max" &&
+           boost_plan.uclamp_min_pct == "55");
+    auto steady_plan = compute_cpu_qos_plan(boost_topo, false, 0, false);
+    assert(steady_plan.tier == "foreground" && steady_plan.uclamp_min_pct == "0");
+
+    // Simulate 10 alive Switcher background apps on a 12GB host (max_hot=6, high_mb=6000):
+    // oldest 4 apps (app0..app3) MUST be cold-evicted in strict LRU order while 6 MRU apps
+    // (app4..app9) stay hot-frozen in RAM!
+    std::vector<LruEvictCandidate> cands;
+    for (int i = 0; i < 10; ++i) {
+      cands.push_back(
+          LruEvictCandidate{"org.stress.app" + std::to_string(i),
+                            static_cast<uint64_t>(1000 + i * 500), 320});
+    }
+    auto v1 = plan_lru_cold_evictions(cands, 6, 3600, 6000, 120, 4800, 1024, false);
+    assert(v1.size() == 4);
+    assert(v1[0] == "org.stress.app0" && v1[1] == "org.stress.app1" &&
+           v1[2] == "org.stress.app2" && v1[3] == "org.stress.app3");
+
+    // Under high container memory pressure (cur=5200MB > 78% of 6000MB=4680MB) with 6 hot apps,
+    // evicts oldest apps until estimated usage drops below soft watermark while keeping floor>=2!
+    std::vector<LruEvictCandidate> hot6(cands.begin() + 4, cands.end());
+    auto v2 = plan_lru_cold_evictions(hot6, 6, 5200, 6000, 200, 3200, 1024, false);
+    assert(v2.size() == 2);
+    assert(v2[0] == "org.stress.app4" && v2[1] == "org.stress.app5");
+
+    // Pre-launch admission check reserves 1 slot ahead of cold heavy app fork (6 -> 5 hot apps)
+    auto v3 = plan_lru_cold_evictions(hot6, 6, 3000, 6000, 100, 5000, 1024, true);
+    assert(v3.size() == 1 && v3[0] == "org.stress.app4");
   }
 
   std::cout << "CONTAINER_MEM_GOVERNOR=PASS|auto=ok|idle_reclaim=ok|pressure=ok|manual=ok|psi=ok|"
-               "mstat=ok|cpu_qos=ok|bg_app_freezer=ok\n";
+               "mstat=ok|cpu_qos=ok|bg_app_freezer=ok|lru_cold_evict=ok\n";
   return 0;
 }

@@ -24,8 +24,11 @@
 #include <poll.h>
 #include <pwd.h>
 #include <string>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
@@ -98,7 +101,17 @@ namespace detail {
 struct MaliitBridgeState {
   std::mutex client_mu;
   int client_fd = -1;
+  int stop_efd = -1;
   std::atomic<bool> stop{false};
+
+  void signal_stop() {
+    stop.store(true);
+    if (stop_efd >= 0) {
+      uint64_t one = 1;
+      ssize_t wn = ::write(stop_efd, &one, sizeof(one));
+      (void)wn;
+    }
+  }
 
   // Maliit context state (accessed on GLib worker thread)
   GMainContext *ctx = nullptr;
@@ -692,7 +705,39 @@ inline gboolean dispatch_notify_launch(gpointer data) {
   return G_SOURCE_REMOVE;
 }
 
-inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
+// Event-driven wait on stop_efd + optional inotify directory watch (zero fixed usleep loops).
+inline void wait_for_path_or_stop(const std::atomic<bool> *stop, int stop_efd,
+                                  const std::string &target_path, int max_wait_ms) {
+  if (!stop || stop->load()) return;
+  int ifd = -1;
+  if (!target_path.empty()) {
+    struct stat st{};
+    if (::stat(target_path.c_str(), &st) == 0) {
+      if (stop_efd >= 0) {
+        struct pollfd sp{stop_efd, POLLIN, 0};
+        (void)::poll(&sp, 1, max_wait_ms);
+      }
+      return;
+    }
+    ifd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd >= 0) {
+      auto parent = std::filesystem::path(target_path).parent_path();
+      (void)::inotify_add_watch(ifd, parent.c_str(), IN_CREATE | IN_MOVED_TO | IN_ATTRIB);
+      if (::stat(target_path.c_str(), &st) == 0) {
+        ::close(ifd);
+        return;
+      }
+    }
+  }
+  struct pollfd pfds[2];
+  nfds_t nfds = 0;
+  if (stop_efd >= 0) pfds[nfds++] = {stop_efd, POLLIN, 0};
+  if (ifd >= 0) pfds[nfds++] = {ifd, POLLIN, 0};
+  if (nfds > 0) (void)::poll(pfds, nfds, max_wait_ms);
+  if (ifd >= 0) ::close(ifd);
+}
+
+inline void run_session_ctrl_thread(std::atomic<bool> *stop, int stop_efd, uid_t uid,
                                     std::string ctrl_sock_path,
                                     std::string fusion_sock_path = "") {
   if (ctrl_sock_path.empty()) return;
@@ -704,7 +749,7 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
   while (!stop->load()) {
     int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (cfd < 0) {
-      ::usleep(500000);
+      wait_for_path_or_stop(stop, stop_efd, "", 500);
       continue;
     }
     struct sockaddr_un addr{};
@@ -712,7 +757,7 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
     std::strncpy(addr.sun_path, ctrl_sock_path.c_str(), sizeof(addr.sun_path) - 1);
     if (::connect(cfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
       ::close(cfd);
-      ::usleep(300000);
+      wait_for_path_or_stop(stop, stop_efd, ctrl_sock_path, 500);
       continue;
     }
 
@@ -733,7 +778,7 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
       g_main_context_pop_thread_default(owned);
       g_main_context_unref(owned);
       ::close(cfd);
-      ::usleep(500000);
+      wait_for_path_or_stop(stop, stop_efd, bus_path, 500);
       continue;
     }
     g_dbus_connection_set_exit_on_close(bus, FALSE);
@@ -788,17 +833,17 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
 
     // Reader thread for host -> session D-Bus commands (e.g. cancel_launch, clip_host)
     std::atomic<bool> reader_done{false};
-    std::thread reader([&cs, &fusion, &reader_done, cfd]() {
+    std::thread reader([&cs, &fusion, &reader_done, cfd, stop_efd]() {
       std::string buf;
       char tmp[4096];
       while (!cs.stop->load() && !reader_done.load()) {
-        struct pollfd pfd{cfd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 250);
+        struct pollfd pfds[2] = {{cfd, POLLIN, 0}, {stop_efd, POLLIN, 0}};
+        int pr = ::poll(pfds, stop_efd >= 0 ? 2 : 1, -1);
         if (pr < 0) {
           if (errno == EINTR) continue;
           break;
         }
-        if (pr == 0) continue;
+        if (pr == 0 || cs.stop->load() || reader_done.load() || !(pfds[0].revents & POLLIN)) break;
         ssize_t n = ::read(cfd, tmp, sizeof(tmp));
         if (n <= 0) break;
         buf.append(tmp, static_cast<size_t>(n));
@@ -876,7 +921,7 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, uid_t uid,
     g_main_context_pop_thread_default(owned);
     g_main_context_unref(owned);
     ::close(cfd);
-    if (!stop->load()) ::usleep(500000);
+    if (!stop->load()) wait_for_path_or_stop(stop, stop_efd, ctrl_sock_path, 500);
   }
 }
 
@@ -895,7 +940,7 @@ inline void run_maliit_glib_thread(MaliitBridgeState *st, std::string maliit_soc
       if (err) g_error_free(err);
       g_main_context_pop_thread_default(owned);
       g_main_context_unref(owned);
-      ::usleep(500000);
+      wait_for_path_or_stop(&st->stop, st->stop_efd, maliit_sock_path, 500);
       continue;
     }
 
@@ -932,7 +977,7 @@ inline void run_maliit_glib_thread(MaliitBridgeState *st, std::string maliit_soc
     g_object_unref(conn);
     g_main_context_pop_thread_default(owned);
     g_main_context_unref(owned);
-    if (!st->stop.load()) ::usleep(500000);
+    if (!st->stop.load()) wait_for_path_or_stop(&st->stop, st->stop_efd, maliit_sock_path, 500);
   }
 }
 
@@ -942,6 +987,7 @@ inline void run_maliit_glib_thread(MaliitBridgeState *st, std::string maliit_soc
 inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid_t gid,
                                     const std::string &ctrl_sock_path = "") {
   ::signal(SIGPIPE, SIG_IGN);
+  const pid_t orig_ppid = ::getppid();
   // Drop privileges to host_user so Maliit peer D-Bus EXTERNAL auth succeeds cleanly.
   if (::geteuid() == 0 && uid != 0) {
     if (struct passwd *pw = ::getpwuid(uid)) {
@@ -958,6 +1004,17 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
       std::cerr << "SAILDROID_CIME=drop_priv_failed|errno=" << errno << "\n";
       return 1;
     }
+  }
+  // Open a process-scoped pidfd on parent containerd TGID (NOT PR_SET_PDEATHSIG, which Linux
+  // fires when the spawning request-handler pthread exits!) so poll(-1) sleeps with 0 wakeups
+  // and exits immediately in 0ms only if the parent containerd process dies.
+  int parent_pfd = -1;
+#ifdef SYS_pidfd_open
+  parent_pfd = static_cast<int>(::syscall(SYS_pidfd_open, orig_ppid, 0));
+#endif
+  if (::getppid() != orig_ppid) {
+    if (parent_pfd >= 0) ::close(parent_pfd);
+    return 0;
   }
 
   std::error_code ec;
@@ -981,8 +1038,9 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
   }
 
   static detail::MaliitBridgeState g_st;
+  g_st.stop_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   auto on_sig = [](int) {
-    g_st.stop.store(true);
+    g_st.signal_stop();
     std::lock_guard<std::mutex> lk(g_st.ctx_mu);
     if (g_st.loop) g_main_loop_quit(g_st.loop);
   };
@@ -996,21 +1054,22 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
   if (!ctrl_sock_path.empty()) {
     std::string fusion_sock =
         (std::filesystem::path(sock_path).parent_path() / "saildroid_fusion.sock").string();
-    ctrl_thr = std::thread(detail::run_session_ctrl_thread, &g_st.stop, uid, ctrl_sock_path,
-                           fusion_sock);
+    ctrl_thr = std::thread(detail::run_session_ctrl_thread, &g_st.stop, g_st.stop_efd, uid,
+                           ctrl_sock_path, fusion_sock);
   }
 
-  const pid_t orig_ppid = ::getppid();
   while (!g_st.stop.load()) {
-    if (::getppid() != orig_ppid) {
-      g_st.stop.store(true);
-      std::lock_guard<std::mutex> lk(g_st.ctx_mu);
-      if (g_st.loop) g_main_loop_quit(g_st.loop);
+    struct pollfd apfds[3];
+    nfds_t anfds = 0;
+    apfds[anfds++] = {lfd, POLLIN, 0};
+    if (g_st.stop_efd >= 0) apfds[anfds++] = {g_st.stop_efd, POLLIN, 0};
+    if (parent_pfd >= 0) apfds[anfds++] = {parent_pfd, POLLIN, 0};
+    int r = ::poll(apfds, anfds, -1);
+    if (r < 0) {
+      if (errno == EINTR) continue;
       break;
     }
-    struct pollfd pfd{lfd, POLLIN, 0};
-    int r = ::poll(&pfd, 1, 250);
-    if (r <= 0 || !(pfd.revents & POLLIN)) continue;
+    if (r == 0 || g_st.stop.load() || !(apfds[0].revents & POLLIN)) break;
     int cfd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) continue;
 
@@ -1022,19 +1081,22 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
     std::string buf;
     char tmp[4096];
     while (!g_st.stop.load()) {
-      if (::getppid() != orig_ppid) {
-        g_st.stop.store(true);
-        std::lock_guard<std::mutex> lk(g_st.ctx_mu);
-        if (g_st.loop) g_main_loop_quit(g_st.loop);
-        break;
-      }
-      struct pollfd cp{cfd, POLLIN, 0};
-      int cr = ::poll(&cp, 1, 250);
+      struct pollfd cpfds[3];
+      nfds_t cnfds = 0;
+      cpfds[cnfds++] = {cfd, POLLIN, 0};
+      if (g_st.stop_efd >= 0) cpfds[cnfds++] = {g_st.stop_efd, POLLIN, 0};
+      if (parent_pfd >= 0) cpfds[cnfds++] = {parent_pfd, POLLIN, 0};
+      int cr = ::poll(cpfds, cnfds, -1);
       if (cr < 0) {
         if (errno == EINTR) continue;
         break;
       }
-      if (cr == 0) continue;
+      if (cr == 0 || g_st.stop.load() || !(cpfds[0].revents & POLLIN)) {
+        if (parent_pfd >= 0 && cnfds == 3 && (cpfds[2].revents & POLLIN)) {
+          g_st.signal_stop();
+        }
+        break;
+      }
       ssize_t n = ::read(cfd, tmp, sizeof(tmp));
       if (n <= 0) break;
       buf.append(tmp, static_cast<size_t>(n));
@@ -1071,13 +1133,18 @@ inline int run_maliit_bridge_worker(const std::string &sock_path, uid_t uid, gid
     }
   }
 
-  g_st.stop.store(true);
+  g_st.signal_stop();
   {
     std::lock_guard<std::mutex> lk(g_st.ctx_mu);
     if (g_st.loop) g_main_loop_quit(g_st.loop);
   }
   if (glib_thr.joinable()) glib_thr.join();
   if (ctrl_thr.joinable()) ctrl_thr.join();
+  if (g_st.stop_efd >= 0) {
+    ::close(g_st.stop_efd);
+    g_st.stop_efd = -1;
+  }
+  if (parent_pfd >= 0) ::close(parent_pfd);
   ::close(lfd);
   ::unlink(sock_path.c_str());
   return 0;
@@ -1109,8 +1176,13 @@ class ContainerImeBridge {
     std::string uid_s = std::to_string(uid);
     std::string gid_s = std::to_string(gid);
 
+    int ifd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd >= 0) {
+      (void)::inotify_add_watch(ifd, dir.c_str(), IN_CREATE | IN_MOVED_TO | IN_ATTRIB);
+    }
     pid_t pid = ::fork();
     if (pid == 0) {
+      if (ifd >= 0) ::close(ifd);
       if (!ctrl_sock_path.empty()) {
         ::execl(self_exe.c_str(), self_exe.c_str(), "--ime-bridge", "--sock", sock_path.c_str(),
                 "--uid", uid_s.c_str(), "--gid", gid_s.c_str(), "--ctrl-sock",
@@ -1121,30 +1193,47 @@ class ContainerImeBridge {
       }
       _exit(127);
     }
-    if (pid < 0) return false;
-    worker_pid = pid;
-    for (int i = 0; i < 20; ++i) {
-      struct stat st{};
-      if (::stat(sock_path.c_str(), &st) == 0) return true;
-      ::usleep(50000);
+    if (pid < 0) {
+      if (ifd >= 0) ::close(ifd);
+      return false;
     }
+    worker_pid = pid;
+    struct stat st{};
+    if (::stat(sock_path.c_str(), &st) != 0 && ifd >= 0) {
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+      while (::stat(sock_path.c_str(), &st) != 0) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        int rem = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        struct pollfd pfd{ifd, POLLIN, 0};
+        if (::poll(&pfd, 1, std::max(1, rem)) <= 0) break;
+        char drain[256];
+        while (::read(ifd, drain, sizeof(drain)) > 0) {}
+      }
+    }
+    if (ifd >= 0) ::close(ifd);
     return true;
   }
 
   void shutdown() {
     if (worker_pid > 1) {
+      int pfd = -1;
+#ifdef SYS_pidfd_open
+      pfd = static_cast<int>(::syscall(SYS_pidfd_open, worker_pid, 0));
+#endif
       (void)::kill(worker_pid, SIGTERM);
-      for (int i = 0; i < 15; ++i) {
-        int st = 0;
-        if (::waitpid(worker_pid, &st, WNOHANG) == worker_pid) {
-          worker_pid = -1;
-          break;
-        }
-        ::usleep(50000);
+      if (pfd >= 0) {
+        struct pollfd pl{pfd, POLLIN, 0};
+        (void)::poll(&pl, 1, 750);
+        ::close(pfd);
+      }
+      int st = 0;
+      if (::waitpid(worker_pid, &st, WNOHANG) == worker_pid) {
+        worker_pid = -1;
       }
       if (worker_pid > 1) {
         (void)::kill(worker_pid, SIGKILL);
-        int st = 0;
         (void)::waitpid(worker_pid, &st, 0);
         worker_pid = -1;
       }

@@ -990,7 +990,9 @@ struct WireState {
   // wl_surface.destroy(oid) into wl_surface.attach(NULL)+commit (unmapping WITHOUT
   // clientDestroyedSurface) and defer wl_surface.destroy(oid) until slot takeover / close.
   bool retain_cover_active = false;
+  std::chrono::steady_clock::time_point retain_cover_armed_at{};
   std::map<std::string, std::vector<uint32_t>> deferred_destroy_by_pkg;
+  std::map<uint32_t, std::chrono::steady_clock::time_point> deferred_destroy_at;
   // Server-freed client object IDs swallowed via wl_display.delete_id so the proxy
   // can safely bind qt_surface_extension and attach qt_extended_surface to live
   // HWC wl_surfaces without any client-ID rewriting or collision risk.
@@ -1026,6 +1028,7 @@ struct WireState {
   std::function<void()> on_live_first_commit;
   std::function<void()> on_live_presented;
   std::function<void()> on_live_unmap;
+  std::function<void()> on_skip_watchdog;
   // Callbacks from proxy-injected qt_extended_surface on the live HWC surface
   std::function<void(int32_t)> on_live_visibility;
   std::function<void()> on_live_close;
@@ -1471,12 +1474,12 @@ struct WireState {
   void try_bind_and_attach_all(std::vector<uint8_t> &c2s_buf) {
     ensure_qt_ext_bound(c2s_buf);
     ensure_wp_viewporter_bound(c2s_buf);
-    ensure_ddm_bound(c2s_buf);
-    ensure_back_ind_globals(c2s_buf);
     for (const auto &[_, wsurf] : wl_shell_to_wl_surf) {
       attach_ext_surface_for(wsurf, c2s_buf);
       attach_viewport_for(wsurf, c2s_buf);
     }
+    ensure_ddm_bound(c2s_buf);
+    ensure_back_ind_globals(c2s_buf);
   }
 
   std::vector<uint8_t> build_raise_for_all_ext() {
@@ -1496,6 +1499,7 @@ struct WireState {
   std::vector<uint8_t> build_retain_cover_for_all_ext(bool retain) {
     std::vector<uint8_t> out;
     retain_cover_active = retain && !ext_surfs.empty();
+    if (retain_cover_active) retain_cover_armed_at = std::chrono::steady_clock::now();
     for (uint32_t ext_id : ext_surfs) {
       auto msg = detail::build_qt_ext_update_bool_prop_msg(ext_id, "SAILFISH_RETAIN_COVER", retain);
       out.insert(out.end(), msg.begin(), msg.end());
@@ -1509,6 +1513,7 @@ struct WireState {
       auto it = deferred_destroy_by_pkg.find(key);
       if (it == deferred_destroy_by_pkg.end()) return;
       for (uint32_t sid : it->second) {
+        deferred_destroy_at.erase(sid);
         auto dm = detail::build_wl_surface_destroy_msg(sid);
         out.insert(out.end(), dm.begin(), dm.end());
         if (log_event) {
@@ -1526,6 +1531,92 @@ struct WireState {
       emit_key("");
     }
     return out;
+  }
+
+  // Self-heal expiry for transient retain-cover, deferred wl_surface.destroy, and initial
+  // skip-commits guards so an interrupted switch or static-frame app can never wedge state.
+  std::vector<uint8_t> expire_stale_lifecycle_guards(
+      std::chrono::steady_clock::time_point now_tp, bool &out_skip_expired) {
+    std::vector<uint8_t> out;
+    out_skip_expired = false;
+    if (retain_cover_active &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - retain_cover_armed_at)
+                .count() >= 1800) {
+      retain_cover_active = false;
+    }
+    if (live_root_surf != 0 && skip_initial_commits > 0 && skipped_attach_buf == 0 &&
+        now_tp >= skip_commits_deadline) {
+      skip_initial_commits = 0;
+      out_skip_expired = true;
+      if (log_event) {
+        log_event("skip_commits_watchdog_clear surf=" + std::to_string(live_root_surf));
+      }
+    }
+    if (!deferred_destroy_by_pkg.empty()) {
+      // Flush anonymous `""` before named packages for deterministic wire ordering.
+      for (auto it = deferred_destroy_by_pkg.begin(); it != deferred_destroy_by_pkg.end();) {
+        auto &vec = it->second;
+        const bool is_anon = it->first.empty();
+        const int64_t ttl_ms = is_anon ? 5500 : 3600000;
+        for (auto vit = vec.begin(); vit != vec.end();) {
+          bool is_older_dup = (!is_anon && (std::distance(vit, vec.end()) > 1));
+          auto dit = deferred_destroy_at.find(*vit);
+          bool expired = is_older_dup || (dit == deferred_destroy_at.end()) ||
+                         (std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - dit->second)
+                              .count() >= ttl_ms);
+          if (expired) {
+            uint32_t sid = *vit;
+            deferred_destroy_at.erase(sid);
+            auto dm = detail::build_wl_surface_destroy_msg(sid);
+            out.insert(out.end(), dm.begin(), dm.end());
+            if (log_event) {
+              log_event("expire_surf_destroy surf=" + std::to_string(sid) + " pkg=" + it->first);
+            }
+            vit = vec.erase(vit);
+          } else {
+            ++vit;
+          }
+        }
+        if (vec.empty()) it = deferred_destroy_by_pkg.erase(it);
+        else ++it;
+      }
+    }
+    return out;
+  }
+
+  // Exact one-shot remaining wait (in ms, or -1 if no lifecycle guard is armed) so the Wayland
+  // proxy thread sleeps in poll(..., -1) with TRUE 0 periodic wakeups while idle!
+  int next_lifecycle_guard_wait_ms(std::chrono::steady_clock::time_point now_tp) const {
+    int best_ms = -1;
+    auto consider = [&](int64_t rem) {
+      int clamped = static_cast<int>(std::clamp<int64_t>(rem, 1, 3600000));
+      best_ms = (best_ms < 0) ? clamped : std::min(best_ms, clamped);
+    };
+    if (retain_cover_active) {
+      auto elapsed =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - retain_cover_armed_at)
+              .count();
+      consider(1800 - elapsed);
+    }
+    for (const auto &[k, vec] : deferred_destroy_by_pkg) {
+      const bool is_anon = k.empty();
+      const int64_t ttl_ms = is_anon ? 5500 : 3600000;
+      for (size_t i = 0; i < vec.size(); ++i) {
+        if (!is_anon && i + 1 < vec.size()) {
+          consider(1);
+          continue;
+        }
+        auto dit = deferred_destroy_at.find(vec[i]);
+        if (dit == deferred_destroy_at.end()) {
+          consider(1);
+        } else {
+          auto elapsed =
+              std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - dit->second).count();
+          consider(ttl_ms - elapsed);
+        }
+      }
+    }
+    return best_ms;
   }
 
   bool is_shell_backed_surface(uint32_t wl_surf_id) const {
@@ -1562,7 +1653,7 @@ struct WireState {
     if (sk <= 0 && take_pending_skip_commits) sk = take_pending_skip_commits();
     if (sk > 0) {
       skip_initial_commits = sk;
-      skip_commits_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(260);
+      skip_commits_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
     }
   }
 
@@ -1896,6 +1987,7 @@ struct WireState {
             out_buf.insert(out_buf.end(), at.begin(), at.end());
             out_buf.insert(out_buf.end(), cm.begin(), cm.end());
             deferred_destroy_by_pkg[surf_pkg].push_back(oid);
+            deferred_destroy_at[oid] = std::chrono::steady_clock::now();
             handled = true;
             if (log_event) {
               log_event("defer_surf_destroy surf=" + std::to_string(oid) + " pkg=" + surf_pkg);
@@ -2705,6 +2797,7 @@ class WaylandProxy {
     std::atomic<int> pending_skip_commits{0};
     std::function<void()> pre_first_attach_cb;
     std::atomic<bool> vp_supported{false};
+    std::atomic<bool> live_shell_mapped{false};
     std::atomic<bool> vp_cover_active{false};
     std::atomic<int32_t> vp_src_x{0};
     std::atomic<int32_t> vp_src_y{0};
@@ -2728,6 +2821,7 @@ class WaylandProxy {
     std::function<void()> on_live_first_commit;
     std::function<void()> on_live_presented;
     std::function<void()> on_live_unmap;
+    std::function<void()> on_skip_watchdog;
     std::function<void(int32_t)> on_live_visibility;
     std::function<void()> on_live_close;
     std::function<void(const std::string &)> on_host_clipboard;
@@ -2813,6 +2907,11 @@ class WaylandProxy {
   void set_unmap_callback(std::function<void()> cb) {
     std::lock_guard<std::mutex> lk(shared->map_mu);
     shared->on_live_unmap = std::move(cb);
+  }
+
+  void set_skip_watchdog_callback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(shared->map_mu);
+    shared->on_skip_watchdog = std::move(cb);
   }
 
   void set_visibility_callback(std::function<void(int32_t)> cb) {
@@ -2941,6 +3040,8 @@ class WaylandProxy {
 
   bool has_cover_viewport() const { return shared && shared->vp_supported.load(); }
 
+  bool has_live_window() const { return shared && shared->live_shell_mapped.load(); }
+
   // Trigger live dynamic resolution change on Waydroid HWC via wl_shell_surface.configure
   // (invoking HWC do_hotplug -> SurfaceFlinger resize in-place with zero window recreation).
   void request_shell_configure(int32_t w, int32_t h, bool persist_override) {
@@ -2994,7 +3095,10 @@ class WaylandProxy {
   }
 
   void shutdown() {
-    if (shared) shared->stop.store(true);
+    if (shared) {
+      shared->stop.store(true);
+      shared->live_shell_mapped.store(false);
+    }
     if (listen_fd >= 0) {
       ::shutdown(listen_fd, SHUT_RDWR);
       ::close(listen_fd);
@@ -3058,6 +3162,7 @@ class WaylandProxy {
       if (cb) cb(pkg);
     };
     st.on_live_map = [shared]() {
+      shared->live_shell_mapped.store(true);
       std::function<void()> cb;
       {
         std::lock_guard<std::mutex> lk(shared->map_mu);
@@ -3091,10 +3196,19 @@ class WaylandProxy {
       if (cb) cb();
     };
     st.on_live_unmap = [shared]() {
+      shared->live_shell_mapped.store(false);
       std::function<void()> cb;
       {
         std::lock_guard<std::mutex> lk(shared->map_mu);
         cb = shared->on_live_unmap;
+      }
+      if (cb) cb();
+    };
+    st.on_skip_watchdog = [shared]() {
+      std::function<void()> cb;
+      {
+        std::lock_guard<std::mutex> lk(shared->map_mu);
+        cb = shared->on_skip_watchdog;
       }
       if (cb) cb();
     };
@@ -3298,25 +3412,37 @@ class WaylandProxy {
           {sfd, POLLIN, 0},
           {wpipe[0], POLLIN, 0},
       };
-      int poll_ms = 250;
+      int poll_ms = -1;
+      auto cap_poll = [&](int ms) {
+        poll_ms = (poll_ms < 0) ? ms : std::min(poll_ms, ms);
+      };
       auto poll_now = std::chrono::steady_clock::now();
       if (st.deferred_edge_down) {
         auto elapsed =
             std::chrono::duration_cast<std::chrono::milliseconds>(poll_now - st.deferred_down_at)
                 .count();
-        poll_ms = std::min(poll_ms, static_cast<int>(std::clamp<int64_t>(120 - elapsed, 5, 120)));
+        cap_poll(static_cast<int>(std::clamp<int64_t>(120 - elapsed, 5, 120)));
       }
       if (!st.pending_shell_configures.empty()) {
         auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
                        poll_now - st.pending_shell_configures.front().queued_at)
                        .count();
-        poll_ms = std::min(poll_ms, static_cast<int>(std::clamp<int64_t>(15 - age, 1, 15)));
+        cap_poll(static_cast<int>(std::clamp<int64_t>(15 - age, 1, 15)));
       }
       if (st.sync_nudges_left > 0) {
         auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(st.next_sync_nudge_at -
                                                                          poll_now)
                        .count();
-        poll_ms = std::min(poll_ms, static_cast<int>(std::clamp<int64_t>(rem, 1, 80)));
+        cap_poll(static_cast<int>(std::clamp<int64_t>(rem, 1, 80)));
+      }
+      if (st.live_root_surf != 0 && st.skip_initial_commits > 0 && st.skipped_attach_buf == 0) {
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(st.skip_commits_deadline -
+                                                                         poll_now)
+                       .count();
+        cap_poll(static_cast<int>(std::clamp<int64_t>(rem, 1, 180)));
+      }
+      if (int g_ms = st.next_lifecycle_guard_wait_ms(poll_now); g_ms > 0) {
+        cap_poll(g_ms);
       }
       int pr = ::poll(pfds, wpipe[0] >= 0 ? 3 : 2, poll_ms);
       if (pr < 0) {
@@ -3324,6 +3450,18 @@ class WaylandProxy {
         break;
       }
       auto post_now = std::chrono::steady_clock::now();
+      {
+        bool skip_expired = false;
+        auto guard_flush = st.expire_stale_lifecycle_guards(post_now, skip_expired);
+        if (!guard_flush.empty()) {
+          if (!detail::send_all_with_fds(sfd, guard_flush.data(), guard_flush.size(), no_fds)) {
+            break;
+          }
+        }
+        if (skip_expired && st.on_skip_watchdog) {
+          st.on_skip_watchdog();
+        }
+      }
       if (st.deferred_edge_down) {
         std::vector<uint8_t> deferred_flush;
         if (st.flush_deferred_edge_down_if_due(post_now, deferred_flush) &&

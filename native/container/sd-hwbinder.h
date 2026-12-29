@@ -7,6 +7,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/android/binder.h>
+#include <linux/futex.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -14,9 +16,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 // Ignore Android Bionic internal real-time debug/profiler signals (34..40, notably
@@ -312,6 +318,7 @@ static inline bool hwb_read_strong_binder_handle(HwbReader *r, uint32_t *handle_
 typedef struct HwbState HwbState;
 typedef void (*HwbTxHandler)(HwbState *st, const struct binder_transaction_data *tx,
                              HwbParcel *reply, void *udata);
+typedef void (*HwbPostReplyFn)(HwbState *st, uint32_t tx_code, void *udata);
 
 struct HwbState {
   int fd;
@@ -321,9 +328,72 @@ struct HwbState {
   uint8_t iface_hash[32];
   uintptr_t service_ptr;
   HwbTxHandler handler;
+  HwbPostReplyFn post_reply_cb;
   void *udata;
   pthread_mutex_t io_mu;
 };
+
+// Event-driven socket wait using inotify + optional stop eventfd (zero fixed usleep delays).
+static inline void hwb_wait_for_socket_event(const char *sock_path, int stop_efd, int max_wait_ms) {
+  int ifd = -1;
+  struct stat st;
+  if (sock_path && sock_path[0] != '\0' && stat(sock_path, &st) != 0) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s", sock_path);
+    char *sl = strrchr(dir, '/');
+    if (sl && sl != dir) {
+      *sl = '\0';
+      ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+      if (ifd >= 0) {
+        (void)inotify_add_watch(ifd, dir, IN_CREATE | IN_MOVED_TO | IN_ATTRIB);
+        if (stat(sock_path, &st) == 0) {
+          close(ifd);
+          return;
+        }
+      }
+    }
+  }
+  struct pollfd pfds[2];
+  nfds_t nfds = 0;
+  if (stop_efd >= 0) {
+    pfds[nfds].fd = stop_efd;
+    pfds[nfds].events = POLLIN;
+    pfds[nfds].revents = 0;
+    ++nfds;
+  }
+  if (ifd >= 0) {
+    pfds[nfds].fd = ifd;
+    pfds[nfds].events = POLLIN;
+    pfds[nfds].revents = 0;
+    ++nfds;
+  }
+  if (nfds > 0) {
+    (void)poll(pfds, nfds, max_wait_ms);
+  } else {
+    struct pollfd dummy = {-1, 0, 0};
+    (void)poll(&dummy, 0, max_wait_ms);
+  }
+  if (ifd >= 0) close(ifd);
+}
+
+// Event-driven wait on Android `/dev/__properties__/properties_serial` futex for hwservicemanager.
+static inline void hwb_wait_prop_change_futex(int timeout_ms) {
+  int fd = open("/dev/__properties__/properties_serial", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    struct pollfd dummy = {-1, 0, 0};
+    (void)poll(&dummy, 0, timeout_ms);
+    return;
+  }
+  void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+  close(fd);
+  if (m == MAP_FAILED) return;
+  uint32_t cur = __atomic_load_n((const uint32_t *)m, __ATOMIC_ACQUIRE);
+  struct timespec fts;
+  fts.tv_sec = timeout_ms / 1000;
+  fts.tv_nsec = (long)(timeout_ms % 1000) * 1000000L;
+  (void)syscall(SYS_futex, (const uint32_t *)m, FUTEX_WAIT, cur, &fts, NULL, 0);
+  munmap(m, 4096);
+}
 
 static inline bool hwb_open(HwbState *st, const char *dev_path, const char *iface_name,
                             const uint8_t iface_hash[32], HwbTxHandler handler, void *udata) {
@@ -491,7 +561,11 @@ static inline void hwb_dispatch_tx(HwbState *st, const struct binder_transaction
   if (!(tx->flags & TF_ONE_WAY)) {
     (void)hwb_send_reply(st, &rep);
   }
+  uint32_t tx_code = tx->code;
   hwb_free_buffer(st, tx->data.ptr.buffer);
+  if (st->post_reply_cb) {
+    st->post_reply_cb(st, tx_code, st->udata);
+  }
 }
 
 // Parse a binder read buffer, dispatching any nested incoming BR_TRANSACTIONs

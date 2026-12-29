@@ -1898,9 +1898,17 @@ int main(int argc, char **argv) {
           Json app = app_record(package);
           std::string id = "org.saildroid.app.p" + sha(package).substr(0, 20);
           std::string apk_path = app.value("apk", "");
-          execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
-                "--launch", package.c_str(), "--apk", apk_path.c_str(),
-                "--desktop-id", id.c_str(), nullptr);
+          bool from_launcher =
+              !desktop.empty() && !isatty(STDIN_FILENO) && getenv("SSH_CONNECTION") == nullptr;
+          if (from_launcher) {
+            execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
+                  "--launch", package.c_str(), "--apk", apk_path.c_str(),
+                  "--desktop-id", id.c_str(), "--from-launcher", nullptr);
+          } else {
+            execl(contd.c_str(), contd.c_str(), "--slot", slot_id.c_str(),
+                  "--launch", package.c_str(), "--apk", apk_path.c_str(),
+                  "--desktop-id", id.c_str(), nullptr);
+          }
           _exit(127);
         }
         _exit(127);

@@ -33,6 +33,7 @@
 #include <poll.h>
 #include <set>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -282,6 +283,7 @@ class SfosFusionBridge {
 
   std::atomic<bool> stop{false};
   int listen_fd = -1;
+  int stop_efd = -1;
   std::thread accept_thr;
 
   std::mutex client_mu;
@@ -319,6 +321,7 @@ class SfosFusionBridge {
   void start(GMainContext *main_ctx, GDBusConnection *sess, const std::string &fusion_sock,
              uid_t u, const std::string &uname, CtrlEmitFn ctrl_cb) {
     stop.store(false);
+    stop_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     ctx = main_ctx;
     session_bus = sess;
     pa_conn = nullptr;
@@ -357,6 +360,11 @@ class SfosFusionBridge {
 
   void shutdown() {
     stop.store(true);
+    if (stop_efd >= 0) {
+      uint64_t one = 1;
+      ssize_t wn = ::write(stop_efd, &one, sizeof(one));
+      (void)wn;
+    }
     if (listen_fd >= 0) {
       ::shutdown(listen_fd, SHUT_RDWR);
       ::close(listen_fd);
@@ -370,6 +378,10 @@ class SfosFusionBridge {
       }
       guest_svc_fd = -1;
       client_cv.wait(lk, [this]() { return active_client_threads == 0; });
+    }
+    if (stop_efd >= 0) {
+      ::close(stop_efd);
+      stop_efd = -1;
     }
     if (!sock_path.empty()) ::unlink(sock_path.c_str());
 
@@ -441,9 +453,13 @@ class SfosFusionBridge {
  private:
   void run_accept_loop() {
     while (!stop.load()) {
-      struct pollfd pfd{listen_fd, POLLIN, 0};
-      int r = ::poll(&pfd, 1, 250);
-      if (r <= 0 || !(pfd.revents & POLLIN)) continue;
+      struct pollfd pfds[2] = {{listen_fd, POLLIN, 0}, {stop_efd, POLLIN, 0}};
+      int r = ::poll(pfds, stop_efd >= 0 ? 2 : 1, -1);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (r == 0 || stop.load() || !(pfds[0].revents & POLLIN)) break;
       int cfd = ::accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
       if (cfd < 0) continue;
       {
@@ -476,13 +492,13 @@ class SfosFusionBridge {
     std::string buf;
     char tmp[4096];
     while (!stop.load()) {
-      struct pollfd pfd{cfd, POLLIN, 0};
-      int pr = ::poll(&pfd, 1, 250);
+      struct pollfd pfds[2] = {{cfd, POLLIN, 0}, {stop_efd, POLLIN, 0}};
+      int pr = ::poll(pfds, stop_efd >= 0 ? 2 : 1, -1);
       if (pr < 0) {
         if (errno == EINTR) continue;
         break;
       }
-      if (pr == 0) continue;
+      if (pr == 0 || stop.load() || !(pfds[0].revents & POLLIN)) break;
       ssize_t n = ::read(cfd, tmp, sizeof(tmp));
       if (n <= 0) break;
       buf.append(tmp, static_cast<size_t>(n));

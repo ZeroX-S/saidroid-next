@@ -1211,11 +1211,147 @@ int main() {
       assert(st_skip.wl_surf_has_buf.count(60) == 1);
       assert(before_att == 1 && first_cm == 1 && pres == 1);
     }
+
+    // --- Case 12: Self-healing lifecycle guards & recycled-ID priority ---
+    {
+      // 12a. Recycled ID priority: with only 4 recycled IDs available, try_bind_and_attach_all
+      //      MUST bind & attach qt_extended_surface + wp_viewport onto the shell surface BEFORE
+      //      consuming IDs on clipboard / back-chevron globals!
+      WireState st_prio;
+      st_prio.registry_id = 2;
+      st_prio.qt_surface_ext_global = 21;
+      st_prio.wp_viewporter_global = 22;
+      st_prio.wl_ddm_global = 23;
+      st_prio.wl_subcompositor_global = 24;
+      st_prio.wl_shm_global = 25;
+      st_prio.wl_seat_id = 30;
+      st_prio.wl_surfaces.insert(40);
+      st_prio.wl_shell_surfaces.insert(41);
+      st_prio.wl_shell_to_wl_surf[41] = 40;
+      st_prio.reserved_ids = {101, 102, 103, 104};
+
+      std::vector<uint8_t> prio_c2s;
+      st_prio.try_bind_and_attach_all(prio_c2s);
+      assert(st_prio.qt_surface_ext_id != 0 && st_prio.wp_viewporter_id != 0);
+      assert(st_prio.wl_surf_to_ext.count(40) == 1 && st_prio.wl_surf_to_vp.count(40) == 1);
+      assert(st_prio.wl_ddm_id == 0);  // deferred until more recycled IDs arrive!
+
+      // 12b. expire_stale_lifecycle_guards clears expired skip_initial_commits (firing watchdog),
+      //      disarms stale retain_cover_active (>1800ms), prunes older duplicate deferred IDs per
+      //      named package while keeping its latest slot-pinning ID alive across >5.5s switches,
+      //      and flushes anonymous `""` deferred destroys (>5500ms).
+      auto t0 = std::chrono::steady_clock::now();
+      st_prio.live_root_surf = 40;
+      st_prio.skip_initial_commits = 2;
+      st_prio.skip_commits_deadline = t0 - std::chrono::milliseconds(10);
+      st_prio.retain_cover_active = true;
+      st_prio.retain_cover_armed_at = t0 - std::chrono::milliseconds(2000);
+      st_prio.deferred_destroy_by_pkg["org.pinned.pkg"] = {54u, 56u};
+      st_prio.deferred_destroy_at[54u] = t0 - std::chrono::milliseconds(15000);
+      st_prio.deferred_destroy_at[56u] = t0 - std::chrono::milliseconds(12000);
+      st_prio.deferred_destroy_by_pkg[""].push_back(55u);
+      st_prio.deferred_destroy_at[55u] = t0 - std::chrono::milliseconds(6000);
+
+      bool skip_exp = false;
+      auto gflush = st_prio.expire_stale_lifecycle_guards(t0, skip_exp);
+      assert(skip_exp && st_prio.skip_initial_commits == 0);
+      assert(!st_prio.retain_cover_active);
+      assert(st_prio.deferred_destroy_by_pkg.count("") == 0);
+      assert(st_prio.deferred_destroy_by_pkg["org.pinned.pkg"].size() == 1 &&
+             st_prio.deferred_destroy_by_pkg["org.pinned.pkg"][0] == 56u);
+      assert(gflush.size() == 16 && rd_u32(gflush.data()) == 55u &&
+             rd_u32(gflush.data() + 8) == 54u);
+
+      // 12c. End-to-end live socket `WaylandProxy::flush_deferred_destroy` regression test
+      //      (guards `bridge_client` batch flush range-insert across queued packages!).
+      auto up_sock = (std::filesystem::temp_directory_path() / "sd-ut-wlp-up.sock").string();
+      auto dn_sock = (std::filesystem::temp_directory_path() / "sd-ut-wlp-dn.sock").string();
+      ::unlink(up_sock.c_str());
+      ::unlink(dn_sock.c_str());
+      int ulfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      assert(ulfd >= 0);
+      struct sockaddr_un uad{};
+      uad.sun_family = AF_UNIX;
+      std::strncpy(uad.sun_path, up_sock.c_str(), sizeof(uad.sun_path) - 1);
+      assert(::bind(ulfd, reinterpret_cast<struct sockaddr *>(&uad), sizeof(uad)) == 0);
+      assert(::listen(ulfd, 4) == 0);
+
+      WaylandProxy prx;
+      assert(prx.start(dn_sock, up_sock, "test", ::getuid(), ::getgid(), true));
+      prx.set_desktop_id("org.example.flush", "org.saildroid.app.pflush");
+
+      int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      struct sockaddr_un dad{};
+      dad.sun_family = AF_UNIX;
+      std::strncpy(dad.sun_path, dn_sock.c_str(), sizeof(dad.sun_path) - 1);
+      assert(::connect(cfd, reinterpret_cast<struct sockaddr *>(&dad), sizeof(dad)) == 0);
+      int sfd = ::accept(ulfd, nullptr, nullptr);
+      assert(sfd >= 0);
+
+      // Client creates wl_compositor(id=10)->create_surface(id=44), arms retain_cover, and sends
+      // wl_surface.destroy(44), which defers destroy(44) under "org.example.flush".
+      std::vector<uint8_t> init_s2c;
+      auto g_comp = detail::build_wl_registry_bind_msg(2, 1, "wl_compositor", 4, 10);
+      (void)g_comp;
+      // Directly send wl_display.get_registry(1 -> 2), server announces wl_compositor(name=1,v=4) & qt_surface_extension(name=2,v=1)
+      uint8_t get_reg[12];
+      wr_u32(get_reg, 1u);
+      wr_u32(get_reg + 4, (12u << 16) | 1u);
+      wr_u32(get_reg + 8, 2u);
+      assert(::send(cfd, get_reg, sizeof(get_reg), 0) == 12);
+      uint8_t drain_buf[256];
+      assert(::recv(sfd, drain_buf, sizeof(drain_buf), 0) > 0);
+
+      auto ev_c = make_global_event(2, 1, "wl_compositor", 4);
+      auto ev_sh = make_global_event(2, 2, "wl_shell", 1);
+      std::vector<uint8_t> evs = ev_c;
+      evs.insert(evs.end(), ev_sh.begin(), ev_sh.end());
+      assert(::send(sfd, evs.data(), evs.size(), 0) == static_cast<ssize_t>(evs.size()));
+      assert(::recv(cfd, drain_buf, sizeof(drain_buf), 0) > 0);
+      assert(!prx.has_live_window());
+
+      auto bind_c = detail::build_wl_registry_bind_msg(2, 1, "wl_compositor", 4, 10);
+      auto bind_sh = detail::build_wl_registry_bind_msg(2, 2, "wl_shell", 1, 11);
+      uint8_t create_s[12 + 16 + 8];
+      wr_u32(create_s, 10u);
+      wr_u32(create_s + 4, (12u << 16) | 0u);
+      wr_u32(create_s + 8, 44u);
+      wr_u32(create_s + 12, 11u);
+      wr_u32(create_s + 16, (16u << 16) | 0u);
+      wr_u32(create_s + 20, 45u);
+      wr_u32(create_s + 24, 44u);
+      wr_u32(create_s + 28, 45u);
+      wr_u32(create_s + 32, (8u << 16) | 3u);  // wl_shell_surface.set_toplevel
+      std::vector<uint8_t> req1 = bind_c;
+      req1.insert(req1.end(), bind_sh.begin(), bind_sh.end());
+      req1.insert(req1.end(), create_s, create_s + sizeof(create_s));
+      assert(::send(cfd, req1.data(), req1.size(), 0) == static_cast<ssize_t>(req1.size()));
+      assert(::recv(sfd, drain_buf, sizeof(drain_buf), 0) > 0);
+      assert(prx.has_live_window());
+
+      auto unmap_s = detail::build_wl_surface_attach_msg(44u, 0u, 0, 0);
+      assert(::send(cfd, unmap_s.data(), unmap_s.size(), 0) == static_cast<ssize_t>(unmap_s.size()));
+      assert(::recv(sfd, drain_buf, sizeof(drain_buf), 0) > 0);
+      assert(!prx.has_live_window());
+
+      // Now trigger flush_deferred_destroy across two queued packages (even if one has a surface
+      // and one doesn't, testing `flush_req.insert` cleanly without throwing length_error!)
+      prx.flush_deferred_destroy("org.example.flush");
+      prx.flush_deferred_destroy("");
+      ::usleep(30000);
+
+      ::close(cfd);
+      ::close(sfd);
+      prx.shutdown();
+      ::close(ulfd);
+      ::unlink(up_sock.c_str());
+      ::unlink(dn_sock.c_str());
+    }
   }
 
   std::cout << "CONTAINER_WL_PROXY=PASS|xdg_rewrite=ok|wl_shell_multiwin=ok|focus_track=ok|"
                "live_cover_cfg=ok|visual_freeze=ok|qt_ext_raise=ok|wp_viewport_cover=ok|"
                "client_wp_vp=ok|vol_swallow=ok|clipboard=ok|back_gesture=ok|roundtrip_guard=ok|"
-               "live_presented=ok|output_refresh_cap=ok|skip_stale_commits=ok\n";
+               "live_presented=ok|output_refresh_cap=ok|skip_stale_commits=ok|self_heal_guards=ok\n";
   return 0;
 }

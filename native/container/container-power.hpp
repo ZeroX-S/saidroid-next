@@ -30,9 +30,15 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
 #include <sstream>
 #include <string>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -48,6 +54,7 @@ using Json = nlohmann::json;
 struct PowerPolicyConfig {
   bool auto_freeze_enabled = true;
   int freeze_delay_sec = 15;
+  int zero_app_freeze_delay_sec = 12;
   bool doze_on_screen_off = true;
   bool sf_power_off_on_screen_off = true;
   bool exempt_audio_playback = true;
@@ -74,6 +81,8 @@ struct PowerEvalInputs {
   bool tklock_locked = false;
   bool sfos_psm_enabled = false;
   int screen_off_elapsed_sec = 0;
+  bool zero_app_idle = false;
+  int zero_app_idle_elapsed_sec = 0;
   uint32_t active_audio_streams = 0;
   uint32_t active_nav_sessions = 0;
   uint32_t active_wakelock_leases = 0;
@@ -302,6 +311,7 @@ inline PowerPolicyConfig load_power_config(const std::filesystem::path &path) {
     Json j = Json::parse(in);
     cfg.auto_freeze_enabled = j.value("auto_freeze_enabled", true);
     cfg.freeze_delay_sec = std::clamp(j.value("freeze_delay_sec", 15), 3, 300);
+    cfg.zero_app_freeze_delay_sec = std::clamp(j.value("zero_app_freeze_delay_sec", 12), 5, 120);
     cfg.doze_on_screen_off = j.value("doze_on_screen_off", true);
     cfg.sf_power_off_on_screen_off = j.value("sf_power_off_on_screen_off", true);
     cfg.exempt_audio_playback = j.value("exempt_audio_playback", true);
@@ -331,6 +341,7 @@ inline bool save_power_config(const PowerPolicyConfig &cfg, const std::filesyste
       {"schema", "saildroid-container-power-v1"},
       {"auto_freeze_enabled", cfg.auto_freeze_enabled},
       {"freeze_delay_sec", cfg.freeze_delay_sec},
+      {"zero_app_freeze_delay_sec", cfg.zero_app_freeze_delay_sec},
       {"doze_on_screen_off", cfg.doze_on_screen_off},
       {"sf_power_off_on_screen_off", cfg.sf_power_off_on_screen_off},
       {"exempt_audio_playback", cfg.exempt_audio_playback},
@@ -359,15 +370,35 @@ inline PowerDecision evaluate_power_transition(const PowerPolicyConfig &cfg,
     return d;
   }
 
-  // Display ON (or DIM while unlocked): container stays fully awake & responsive.
+  // Display ON (or DIM while unlocked): stay awake when apps are open/active, OR enter
+  // Zero-App Deep Standby (`SDHB_PWR_FROZEN`, 0.0% CPU, <2ms thaw on launch) once all
+  // Android apps/cards are closed for >= zero_app_freeze_delay_sec with no exemptions.
   bool screen_dark = (in.display_state == SDHB_DISP_OFF) ||
                      (in.display_state == SDHB_DISP_DIM && in.tklock_locked);
   if (!screen_dark) {
+    if (in.zero_app_idle && cfg.auto_freeze_enabled) {
+      bool has_exempt =
+          (cfg.exempt_audio_playback && in.active_audio_streams > 0) ||
+          (cfg.exempt_active_nav && in.active_nav_sessions > 0) ||
+          !in.running_whitelisted_pkgs.empty() || in.active_wakelock_leases > 0;
+      if (!has_exempt) {
+        d.want_bg_cpu_clamp = true;
+        int eff_idle_delay =
+            in.sfos_psm_enabled ? std::min(cfg.zero_app_freeze_delay_sec, 5)
+                                : cfg.zero_app_freeze_delay_sec;
+        if (in.zero_app_idle_elapsed_sec >= eff_idle_delay) {
+          d.target_state = SDHB_PWR_FROZEN;
+          d.want_cgroup_freeze = true;
+          d.exemption_reason = "zero_app_standby";
+          return d;
+        }
+      }
+    }
     d.target_state = SDHB_PWR_AWAKE;
     d.want_cgroup_freeze = false;
     d.want_doze = false;
     d.want_sf_off = false;
-    d.want_bg_cpu_clamp = false;
+    d.want_bg_cpu_clamp = in.zero_app_idle;
     return d;
   }
 
@@ -554,6 +585,173 @@ inline HostPowerThermalTelemetry read_host_power_thermal_telemetry(
   return t;
 }
 
+struct EpollWakeupTarget {
+  int pid = -1;
+  int epfd = -1;
+  int tfd = -1;
+  uint32_t new_events = 0;
+  uint64_t data_u64 = 0;
+};
+
+// Pure deterministic parser for Linux `/proc/<pid>/fdinfo/<epfd>` `tfd:` entries carrying
+// `EPOLLWAKEUP` (0x20000000) without `EPOLLEXCLUSIVE` (0x10000000).
+inline void parse_epoll_fdinfo_wakeup_targets(int pid, int epfd, std::istream &in,
+                                              std::vector<EpollWakeupTarget> &out) {
+  constexpr uint32_t kEpollWakeupBit = 0x20000000U;
+  constexpr uint32_t kEpollExclusiveBit = 0x10000000U;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.compare(0, 4, "tfd:") != 0) continue;
+    int tfd = -1;
+    uint32_t ev_mask = 0;
+    uint64_t data_val = 0;
+    std::istringstream iss(line);
+    std::string tok_tfd, tok_ev, tok_data;
+    if (!(iss >> tok_tfd >> std::dec >> tfd >> tok_ev >> std::hex >> ev_mask >> tok_data >>
+          std::hex >> data_val)) {
+      continue;
+    }
+    if (tok_tfd != "tfd:" || tok_ev != "events:" || tok_data != "data:" || tfd < 0) continue;
+    if ((ev_mask & kEpollWakeupBit) == 0 || (ev_mask & kEpollExclusiveBit) != 0) continue;
+    out.push_back(EpollWakeupTarget{pid, epfd, tfd, ev_mask & ~kEpollWakeupBit, data_val});
+  }
+}
+
+// Strip kernel EPOLLWAKEUP (0x20000000) from epoll descriptors inside a container cgroup tree
+// so frozen guest processes (`system_server` AlarmManager timerfds, EventHub inotify/input FDs,
+// `statsd`, etc.) never leave an active `[timerfd]` / `eventpoll` kernel `wakeup_source` blocking
+// host Linux `s2idle` / `deep` suspend while `cgroup.freeze=1`.
+// Runs modifications inside a dedicated `std::thread` with `unshare(CLONE_FILES)` so temporary
+// `dup3(..., target_tfd)` operations are 100% isolated from `saildroid-containerd`'s FD table.
+inline int disarm_cgroup_epoll_wakeups(const std::filesystem::path &cgroup_dir) {
+#if defined(__linux__)
+#ifndef SYS_pidfd_open
+#if defined(__aarch64__)
+#define SYS_pidfd_open 434
+#elif defined(__x86_64__)
+#define SYS_pidfd_open 434
+#endif
+#endif
+#ifndef SYS_pidfd_getfd
+#if defined(__aarch64__)
+#define SYS_pidfd_getfd 438
+#elif defined(__x86_64__)
+#define SYS_pidfd_getfd 438
+#endif
+#endif
+#if defined(SYS_pidfd_open) && defined(SYS_pidfd_getfd)
+  std::set<int> pids;
+  auto collect_procs = [&](const std::filesystem::path &procs_file) {
+    std::ifstream in(procs_file);
+    int pid = 0;
+    while (in >> pid) {
+      if (pid > 1) pids.insert(pid);
+    }
+  };
+  std::error_code ec;
+  if (!std::filesystem::is_directory(cgroup_dir, ec)) return 0;
+  collect_procs(cgroup_dir / "cgroup.procs");
+  for (const auto &sub : std::filesystem::directory_iterator(cgroup_dir, ec)) {
+    if (sub.is_directory(ec)) collect_procs(sub.path() / "cgroup.procs");
+  }
+  if (pids.empty()) return 0;
+
+  std::vector<EpollWakeupTarget> targets;
+  for (int pid : pids) {
+    std::filesystem::path fdinfo_dir =
+        std::filesystem::path("/proc") / std::to_string(pid) / "fdinfo";
+    if (!std::filesystem::is_directory(fdinfo_dir, ec)) continue;
+    for (const auto &fde : std::filesystem::directory_iterator(fdinfo_dir, ec)) {
+      int epfd = -1;
+      try {
+        epfd = std::stoi(fde.path().filename().string());
+      } catch (...) {
+        continue;
+      }
+      if (epfd < 0) continue;
+      std::ifstream fin(fde.path());
+      if (!fin) continue;
+      parse_epoll_fdinfo_wakeup_targets(pid, epfd, fin, targets);
+    }
+  }
+  if (targets.empty()) return 0;
+
+  int disarmed = 0;
+  std::thread worker([&targets, &disarmed]() {
+    if (::unshare(CLONE_FILES) != 0) return;
+    int cur_pid = -1;
+    int cur_pidfd = -1;
+    auto close_pidfd = [&]() {
+      if (cur_pidfd >= 0) {
+        ::close(cur_pidfd);
+        cur_pidfd = -1;
+      }
+      cur_pid = -1;
+    };
+    for (const auto &t : targets) {
+      if (t.pid != cur_pid) {
+        close_pidfd();
+        cur_pidfd = static_cast<int>(::syscall(SYS_pidfd_open, t.pid, 0));
+        if (cur_pidfd < 0) continue;
+        cur_pid = t.pid;
+      }
+      int dup_ep = static_cast<int>(::syscall(SYS_pidfd_getfd, cur_pidfd, t.epfd, 0));
+      if (dup_ep < 0) continue;
+      int dup_tf = static_cast<int>(::syscall(SYS_pidfd_getfd, cur_pidfd, t.tfd, 0));
+      if (dup_tf < 0) {
+        ::close(dup_ep);
+        continue;
+      }
+      // If `dup_ep` happened to land on numeric slot `t.tfd`, move `dup_ep` above 512 first.
+      if (dup_ep == t.tfd) {
+        int moved_ep = ::fcntl(dup_ep, F_DUPFD_CLOEXEC, 512);
+        if (moved_ep >= 0) {
+          ::close(dup_ep);
+          dup_ep = moved_ep;
+        }
+      }
+      int saved_slot = -1;
+      bool placed = false;
+      if (dup_tf == t.tfd) {
+        placed = true;
+      } else {
+        saved_slot = ::fcntl(t.tfd, F_DUPFD_CLOEXEC, 512);
+        if (::dup3(dup_tf, t.tfd, O_CLOEXEC) == t.tfd) {
+          placed = true;
+        }
+      }
+      if (placed) {
+        struct epoll_event ev{};
+        ev.events = t.new_events;
+        ev.data.u64 = t.data_u64;
+        if (::epoll_ctl(dup_ep, EPOLL_CTL_MOD, t.tfd, &ev) == 0) {
+          ++disarmed;
+        }
+        if (dup_tf != t.tfd) {
+          ::close(t.tfd);
+          if (saved_slot >= 0) {
+            (void)::dup3(saved_slot, t.tfd, O_CLOEXEC);
+          }
+        }
+      }
+      if (saved_slot >= 0) ::close(saved_slot);
+      ::close(dup_tf);
+      ::close(dup_ep);
+    }
+    close_pidfd();
+  });
+  worker.join();
+  return disarmed;
+#else
+  (void)cgroup_dir;
+  return 0;
+#endif
+#else
+  (void)cgroup_dir;
+  return 0;
+#endif
+}
+
 // Host-side controller owned by ActiveSlot inside saildroid-containerd.
 class ContainerPowerController {
  public:
@@ -592,6 +790,9 @@ class ContainerPowerController {
       sf_off_applied_ = false;
       bg_clamp_applied_ = false;
       manual_freeze_forced_ = false;
+      zero_app_idle_ = false;
+      zero_app_idle_since_ms_ = 0;
+      wake_requested_ = false;
       mce_keepalive_held_ = false;
       guest_audio_streams_ = 0;
       guest_nav_sessions_ = 0;
@@ -620,10 +821,13 @@ class ContainerPowerController {
   void notify_wake(const std::string &reason = "wake") {
     std::unique_lock<std::mutex> lk(mu_);
     manual_freeze_forced_ = false;
-    if (reason == "display_on" || reason == "launch" || reason == "card_activate") {
-      if (display_state_ == SDHB_DISP_OFF && reason != "display_on") {
-        // Explicit app launch while display check lags: temporarily lift freeze immediately
-      }
+    wake_requested_ = true;
+    if (reason == "launch" || reason == "card_activate") {
+      zero_app_idle_ = false;
+      zero_app_idle_since_ms_ = 0;
+    } else if (zero_app_idle_) {
+      // Transient status/cleanup poke while 0 apps remain open: restart short idle grace timer
+      zero_app_idle_since_ms_ = mono_ms();
     }
     bool was_frozen = is_frozen_;
     if (was_frozen) {
@@ -632,7 +836,10 @@ class ContainerPowerController {
     if (cur_power_state_ != SDHB_PWR_AWAKE) {
       cur_power_state_ = SDHB_PWR_AWAKE;
       last_exemption_.clear();
-      bool need_unforce = doze_applied_ || sf_off_applied_;
+      // Always wake guest PowerManager (`KEYCODE_WAKEUP` + `dismiss-keyguard`) on ANY thaw from
+      // `cgroup.freeze=1` (including `zero_app_standby`) because `CLOCK_MONOTONIC` advances
+      // while frozen and can otherwise trip Android's internal user-activity sleep timer!
+      bool need_unforce = was_frozen || doze_applied_ || sf_off_applied_;
       doze_applied_ = false;
       sf_off_applied_ = false;
       bg_clamp_applied_ = false;
@@ -654,6 +861,51 @@ class ContainerPowerController {
     cv_.notify_all();
   }
 
+  // Update whether 0 Android user apps/cards are currently open or launching.
+  void set_zero_app_idle(bool idle) {
+    bool wake_fast = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (idle == zero_app_idle_) return;
+      zero_app_idle_ = idle;
+      zero_app_idle_since_ms_ = idle ? mono_ms() : 0;
+      wake_requested_ = true;
+      if (!idle && is_frozen_ && !is_screen_dark_locked() && !manual_freeze_forced_) {
+        wake_fast = true;
+      }
+    }
+    if (wake_fast) {
+      notify_wake("app_active");
+    } else {
+      cv_.notify_all();
+    }
+  }
+
+  bool is_screen_dark() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_screen_dark_locked();
+  }
+
+  bool is_cgroup_frozen() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_frozen_;
+  }
+
+  int disarm_guest_epoll_wakeups() {
+    std::filesystem::path cg;
+    std::string sid;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      cg = cgroup_dir_;
+      sid = slot_id_;
+    }
+    int n = disarm_cgroup_epoll_wakeups(cg);
+    if (n > 0) {
+      std::cerr << "SAILDROID_POWER=disarmed_epoll_wakeups|slot=" << sid << "|count=" << n << "\n";
+    }
+    return n;
+  }
+
   // Called by SDHB v2 broker when guest reports active audio/nav/service state.
   void report_guest_keepalive(uint32_t audio_streams, uint32_t nav_sessions,
                               const std::vector<std::string> &active_pkgs) {
@@ -662,6 +914,7 @@ class ContainerPowerController {
       guest_audio_streams_ = audio_streams;
       guest_nav_sessions_ = nav_sessions;
       guest_reported_pkgs_ = active_pkgs;
+      wake_requested_ = true;
       publish_state_locked();
     }
     cv_.notify_all();
@@ -674,14 +927,14 @@ class ContainerPowerController {
     bool need_mce_start = false;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      bool dark = (display_state_ == SDHB_DISP_OFF) ||
-                  (display_state_ == SDHB_DISP_DIM && tklock_locked_);
+      bool dark = is_screen_dark_locked();
       res = wakelocks_.acquire(pkg, tag, req_sec, cfg_, dark, mono_ms());
       uint32_t cnt = wakelocks_.active_count(mono_ms());
       if (res.granted && cnt > 0 && !mce_keepalive_held_) {
         mce_keepalive_held_ = true;
         need_mce_start = true;
       }
+      if (res.granted) wake_requested_ = true;
       publish_state_locked();
     }
     if (need_mce_start) call_mce_keepalive(true);
@@ -699,6 +952,7 @@ class ContainerPowerController {
         mce_keepalive_held_ = false;
         need_mce_stop = true;
       }
+      if (removed) wake_requested_ = true;
       publish_state_locked();
     }
     if (need_mce_stop) call_mce_keepalive(false);
@@ -707,15 +961,20 @@ class ContainerPowerController {
   }
 
   Json manual_freeze() {
+    std::filesystem::path cg_events;
     {
-      std::lock_guard<std::mutex> lk(mu_);
+      std::unique_lock<std::mutex> lk(mu_);
       if (!freeze_supported_) {
         return Json{{"ok", false}, {"detail", "Kernel cgroup.freeze not available for slot"}};
       }
       manual_freeze_forced_ = true;
+      wake_requested_ = true;
+      cg_events = cgroup_dir_ / "cgroup.events";
+      cv_.notify_all();
+      cv_.wait_for(lk, std::chrono::milliseconds(1500),
+                   [this]() { return stop_ || is_frozen_; });
     }
-    cv_.notify_all();
-    ::usleep(120000);
+    wait_cgroup_events_token(cg_events, "frozen 1", 800);
     return status_json();
   }
 
@@ -763,6 +1022,7 @@ class ContainerPowerController {
         if (keep) wl.push_back(pkg);
       }
       (void)save_power_config(cfg_, config_path);
+      wake_requested_ = true;
     }
     cv_.notify_all();
     return status_json();
@@ -798,10 +1058,12 @@ class ContainerPowerController {
         {"battery_temp_c", last_telemetry_.battery_temp_decic / 10.0},
         {"soc_temp_c", last_telemetry_.soc_temp_decic / 10.0},
         {"thermal_level", last_telemetry_.thermal_level},
+        {"zero_app_idle", zero_app_idle_},
         {"policy",
          {
              {"auto_freeze_enabled", cfg_.auto_freeze_enabled},
              {"freeze_delay_sec", cfg_.freeze_delay_sec},
+             {"zero_app_freeze_delay_sec", cfg_.zero_app_freeze_delay_sec},
              {"doze_on_screen_off", cfg_.doze_on_screen_off},
              {"sf_power_off_on_screen_off", cfg_.sf_power_off_on_screen_off},
              {"exempt_audio_playback", cfg_.exempt_audio_playback},
@@ -826,6 +1088,7 @@ class ContainerPowerController {
     {
       std::lock_guard<std::mutex> lk(mu_);
       stop_ = true;
+      wake_requested_ = true;
       if (is_frozen_) {
         set_cgroup_freeze_locked(false);
       }
@@ -852,12 +1115,44 @@ class ContainerPowerController {
  private:
   static uint64_t mono_ms() { return saildroid::hal::sdhb_mono_ns() / 1000000ULL; }
 
+  bool is_screen_dark_locked() const {
+    return (display_state_ == SDHB_DISP_OFF) ||
+           (display_state_ == SDHB_DISP_DIM && tklock_locked_);
+  }
+
   int read_cgroup_freeze_locked() const {
     if (!freeze_supported_) return 0;
     std::ifstream in(cgroup_dir_ / "cgroup.freeze");
     int v = 0;
     if (in >> v) return v;
     return 0;
+  }
+
+  static void wait_cgroup_events_token(const std::filesystem::path &events_file,
+                                       const char *token, int timeout_ms) {
+    auto has_token = [&]() -> bool {
+      std::ifstream in(events_file);
+      if (!in) return true;
+      std::ostringstream ss;
+      ss << in.rdbuf();
+      return ss.str().find(token) != std::string::npos;
+    };
+    if (has_token()) return;
+    int ifd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd < 0) return;
+    (void)::inotify_add_watch(ifd, events_file.c_str(), IN_MODIFY);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!has_token()) {
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      int rem = static_cast<int>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+      struct pollfd pfd = {ifd, POLLIN, 0};
+      if (::poll(&pfd, 1, std::max(1, rem)) <= 0) break;
+      char drain[256];
+      while (::read(ifd, drain, sizeof(drain)) > 0) {}
+    }
+    ::close(ifd);
   }
 
   void set_cgroup_freeze_locked(bool freeze) {
@@ -872,12 +1167,19 @@ class ContainerPowerController {
       is_frozen_ = true;
       frozen_since_ms_ = now;
       ++freeze_count_;
+      cv_.notify_all();
+      int stripped = disarm_cgroup_epoll_wakeups(cgroup_dir_);
+      if (stripped > 0) {
+        std::cerr << "SAILDROID_POWER=disarmed_epoll_wakeups|slot=" << slot_id_
+                  << "|count=" << stripped << "\n";
+      }
     } else if (!freeze && is_frozen_) {
       is_frozen_ = false;
       if (frozen_since_ms_ > 0 && now > frozen_since_ms_) {
         frozen_total_ms_ += (now - frozen_since_ms_);
       }
       frozen_since_ms_ = 0;
+      cv_.notify_all();
     }
   }
 
@@ -1089,11 +1391,15 @@ class ContainerPowerController {
       if (new_disp == display_state_) return;
       uint32_t prev = display_state_;
       display_state_ = new_disp;
+      wake_requested_ = true;
       if (new_disp == SDHB_DISP_OFF || (new_disp == SDHB_DISP_DIM && tklock_locked_)) {
         if (screen_off_since_ms_ == 0) screen_off_since_ms_ = mono_ms();
       } else {
         screen_off_since_ms_ = 0;
-        if (prev == SDHB_DISP_OFF || is_frozen_) wake_fast = true;
+        // If frozen solely due to screen-off (not zero_app_idle or manual_freeze), thaw immediately!
+        if (prev == SDHB_DISP_OFF || (is_frozen_ && !zero_app_idle_ && !manual_freeze_forced_)) {
+          if (!zero_app_idle_) wake_fast = true;
+        }
       }
       publish_state_locked();
     }
@@ -1110,9 +1416,10 @@ class ContainerPowerController {
       std::lock_guard<std::mutex> lk(mu_);
       if (locked == tklock_locked_) return;
       tklock_locked_ = locked;
+      wake_requested_ = true;
       if (!locked && display_state_ != SDHB_DISP_OFF) {
         screen_off_since_ms_ = 0;
-        if (is_frozen_) wake_fast = true;
+        if (is_frozen_ && !zero_app_idle_ && !manual_freeze_forced_) wake_fast = true;
       } else if (locked && display_state_ != SDHB_DISP_ON && screen_off_since_ms_ == 0) {
         screen_off_since_ms_ = mono_ms();
       }
@@ -1129,6 +1436,7 @@ class ContainerPowerController {
     {
       std::lock_guard<std::mutex> lk(mu_);
       sfos_psm_ = psm;
+      wake_requested_ = true;
       publish_state_locked();
     }
     cv_.notify_all();
@@ -1150,10 +1458,9 @@ class ContainerPowerController {
       // - When AWAKE: refresh host sysfs thermal telemetry every 4s (<0.05ms read, zero guest IPC)
       //   so active thermal throttling engages immediately before the chassis heats up.
       int wait_ms = 4000;
-      bool dark = (display_state_ == SDHB_DISP_OFF) ||
-                  (display_state_ == SDHB_DISP_DIM && tklock_locked_);
+      bool dark = is_screen_dark_locked();
       if (is_frozen_) {
-        wait_ms = -1;  // pure event-driven wait, zero timers while frozen!
+        wait_ms = -1;  // pure event-driven wait, TRUE 0 WAKEUPS while frozen!
       } else if (dark && !manual_freeze_forced_) {
         int eff_delay = sfos_psm_ ? std::min(cfg_.freeze_delay_sec, 5) : cfg_.freeze_delay_sec;
         int elapsed = screen_off_since_ms_ > 0
@@ -1164,20 +1471,33 @@ class ContainerPowerController {
         } else {
           wait_ms = 10000;  // re-check exemptions every 10s while in DOZE_EXEMPT
         }
+      } else if (zero_app_idle_ && !manual_freeze_forced_) {
+        int eff_delay = sfos_psm_ ? std::min(cfg_.zero_app_freeze_delay_sec, 5)
+                                  : cfg_.zero_app_freeze_delay_sec;
+        int elapsed = zero_app_idle_since_ms_ > 0
+                          ? static_cast<int>((mono_ms() - zero_app_idle_since_ms_) / 1000ULL)
+                          : 0;
+        if (elapsed < eff_delay) {
+          wait_ms = std::max(500, (eff_delay - elapsed) * 1000);
+        } else {
+          wait_ms = 10000;
+        }
       }
 
       if (wait_ms < 0) {
-        cv_.wait(lk, [this]() {
-          return stop_ || !is_frozen_ || display_state_ == SDHB_DISP_ON || !manual_freeze_forced_;
-        });
+        cv_.wait(lk, [this]() { return stop_ || !is_frozen_ || wake_requested_; });
+        wake_requested_ = false;
       } else {
-        cv_.wait_for(lk, std::chrono::milliseconds(wait_ms));
+        if (!wake_requested_) {
+          cv_.wait_for(lk, std::chrono::milliseconds(wait_ms),
+                       [this]() { return stop_ || wake_requested_; });
+        }
+        wake_requested_ = false;
       }
       if (stop_) break;
 
       uint64_t now = mono_ms();
-      dark = (display_state_ == SDHB_DISP_OFF) ||
-             (display_state_ == SDHB_DISP_DIM && tklock_locked_);
+      dark = is_screen_dark_locked();
 
       // Prune expired wakelock leases & renew/release MCE CPU keepalive
       uint32_t wl_cnt = wakelocks_.active_count(now);
@@ -1226,7 +1546,7 @@ class ContainerPowerController {
       auto ge = guest_exec_;
       auto fcb = freeze_cb_;
       auto wl_cfg = cfg_.keepalive_whitelist;
-      bool check_exemptions = (dark && !is_frozen_ && !manual_freeze_forced_);
+      bool check_exemptions = ((dark || zero_app_idle_) && !is_frozen_ && !manual_freeze_forced_);
       lk.unlock();
 
       if (want_mce_stop) call_mce_keepalive(false);
@@ -1257,6 +1577,11 @@ class ContainerPowerController {
       in.screen_off_elapsed_sec =
           (screen_off_since_ms_ > 0 && mono_ms() >= screen_off_since_ms_)
               ? static_cast<int>((mono_ms() - screen_off_since_ms_) / 1000ULL)
+              : 0;
+      in.zero_app_idle = zero_app_idle_;
+      in.zero_app_idle_elapsed_sec =
+          (zero_app_idle_ && zero_app_idle_since_ms_ > 0 && mono_ms() >= zero_app_idle_since_ms_)
+              ? static_cast<int>((mono_ms() - zero_app_idle_since_ms_) / 1000ULL)
               : 0;
       in.active_audio_streams = std::max(host_audio_streams_, guest_audio_streams_);
       in.active_nav_sessions = guest_nav_sessions_;
@@ -1369,6 +1694,9 @@ class ContainerPowerController {
   bool sfos_psm_ = false;
   uint32_t cur_power_state_ = SDHB_PWR_AWAKE;
   uint64_t screen_off_since_ms_ = 0;
+  bool zero_app_idle_ = false;
+  uint64_t zero_app_idle_since_ms_ = 0;
+  bool wake_requested_ = false;
   bool is_frozen_ = false;
   bool doze_applied_ = false;
   bool sf_off_applied_ = false;

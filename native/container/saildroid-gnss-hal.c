@@ -68,6 +68,10 @@ static bool g_has_cb = false;
 static bool g_started = false;
 static int g_interval_ms = 1000;
 static int g_sock_fd = -1;
+static int g_stop_efd = -1;
+static uint32_t g_pending_post_cb_handle = 0;
+static uint8_t g_pending_post_status = 0;
+static bool g_pending_post_caps = false;
 static volatile sig_atomic_t g_stop = 0;
 
 static void send_loc_cmd(const char *line) {
@@ -145,7 +149,7 @@ static void *loc_reader_thread(void *arg) {
   while (!g_stop) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-      usleep(500000);
+      hwb_wait_for_socket_event(NULL, g_stop_efd, 500);
       continue;
     }
     struct sockaddr_un addr;
@@ -154,7 +158,7 @@ static void *loc_reader_thread(void *arg) {
     strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
       close(fd);
-      usleep(400000);
+      hwb_wait_for_socket_event(sock_path, g_stop_efd, 400);
       continue;
     }
     pthread_mutex_lock(&g_mu);
@@ -173,7 +177,7 @@ static void *loc_reader_thread(void *arg) {
     size_t used = 0;
     while (!g_stop) {
       struct pollfd pfd = {fd, POLLIN, 0};
-      int pr = poll(&pfd, 1, 500);
+      int pr = poll(&pfd, 1, -1);
       if (pr < 0) {
         if (errno == EINTR) continue;
         break;
@@ -225,26 +229,30 @@ static void *loc_reader_thread(void *arg) {
     if (g_sock_fd == fd) g_sock_fd = -1;
     pthread_mutex_unlock(&g_mu);
     close(fd);
-    usleep(400000);
+    if (!g_stop) hwb_wait_for_socket_event(sock_path, g_stop_efd, 400);
   }
   return NULL;
 }
 
-static void *post_set_callback_thread(void *arg) {
-  uint32_t h = (uint32_t)(uintptr_t)arg;
-  usleep(50000);  // let setCallback() reply finish before calling back into GnssNative
-  cb_send_capabilities(h);
-  cb_send_status(h, 3 /* ENGINE_ON */);
-  return NULL;
-}
+// Invoked synchronously by sd-hwbinder at 0.00ms right after BC_REPLY is delivered to kernel!
+static void on_ignss_post_reply(HwbState *st, uint32_t tx_code, void *udata) {
+  (void)st;
+  (void)tx_code;
+  (void)udata;
+  pthread_mutex_lock(&g_mu);
+  bool do_caps = g_pending_post_caps;
+  uint8_t do_st = g_pending_post_status;
+  uint32_t h = g_pending_post_cb_handle;
+  g_pending_post_caps = false;
+  g_pending_post_status = 0;
+  pthread_mutex_unlock(&g_mu);
 
-static void *post_status_thread(void *arg) {
-  uintptr_t packed = (uintptr_t)arg;
-  uint32_t h = (uint32_t)(packed >> 8);
-  uint8_t st = (uint8_t)(packed & 0xffu);
-  usleep(20000);
-  cb_send_status(h, st);
-  return NULL;
+  if (do_caps) {
+    cb_send_capabilities(h);
+    cb_send_status(h, 3 /* ENGINE_ON */);
+  } else if (do_st != 0) {
+    cb_send_status(h, do_st);
+  }
 }
 
 static void on_ignss_tx(HwbState *st, const struct binder_transaction_data *tx, HwbParcel *rep,
@@ -272,10 +280,10 @@ static void on_ignss_tx(HwbState *st, const struct binder_transaction_data *tx, 
       hwb_write_status_ok(rep);
       hwb_write_bool(rep, ok);
       if (ok) {
-        pthread_t t;
-        if (pthread_create(&t, NULL, post_set_callback_thread, (void *)(uintptr_t)h) == 0) {
-          pthread_detach(t);
-        }
+        pthread_mutex_lock(&g_mu);
+        g_pending_post_cb_handle = h;
+        g_pending_post_caps = true;
+        pthread_mutex_unlock(&g_mu);
       }
       break;
     }
@@ -285,6 +293,10 @@ static void on_ignss_tx(HwbState *st, const struct binder_transaction_data *tx, 
       int iv = g_interval_ms;
       bool has_cb = g_has_cb;
       uint32_t h = g_cb_handle;
+      if (has_cb) {
+        g_pending_post_cb_handle = h;
+        g_pending_post_status = 1u /* SESSION_BEGIN */;
+      }
       pthread_mutex_unlock(&g_mu);
       char cmd[128];
       snprintf(cmd, sizeof(cmd),
@@ -293,11 +305,6 @@ static void on_ignss_tx(HwbState *st, const struct binder_transaction_data *tx, 
       send_loc_cmd(cmd);
       hwb_write_status_ok(rep);
       hwb_write_bool(rep, true);
-      if (has_cb) {
-        pthread_t t;
-        uintptr_t arg = ((uintptr_t)h << 8) | 1u /* SESSION_BEGIN */;
-        if (pthread_create(&t, NULL, post_status_thread, (void *)arg) == 0) pthread_detach(t);
-      }
       break;
     }
     case IGNSS_STOP: {
@@ -305,15 +312,14 @@ static void on_ignss_tx(HwbState *st, const struct binder_transaction_data *tx, 
       g_started = false;
       bool has_cb = g_has_cb;
       uint32_t h = g_cb_handle;
+      if (has_cb) {
+        g_pending_post_cb_handle = h;
+        g_pending_post_status = 2u /* SESSION_END */;
+      }
       pthread_mutex_unlock(&g_mu);
       send_loc_cmd("{\"op\":\"stop\"}\n");
       hwb_write_status_ok(rep);
       hwb_write_bool(rep, true);
-      if (has_cb) {
-        pthread_t t;
-        uintptr_t arg = ((uintptr_t)h << 8) | 2u /* SESSION_END */;
-        if (pthread_create(&t, NULL, post_status_thread, (void *)arg) == 0) pthread_detach(t);
-      }
       break;
     }
     case IGNSS_CLEANUP:
@@ -361,6 +367,11 @@ static void on_ignss_tx(HwbState *st, const struct binder_transaction_data *tx, 
 static void on_sig(int sig) {
   (void)sig;
   g_stop = 1;
+  if (g_stop_efd >= 0) {
+    uint64_t one = 1;
+    ssize_t wn = write(g_stop_efd, &one, sizeof(one));
+    (void)wn;
+  }
 }
 
 int main(int argc, char **argv) {
@@ -368,6 +379,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
   }
+  g_stop_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   signal(SIGPIPE, SIG_IGN);
   signal(SIGTERM, on_sig);
   signal(SIGINT, on_sig);
@@ -377,6 +389,7 @@ int main(int argc, char **argv) {
                 NULL)) {
     return 1;
   }
+  hwb.post_reply_cb = on_ignss_post_reply;
   g_hwb = &hwb;
   if (!hwb_register_service(&hwb, "default")) {
     hwb_close(&hwb);

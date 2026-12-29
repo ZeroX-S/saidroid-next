@@ -19,9 +19,14 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <poll.h>
+#include <sched.h>
 #include <set>
+#include <signal.h>
 #include <sstream>
 #include <string>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -272,8 +277,9 @@ struct CpuQosPlan {
   std::string tier = "foreground";
   std::string cpuset;
   std::string cpu_max = "max 100000";
-  // Linux cgroup v2 `cpu.uclamp.max` accepts "max" or percentage 0.00..100.00 (NOT 0..1024!).
+  // Linux cgroup v2 `cpu.uclamp.max` / `cpu.uclamp.min` accept "max" or percentage 0.00..100.00.
   std::string uclamp_max_pct = "max";
+  std::string uclamp_min_pct = "0";
 };
 
 // Pure topology-driven CPU / thermal QoS planner (zero SoC/device hardcoding):
@@ -334,6 +340,7 @@ inline CpuQosPlan compute_cpu_qos_plan(const SdCpuTopology &topo, bool clamp_bg,
     plan.cpuset = sd_sched_format_cpu_list(topo.all_online);
     plan.cpu_max = "max 100000";
     plan.uclamp_max_pct = "max";
+    plan.uclamp_min_pct = "55";
   } else {
     plan.tier = "foreground";
     plan.cpuset = sd_sched_format_cpu_list(no_prime);
@@ -347,13 +354,137 @@ inline CpuQosPlan compute_cpu_qos_plan(const SdCpuTopology &topo, bool clamp_bg,
 
 struct BgFreezeSnapshot {
   bool enabled = true;
+  bool freeze_untracked_orphans = false;
+  bool reap_untracked_orphans = false;
   std::string fg_pkg;
   int64_t fg_age_ms = 0;
   bool audio_active = false;
   bool nav_active = false;
   std::set<std::string> candidate_bg_pkgs;
+  std::set<std::string> evictable_card_pkgs;
   std::set<std::string> exempt_pkgs;
 };
+
+inline bool is_system_exempt_android_pkg(const std::string &base) {
+  return base == "android" || base.rfind("com.android.", 0) == 0 ||
+         base.rfind("android.process.", 0) == 0 || base.rfind("android.ext.", 0) == 0 ||
+         base.rfind("org.saildroid.", 0) == 0 || base.rfind("com.google.android.gms", 0) == 0 ||
+         base.rfind("com.google.android.webview", 0) == 0;
+}
+
+struct PackagesListCatalog {
+  std::map<uint32_t, std::string> user_uid_to_pkg;
+  std::set<uint32_t> system_uids;
+};
+
+// Parse AOSP `/data/system/packages.list` (`<pkg> <uid> <dbg> <dataDir> [<seinfo> ... <origin>]`):
+// Classifies `@system` partition packages and privileged/platform/media/network_stack SELinux
+// domains into `system_uids` so core providers (such as `MediaProvider` `android.process.media`,
+// `ContactsProvider` `android.process.acore`, and ROM platform services) are never frozen or
+// reaped as 3rd-party orphans, with zero ROM/app hardcoding.
+inline PackagesListCatalog parse_packages_list_catalog(const std::string &raw) {
+  PackagesListCatalog cat;
+  std::istringstream iss(raw);
+  std::string line;
+  while (std::getline(iss, line)) {
+    std::istringstream ls(line);
+    std::vector<std::string> toks;
+    std::string t;
+    while (ls >> t) toks.push_back(std::move(t));
+    if (toks.size() < 2) continue;
+    const std::string &pkg = toks[0];
+    uint32_t uid = 0;
+    try {
+      unsigned long v = std::stoul(toks[1]);
+      if (v > 0xffffffffUL) continue;
+      uid = static_cast<uint32_t>(v);
+    } catch (...) {
+      continue;
+    }
+    if (uid < 10000u || uid > 19999u) continue;
+    const std::string &seinfo = (toks.size() >= 5) ? toks[4] : std::string();
+    const std::string &last_tok = toks.back();
+    bool is_sys = is_system_exempt_android_pkg(pkg) || (last_tok == "@system") ||
+                  (seinfo.find(":privapp:") != std::string::npos) ||
+                  (seinfo.rfind("platform:", 0) == 0) || (seinfo.rfind("media:", 0) == 0) ||
+                  (seinfo.rfind("network_stack:", 0) == 0) ||
+                  (seinfo.rfind("sdk_sandbox:", 0) == 0);
+    if (is_sys) {
+      cat.system_uids.insert(uid);
+      cat.user_uid_to_pkg.erase(uid);
+    } else if (cat.system_uids.count(uid) == 0) {
+      cat.user_uid_to_pkg[uid] = pkg;
+    }
+  }
+  return cat;
+}
+
+inline std::map<uint32_t, std::string> parse_packages_list_uid_map(const std::string &raw) {
+  return parse_packages_list_catalog(raw).user_uid_to_pkg;
+}
+
+// Dynamic RAM-proportional hot-frozen retention pool:
+// Frozen apps inside `app-<pkg>/cgroup.freeze=1` consume 0.00% CPU and 0 kernel timer wakeups,
+// and resume instantaneously (<80ms) without Zygote cold restart. Scale hot-frozen capacity
+// directly from host RAM (~1 frozen app per 480 MB host RAM, e.g. 23 on 11.2 GB RAM) while
+// relying on real memory/ZRAM/PSI watermarks (`plan_lru_cold_evictions`) to evict oldest
+// state-saved apps immediately whenever actual memory pressure rises.
+inline int compute_max_hot_frozen_apps(int64_t host_ram_total_mb) {
+  return std::clamp<int>(static_cast<int>(std::max<int64_t>(1024, host_ram_total_mb) / 480), 4, 32);
+}
+
+struct LruEvictCandidate {
+  std::string pkg;
+  uint64_t last_active_ms = 0;
+  int64_t approx_rss_mb = 128;
+};
+
+// Pure deterministic 4-tier LRU cold-eviction planner:
+// Selects the oldest hot-frozen Switcher background apps to cold-evict (freeing 100% of
+// their RAM + ZRAM + KGSL GPU DMA-BUFs via `make-uid-idle` + `SIGKILL` while preserving
+// their Switcher Cover cards and Android ActivityTaskManager savedInstanceState) when:
+//   - alive Switcher background app count exceeds `max_hot_apps`, OR
+//   - container memory exceeds `soft_evict_mb` (78% of `high_mb`), OR
+//   - container swap exceeds 640 MB or host available RAM dips near `trim_floor_mb`.
+inline std::vector<std::string> plan_lru_cold_evictions(
+    const std::vector<LruEvictCandidate> &alive_bg_candidates, int max_hot_apps,
+    int64_t container_cur_mb, int64_t budget_high_mb, int64_t container_swap_mb,
+    int64_t host_avail_mb, int64_t host_trim_floor_mb, bool prelaunch_headroom = false) {
+  std::vector<std::string> victims;
+  if (alive_bg_candidates.empty()) return victims;
+
+  std::vector<LruEvictCandidate> sorted = alive_bg_candidates;
+  std::sort(sorted.begin(), sorted.end(), [](const LruEvictCandidate &a, const LruEvictCandidate &b) {
+    if (a.last_active_ms != b.last_active_ms) return a.last_active_ms < b.last_active_ms;
+    return a.pkg < b.pkg;
+  });
+
+  int eff_max_hot = std::max(1, prelaunch_headroom ? (max_hot_apps - 1) : max_hot_apps);
+  int64_t soft_mb = std::max<int64_t>(768, (budget_high_mb * (prelaunch_headroom ? 72 : 78)) / 100);
+  int64_t hard_mb = std::max<int64_t>(896, (budget_high_mb * 88) / 100);
+  int min_hot_floor = (container_cur_mb > hard_mb || host_avail_mb < host_trim_floor_mb + 192) ? 1 : 2;
+
+  int remaining = static_cast<int>(sorted.size());
+  int64_t est_cur_mb = container_cur_mb;
+  int64_t est_avail_mb = host_avail_mb;
+  int64_t est_swap_mb = container_swap_mb;
+
+  for (const auto &c : sorted) {
+    bool over_count = (remaining > eff_max_hot);
+    bool over_mem = (est_cur_mb > soft_mb) || (est_swap_mb > 640) ||
+                    (est_avail_mb < host_trim_floor_mb + (prelaunch_headroom ? 512 : 350));
+    if (!over_count && !over_mem) break;
+    if (!over_count && remaining <= min_hot_floor) break;
+
+    victims.push_back(c.pkg);
+    --remaining;
+    int64_t freed = std::max<int64_t>(96, c.approx_rss_mb);
+    est_cur_mb = std::max<int64_t>(0, est_cur_mb - freed);
+    est_avail_mb += freed;
+    est_swap_mb = std::max<int64_t>(0, est_swap_mb - freed / 3);
+  }
+  return victims;
+}
 
 inline std::string sanitize_app_cgroup_name(const std::string &pkg) {
   if (pkg.size() < 3 || pkg.size() > 120 || pkg.find('.') == std::string::npos) return {};
@@ -377,9 +508,7 @@ inline std::string extract_android_base_pkg_from_cmdline(const std::string &raw_
   size_t col = arg0.find(':');
   std::string base = (col == std::string::npos) ? arg0 : arg0.substr(0, col);
   if (sanitize_app_cgroup_name(base).empty()) return {};
-  if (base == "android" || base.rfind("com.android.", 0) == 0 ||
-      base.rfind("org.saildroid.", 0) == 0 || base.rfind("com.google.android.gms", 0) == 0 ||
-      base.rfind("com.google.android.webview", 0) == 0) {
+  if (is_system_exempt_android_pkg(base)) {
     return {};
   }
   return base;
@@ -387,17 +516,16 @@ inline std::string extract_android_base_pkg_from_cmdline(const std::string &raw_
 
 // Pure deterministic per-app background freeze eligibility predicate:
 // - Never freezes during the 3.0s post-launch/switch transition window (`fg_age_ms < 3000`)
-//   so Android `onPause` / `onStop` / `send-trim-memory` finish cleanly without Binder stalls.
+//   unless `fg_pkg.empty()` (all apps minimized/closed).
 // - Never freezes `fg_pkg` or any `TOP_APP` (`min_oom_score_adj < 100`) behind system_server.
-// - Exempts user-whitelisted apps and perceptible background audio/navigation apps
-//   (`(audio_active || nav_active) && min_oom_score_adj <= 200`, e.g. music player / GPS nav).
+// - Exempts user-whitelisted apps and perceptible background audio/navigation apps.
 inline bool should_freeze_background_app(const std::string &pkg, int min_oom_score_adj,
                                          const BgFreezeSnapshot &snap) {
   if (!snap.enabled || pkg.empty()) return false;
-  if (snap.fg_age_ms < 3000) return false;
+  if (!snap.fg_pkg.empty() && snap.fg_age_ms < 3000) return false;
   if (!snap.fg_pkg.empty() && pkg == snap.fg_pkg) return false;
   if (min_oom_score_adj < 100) return false;
-  if (snap.candidate_bg_pkgs.count(pkg) == 0) return false;
+  if (!snap.freeze_untracked_orphans && snap.candidate_bg_pkgs.count(pkg) == 0) return false;
   if (snap.exempt_pkgs.count(pkg) > 0) return false;
   if ((snap.audio_active || snap.nav_active) && min_oom_score_adj <= 200) return false;
   return true;
@@ -409,9 +537,11 @@ class ContainerMemoryController {
   using OpenWinFn = std::function<int()>;
   using BgIdleCbFn = std::function<void(bool bg_idle)>;
   using BgFreezePolicyFn = std::function<BgFreezeSnapshot()>;
+  using EvictPkgFn = std::function<void(const std::string &pkg)>;
 
   std::filesystem::path config_path = "/home/art/data/settings/container-memory.json";
   std::filesystem::path cgroup_dir;
+  std::filesystem::path slot_data_dir;
   std::atomic<bool> stop{false};
   std::atomic<bool> wake_active{false};
   std::atomic<bool> frozen{false};
@@ -436,6 +566,14 @@ class ContainerMemoryController {
   OpenWinFn query_live_windows;
   BgIdleCbFn on_bg_idle_cb;
   BgFreezePolicyFn query_bg_freeze_policy;
+  EvictPkgFn on_evict_pkg;
+
+  static uint64_t steady_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
 
   static std::string read_file_text(const std::filesystem::path &p) {
     std::ifstream in(p);
@@ -468,7 +606,8 @@ class ContainerMemoryController {
 
   bool start(const std::string &slot_id, pid_t init_pid, ExecFn exec_fn, OpenWinFn open_fn,
              OpenWinFn live_fn = nullptr, BgIdleCbFn bg_idle_cb = nullptr,
-             BgFreezePolicyFn bg_freeze_fn = nullptr) {
+             BgFreezePolicyFn bg_freeze_fn = nullptr,
+             const std::filesystem::path &data_dir_path = {}, EvictPkgFn evict_fn = nullptr) {
     shutdown();
     stop.store(false);
     guest_exec = std::move(exec_fn);
@@ -476,10 +615,22 @@ class ContainerMemoryController {
     query_live_windows = std::move(live_fn);
     on_bg_idle_cb = std::move(bg_idle_cb);
     query_bg_freeze_policy = std::move(bg_freeze_fn);
+    on_evict_pkg = std::move(evict_fn);
 
     {
       std::lock_guard<std::mutex> lk(mu);
       cfg = load_memory_config(config_path);
+      slot_data_dir = data_dir_path;
+      uid_to_pkg_.clear();
+      system_uids_.clear();
+      pkgs_list_mtime_ = std::filesystem::file_time_type::min();
+      last_active_ms_.clear();
+      state_saved_pkgs_.clear();
+      orphan_ticks_.clear();
+      cold_evicted_pkgs_.clear();
+      cold_evict_count_ = 0;
+      oom_kill_event_count_ = 0;
+      orphan_reap_count_ = 0;
       cgroup_dir = std::filesystem::path("/sys/fs/cgroup") / ("saildroid-slot-" + slot_id);
       std::error_code ec;
       std::filesystem::create_directories(cgroup_dir, ec);
@@ -487,6 +638,7 @@ class ContainerMemoryController {
       if (cgroup_ready && init_pid > 1) {
         (void)write_text(cgroup_dir / "cgroup.procs", std::to_string(init_pid));
       }
+      open_kernel_pressure_fds_locked();
       frozen.store(false);
       in_idle_mode = false;
       no_live_fg_clamp = false;
@@ -512,7 +664,97 @@ class ContainerMemoryController {
         apply_cpu_qos_locked(bg_clamp || in_idle_mode || no_live_fg_clamp, thermal_level);
       }
     }
-    if (was_frozen != is_frozen) loop_cv.notify_all();
+    if (was_frozen != is_frozen) {
+      signal_wake_efd();
+      loop_cv.notify_all();
+    }
+  }
+
+  // Record MRU activity timestamp for `pkg` and clear its cold-evicted / stopped markers.
+  void touch_app_activity(const std::string &pkg) {
+    if (pkg.empty()) return;
+    std::lock_guard<std::mutex> lk(mu);
+    last_active_ms_[pkg] = steady_ms();
+    state_saved_pkgs_.erase(pkg);
+    cold_evicted_pkgs_.erase(pkg);
+    orphan_ticks_.erase(pkg);
+  }
+
+  // Event-driven notification from guest EventLog (`wm_on_stop_called` / `wm_stop_activity`):
+  // `pkg` has completed `onStop()` + `onSaveInstanceState()` (`haveState == true`!), unlocking
+  // immediate 0ms per-app `cgroup.freeze=1` + cold-page ZRAM reclaim and guaranteeing its Task
+  // & MainActivity state survive any subsequent memory-pressure / OOM kill.
+  void notify_app_stopped(const std::string &pkg) {
+    if (pkg.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      state_saved_pkgs_.insert(pkg);
+    }
+    signal_wake_efd();
+    loop_cv.notify_all();
+  }
+
+  // Event-driven notification from guest EventLog (`am_proc_died` / `am_kill`):
+  // Cleans up any frozen sub-cgroup immediately and records background OOM/LMKD kills.
+  void notify_app_died(const std::string &pkg, int oom_adj, bool is_bg_card) {
+    if (pkg.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      std::string sub = sanitize_app_cgroup_name(pkg);
+      if (!sub.empty() && cgroup_ready && !cgroup_dir.empty()) {
+        auto pids = read_cgroup_pids(cgroup_dir / sub / "cgroup.procs");
+        if (pids.empty()) thaw_sub_cgroup_locked(cgroup_dir / sub);
+      }
+      if (is_bg_card && oom_adj >= 100) {
+        cold_evicted_pkgs_.insert(pkg);
+        ++oom_kill_event_count_;
+      }
+    }
+    signal_wake_efd();
+    loop_cv.notify_all();
+  }
+
+  // Fast <0.2ms host-side check (zero nsenter fork!) returning true if `pkg` currently has
+  // at least one live Android process in either `saildroid-slot-<id>` or `app-<pkg>`.
+  bool is_app_alive(const std::string &pkg) {
+    if (pkg.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!cgroup_ready || cgroup_dir.empty()) return false;
+    refresh_uid_map_locked();
+    std::string sub = sanitize_app_cgroup_name(pkg);
+    if (!sub.empty() && !read_cgroup_pids(cgroup_dir / sub / "cgroup.procs").empty()) {
+      return true;
+    }
+    for (int p : read_cgroup_pids(cgroup_dir / "cgroup.procs")) {
+      uint32_t uid = 0;
+      int oom = 0;
+      int64_t rss_mb = 0;
+      if (!read_proc_uid_oom_rss(p, uid, oom, rss_mb) || uid < 10000u) continue;
+      if (resolve_pkg_for_proc_locked(p, uid) == pkg) return true;
+    }
+    return false;
+  }
+
+  // Proactive Pre-Launch Admission Check: before cold-starting a heavy app across a 15-20 app
+  // Switcher session, evict oldest frozen LRU apps if memory/hot-count exceeds soft watermarks
+  // so Zygote fork + Activity launch never stalls on `memory.high` or ZRAM thrash.
+  int evict_for_prelaunch(const std::string &incoming_pkg) {
+    std::vector<std::string> victims;
+    EvictPkgFn evict_cb;
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      if (!cgroup_ready || !query_bg_freeze_policy) return 0;
+      lk.unlock();
+      BgFreezeSnapshot snap = query_bg_freeze_policy();
+      lk.lock();
+      snap.fg_pkg = incoming_pkg;
+      victims = collect_and_evict_lru_locked(snap, true);
+      evict_cb = on_evict_pkg;
+    }
+    if (evict_cb) {
+      for (const auto &vp : victims) evict_cb(vp);
+    }
+    return static_cast<int>(victims.size());
   }
 
   // Synchronous <0.2ms thaw of a frozen background app sub-cgroup before launch/stop/uninstall.
@@ -549,6 +791,7 @@ class ContainerMemoryController {
       }
     }
     if (exited_bg && cb_copy) cb_copy(false);
+    signal_wake_efd();
     loop_cv.notify_all();
   }
 
@@ -615,9 +858,11 @@ class ContainerMemoryController {
 
   void shutdown() {
     stop.store(true);
+    signal_wake_efd();
     loop_cv.notify_all();
     if (gov_thread.joinable()) gov_thread.join();
     std::lock_guard<std::mutex> lk(mu);
+    close_kernel_pressure_fds_locked();
     if (!cgroup_dir.empty()) {
       thaw_all_sub_cgroups_locked();
       std::error_code ec;
@@ -640,24 +885,54 @@ class ContainerMemoryController {
     return out;
   }
 
-  static bool read_proc_uid_and_oom(int pid, uint32_t &uid_out, int &oom_out) {
+  static bool read_proc_uid_oom_rss(int pid, uint32_t &uid_out, int &oom_out, int64_t &rss_mb_out) {
     uid_out = 0;
     oom_out = 0;
+    rss_mb_out = 0;
     std::ifstream st("/proc/" + std::to_string(pid) + "/status");
     if (!st) return false;
     std::string line;
     bool got_uid = false;
+    int64_t rss_kb = 0;
+    int64_t swap_kb = 0;
     while (std::getline(st, line)) {
       if (line.rfind("Uid:", 0) == 0) {
         std::istringstream iss(line.substr(4));
         if (iss >> uid_out) got_uid = true;
-        break;
+      } else if (line.rfind("RssAnon:", 0) == 0) {
+        std::istringstream iss(line.substr(8));
+        iss >> rss_kb;
+      } else if (line.rfind("VmSwap:", 0) == 0) {
+        std::istringstream iss(line.substr(7));
+        iss >> swap_kb;
       }
     }
     if (!got_uid) return false;
+    rss_mb_out = (rss_kb + swap_kb) / 1024LL;
     std::ifstream oom("/proc/" + std::to_string(pid) + "/oom_score_adj");
     if (!(oom >> oom_out)) oom_out = 0;
     return true;
+  }
+
+  void refresh_uid_map_locked() {
+    if (slot_data_dir.empty()) return;
+    std::error_code ec;
+    std::filesystem::path pl = slot_data_dir / "system/packages.list";
+    if (!std::filesystem::is_regular_file(pl, ec)) return;
+    auto mt = std::filesystem::last_write_time(pl, ec);
+    if (ec || mt == pkgs_list_mtime_) return;
+    pkgs_list_mtime_ = mt;
+    auto cat = parse_packages_list_catalog(read_file_text(pl));
+    uid_to_pkg_ = std::move(cat.user_uid_to_pkg);
+    system_uids_ = std::move(cat.system_uids);
+  }
+
+  std::string resolve_pkg_for_proc_locked(int pid, uint32_t uid) const {
+    if (system_uids_.count(uid) > 0) return {};
+    auto it = uid_to_pkg_.find(uid);
+    if (it != uid_to_pkg_.end()) return it->second;
+    std::string cmd = read_file_text("/proc/" + std::to_string(pid) + "/cmdline");
+    return extract_android_base_pkg_from_cmdline(cmd);
   }
 
   void thaw_sub_cgroup_locked(const std::filesystem::path &sub_dir) {
@@ -702,79 +977,186 @@ class ContainerMemoryController {
     return out;
   }
 
-  void reconcile_app_freezes_locked(const BgFreezeSnapshot &snap) {
-    std::error_code ec;
-    if (!cgroup_ready || cgroup_dir.empty() || !std::filesystem::is_directory(cgroup_dir, ec)) {
-      return;
-    }
-    if (!snap.enabled) {
-      thaw_all_sub_cgroups_locked();
-      return;
-    }
+  struct PkgProcGroup {
+    std::vector<int> root_pids;
+    std::vector<int> all_pids;
+    int min_oom = 1000;
+    int64_t rss_mb = 0;
+    bool has_any = false;
+  };
 
-    struct PkgProcGroup {
-      std::vector<int> root_pids;
-      int min_oom = 1000;
-      bool has_any = false;
-    };
+  std::map<std::string, PkgProcGroup> scan_all_user_app_procs_locked() {
+    refresh_uid_map_locked();
     std::map<std::string, PkgProcGroup> by_pkg;
-
+    std::error_code ec;
     auto scan_pid = [&](int pid, bool in_root) {
       uint32_t uid = 0;
       int oom = 0;
-      if (!read_proc_uid_and_oom(pid, uid, oom) || uid < 10000u) return;
-      std::string cmd = read_file_text("/proc/" + std::to_string(pid) + "/cmdline");
-      std::string pkg = extract_android_base_pkg_from_cmdline(cmd);
-      if (pkg.empty()) return;
+      int64_t rss_mb = 0;
+      if (!read_proc_uid_oom_rss(pid, uid, oom, rss_mb) || uid < 10000u) return;
+      std::string pkg = resolve_pkg_for_proc_locked(pid, uid);
+      if (pkg.empty() || is_system_exempt_android_pkg(pkg)) return;
       auto &g = by_pkg[pkg];
       g.has_any = true;
       g.min_oom = std::min(g.min_oom, oom);
+      g.rss_mb += rss_mb;
+      g.all_pids.push_back(pid);
       if (in_root) g.root_pids.push_back(pid);
     };
 
-    // 1. Inspect existing app-* sub-cgroups: prune dead ones & thaw any no longer eligible
-    std::vector<std::pair<std::string, std::filesystem::path>> existing_subs;
     for (const auto &ent : std::filesystem::directory_iterator(cgroup_dir, ec)) {
       if (!ent.is_directory(ec)) continue;
       std::string fn = ent.path().filename().string();
-      if (fn.rfind("app-", 0) == 0 && fn.size() > 4) {
-        existing_subs.push_back({fn.substr(4), ent.path()});
-      }
-    }
-    for (const auto &[pkg, sdir] : existing_subs) {
-      auto pids = read_cgroup_pids(sdir / "cgroup.procs");
+      if (fn.rfind("app-", 0) != 0 || fn.size() <= 4) continue;
+      auto pids = read_cgroup_pids(ent.path() / "cgroup.procs");
       if (pids.empty()) {
-        (void)write_text(sdir / "cgroup.freeze", "0");
-        std::filesystem::remove(sdir, ec);
+        (void)write_text(ent.path() / "cgroup.freeze", "0");
+        std::filesystem::remove(ent.path(), ec);
         continue;
       }
       for (int p : pids) scan_pid(p, false);
     }
+    for (int p : read_cgroup_pids(cgroup_dir / "cgroup.procs")) {
+      scan_pid(p, true);
+    }
+    return by_pkg;
+  }
 
-    // 2. Scan main container cgroup.procs for un-frozen background user app processes
-    if (!snap.candidate_bg_pkgs.empty() && snap.fg_age_ms >= 3000) {
-      for (int p : read_cgroup_pids(cgroup_dir / "cgroup.procs")) {
-        scan_pid(p, true);
+  void kill_pkg_pids_locked(const std::string &pkg, const std::vector<int> &pids) {
+    std::string sub = sanitize_app_cgroup_name(pkg);
+    if (!sub.empty()) thaw_sub_cgroup_locked(cgroup_dir / sub);
+    for (int p : pids) {
+      if (p > 1) (void)::kill(p, SIGKILL);
+    }
+  }
+
+  std::vector<std::string> collect_and_evict_lru_locked(const BgFreezeSnapshot &snap,
+                                                        bool prelaunch_headroom) {
+    std::vector<std::string> evicted;
+    if (!cgroup_ready || cgroup_dir.empty()) return evicted;
+    auto by_pkg = scan_all_user_app_procs_locked();
+    if (by_pkg.empty()) return evicted;
+
+    SdMemInfo host = sd_read_meminfo();
+    SdHostMemoryThresholds th = sd_compute_host_memory_thresholds(host);
+    last_cur_mb = read_bytes_mb(cgroup_dir / "memory.current");
+    last_swap_mb = read_bytes_mb(cgroup_dir / "memory.swap.current");
+    int max_hot = compute_max_hot_frozen_apps(host.ram_total_mb);
+
+    uint64_t now_ms = steady_ms();
+    std::vector<LruEvictCandidate> cands;
+    for (const auto &[pkg, g] : by_pkg) {
+      if (!g.has_any || pkg == snap.fg_pkg) continue;
+      if (snap.exempt_pkgs.count(pkg) > 0) continue;
+      if ((snap.audio_active || snap.nav_active) && snap.exempt_pkgs.empty() && g.min_oom <= 200) {
+        continue;
+      }
+      if (snap.evictable_card_pkgs.count(pkg) == 0) continue;
+      uint64_t ts = last_active_ms_.count(pkg) ? last_active_ms_[pkg] : 1ULL;
+      // Event-driven state-saved gate: evict immediately once `wm_on_stop_called` confirmed
+      // `haveState == true` (`state_saved_pkgs_`), or after fallback 3.0s post-foreground drain.
+      if (!snap.fg_pkg.empty() && state_saved_pkgs_.count(pkg) == 0 &&
+          last_active_ms_.count(pkg) > 0 && now_ms > ts && (now_ms - ts) < 3000ULL) {
+        continue;
+      }
+      cands.push_back(LruEvictCandidate{pkg, ts, std::max<int64_t>(96, g.rss_mb)});
+    }
+    auto victims = plan_lru_cold_evictions(cands, max_hot, last_cur_mb, last_budget.high_mb,
+                                           last_swap_mb, host.ram_avail_mb, th.trim_floor_mb,
+                                           prelaunch_headroom);
+    for (const auto &vp : victims) {
+      auto it = by_pkg.find(vp);
+      if (it == by_pkg.end()) continue;
+      kill_pkg_pids_locked(vp, it->second.all_pids);
+      cold_evicted_pkgs_.insert(vp);
+      ++cold_evict_count_;
+      evicted.push_back(vp);
+    }
+    return evicted;
+  }
+
+  std::vector<std::string> reconcile_app_freezes_and_evictions_locked(const BgFreezeSnapshot &snap) {
+    std::vector<std::string> notify_evicted;
+    std::error_code ec;
+    if (!cgroup_ready || cgroup_dir.empty() || !std::filesystem::is_directory(cgroup_dir, ec)) {
+      return notify_evicted;
+    }
+    if (!snap.enabled) {
+      thaw_all_sub_cgroups_locked();
+      return notify_evicted;
+    }
+    if (!snap.fg_pkg.empty()) {
+      last_active_ms_[snap.fg_pkg] = steady_ms();
+      state_saved_pkgs_.erase(snap.fg_pkg);
+      cold_evicted_pkgs_.erase(snap.fg_pkg);
+      orphan_ticks_.erase(snap.fg_pkg);
+    }
+
+    auto by_pkg = scan_all_user_app_procs_locked();
+
+    // 1. Reap untracked orphan 3rd-party background processes (e.g. silent :widgetProcess /
+    //    :pushservice or leftover services when all Switcher cards were closed):
+    //    - Immediately when 0 apps/cards are open (`fg_pkg.empty() && candidate_bg_pkgs.empty()`)
+    //    - After 4 governor ticks (~12s) while other apps are open without a Switcher card.
+    if (snap.reap_untracked_orphans) {
+      bool zero_cards_open = snap.fg_pkg.empty() && snap.candidate_bg_pkgs.empty();
+      for (auto it = orphan_ticks_.begin(); it != orphan_ticks_.end();) {
+        if (by_pkg.count(it->first) == 0 || it->first == snap.fg_pkg ||
+            snap.candidate_bg_pkgs.count(it->first) > 0) {
+          it = orphan_ticks_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      for (auto &[pkg, g] : by_pkg) {
+        if (!g.has_any || pkg == snap.fg_pkg) continue;
+        if (snap.candidate_bg_pkgs.count(pkg) > 0 || snap.exempt_pkgs.count(pkg) > 0) continue;
+        if ((snap.audio_active || snap.nav_active) && snap.exempt_pkgs.empty() && g.min_oom <= 200) {
+          continue;
+        }
+        int &ticks = orphan_ticks_[pkg];
+        ++ticks;
+        if (zero_cards_open || ticks >= 4) {
+          kill_pkg_pids_locked(pkg, g.all_pids);
+          g.has_any = false;
+          g.root_pids.clear();
+          g.all_pids.clear();
+          orphan_ticks_.erase(pkg);
+          ++orphan_reap_count_;
+          notify_evicted.push_back(pkg);
+        }
       }
     }
 
-    // 3. Thaw ineligible existing sub-cgroups immediately
-    for (const auto &[pkg, sdir] : existing_subs) {
+    // 2. Thaw any existing app-* sub-cgroups that became foreground/exempt
+    for (const auto &ent : std::filesystem::directory_iterator(cgroup_dir, ec)) {
+      if (!ent.is_directory(ec)) continue;
+      std::string fn = ent.path().filename().string();
+      if (fn.rfind("app-", 0) != 0 || fn.size() <= 4) continue;
+      std::string pkg = fn.substr(4);
       int min_oom = by_pkg.count(pkg) ? by_pkg[pkg].min_oom : 700;
-      // Keep already-frozen background candidates frozen even across subsequent app switches
-      // (`fg_age_ms < 3000`) UNLESS `pkg` itself became foreground/exempt/audio-perceptible!
       BgFreezeSnapshot keep_snap = snap;
       keep_snap.fg_age_ms = std::max<int64_t>(keep_snap.fg_age_ms, 3000);
-      if (!should_freeze_background_app(pkg, min_oom, keep_snap)) {
-        thaw_sub_cgroup_locked(sdir);
+      if (!by_pkg.count(pkg) || !by_pkg[pkg].has_any ||
+          !should_freeze_background_app(pkg, min_oom, keep_snap)) {
+        thaw_sub_cgroup_locked(ent.path());
       }
     }
 
-    // 4. Move newly eligible parked background app PIDs into app-<pkg> and set cgroup.freeze=1
-    if (snap.fg_age_ms < 3000) return;
+    // 3. Move newly eligible background app PIDs into app-<pkg>, set cgroup.freeze=1, and
+    //    proactively reclaim cold pages into ZRAM so hot-frozen apps consume minimal physical RAM
+    //    while resuming in <80ms! Freeze immediately on `state_saved_pkgs_` (`wm_on_stop_called`).
+    uint64_t freeze_now_ms = steady_ms();
     for (const auto &[pkg, g] : by_pkg) {
-      if (!g.has_any || g.root_pids.empty()) continue;
-      if (!should_freeze_background_app(pkg, g.min_oom, snap)) continue;
+      if (!g.has_any || g.root_pids.empty() || pkg == snap.fg_pkg) continue;
+      uint64_t pkg_age_ms = (state_saved_pkgs_.count(pkg) > 0) ? 30000ULL : 30000ULL;
+      if (state_saved_pkgs_.count(pkg) == 0 && last_active_ms_.count(pkg) > 0 &&
+          freeze_now_ms >= last_active_ms_[pkg]) {
+        pkg_age_ms = freeze_now_ms - last_active_ms_[pkg];
+      }
+      BgFreezeSnapshot pkg_snap = snap;
+      pkg_snap.fg_age_ms = static_cast<int64_t>(pkg_age_ms);
+      if (!should_freeze_background_app(pkg, g.min_oom, pkg_snap)) continue;
       std::string sub_name = sanitize_app_cgroup_name(pkg);
       if (sub_name.empty()) continue;
       std::filesystem::path sdir = cgroup_dir / sub_name;
@@ -784,7 +1166,18 @@ class ContainerMemoryController {
         (void)write_text(sdir / "cgroup.procs", std::to_string(p));
       }
       (void)write_text(sdir / "cgroup.freeze", "1");
+      if (g.rss_mb >= 96) {
+        int64_t soft_zram_bytes = std::min<int64_t>(g.rss_mb / 2, 160) * 1024LL * 1024LL;
+        (void)write_text(sdir / "memory.reclaim", std::to_string(soft_zram_bytes));
+      }
     }
+
+    // 4. 4-Tier LRU Cold Eviction of oldest parked/deferred Switcher apps when over hot-pool / soft RAM cap
+    if (!snap.evictable_card_pkgs.empty()) {
+      auto lru_victims = collect_and_evict_lru_locked(snap, false);
+      notify_evicted.insert(notify_evicted.end(), lru_victims.begin(), lru_victims.end());
+    }
+    return notify_evicted;
   }
 
   void apply_cpu_qos_locked(bool clamp_bg, uint32_t thermal_level) {
@@ -797,7 +1190,15 @@ class ContainerMemoryController {
     cpu_qos_tier = plan.tier;
     if (!plan.cpuset.empty()) (void)write_text(cgroup_dir / "cpuset.cpus", plan.cpuset);
     (void)write_text(cgroup_dir / "cpu.max", plan.cpu_max);
-    (void)write_text(cgroup_dir / "cpu.uclamp.max", plan.uclamp_max_pct);
+    // Write uclamp.min=0 BEFORE lowering uclamp.max, and uclamp.max=max BEFORE raising uclamp.min
+    // so kernel `uclamp.min <= uclamp.max` invariantalways holds!
+    if (plan.uclamp_min_pct == "0") {
+      (void)write_text(cgroup_dir / "cpu.uclamp.min", "0");
+      (void)write_text(cgroup_dir / "cpu.uclamp.max", plan.uclamp_max_pct);
+    } else {
+      (void)write_text(cgroup_dir / "cpu.uclamp.max", plan.uclamp_max_pct);
+      (void)write_text(cgroup_dir / "cpu.uclamp.min", plan.uclamp_min_pct);
+    }
   }
 
   Json status_json_locked() {
@@ -856,6 +1257,11 @@ class ContainerMemoryController {
         {"cpu_max_effective", cpu_max_eff},
         {"cpu_bg_mask", sd_sched_format_cpu_list(topo.bg_mask)},
         {"frozen_bg_apps", list_frozen_bg_apps_locked()},
+        {"cold_evicted_apps", std::vector<std::string>(cold_evicted_pkgs_.begin(), cold_evicted_pkgs_.end())},
+        {"cold_evict_count", cold_evict_count_},
+        {"oom_kill_event_count", oom_kill_event_count_},
+        {"orphan_reap_count", orphan_reap_count_},
+        {"max_hot_frozen_apps", compute_max_hot_frozen_apps(host.ram_total_mb)},
         {"host_total_mb", host.ram_total_mb},
         {"host_avail_mb", host.ram_avail_mb},
         {"host_swap_free_mb", host.swap_free_mb},
@@ -880,23 +1286,129 @@ class ContainerMemoryController {
     }
   }
 
+  void signal_wake_efd() {
+    int efd = wake_efd_.load();
+    if (efd >= 0) {
+      uint64_t one = 1;
+      ssize_t wn = ::write(efd, &one, sizeof(one));
+      (void)wn;
+    }
+  }
+
+  void open_kernel_pressure_fds_locked() {
+    close_kernel_pressure_fds_locked();
+    int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    wake_efd_.store(efd);
+    if (!cgroup_ready || cgroup_dir.empty()) return;
+
+    // Register Linux cgroup v2 PSI trigger ("some 50000 1000000" -> 50ms memory stall in 1s)
+    // so kernel wakes poll(POLLPRI) in <1ms on real memory pressure without polling overhead.
+    int pfd = ::open((cgroup_dir / "memory.pressure").c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (pfd >= 0) {
+      static constexpr char kPsiTrigger[] = "some 50000 1000000";
+      if (::write(pfd, kPsiTrigger, sizeof(kPsiTrigger)) > 0) {
+        psi_fd_ = pfd;
+      } else {
+        ::close(pfd);
+      }
+    }
+
+    // Watch `memory.events` (`high`, `max`, `oom`, `oom_kill`) via kernel inotify.
+    int ifd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd >= 0) {
+      if (::inotify_add_watch(ifd, (cgroup_dir / "memory.events").c_str(), IN_MODIFY) >= 0) {
+        mem_events_ifd_ = ifd;
+      } else {
+        ::close(ifd);
+      }
+    }
+  }
+
+  void close_kernel_pressure_fds_locked() {
+    int efd = wake_efd_.exchange(-1);
+    if (efd >= 0) ::close(efd);
+    if (psi_fd_ >= 0) {
+      ::close(psi_fd_);
+      psi_fd_ = -1;
+    }
+    if (mem_events_ifd_ >= 0) {
+      ::close(mem_events_ifd_);
+      mem_events_ifd_ = -1;
+    }
+  }
+
   void run_loop() {
+    // Pin memory/freezer housekeeping thread onto non-prime background cores so /proc
+    // scanning never wakes the high-voltage prime core.
+    {
+      const SdCpuTopology &topo = sd_sched_cached_topology();
+      if (CPU_COUNT(&topo.bg_mask) > 0) {
+        (void)::sched_setaffinity(0, sizeof(cpu_set_t), &topo.bg_mask);
+      }
+    }
     int idle_ticks = 0;
     int no_live_ticks = 0;
     int reclaim_cooldown = 0;
     auto started_at = std::chrono::steady_clock::now();
+    auto last_eval_at = started_at;
     while (!stop.load()) {
+      int efd_snap = -1;
+      int psi_snap = -1;
+      int ifd_snap = -1;
+      int wait_ms = -1;
       {
         std::unique_lock<std::mutex> lk(mu);
         if (frozen.load()) {
           // True zero-wakeup standby while container is kernel-frozen!
           loop_cv.wait(lk, [this]() { return stop.load() || !frozen.load(); });
           if (stop.load()) break;
+          last_eval_at = std::chrono::steady_clock::now();
           continue;
         }
-        loop_cv.wait_for(lk, std::chrono::seconds(3), [this]() {
-          return stop.load() || wake_active.load() || frozen.load();
-        });
+        efd_snap = wake_efd_.load();
+        psi_snap = psi_fd_;
+        ifd_snap = mem_events_ifd_;
+        if (launch_boost_active) {
+          auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         launch_boost_until - std::chrono::steady_clock::now())
+                         .count();
+          wait_ms = static_cast<int>(std::clamp<int64_t>(rem, 25, 3000));
+        } else if (!in_idle_mode) {
+          wait_ms = 5000;
+        } else {
+          // Settled idle with 0 open windows: TRUE ZERO WAKEUPS (-1) — wakes strictly on
+          // kernel PSI (`POLLPRI`), `memory.events` (`inotify`), or lifecycle `eventfd`!
+          wait_ms = -1;
+        }
+      }
+      if (!wake_active.load() && !stop.load() && !frozen.load()) {
+        struct pollfd pfds[3];
+        nfds_t nfds = 0;
+        int idx_efd = -1, idx_ifd = -1;
+        if (efd_snap >= 0) {
+          idx_efd = static_cast<int>(nfds);
+          pfds[nfds++] = {efd_snap, POLLIN, 0};
+        }
+        if (psi_snap >= 0) {
+          pfds[nfds++] = {psi_snap, POLLPRI, 0};
+        }
+        if (ifd_snap >= 0) {
+          idx_ifd = static_cast<int>(nfds);
+          pfds[nfds++] = {ifd_snap, POLLIN, 0};
+        }
+        if (nfds > 0) {
+          int pr = ::poll(pfds, nfds, wait_ms);
+          if (pr > 0) {
+            if (idx_efd >= 0 && (pfds[idx_efd].revents & POLLIN)) {
+              uint64_t drain = 0;
+              while (::read(efd_snap, &drain, sizeof(drain)) > 0) {}
+            }
+            if (idx_ifd >= 0 && (pfds[idx_ifd].revents & POLLIN)) {
+              char ibuf[256];
+              while (::read(ifd_snap, ibuf, sizeof(ibuf)) > 0) {}
+            }
+          }
+        }
       }
       if (stop.load()) break;
       if (frozen.load()) continue;
@@ -905,9 +1417,12 @@ class ContainerMemoryController {
         no_live_ticks = 0;
       }
 
-      auto uptime_sec = std::chrono::duration_cast<std::chrono::seconds>(
-                            std::chrono::steady_clock::now() - started_at)
-                            .count();
+      auto now_tp = std::chrono::steady_clock::now();
+      int step_sec = static_cast<int>(std::clamp<int64_t>(
+          std::chrono::duration_cast<std::chrono::seconds>(now_tp - last_eval_at).count(), 1, 15));
+      last_eval_at = now_tp;
+      auto uptime_sec =
+          std::chrono::duration_cast<std::chrono::seconds>(now_tp - started_at).count();
       int open_w = query_open_windows ? query_open_windows() : 1;
       int live_w = query_live_windows ? query_live_windows() : open_w;
       int idle_sec_cfg = 20;
@@ -916,18 +1431,18 @@ class ContainerMemoryController {
         idle_sec_cfg = cfg.idle_reclaim_sec;
       }
       if (open_w == 0 && uptime_sec >= 45) {
-        idle_ticks += 3;
+        idle_ticks += step_sec;
       } else {
         idle_ticks = 0;
       }
       if (live_w == 0 && uptime_sec >= 25) {
-        no_live_ticks += 3;
+        no_live_ticks += step_sec;
       } else {
         no_live_ticks = 0;
       }
       bool now_idle = (open_w == 0 && idle_ticks >= idle_sec_cfg);
       bool now_no_live_fg = (live_w == 0 && no_live_ticks >= 3);
-      if (reclaim_cooldown > 0) reclaim_cooldown -= 3;
+      if (reclaim_cooldown > 0) reclaim_cooldown = std::max(0, reclaim_cooldown - step_sec);
 
       BgFreezeSnapshot fz_snap;
       bool has_fz_policy = false;
@@ -940,8 +1455,10 @@ class ContainerMemoryController {
       bool want_kill_cached = false;
       bool notify_bg_changed = false;
       bool bg_idle_state = false;
+      std::vector<std::string> evicted_pkgs;
       ExecFn exec_copy;
       BgIdleCbFn bg_cb_copy;
+      EvictPkgFn evict_cb_copy;
       {
         std::lock_guard<std::mutex> lk(mu);
         bool was_idle = in_idle_mode;
@@ -956,11 +1473,12 @@ class ContainerMemoryController {
           bg_idle_state = now_no_live_fg;
           bg_cb_copy = on_bg_idle_cb;
         }
-        if (has_fz_policy) {
-          reconcile_app_freezes_locked(fz_snap);
-        }
         bool do_reclaim = (reclaim_cooldown <= 0);
         apply_step_locked(now_idle, do_reclaim);
+        if (has_fz_policy) {
+          evicted_pkgs = reconcile_app_freezes_and_evictions_locked(fz_snap);
+          evict_cb_copy = on_evict_pkg;
+        }
         if (last_budget.android_factor != last_applied_factor) {
           want_factor = last_budget.android_factor;
           last_applied_factor = want_factor;
@@ -982,6 +1500,9 @@ class ContainerMemoryController {
       if (notify_bg_changed && bg_cb_copy) {
         bg_cb_copy(bg_idle_state);
       }
+      if (evict_cb_copy) {
+        for (const auto &ep : evicted_pkgs) evict_cb_copy(ep);
+      }
       if (exec_copy) {
         if (!want_factor.empty()) {
           if (want_factor == "NORMAL") {
@@ -996,6 +1517,20 @@ class ContainerMemoryController {
       }
     }
   }
+
+  std::atomic<int> wake_efd_{-1};
+  int psi_fd_ = -1;
+  int mem_events_ifd_ = -1;
+  std::map<uint32_t, std::string> uid_to_pkg_;
+  std::set<uint32_t> system_uids_;
+  std::filesystem::file_time_type pkgs_list_mtime_ = std::filesystem::file_time_type::min();
+  std::map<std::string, uint64_t> last_active_ms_;
+  std::set<std::string> state_saved_pkgs_;
+  std::map<std::string, int> orphan_ticks_;
+  std::set<std::string> cold_evicted_pkgs_;
+  uint64_t cold_evict_count_ = 0;
+  uint64_t oom_kill_event_count_ = 0;
+  uint64_t orphan_reap_count_ = 0;
 };
 
 }  // namespace saildroid::cmem

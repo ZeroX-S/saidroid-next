@@ -219,12 +219,15 @@ class ContainerSensorBridge {
 
   Json status_json() {
     std::lock_guard<std::mutex> lk(mu_);
-    int act = 0;
+    int act_hw = 0;
+    int req_guest = 0;
     for (const auto &[_, st] : states_) {
-      if (st.enabled) ++act;
+      if (st.sfos_sid >= 0) ++act_hw;
+      if (st.enabled) ++req_guest;
     }
     return Json{{"available_count", static_cast<int>(catalog_.size())},
-                {"active_count", act},
+                {"active_count", act_hw},
+                {"guest_requested_count", req_guest},
                 {"hal_connected", client_fd_ >= 0},
                 {"paused", paused_.load()}};
   }
@@ -232,6 +235,9 @@ class ContainerSensorBridge {
   void shutdown() {
     stop_.store(true);
     cv_.notify_all();
+    if (lfd_ >= 0) {
+      ::shutdown(lfd_, SHUT_RDWR);
+    }
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (client_fd_ >= 0) {
@@ -344,8 +350,8 @@ class ContainerSensorBridge {
   void run_accept_loop() {
     while (!stop_.load()) {
       struct pollfd pfd{lfd_, POLLIN, 0};
-      int pr = ::poll(&pfd, 1, 250);
-      if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
+      int pr = ::poll(&pfd, 1, -1);
+      if (pr <= 0 || !(pfd.revents & POLLIN) || stop_.load()) continue;
       int cfd = ::accept4(lfd_, nullptr, nullptr, SOCK_CLOEXEC);
       if (cfd < 0) continue;
       {
@@ -358,12 +364,12 @@ class ContainerSensorBridge {
       char tmp[4096];
       while (!stop_.load()) {
         struct pollfd cp{cfd, POLLIN, 0};
-        int cr = ::poll(&cp, 1, 250);
+        int cr = ::poll(&cp, 1, -1);
         if (cr < 0) {
           if (errno == EINTR) continue;
           break;
         }
-        if (cr == 0) continue;
+        if (cr == 0 || stop_.load()) break;
         ssize_t n = ::read(cfd, tmp, sizeof(tmp));
         if (n <= 0) break;
         buf.append(tmp, static_cast<size_t>(n));

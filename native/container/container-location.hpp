@@ -21,6 +21,7 @@
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -109,6 +110,7 @@ class ContainerLocationHub {
     geoclue_ctrl_ = std::move(geoclue_ctrl);
     nav_cb_ = std::move(nav_cb);
     stop_.store(false);
+    stop_efd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     last_fix_ = load_cached_fix(cache_path);
 
     std::error_code ec;
@@ -201,6 +203,11 @@ class ContainerLocationHub {
 
   void shutdown() {
     stop_.store(true);
+    if (stop_efd_ >= 0) {
+      uint64_t one = 1;
+      ssize_t wn = ::write(stop_efd_, &one, sizeof(one));
+      (void)wn;
+    }
     {
       std::lock_guard<std::mutex> lk(mu_);
       for (const auto &[fd, _] : clients_) {
@@ -220,6 +227,10 @@ class ContainerLocationHub {
       lfd_ = -1;
     }
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (stop_efd_ >= 0) {
+      ::close(stop_efd_);
+      stop_efd_ = -1;
+    }
     if (!sock_path_.empty()) {
       ::unlink(sock_path_.c_str());
       sock_path_.clear();
@@ -288,12 +299,15 @@ class ContainerLocationHub {
       if (last_wifi_push_epoch_ > 0 && (now - last_wifi_push_epoch_) < 25) return;
       last_wifi_push_epoch_ = now;
     }
-    std::thread([this]() {
-      // Wait briefly so real Qualcomm GNSS/Mlsdb has first chance to report outdoors
-      for (int i = 0; i < 15; ++i) {
-        if (stop_.load()) return;
-        ::usleep(100000);
+    int efd = stop_efd_;
+    std::thread([this, efd]() {
+      // Event-driven one-shot wait (cancelled immediately via stop_efd_ on shutdown)
+      // so real Qualcomm GNSS/Mlsdb has first chance to report outdoors without usleep.
+      if (efd >= 0) {
+        struct pollfd ep{efd, POLLIN, 0};
+        if (::poll(&ep, 1, 1500) > 0) return;
       }
+      if (stop_.load()) return;
       int net_fd = -1;
       {
         std::lock_guard<std::mutex> lk(mu_);
@@ -347,14 +361,12 @@ class ContainerLocationHub {
     want_fine = false;
     min_iv = 5000;
     nav_cnt = 0;
-    for (const auto &[_, c] : clients_) {
-      if (!c.active || c.low_power) continue;
-      if (c.fine) {
-        want_fine = true;
-        ++nav_cnt;
-      }
-      if (!paused_ || c.fine) {
+    if (!paused_) {
+      for (const auto &[_, c] : clients_) {
+        if (!c.active || c.low_power) continue;
         want_active = true;
+        if (c.fine) want_fine = true;
+        if (c.role == "gnss" && c.fine && c.interval_ms <= 2000) ++nav_cnt;
         if (c.interval_ms < min_iv) min_iv = c.interval_ms;
       }
     }
@@ -375,13 +387,13 @@ class ContainerLocationHub {
     std::string buf;
     char tmp[2048];
     while (!stop_.load()) {
-      struct pollfd pfd{cfd, POLLIN, 0};
-      int pr = ::poll(&pfd, 1, 250);
+      struct pollfd pfds[2] = {{cfd, POLLIN, 0}, {stop_efd_, POLLIN, 0}};
+      int pr = ::poll(pfds, stop_efd_ >= 0 ? 2 : 1, -1);
       if (pr < 0) {
         if (errno == EINTR) continue;
         break;
       }
-      if (pr == 0) continue;
+      if (pr == 0 || stop_.load() || !(pfds[0].revents & POLLIN)) break;
       ssize_t n = ::read(cfd, tmp, sizeof(tmp));
       if (n <= 0) break;
       buf.append(tmp, static_cast<size_t>(n));
@@ -483,9 +495,13 @@ class ContainerLocationHub {
 
   void run_accept_loop() {
     while (!stop_.load()) {
-      struct pollfd pfd{lfd_, POLLIN, 0};
-      int pr = ::poll(&pfd, 1, 250);
-      if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
+      struct pollfd pfds[2] = {{lfd_, POLLIN, 0}, {stop_efd_, POLLIN, 0}};
+      int pr = ::poll(pfds, stop_efd_ >= 0 ? 2 : 1, -1);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (pr == 0 || stop_.load() || !(pfds[0].revents & POLLIN)) break;
       int cfd = ::accept4(lfd_, nullptr, nullptr, SOCK_CLOEXEC);
       if (cfd < 0) continue;
       std::thread(&ContainerLocationHub::handle_client, this, cfd).detach();
@@ -494,6 +510,7 @@ class ContainerLocationHub {
 
   std::string sock_path_;
   int lfd_ = -1;
+  int stop_efd_ = -1;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
   std::map<int, ClientInfo> clients_;

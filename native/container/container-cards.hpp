@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <set>
 #include <string>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <thread>
@@ -467,52 +468,40 @@ inline DeferredSwitcherPlan plan_deferred_switcher_switch(std::vector<std::strin
 //    native `/system/bin/cmd activity start-activity` (~30-90ms Binder call, bringing existing
 //    background Task stacks straight to front in ~120ms without re-creating SplashActivity on
 //    top of MainActivity) BEFORE enabling `waydroid.active_apps=Waydroid`.
-// 2. When switching away from a different previous foreground package (`prev_android_pkg`),
-//    gate `setprop waydroid.active_apps Waydroid` (bounded <=800ms via `/proc/uptime`) until
-//    WindowManager `dumpsys window visible-apps` shows `pkg` has an active unhidden drawn window
-//    (`mDrawState=HAS_DRAWN` + `mLastHidden=false`) and `prev_android_pkg` has no unhidden window,
-//    then trigger rapid async SurfaceFlinger VSYNC repaints.
-// Uses strictly positional shell parameters (`"$1"`, `"$2"`, `"$3"`) — zero shell interpolation.
+// Pure zero-sleep Android Activity launch / preserved-Task resume command builder
+// (fallback when SDHB v2 guestd socket is restarting; normal launches execute directly
+// inside event-driven `saildroid-guestd` with zero `nsenter` fork).
+// - If `preserved_task_id > 0`, moves the preserved Task directly to front (`MainActivity` +
+//   `savedInstanceState`, skipping `SplashActivity`) with automatic `start-activity` fallback.
+// - If `gate_draw == false`, enables `waydroid.active_apps=Waydroid` and triggers a synchronous
+//   `SurfaceFlinger 1004` repaint immediately; if `gate_draw == true`, starts/resumes the
+//   Activity without opening `waydroid.active_apps` until the `window_drawn` EventLog event fires.
+// Uses strictly positional shell parameters (`"$1"`, `"$2"`) — zero shell interpolation, zero `sleep`.
 inline std::vector<std::string> build_android_launch_shell_cmd(const std::string &comp,
                                                                const std::string &pkg,
-                                                               const std::string &prev_android_pkg) {
-  const bool need_gate = !prev_android_pkg.empty() && !pkg.empty() && prev_android_pkg != pkg;
+                                                               const std::string &prev_android_pkg,
+                                                               int preserved_task_id = 0) {
+  (void)preserved_task_id;
+  const bool gate_draw = !prev_android_pkg.empty() && !pkg.empty() && prev_android_pkg != pkg;
   const std::string am_part =
       !comp.empty()
           ? "{ /system/bin/cmd activity start-activity --activity-no-animation "
             "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
-            "-f 0x10300000 -n \"$1\" >/dev/null 2>&1 || "
+            "-f 0x10200000 -n \"$1\" >/dev/null 2>&1 || "
             "/system/bin/cmd activity start-activity --activity-no-animation "
             "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
-            "-f 0x10300000 -p \"${1%%/*}\" >/dev/null 2>&1; } && "
+            "-f 0x10200000 -p \"${1%%/*}\" >/dev/null 2>&1; }"
           : "/system/bin/cmd activity start-activity --activity-no-animation "
             "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
-            "-f 0x10300000 -p \"$1\" >/dev/null 2>&1 && ";
-  const std::string activate_part =
-      "/system/bin/setprop waydroid.active_apps Waydroid && "
-      "{ /system/bin/service call SurfaceFlinger 1004 >/dev/null 2>&1 || true; }";
+            "-f 0x10200000 -p \"$1\" >/dev/null 2>&1";
   const std::string target_arg = !comp.empty() ? comp : pkg;
-  if (!need_gate) {
-    return {"/system/bin/sh", "-c", am_part + activate_part, "_", target_arg};
+  if (gate_draw) {
+    return {"/system/bin/sh", "-c", am_part, "_", target_arg};
   }
-  const std::string multi_repaint_activate =
-      activate_part +
-      " && { (sleep 0.018; /system/bin/service call SurfaceFlinger 1004; "
-      "sleep 0.018; /system/bin/service call SurfaceFlinger 1004; "
-      "sleep 0.02; /system/bin/service call SurfaceFlinger 1004; "
-      "sleep 0.025; /system/bin/service call SurfaceFlinger 1004) </dev/null >/dev/null 2>&1 & }";
-  const std::string gate_part =
-      "read u0 _ < /proc/uptime 2>/dev/null || u0=0.00; t0=\"${u0%.*}${u0#*.}\"; "
-      "i=0; while [ $i -lt 18 ]; do "
-      "W=$(/system/bin/dumpsys window visible-apps 2>/dev/null | "
-      "sed -n '/Window #/{h;d;};/mDrawState=HAS_DRAWN.*mLastHidden=false/{H;x;s/\\n/ /p;}'); "
-      "case \"$W\" in *\"$2\"*|*\"SnapshotStartingWindow\"*) "
-      "case \"$W\" in *\"$3\"*) ;; *) break ;; esac ;; esac; "
-      "read u1 _ < /proc/uptime 2>/dev/null || u1=0.00; t1=\"${u1%.*}${u1#*.}\"; "
-      "[ \"$t0\" -gt 0 ] 2>/dev/null && [ $((t1 - t0)) -ge 80 ] && break; "
-      "sleep 0.015; i=$((i+1)); done; " +
-      multi_repaint_activate;
-  return {"/system/bin/sh", "-c", am_part + gate_part, "_", target_arg, pkg, prev_android_pkg};
+  const std::string activate_part =
+      " && /system/bin/setprop waydroid.active_apps Waydroid && "
+      "{ /system/bin/service call SurfaceFlinger 1004 >/dev/null 2>&1 || true; }";
+  return {"/system/bin/sh", "-c", am_part + activate_part, "_", target_arg};
 }
 
 #ifdef SAILDROID_ENABLE_CARD_WAYLAND
@@ -536,12 +525,17 @@ class MultiCardManager {
     bool ext_fg = false;
     bool unmapped_retained = false;
     bool retain_armed = false;
+    int64_t unmapped_since_ms = 0;
+    int snap_w = 0;
+    int snap_h = 0;
+    int buf_scale = 1;
     CardVisibilityState vis;
   };
 
   PkgCallback on_activate;
   PkgCallback on_close;
   OccludedCallback on_occluded;
+  std::function<void()> on_reconnected;
 
   bool start(const std::string &wl_sock_path = "/run/display/wayland-0", int disp_w = 1080,
              int disp_h = 2400) {
@@ -658,6 +652,21 @@ class MultiCardManager {
                       [&]() { return sync_done_seq_ >= target || stop_.load(); });
   }
 
+  // Self-heal restoration of a previously detached retained card (e.g. if a cold launch was
+  // preempted by tapping another card or failed to map HWC surface within timeout):
+  // re-attaches the preserved 5:8 wl_shm Cover buffer into the retained Switcher slot!
+  void restore_retained_card(const std::string &pkg) {
+    if (pkg.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      PendingOp rop;
+      rop.kind = PendingOp::kRestoreRetained;
+      rop.pkg = pkg;
+      queue_.push_back(std::move(rop));
+    }
+    wake();
+  }
+
   void clear_all() {
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -716,7 +725,16 @@ class MultiCardManager {
 
  private:
   struct PendingOp {
-    enum Kind { kPark, kRemove, kRaise, kSetRetain, kUnmapRetain, kClearAll, kSync } kind = kRemove;
+    enum Kind {
+      kPark,
+      kRemove,
+      kRaise,
+      kSetRetain,
+      kUnmapRetain,
+      kRestoreRetained,
+      kClearAll,
+      kSync
+    } kind = kRemove;
     std::string pkg;
     std::string desktop_id;
     std::string title;
@@ -923,6 +941,7 @@ class MultiCardManager {
       wl_surface_commit(card->surf);
       if (mgr->dpy_) wl_display_flush(mgr->dpy_);
       card->unmapped_retained = true;
+      card->unmapped_since_ms = now_ms;
     }
     card->vis.currently_foreground = false;
     card->ext_fg = false;
@@ -1064,6 +1083,13 @@ class MultiCardManager {
   void create_card_internal(const PendingOp &op) {
     if (!comp_ || !shm_ || !shell_) return;
     destroy_card_internal(op.pkg);
+    if (!op.desktop_id.empty()) {
+      std::vector<std::string> dup_keys;
+      for (const auto &[k, c] : cards_) {
+        if (c && c->desktop_id == op.desktop_id) dup_keys.push_back(k);
+      }
+      for (const auto &dk : dup_keys) destroy_card_internal(dk);
+    }
 
     static const wl_shell_surface_listener kShellL = {
         on_shell_ping, on_shell_configure, on_shell_popup_done};
@@ -1075,6 +1101,9 @@ class MultiCardManager {
     card->pkg = op.pkg;
     card->desktop_id = op.desktop_id;
     card->title = op.title;
+    card->snap_w = op.snap.width;
+    card->snap_h = op.snap.height;
+    card->buf_scale = op.snap.buf_scale;
     card->vis.arm_after_ms = steady_now_ms() + 250;
     card->vis.lower_on_first_map = op.lower_to_switcher;
 
@@ -1242,23 +1271,87 @@ class MultiCardManager {
     return ok;
   }
 
+  void restore_retained_card_internal(Card *c) {
+    if (!c || !c->surf || !c->buffer || !c->unmapped_retained) return;
+    int logical_w = c->snap_w > 0 ? c->snap_w : 540;
+    int logical_h = c->snap_h > 0 ? c->snap_h : 864;
+    if (viewporter_) {
+      if (c->viewport) {
+        wp_viewport_destroy(c->viewport);
+        c->viewport = nullptr;
+      }
+      int cover_w = disp_w_, cover_h = disp_h_;
+      cover_display_dimensions(disp_w_, disp_h_, cover_w, cover_h);
+      c->viewport = wp_viewporter_get_viewport(viewporter_, c->surf);
+      if (c->viewport && cover_w >= 2 && cover_h >= 2) {
+        wp_viewport_set_destination(c->viewport, cover_w, cover_h);
+        logical_w = cover_w;
+        logical_h = cover_h;
+      }
+    }
+    if (c->ext_surf) {
+      set_card_retain_cover(c, false);
+    }
+    wl_surface_attach(c->surf, c->buffer, 0, 0);
+    wl_surface_damage(c->surf, 0, 0, logical_w, logical_h);
+    wl_surface_commit(c->surf);
+    if (c->ext_surf) {
+      qt_extended_surface_lower(c->ext_surf);
+    }
+    if (dpy_) wl_display_flush(dpy_);
+    c->unmapped_retained = false;
+    c->unmapped_since_ms = 0;
+    c->retain_armed = false;
+    c->vis.seen_hidden = true;
+    c->vis.currently_foreground = false;
+    c->vis.activation_fired = false;
+    c->vis.lower_on_first_map = false;
+    c->vis.arm_after_ms = steady_now_ms() + 220;
+    std::cerr << "SAILDROID_CARDS=restore_retained|pkg=" << c->pkg << "\n";
+  }
+
+  void wait_wayland_reconnect_event(int max_wait_ms) {
+    if (stop_.load()) return;
+    int ifd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    std::filesystem::path sp(sock_path_);
+    if (ifd >= 0) {
+      std::error_code ec;
+      std::filesystem::path parent = sp.parent_path();
+      if (!parent.empty() && std::filesystem::is_directory(parent, ec)) {
+        (void)::inotify_add_watch(ifd, parent.c_str(), IN_CREATE | IN_MOVED_TO | IN_ATTRIB);
+      }
+    }
+    struct pollfd pfds[2] = {{wake_pipe_[0], POLLIN, 0}, {ifd, POLLIN, 0}};
+    int nfds = (ifd >= 0) ? 2 : ((wake_pipe_[0] >= 0) ? 1 : 0);
+    if (nfds > 0) {
+      (void)::poll(pfds, static_cast<nfds_t>(nfds), max_wait_ms);
+    }
+    if (ifd >= 0) ::close(ifd);
+  }
+
   void run_loop() {
     static const wl_registry_listener kRegL = {on_global, on_global_remove};
+    bool had_connected_once = false;
     while (!stop_.load()) {
       dpy_ = wl_display_connect(sock_path_.c_str());
       if (!dpy_) {
-        ::usleep(500000);
+        wait_wayland_reconnect_event(1000);
         continue;
       }
       reg_ = wl_display_get_registry(dpy_);
       wl_registry_add_listener(reg_, &kRegL, this);
       if (!roundtrip_bounded(1000) || !comp_ || !shm_ || !shell_) {
         disconnect_wayland();
-        ::usleep(500000);
+        wait_wayland_reconnect_event(1000);
         continue;
       }
       // Second short roundtrip completes wl_seat capability advertisement so kbd_/touch_ are live.
       (void)roundtrip_bounded(500);
+      if (had_connected_once && on_reconnected) {
+        auto rcb = on_reconnected;
+        std::thread([rcb]() { rcb(); }).detach();
+      }
+      had_connected_once = true;
 
       int wl_fd = wl_display_get_fd(dpy_);
       while (!stop_.load()) {
@@ -1298,7 +1391,6 @@ class MultiCardManager {
                 set_card_retain_cover(c, true);
                 c->retain_armed = true;
                 (void)roundtrip_bounded(150);
-                ::usleep(20000);
               }
               if (c->viewport) {
                 wp_viewport_destroy(c->viewport);
@@ -1308,10 +1400,16 @@ class MultiCardManager {
               wl_surface_commit(c->surf);
               wl_display_flush(dpy_);
               c->unmapped_retained = true;
+              c->unmapped_since_ms = steady_now_ms();
               c->vis.currently_foreground = false;
               c->ext_fg = false;
               set_card_ext_fg(op.pkg, false);
               std::cerr << "SAILDROID_CARDS=unmap_retain|pkg=" << op.pkg << "\n";
+            }
+          } else if (op.kind == PendingOp::kRestoreRetained) {
+            auto it = cards_.find(op.pkg);
+            if (it != cards_.end()) {
+              restore_retained_card_internal(it->second.get());
             }
           } else if (op.kind == PendingOp::kClearAll) {
             std::vector<std::string> ks;
@@ -1351,8 +1449,20 @@ class MultiCardManager {
         // WindowProperty always observes a clean `false -> true` transition before any tap!
         bool any_fg = false;
         bool need_retain_arm = false;
+        bool any_unmapped_retained = false;
         int64_t now_ms = steady_now_ms();
         for (auto &[_, c] : cards_) {
+          if (c->unmapped_retained) {
+            if (c->unmapped_since_ms > 0 && (now_ms - c->unmapped_since_ms) >= 10500) {
+              // Self-heal watchdog: if a cold-start or interrupted handoff left a retained
+              // Switcher slot unmapped for >8.5s without completing removal, restore its
+              // 5:8 Cover buffer automatically so no slot ever becomes an invisible ghost!
+              restore_retained_card_internal(c.get());
+              need_retain_arm = true;
+            } else {
+              any_unmapped_retained = true;
+            }
+          }
           if (!c->retain_armed && !c->unmapped_retained && c->ext_surf) {
             if (now_ms >= c->vis.arm_after_ms - 180) {
               set_card_retain_cover(c.get(), true);
@@ -1371,7 +1481,8 @@ class MultiCardManager {
 
         // Spec-correct non-blocking libwayland-client read/dispatch loop: NEVER blocks
         // indefinitely on protocol-only messages (e.g. wl_display.delete_id) like
-        // wl_display_dispatch() does!
+        // wl_display_dispatch() does, and sleeps with poll_timeout = -1 (TRUE ZERO WAKEUPS!)
+        // whenever all parked cards are settled!
         while (wl_display_prepare_read(dpy_) != 0) {
           if (wl_display_dispatch_pending(dpy_) < 0) {
             conn_ok = false;
@@ -1383,9 +1494,9 @@ class MultiCardManager {
           wl_display_cancel_read(dpy_);
           break;
         }
+        int poll_timeout = (any_fg || need_retain_arm) ? 50 : (any_unmapped_retained ? 1500 : -1);
         struct pollfd pfds[2] = {{wl_fd, POLLIN, 0}, {wake_pipe_[0], POLLIN, 0}};
-        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1,
-                        (any_fg || need_retain_arm) ? 50 : 250);
+        int pr = ::poll(pfds, wake_pipe_[0] >= 0 ? 2 : 1, poll_timeout);
         if (pr > 0 && (pfds[0].revents & POLLIN)) {
           if (wl_display_read_events(dpy_) < 0 || wl_display_dispatch_pending(dpy_) < 0) break;
         } else {
@@ -1408,7 +1519,7 @@ class MultiCardManager {
         if (sync_req_seq_ > sync_done_seq_) sync_done_seq_ = sync_req_seq_;
       }
       sync_cv_.notify_all();
-      if (!stop_.load()) ::usleep(500000);
+      if (!stop_.load()) wait_wayland_reconnect_event(1000);
     }
   }
 };

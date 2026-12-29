@@ -1022,7 +1022,7 @@ class SetupManager {
         "/libexec/saildroid-app --manager --desktop-token org.saildroid.manager %u\nIcon=" +
         kStableRoot +
         "/share/icons/saildroid.png\nMimeType=application/vnd.android.package-archive;\n"
-        "StartupNotify=true\nX-Nemo-Single-Instance=no\nX-apkd-packageName=" + did +
+        "StartupNotify=true\nX-apkd-packageName=" + did +
         "\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\n"
         "Sandboxing=Disabled\nOrganizationName=org.saildroid.app\nApplicationName=" +
         app_name + "\n";

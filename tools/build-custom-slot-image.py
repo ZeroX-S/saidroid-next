@@ -40,8 +40,15 @@ import tempfile
 # IntentResolver, ExtShared, ModuleMetadata, VpnDialogs, LineageSettingsProvider, or
 # org.lineageos.platform framework JARs.
 PRUNE_RELATIVE_PATHS = (
-    # Waydroid / LineageOS remnants & desktop launcher
+    # Waydroid / LineageOS remnants, bootanimations & desktop launcher
     'system/system_ext/priv-app/TrebuchetQuickStep',
+    'system/product/media/bootanimation.zip',
+    'system/product/media/bootanimation-dark.zip',
+    'system/media/bootanimation.zip',
+    'system/media/bootanimation-dark.zip',
+    'system/etc/init/bootanim.rc',
+    'system/bin/bootanimation',
+    'system/addon.d',
     'system/system_ext/priv-app/WaydroidUpdater',
     'system/system_ext/priv-app/Seedvault',
     'system/system_ext/priv-app/ThemePicker',
@@ -459,8 +466,22 @@ def main() -> None:
                 freed_bytes += sz
                 pruned.append(rel)
 
-        # Sanitize init.waydroid.rc to disable adbd auto-start cleanly
+        # Sanitize init.waydroid.rc to disable adbd auto-start cleanly and permanently
+        # suppress AOSP/ROM SurfaceFlinger StartPropertySetThread bootanimation in system/build.prop
         sanitize_init_waydroid_rc(sys_stage / 'system/etc/init/init.waydroid.rc')
+        sys_build_prop = sys_stage / 'system/build.prop'
+        if sys_build_prop.is_file():
+            bp_raw = sys_build_prop.read_text(encoding='utf-8', errors='replace')
+            bp_add = []
+            if 'debug.sf.nobootanimation=' not in bp_raw:
+                bp_add.append('debug.sf.nobootanimation=1')
+            if 'ro.boot.quiescent=' not in bp_raw:
+                bp_add.append('ro.boot.quiescent=1')
+            if bp_add:
+                if not bp_raw.endswith('\n'):
+                    bp_raw += '\n'
+                bp_raw += '\n'.join(bp_add) + '\n'
+                sys_build_prop.write_text(bp_raw, encoding='utf-8')
 
         # 3. Inject native SailDroid fusion payloads
         print('[3/5] Injecting saildroid-guestd, SailDroidBridge.apk, and SailDroidNoNavBar.apk...')
