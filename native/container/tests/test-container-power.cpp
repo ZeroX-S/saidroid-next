@@ -175,6 +175,22 @@ int main() {
   assert(loaded.keepalive_whitelist[0] == "org.example.music");
   std::filesystem::remove(tmp);
 
+  // 10b. Turning display OFF while already in `zero_app_standby` MUST stay continuously FROZEN
+  //      (never thaw to DOZE for freeze_delay_sec)!
+  {
+    PowerPolicyConfig zcfg;
+    zcfg.freeze_delay_sec = 15;
+    zcfg.zero_app_freeze_delay_sec = 12;
+    PowerEvalInputs zin;
+    zin.display_state = SDHB_DISP_OFF;
+    zin.screen_off_elapsed_sec = 0;
+    zin.zero_app_idle = true;
+    zin.zero_app_idle_elapsed_sec = 30;
+    auto zd = evaluate_power_transition(zcfg, zin);
+    assert(zd.target_state == SDHB_PWR_FROZEN && zd.want_cgroup_freeze &&
+           zd.exemption_reason == "zero_app_standby");
+  }
+
   // 11. EPOLLWAKEUP fdinfo parser + live kernel stripping via pidfd_getfd + unshare(CLONE_FILES)
   {
     std::istringstream sample(

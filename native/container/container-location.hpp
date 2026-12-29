@@ -49,10 +49,15 @@ struct LocationFix {
   int64_t time_ms = 0;
 };
 
+inline bool is_coarse_geoip_fix(const std::string &src, double acc) {
+  return acc >= 10000.0 || (src == "beacondb" && acc >= 5000.0);
+}
+
 inline bool is_valid_fix(const LocationFix &f) {
-  if (!std::isfinite(f.lat) || !std::isfinite(f.lon)) return false;
+  if (!std::isfinite(f.lat) || !std::isfinite(f.lon) || !std::isfinite(f.acc)) return false;
   if (f.lat < -90.0 || f.lat > 90.0 || f.lon < -180.0 || f.lon > 180.0) return false;
   if (std::fabs(f.lat) < 1e-6 && std::fabs(f.lon) < 1e-6) return false;
+  if (is_coarse_geoip_fix(f.source, f.acc)) return false;
   return true;
 }
 
@@ -62,11 +67,14 @@ inline LocationFix load_cached_fix(const std::filesystem::path &path) {
   if (!in) return f;
   try {
     Json j = Json::parse(in);
+    std::string orig_src = j.value("source", "cached");
+    double raw_acc = j.value("acc", 100.0);
+    if (is_coarse_geoip_fix(orig_src, raw_acc)) return f;
     f.lat = j.value("lat", 0.0);
     f.lon = j.value("lon", 0.0);
     f.has_alt = j.value("has_alt", false);
     f.alt = j.value("alt", 0.0);
-    f.acc = std::max(50.0, j.value("acc", 100.0));
+    f.acc = std::max(20.0, raw_acc);
     f.time_ms = j.value("time_ms", int64_t{0});
     f.source = "cached";
     f.valid = is_valid_fix(f);
@@ -227,6 +235,15 @@ class ContainerLocationHub {
       lfd_ = -1;
     }
     if (accept_thread_.joinable()) accept_thread_.join();
+    {
+      std::thread wt;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        wt = std::move(wifi_thread_);
+        wifi_loop_running_ = false;
+      }
+      if (wt.joinable()) wt.join();
+    }
     if (stop_efd_ >= 0) {
       ::close(stop_efd_);
       stop_efd_ = -1;
@@ -249,35 +266,43 @@ class ContainerLocationHub {
     uint32_t interval_ms = 1000;
   };
 
-  // Read-only dump of host Wi-Fi kernel scan cache (zero active RF scan drain)
-  // for open MLS-compatible indoor network positioning when GNSS has no lock yet.
+  // Read-only dump of host Wi-Fi kernel scan cache (falling back to one on-demand scan only if
+  // kernel cache is empty) with explicit /usr/sbin PATH for systemd service environments.
   static Json scan_host_wifi_aps() {
     Json aps = Json::array();
-    FILE *fp = ::popen("iw dev wlan0 scan dump 2>/dev/null", "r");
-    if (!fp) return aps;
     struct Ap {
       std::string mac;
       int rssi = -100;
     };
     std::vector<Ap> found;
-    char line[512];
-    Ap cur;
-    bool in_bss = false;
-    while (std::fgets(line, sizeof(line), fp)) {
-      if (std::strncmp(line, "BSS ", 4) == 0 && std::strlen(line) >= 21) {
-        if (in_bss && cur.mac.size() == 17) found.push_back(cur);
-        cur = Ap{};
-        cur.mac.assign(line + 4, 17);
-        in_bss = true;
-      } else if (in_bss) {
-        const char *sp = std::strstr(line, "signal:");
-        if (sp) {
-          cur.rssi = static_cast<int>(std::strtod(sp + 7, nullptr));
+    auto collect_from_cmd = [&](const char *cmd) {
+      FILE *fp = ::popen(cmd, "r");
+      if (!fp) return;
+      char line[512];
+      Ap cur;
+      bool in_bss = false;
+      while (std::fgets(line, sizeof(line), fp)) {
+        if (std::strncmp(line, "BSS ", 4) == 0 && std::strlen(line) >= 21) {
+          if (in_bss && cur.mac.size() == 17) found.push_back(cur);
+          cur = Ap{};
+          cur.mac.assign(line + 4, 17);
+          in_bss = true;
+        } else if (in_bss) {
+          const char *sp = std::strstr(line, "signal:");
+          if (sp) {
+            cur.rssi = static_cast<int>(std::strtod(sp + 7, nullptr));
+          }
         }
       }
+      if (in_bss && cur.mac.size() == 17) found.push_back(cur);
+      ::pclose(fp);
+    };
+    collect_from_cmd(
+        "PATH=/usr/local/sbin:/usr/sbin:/sbin:/usr/bin:/bin iw dev wlan0 scan dump 2>/dev/null");
+    if (found.size() < 2) {
+      collect_from_cmd(
+          "PATH=/usr/local/sbin:/usr/sbin:/sbin:/usr/bin:/bin iw dev wlan0 scan 2>/dev/null");
     }
-    if (in_bss && cur.mac.size() == 17) found.push_back(cur);
-    ::pclose(fp);
     std::sort(found.begin(), found.end(),
               [](const Ap &a, const Ap &b) { return a.rssi > b.rssi; });
     std::vector<std::string> seen;
@@ -291,40 +316,56 @@ class ContainerLocationHub {
   }
 
   void trigger_indoor_wifi_fallback_async() {
-    std::time_t now = ::time(nullptr);
+    std::thread prev_wt;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      if (paused_) return;
+      if (paused_ || wifi_loop_running_) return;
+      std::time_t now = ::time(nullptr);
       if (last_hw_fix_epoch_ > 0 && (now - last_hw_fix_epoch_) < 45) return;
-      if (last_wifi_push_epoch_ > 0 && (now - last_wifi_push_epoch_) < 25) return;
-      last_wifi_push_epoch_ = now;
+      prev_wt = std::move(wifi_thread_);
+      wifi_loop_running_ = true;
     }
+    if (prev_wt.joinable()) prev_wt.join();
     int efd = stop_efd_;
-    std::thread([this, efd]() {
-      // Event-driven one-shot wait (cancelled immediately via stop_efd_ on shutdown)
-      // so real Qualcomm GNSS/Mlsdb has first chance to report outdoors without usleep.
-      if (efd >= 0) {
-        struct pollfd ep{efd, POLLIN, 0};
-        if (::poll(&ep, 1, 1500) > 0) return;
-      }
-      if (stop_.load()) return;
-      int net_fd = -1;
-      {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (paused_) return;
-        std::time_t tnow = ::time(nullptr);
-        if (last_hw_fix_epoch_ > 0 && (tnow - last_hw_fix_epoch_) < 45) return;
-        bool any_real_req = false;
-        for (const auto &[fd, c] : clients_) {
-          if (c.active && !c.low_power) any_real_req = true;
-          if (c.role == "network") net_fd = fd;
+    std::thread wt([this, efd]() {
+      // Event-driven initial 1.2s wait (cancelled immediately via stop_efd_ on shutdown)
+      // so hardware GNSS has first chance outdoors; continues refreshing every 20s ONLY while
+      // an active non-low-power location client is open and GNSS has no outdoor lock (zero idle
+      // timers or wakeups when no app requests location!).
+      int wait_ms = 1200;
+      for (;;) {
+        if (efd >= 0) {
+          struct pollfd ep{efd, POLLIN, 0};
+          if (::poll(&ep, 1, wait_ms) > 0) break;
         }
-        if (!any_real_req || net_fd < 0) return;
+        if (stop_.load()) break;
+        int net_fd = -1;
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          std::time_t tnow = ::time(nullptr);
+          bool hw_fresh = (last_hw_fix_epoch_ > 0 && (tnow - last_hw_fix_epoch_) < 45);
+          bool any_real_req = false;
+          for (const auto &[fd, c] : clients_) {
+            if (c.active && !c.low_power) any_real_req = true;
+            if (c.role == "network") net_fd = fd;
+          }
+          if (paused_ || hw_fresh || !any_real_req || net_fd < 0) {
+            wifi_loop_running_ = false;
+            return;
+          }
+        }
+        Json aps = scan_host_wifi_aps();
+        if (!aps.empty()) {
+          std::string msg = Json{{"op", "wifi_scan"}, {"aps", aps}}.dump() + "\n";
+          send_line_best_effort(net_fd, msg);
+        }
+        wait_ms = 20000;
       }
-      Json aps = scan_host_wifi_aps();
-      std::string msg = Json{{"op", "wifi_scan"}, {"aps", aps}}.dump() + "\n";
-      send_line_best_effort(net_fd, msg);
-    }).detach();
+      std::lock_guard<std::mutex> lk(mu_);
+      wifi_loop_running_ = false;
+    });
+    std::lock_guard<std::mutex> lk(mu_);
+    wifi_thread_ = std::move(wt);
   }
 
   static std::string build_fix_line(const LocationFix &f) {
@@ -416,7 +457,7 @@ class ContainerLocationHub {
             nf.source = req.value("source", "beacondb");
             nf.lat = req.value("lat", 0.0);
             nf.lon = req.value("lon", 0.0);
-            nf.acc = std::max(50.0, req.value("acc", 500.0));
+            nf.acc = std::max(15.0, req.value("acc", 500.0));
             nf.time_ms = static_cast<int64_t>(::time(nullptr)) * 1000LL;
             nf.valid = is_valid_fix(nf);
             if (nf.valid) {
@@ -519,12 +560,13 @@ class ContainerLocationHub {
   bool geoclue_fine_ = false;
   uint32_t geoclue_iv_ = 1000;
   std::time_t last_hw_fix_epoch_ = 0;
-  std::time_t last_wifi_push_epoch_ = 0;
+  bool wifi_loop_running_ = false;
   LocationFix last_fix_;
   uint64_t fix_count_ = 0;
   GeoclueCtrlFn geoclue_ctrl_;
   NavActiveFn nav_cb_;
   std::thread accept_thread_;
+  std::thread wifi_thread_;
 };
 
 }  // namespace saildroid::cloc

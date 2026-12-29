@@ -1,5 +1,6 @@
 // Unit tests for pure C++17 container-fusion.hpp SFOS Deep Fusion helpers.
 #include "../container-fusion.hpp"
+#include "../container-location.hpp"
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -81,6 +82,33 @@ int main() {
   assert(sanitize_notif_text("Hello\r\n\tWorld\x01   ", 64) == "Hello   World");
   assert(sanitize_notif_text("abcdefgh", 4) == "abcd");
 
-  std::cout << "CONTAINER_FUSION_BRIDGE=PASS|uri=ok|vol=ok|ngfd=ok|notif_policy=ok|sanitize=ok\n";
+  // 6. Location coarse GeoIP (25 km city-center fallback) rejection & accurate fix retention
+  {
+    using namespace saildroid::cloc;
+    LocationFix geoip;
+    geoip.source = "beacondb";
+    geoip.lat = 31.2983;
+    geoip.lon = 120.583;
+    geoip.acc = 25000.0;
+    assert(!is_valid_fix(geoip));
+
+    LocationFix wifi_fix = geoip;
+    wifi_fix.acc = 42.0;
+    wifi_fix.valid = is_valid_fix(wifi_fix);
+    assert(wifi_fix.valid);
+
+    fs::path ltmp = fs::temp_directory_path() / "sd-test-loc-cache.json";
+    {
+      std::ofstream lf(ltmp);
+      lf << "{\"source\":\"beacondb\",\"lat\":31.2983,\"lon\":120.583,\"acc\":25000.0,\"time_ms\":1700000000000}\n";
+    }
+    assert(!load_cached_fix(ltmp).valid);
+    save_cached_fix(wifi_fix, ltmp);
+    auto loaded = load_cached_fix(ltmp);
+    assert(loaded.valid && loaded.acc < 100.0);
+    fs::remove(ltmp, ec);
+  }
+
+  std::cout << "CONTAINER_FUSION_BRIDGE=PASS|uri=ok|vol=ok|ngfd=ok|notif_policy=ok|sanitize=ok|loc_filter=ok\n";
   return 0;
 }

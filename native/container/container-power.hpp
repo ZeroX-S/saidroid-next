@@ -431,10 +431,19 @@ inline PowerDecision evaluate_power_transition(const PowerPolicyConfig &cfg,
 
   int eff_delay = cfg.freeze_delay_sec;
   if (in.sfos_psm_enabled) eff_delay = std::min(eff_delay, 5);
+  int eff_zero_delay =
+      in.sfos_psm_enabled ? std::min(cfg.zero_app_freeze_delay_sec, 5)
+                          : cfg.zero_app_freeze_delay_sec;
+  bool zero_idle_ready = in.zero_app_idle && (in.zero_app_idle_elapsed_sec >= eff_zero_delay);
 
-  if (cfg.auto_freeze_enabled && in.screen_off_elapsed_sec >= eff_delay) {
+  // If the container was ALREADY frozen in `zero_app_standby` before display turned off, stay
+  // frozen continuously without thawing to `SDHB_PWR_DOZE` for `eff_delay` seconds!
+  if (cfg.auto_freeze_enabled && (in.screen_off_elapsed_sec >= eff_delay || zero_idle_ready)) {
     d.target_state = SDHB_PWR_FROZEN;
     d.want_cgroup_freeze = true;
+    if (in.screen_off_elapsed_sec < eff_delay && zero_idle_ready) {
+      d.exemption_reason = "zero_app_standby";
+    }
   } else {
     d.target_state = SDHB_PWR_DOZE;
     d.want_cgroup_freeze = false;

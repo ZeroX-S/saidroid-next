@@ -131,6 +131,24 @@ inline std::vector<uint8_t> build_wl_display_sync_msg(uint32_t cb_id) {
   return out;
 }
 
+inline std::vector<uint8_t> build_wl_shell_pong_msg(uint32_t ss_id, uint32_t serial) {
+  // wl_shell_surface.pong(serial:u32): client->server opcode 0, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), ss_id);
+  wr_u32(out.data() + 4, (12u << 16) | 0u);
+  wr_u32(out.data() + 8, serial);
+  return out;
+}
+
+inline std::vector<uint8_t> build_xdg_wm_base_pong_msg(uint32_t wm_id, uint32_t serial) {
+  // xdg_wm_base.pong(serial:u32): client->server opcode 3, 12 bytes
+  std::vector<uint8_t> out(12, 0);
+  wr_u32(out.data(), wm_id);
+  wr_u32(out.data() + 4, (12u << 16) | 3u);
+  wr_u32(out.data() + 8, serial);
+  return out;
+}
+
 inline std::vector<uint8_t> build_wl_registry_bind_msg(uint32_t reg_id, uint32_t gname,
                                                        const std::string &iface, uint32_t ver,
                                                        uint32_t new_id) {
@@ -968,6 +986,7 @@ struct WireState {
   bool live_presented_fired = false;
   bool live_first_attach_done = false;
   bool live_first_commit_fired = false;
+  bool guest_frozen = false;
   // Cross-app stale FramebufferSurface commit dropper:
   // While waydroid.active_apps=="none", Waydroid HWC's closed_mode marks all layers HWC_OVERLAY,
   // so SurfaceFlinger skips RenderEngine and leaves the previous app's last composited frame in
@@ -2592,6 +2611,20 @@ struct WireState {
                       " to=" + std::to_string(max_shm_refresh_mhz) + " (shm_path)");
           }
         }
+      } else if (wl_shell_surfaces.count(oid) && op == 0 && sz == 12 && guest_frozen) {
+        // Answer Lipstick's wl_shell_surface.ping(serial) on behalf of the intentionally
+        // cgroup-frozen guest container so Lipstick never pops up a transient "Unresponsive
+        // application" overlay while screen-off/standby frozen!
+        uint32_t serial = detail::rd_u32(msg + 8);
+        auto pm = detail::build_wl_shell_pong_msg(oid, serial);
+        synth_c2s.insert(synth_c2s.end(), pm.begin(), pm.end());
+        drop = true;
+      } else if (xdg_wm_base_id != 0 && oid == xdg_wm_base_id && op == 0 && sz == 12 &&
+                 guest_frozen) {
+        uint32_t serial = detail::rd_u32(msg + 8);
+        auto pm = detail::build_xdg_wm_base_pong_msg(oid, serial);
+        synth_c2s.insert(synth_c2s.end(), pm.begin(), pm.end());
+        drop = true;
       } else if (wl_shell_surfaces.count(oid) && op == 1 && sz == 20 &&
                  shell_override_w >= 2 && shell_override_h >= 2) {
         // wl_shell_surface.configure(edges, w, h): enforce active 5:8 Cover size override
@@ -2781,6 +2814,7 @@ class WaylandProxy {
   struct Shared {
     std::atomic<bool> stop{false};
     std::atomic<bool> freeze_visuals{false};
+    std::atomic<bool> guest_frozen{false};
     std::atomic<int32_t> cfg_w{0};
     std::atomic<int32_t> cfg_h{0};
     std::atomic<bool> cfg_override{false};
@@ -2966,6 +3000,12 @@ class WaylandProxy {
     shared->notify_clients();
   }
 
+  void set_guest_frozen(bool frozen) {
+    if (!shared) return;
+    shared->guest_frozen.store(frozen);
+    shared->notify_clients();
+  }
+
   // Raise the active live HWC surface in Lipstick via proxy-injected qt_extended_surface.raise()
   // so re-parking cards after it in Switcher preserves canonical card order while keeping the
   // active app 100% fullscreen foreground.
@@ -3143,6 +3183,7 @@ class WaylandProxy {
     WireState st;
     st.prefer_wl_shell = shared->prefer_wl_shell;
     st.freeze_visuals = shared->freeze_visuals.load();
+    st.guest_frozen = shared->guest_frozen.load();
     st.target_shell_w = shared->cfg_w.load();
     st.target_shell_h = shared->cfg_h.load();
     if (shared->cfg_override.load()) {
@@ -3284,6 +3325,7 @@ class WaylandProxy {
 
     while (!shared->stop.load()) {
       st.freeze_visuals = shared->freeze_visuals.load();
+      st.guest_frozen = shared->guest_frozen.load();
       st.disp_w = shared->disp_w.load();
       st.disp_h = shared->disp_h.load();
       st.disp_dpi = shared->disp_dpi.load();
@@ -3492,6 +3534,7 @@ class WaylandProxy {
       }
 
       st.freeze_visuals = shared->freeze_visuals.load();
+      st.guest_frozen = shared->guest_frozen.load();
       if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
         ssize_t n = detail::recv_with_fds(cfd, c2s_in, c2s_fds);
         if (n <= 0) break;

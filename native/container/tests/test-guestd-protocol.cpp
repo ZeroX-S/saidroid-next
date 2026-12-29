@@ -4,9 +4,11 @@
 #include "../hal-broker.hpp"
 #include <cassert>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <thread>
@@ -240,6 +242,99 @@ int main(int argc, char **argv) {
 
   assert(lifecycle_ev_cnt == 5 && saw_task_812 && saw_drawn_real_only && saw_stopped && saw_died &&
          saw_task_removed);
-  std::cout << "SAILDROID_GUESTD_PROTOCOL=PASS|hello=ok|state_fd=ok|subscribe=ok|push_ack=ok|eventlog_bus=ok\n";
+
+  // Sub-test 3: Verify cold_start=true releases draw-gate immediately on `Splash Screen <pkg>`
+  auto ev_fifo = std::filesystem::temp_directory_path() /
+                 ("sd-guestd-fifo-" + std::to_string(::getpid()) + ".fifo");
+  ::unlink(ev_fifo.c_str());
+  assert(::mkfifo(ev_fifo.c_str(), 0600) == 0);
+  int lfd3 = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  assert(lfd3 >= 0);
+  assert(::bind(lfd3, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+  assert(::listen(lfd3, 4) == 0);
+
+  bool saw_starting_window_activated = false;
+  std::thread srv3([&]() {
+    int ffd = ::open(ev_fifo.c_str(), O_RDWR | O_CLOEXEC);
+    assert(ffd >= 0);
+    int cfd = ::accept4(lfd3, nullptr, nullptr, SOCK_CLOEXEC);
+    assert(cfd >= 0);
+    saildroid::hal::SdhbHeader hdr{};
+    std::vector<uint8_t> payload;
+    std::vector<int> fds;
+
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_HELLO);
+    saildroid::hal::SdhbHeader rep{};
+    rep.magic = saildroid::hal::kSdhbMagic;
+    rep.version = saildroid::hal::kSdhbVersionV2;
+    rep.op = static_cast<uint16_t>(hdr.op | saildroid::hal::SDHB_OP_REPLY);
+    rep.seq = hdr.seq;
+    const char ok_s[] = "{\"ok\":true}";
+    rep.payload_len = sizeof(ok_s) - 1;
+    assert(saildroid::hal::sdhb_send_msg(cfd, rep, ok_s));
+
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_GET_STATE_FD);
+    int ro_fd = state_memfd.dup_readonly_fd();
+    rep.op = static_cast<uint16_t>(hdr.op | saildroid::hal::SDHB_OP_REPLY);
+    rep.seq = hdr.seq;
+    assert(saildroid::hal::sdhb_send_msg(cfd, rep, ok_s, &ro_fd, 1));
+    ::close(ro_fd);
+
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_SUBSCRIBE_EVENTS);
+    rep.op = static_cast<uint16_t>(hdr.op | saildroid::hal::SDHB_OP_REPLY);
+    rep.seq = hdr.seq;
+    assert(saildroid::hal::sdhb_send_msg(cfd, rep, ok_s));
+
+    // Push cold_start=true launch_app, then write Splash Screen focus line to FIFO
+    saildroid::hal::SdhbHeader ev{};
+    ev.magic = saildroid::hal::kSdhbMagic;
+    ev.version = saildroid::hal::kSdhbVersionV2;
+    ev.op = static_cast<uint16_t>(saildroid::hal::SDHB_OP_HOST_EVENT |
+                                  saildroid::hal::SDHB_OP_EVENT_PUSH);
+    ev.seq = 901;
+    const char cold_json[] =
+        "{\"event\":\"launch_app\",\"pkg\":\"com.phoenix.read\",\"comp\":\"com.phoenix.read/.MainActivity\",\"gate_draw\":true,\"cold_start\":true}";
+    ev.payload_len = sizeof(cold_json) - 1;
+    assert(saildroid::hal::sdhb_send_msg(cfd, ev, cold_json));
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_POWER_STATE_ACK && hdr.seq == 901);
+
+    const char splash_ln[] =
+        "I/input_focus( 6665): [Focus entering 6a8f1c2 Splash Screen com.phoenix.read (server),reason=Window became focusable]\n";
+    assert(::write(ffd, splash_ln, sizeof(splash_ln) - 1) ==
+           static_cast<ssize_t>(sizeof(splash_ln) - 1));
+    ::close(ffd);
+
+    assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+           hdr.op == saildroid::hal::SDHB_OP_GUEST_LIFECYCLE_EVENT);
+    std::string s(payload.begin(), payload.end());
+    if (s.find("\"window_drawn\"") != std::string::npos &&
+        s.find("\"src\":\"starting_window\"") != std::string::npos &&
+        s.find("\"activated\":true") != std::string::npos) {
+      saw_starting_window_activated = true;
+    }
+    ::close(cfd);
+  });
+
+  pid_t child3 = ::fork();
+  if (child3 == 0) {
+    ::execl(guestd_bin.c_str(), guestd_bin.c_str(), "--sock", sock_path.c_str(), "--events-file",
+            ev_fifo.c_str(), "--dry-run", nullptr);
+    ::_exit(127);
+  }
+  assert(child3 > 0);
+  srv3.join();
+  ::close(lfd3);
+  ::unlink(sock_path.c_str());
+  ::kill(child3, SIGTERM);
+  int st3 = 0;
+  assert(::waitpid(child3, &st3, 0) == child3);
+  ::unlink(ev_fifo.c_str());
+  assert(saw_starting_window_activated);
+
+  std::cout << "SAILDROID_GUESTD_PROTOCOL=PASS|hello=ok|state_fd=ok|subscribe=ok|push_ack=ok|eventlog_bus=ok|cold_splash=ok\n";
   return 0;
 }

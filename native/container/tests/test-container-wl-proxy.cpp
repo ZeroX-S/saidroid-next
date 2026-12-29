@@ -1334,6 +1334,22 @@ int main() {
       assert(::recv(sfd, drain_buf, sizeof(drain_buf), 0) > 0);
       assert(!prx.has_live_window());
 
+      // When guest cgroup is intentionally frozen, WaylandProxy auto-answers Lipstick's
+      // wl_shell_surface.ping(45, 0x12345678) with wl_shell_surface.pong(45, 0x12345678)
+      // without leaking stale pings to the frozen guest socket!
+      prx.set_guest_frozen(true);
+      ::usleep(10000);
+      uint8_t ping_ev[12];
+      wr_u32(ping_ev, 45u);
+      wr_u32(ping_ev + 4, (12u << 16) | 0u);
+      wr_u32(ping_ev + 8, 0x12345678u);
+      assert(::send(sfd, ping_ev, sizeof(ping_ev), 0) == 12);
+      uint8_t pong_req[12] = {};
+      assert(::recv(sfd, pong_req, sizeof(pong_req), 0) == 12);
+      assert(rd_u32(pong_req) == 45u && rd_u32(pong_req + 4) == ((12u << 16) | 0u) &&
+             rd_u32(pong_req + 8) == 0x12345678u);
+      prx.set_guest_frozen(false);
+
       // Now trigger flush_deferred_destroy across two queued packages (even if one has a surface
       // and one doesn't, testing `flush_req.insert` cleanly without throwing length_error!)
       prx.flush_deferred_destroy("org.example.flush");

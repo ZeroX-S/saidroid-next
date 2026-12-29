@@ -204,7 +204,7 @@ inline ContainerMemoryBudget compute_container_budget(const SdMemInfo &host,
 
   if (cfg.mode == "manual" && cfg.limit_mb >= 512) {
     b.max_mb = std::clamp<int64_t>(cfg.limit_mb, 512, max_allowed);
-    b.high_mb = std::max<int64_t>(384, (b.max_mb * 85) / 100);
+    b.high_mb = std::max<int64_t>(384, std::min<int64_t>(b.max_mb - 64, (b.max_mb * 92) / 100));
     if (is_idle) {
       b.high_mb = std::min<int64_t>(b.high_mb, std::max<int64_t>(512, (b.max_mb * 60) / 100));
       b.android_factor = "MODERATE";
@@ -300,13 +300,48 @@ inline CpuQosPlan compute_cpu_qos_plan(const SdCpuTopology &topo, bool clamp_bg,
     }
   }
   const bool asym = !topo.uniform && (CPU_COUNT(&cool_fg) > 0);
-  const cpu_set_t &no_prime = asym ? cool_fg : topo.all_online;
+  // Asymmetric ARMv9 ISA safety (e.g. little Cortex-A510 cores are 64-bit-only while mid
+  // Cortex-A710 cores expose `/sys/devices/system/cpu/aarch32_el0`): NEVER produce a container
+  // `cpuset.cpus` mask with zero AArch32-capable cores when `topo.aarch32_el0` is non-empty,
+  // otherwise any 32-bit guest binary (`mediaserver`, `zygote32`, 32-bit apps) loses all legal
+  // CPUs and triggers a SIGILL -> `crash_dump32` cascade. Include the single lowest-capacity
+  // online `aarch32_el0` CPU while keeping `cpu.max` + `cpu.uclamp.max` tightly capped.
+  auto ensure_aarch32_compat = [&](cpu_set_t mask) -> cpu_set_t {
+    if (CPU_COUNT(&topo.aarch32_el0) == 0 || CPU_COUNT(&mask) == 0) return mask;
+    cpu_set_t inter{};
+    CPU_ZERO(&inter);
+    CPU_AND(&inter, &mask, &topo.aarch32_el0);
+    if (CPU_COUNT(&inter) > 0) return mask;
+    int best_cpu = -1;
+    double best_cap = 1e300;
+    for (const auto &ci : topo.cpus) {
+      if (ci.cpu >= 0 && ci.cpu < CPU_SETSIZE && CPU_ISSET(ci.cpu, &topo.aarch32_el0)) {
+        if (best_cpu < 0 || ci.capacity < best_cap) {
+          best_cpu = ci.cpu;
+          best_cap = ci.capacity;
+        }
+      }
+    }
+    if (best_cpu < 0) {
+      for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &topo.aarch32_el0)) {
+          best_cpu = c;
+          break;
+        }
+      }
+    }
+    if (best_cpu >= 0) CPU_SET(best_cpu, &mask);
+    return mask;
+  };
+  const cpu_set_t no_prime = ensure_aarch32_compat(asym ? cool_fg : topo.all_online);
   // Prefer pure efficiency little cores (`topo.little`) for background/critical clamp so
-  // minimized Switcher/screen-off workloads never wake high-wattage mid/prime clusters.
-  const cpu_set_t &eff_set =
+  // minimized Switcher/screen-off workloads never wake high-wattage mid/prime clusters, plus
+  // 1 lowest-capacity AArch32 core on asymmetric-ISA SoCs.
+  const cpu_set_t raw_eff =
       (!topo.uniform && CPU_COUNT(&topo.little) > 0)
           ? topo.little
           : ((CPU_COUNT(&topo.bg_mask) > 0) ? topo.bg_mask : topo.all_online);
+  const cpu_set_t eff_set = ensure_aarch32_compat(raw_eff);
 
   if (clamp_bg) {
     plan.tier = "background";
@@ -462,7 +497,10 @@ inline std::vector<std::string> plan_lru_cold_evictions(
   int eff_max_hot = std::max(1, prelaunch_headroom ? (max_hot_apps - 1) : max_hot_apps);
   int64_t soft_mb = std::max<int64_t>(768, (budget_high_mb * (prelaunch_headroom ? 72 : 78)) / 100);
   int64_t hard_mb = std::max<int64_t>(896, (budget_high_mb * 88) / 100);
-  int min_hot_floor = (container_cur_mb > hard_mb || host_avail_mb < host_trim_floor_mb + 192) ? 1 : 2;
+  int min_hot_floor =
+      (container_cur_mb > hard_mb && (prelaunch_headroom || budget_high_mb <= 3200))
+          ? 0
+          : ((container_cur_mb > hard_mb || host_avail_mb < host_trim_floor_mb + 192) ? 1 : 2);
 
   int remaining = static_cast<int>(sorted.size());
   int64_t est_cur_mb = container_cur_mb;
@@ -715,22 +753,34 @@ class ContainerMemoryController {
   }
 
   // Fast <0.2ms host-side check (zero nsenter fork!) returning true if `pkg` currently has
-  // at least one live Android process in either `saildroid-slot-<id>` or `app-<pkg>`.
+  // its main UI Android process (excluding `:push` / `:locationservice` background service
+  // subprocesses) alive in either `saildroid-slot-<id>` or `app-<pkg>`.
   bool is_app_alive(const std::string &pkg) {
     if (pkg.empty()) return false;
     std::lock_guard<std::mutex> lk(mu);
     if (!cgroup_ready || cgroup_dir.empty()) return false;
     refresh_uid_map_locked();
-    std::string sub = sanitize_app_cgroup_name(pkg);
-    if (!sub.empty() && !read_cgroup_pids(cgroup_dir / sub / "cgroup.procs").empty()) {
-      return true;
-    }
-    for (int p : read_cgroup_pids(cgroup_dir / "cgroup.procs")) {
+    auto is_main_ui_pid = [&](int p) -> bool {
+      std::string cmd = read_file_text("/proc/" + std::to_string(p) + "/cmdline");
+      size_t nul = cmd.find('\0');
+      std::string arg0 = (nul == std::string::npos) ? cmd : cmd.substr(0, nul);
+      while (!arg0.empty() && (arg0.back() == ' ' || arg0.back() == '\t')) arg0.pop_back();
+      if (arg0.find(':') != std::string::npos) return false;
+      if (arg0 == pkg) return true;
       uint32_t uid = 0;
       int oom = 0;
       int64_t rss_mb = 0;
-      if (!read_proc_uid_oom_rss(p, uid, oom, rss_mb) || uid < 10000u) continue;
-      if (resolve_pkg_for_proc_locked(p, uid) == pkg) return true;
+      if (!read_proc_uid_oom_rss(p, uid, oom, rss_mb) || uid < 10000u) return false;
+      return !arg0.empty() && resolve_pkg_for_proc_locked(p, uid) == pkg;
+    };
+    std::string sub = sanitize_app_cgroup_name(pkg);
+    if (!sub.empty()) {
+      for (int p : read_cgroup_pids(cgroup_dir / sub / "cgroup.procs")) {
+        if (is_main_ui_pid(p)) return true;
+      }
+    }
+    for (int p : read_cgroup_pids(cgroup_dir / "cgroup.procs")) {
+      if (is_main_ui_pid(p)) return true;
     }
     return false;
   }
@@ -988,8 +1038,24 @@ class ContainerMemoryController {
   std::map<std::string, PkgProcGroup> scan_all_user_app_procs_locked() {
     refresh_uid_map_locked();
     std::map<std::string, PkgProcGroup> by_pkg;
+    std::set<int> live_crash_dumps;
+    uint64_t now_ms = steady_ms();
     std::error_code ec;
     auto scan_pid = [&](int pid, bool in_root) {
+      std::string comm = read_file_text("/proc/" + std::to_string(pid) + "/comm");
+      while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+      if (comm == "crash_dump32" || comm == "crash_dump64") {
+        // Real Android tombstone dumps complete in <0.5s; reap any hung crash_dump (>8s)
+        // immediately so stalled ptrace/debuggerd children can never accumulate in RAM.
+        auto [cit, inserted] = crash_dump_first_seen_ms_.emplace(pid, now_ms);
+        if (!inserted && now_ms >= cit->second && (now_ms - cit->second) >= 8000ULL) {
+          (void)::kill(pid, SIGKILL);
+          ++orphan_reap_count_;
+          return;
+        }
+        live_crash_dumps.insert(pid);
+        return;
+      }
       uint32_t uid = 0;
       int oom = 0;
       int64_t rss_mb = 0;
@@ -1018,6 +1084,10 @@ class ContainerMemoryController {
     }
     for (int p : read_cgroup_pids(cgroup_dir / "cgroup.procs")) {
       scan_pid(p, true);
+    }
+    for (auto it = crash_dump_first_seen_ms_.begin(); it != crash_dump_first_seen_ms_.end();) {
+      if (live_crash_dumps.count(it->first) == 0) it = crash_dump_first_seen_ms_.erase(it);
+      else ++it;
     }
     return by_pkg;
   }
@@ -1527,6 +1597,7 @@ class ContainerMemoryController {
   std::map<std::string, uint64_t> last_active_ms_;
   std::set<std::string> state_saved_pkgs_;
   std::map<std::string, int> orphan_ticks_;
+  std::map<int, uint64_t> crash_dump_first_seen_ms_;
   std::set<std::string> cold_evicted_pkgs_;
   uint64_t cold_evict_count_ = 0;
   uint64_t oom_kill_event_count_ = 0;

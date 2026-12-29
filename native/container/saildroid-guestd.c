@@ -54,6 +54,7 @@ enum {
 
 static volatile sig_atomic_t g_stop = 0;
 static char g_gate_pkg[128] = {0};
+static bool g_gate_allow_starting_window = false;
 
 static void on_sig(int sig) {
   (void)sig;
@@ -320,10 +321,12 @@ static void ensure_guest_power_interactive(bool dry_run) {
   if (dry_run) return;
   // Pure native C++ Binder `cmd` invocations (~3ms each, zero ART JVM `app_process` spawn, and
   // zero `LockSettingsService` Keystore call which asserts in container environments!).
-  const char *c1[] = {"/system/bin/cmd", "settings",          "put",        "system",
-                      "screen_off_timeout", "2147483647", NULL};
+  // Use standard retail 30-min screen_off_timeout (1800000 ms) and retail stay_on_while_plugged_in=0
+  // so anti-fraud SDKs never see Integer.MAX_VALUE or DevelopmentSettings stay-awake flag 7.
+  const char *c1[] = {"/system/bin/cmd",    "settings", "put", "system",
+                      "screen_off_timeout", "1800000",  NULL};
   const char *c2[] = {"/system/bin/cmd",          "settings", "put", "global",
-                      "stay_on_while_plugged_in", "7",        NULL};
+                      "stay_on_while_plugged_in", "0",        NULL};
   const char *c3[] = {"/system/bin/cmd",     "settings", "put", "secure",
                       "lockscreen.disabled", "1",        NULL};
   const char *c4[] = {"/system/bin/cmd", "input", "keyevent", "224", NULL};
@@ -608,8 +611,39 @@ static void process_eventlog_line(int sock_fd, uint32_t *seq_io, const char *lin
     // Skip hex window hash token
     while (*fe && *fe != ' ' && *fe != ',' && *fe != ']') ++fe;
     while (*fe == ' ') ++fe;
-    // Extract `<pkg>/<window>` token (note: `Splash Screen <pkg>` has no `/` before space,
-    // so `extract_pkg_from_comp` naturally ignores StartingWindow/SplashScreen!)
+    // On cold start (`g_gate_allow_starting_window == true`), release the Wayland draw gate as
+    // soon as SystemServer's `Splash Screen <pkg>` StartingWindow enters focus (~80ms) so tapping
+    // a cold-evicted Switcher Cover card immediately transitions Lipstick to fullscreen on the 1st
+    // tap instead of waiting in Switcher while the cold process inflates. Hot switches keep
+    // `g_gate_allow_starting_window == false` and wait for `<pkg>/<Activity>`.
+    if (g_gate_allow_starting_window && strncmp(fe, "Splash Screen ", 14) == 0) {
+      const char *sp = fe + 14;
+      while (*sp == ' ') ++sp;
+      char spkg[128];
+      size_t si = 0;
+      while (sp[si] && sp[si] != ' ' && sp[si] != ',' && sp[si] != ']' && sp[si] != '(' &&
+             si + 1 < sizeof(spkg)) {
+        spkg[si] = sp[si];
+        ++si;
+      }
+      spkg[si] = '\0';
+      if (is_safe_pkg_name(spkg) && !is_ignored_bridge_pkg(spkg)) {
+        bool activated = false;
+        if (g_gate_pkg[0] != '\0' && strcmp(g_gate_pkg, spkg) == 0) {
+          g_gate_pkg[0] = '\0';
+          g_gate_allow_starting_window = false;
+          activate_waydroid_window_now(dry_run);
+          activated = true;
+        }
+        snprintf(msg, sizeof(msg),
+                 "{\"ev\":\"window_drawn\",\"pkg\":\"%s\",\"comp\":\"%s/StartingWindow\","
+                 "\"src\":\"starting_window\",\"activated\":%s}",
+                 spkg, spkg, activated ? "true" : "false");
+        (void)sdhb_send(sock_fd, OP_GUEST_LIFECYCLE_EVENT, ++(*seq_io), 0, msg);
+      }
+      return;
+    }
+    // Extract `<pkg>/<window>` token
     char tok[256];
     size_t ti = 0;
     while (fe[ti] && fe[ti] != ' ' && fe[ti] != ',' && fe[ti] != ']' && ti + 1 < sizeof(tok)) {
@@ -622,6 +656,7 @@ static void process_eventlog_line(int sock_fd, uint32_t *seq_io, const char *lin
       bool activated = false;
       if (g_gate_pkg[0] != '\0' && strcmp(g_gate_pkg, pkg) == 0) {
         g_gate_pkg[0] = '\0';
+        g_gate_allow_starting_window = false;
         activate_waydroid_window_now(dry_run);
         activated = true;
       }
@@ -643,6 +678,7 @@ static void process_eventlog_line(int sock_fd, uint32_t *seq_io, const char *lin
       bool activated = false;
       if (g_gate_pkg[0] != '\0' && strcmp(g_gate_pkg, pkg) == 0) {
         g_gate_pkg[0] = '\0';
+        g_gate_allow_starting_window = false;
         activate_waydroid_window_now(dry_run);
         activated = true;
       }
@@ -680,6 +716,7 @@ static void process_eventlog_line(int sock_fd, uint32_t *seq_io, const char *lin
     if (!is_safe_pkg_name(pkg) || is_ignored_bridge_pkg(pkg)) return;
     if (is_main && g_gate_pkg[0] != '\0' && strcmp(g_gate_pkg, pkg) == 0) {
       g_gate_pkg[0] = '\0';
+      g_gate_allow_starting_window = false;
     }
     snprintf(msg, sizeof(msg),
              "{\"ev\":\"proc_died\",\"pkg\":\"%s\",\"pid\":%d,\"main\":%s,\"oom_adj\":%d,"
@@ -746,8 +783,10 @@ static void handle_host_event(int sock_fd, uint32_t ev_seq, const char *payload,
       (void)json_extract_string(payload, "comp", comp, sizeof(comp));
       if (gate_draw) {
         snprintf(g_gate_pkg, sizeof(g_gate_pkg), "%s", pkg);
+        g_gate_allow_starting_window = json_has_bool_true(payload, "cold_start");
       } else {
         g_gate_pkg[0] = '\0';
+        g_gate_allow_starting_window = false;
         activate_waydroid_window_now(dry_run);
       }
       if (!dry_run) {
@@ -806,11 +845,14 @@ static void handle_host_event(int sock_fd, uint32_t ev_seq, const char *payload,
     }
   } else if (strcmp(ev_name, "cancel_gate") == 0) {
     g_gate_pkg[0] = '\0';
+    g_gate_allow_starting_window = false;
   } else if (strcmp(ev_name, "activate_window") == 0) {
     g_gate_pkg[0] = '\0';
+    g_gate_allow_starting_window = false;
     activate_waydroid_window_now(dry_run);
   } else if (strcmp(ev_name, "park_home") == 0) {
     g_gate_pkg[0] = '\0';
+    g_gate_allow_starting_window = false;
     if (!dry_run) {
       const char *c1[] = {"/system/bin/setprop", "waydroid.active_apps", "none", NULL};
       const char *c2[] = {"/system/bin/service", "call", "SurfaceFlinger", "1004", NULL};
@@ -1046,8 +1088,15 @@ int main(int argc, char **argv) {
 
   ignore_bionic_rt_signals();
   signal(SIGPIPE, SIG_IGN);
-  signal(SIGTERM, on_sig);
-  signal(SIGINT, on_sig);
+  {
+    struct sigaction tsa;
+    memset(&tsa, 0, sizeof(tsa));
+    tsa.sa_handler = on_sig;
+    sigemptyset(&tsa.sa_mask);
+    tsa.sa_flags = 0;  // Never SA_RESTART: SIGTERM/SIGINT must interrupt blocking recvmsg/poll
+    (void)sigaction(SIGTERM, &tsa, NULL);
+    (void)sigaction(SIGINT, &tsa, NULL);
+  }
 
   uint32_t seq = 1;
   char payload[8192];

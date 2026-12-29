@@ -42,6 +42,7 @@ struct SdCpuInfo {
 struct SdCpuTopology {
   cpu_set_t all_online{};
   cpu_set_t hotplug_allowed{};
+  cpu_set_t aarch32_el0{};
   cpu_set_t little{};
   cpu_set_t mid{};
   cpu_set_t big{};
@@ -346,6 +347,7 @@ inline SdCpuTopology sd_sched_cluster_topology(
     std::vector<SdCpuInfo> cpus, const std::string &capacity_source) {
   SdCpuTopology topo{};
   CPU_ZERO(&topo.all_online);
+  CPU_ZERO(&topo.aarch32_el0);
   CPU_ZERO(&topo.little);
   CPU_ZERO(&topo.mid);
   CPU_ZERO(&topo.big);
@@ -621,6 +623,13 @@ inline SdCpuTopology sd_sched_detect_topology_from(
   }
 
   SdCpuTopology topo = sd_sched_cluster_topology(std::move(infos), source);
+  std::string a32_text;
+  cpu_set_t a32_raw{};
+  CPU_ZERO(&a32_raw);
+  if (sd_sched_detail::read_small_file(sys_cpu_root + "/aarch32_el0", a32_text) &&
+      sd_sched_parse_cpu_list(a32_text, &a32_raw) && CPU_COUNT(&a32_raw) > 0) {
+    CPU_AND(&topo.aarch32_el0, &a32_raw, &topo.all_online);
+  }
   topo.hotplug_allowed = discover;
   // /proc exposes only the currently available affinity. When every online
   // CPU was allowed, keep present CPUs eligible as they come online later.

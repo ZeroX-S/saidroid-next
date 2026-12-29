@@ -253,9 +253,31 @@ int main() {
     // Pre-launch admission check reserves 1 slot ahead of cold heavy app fork (6 -> 5 hot apps)
     auto v3 = plan_lru_cold_evictions(hot6, 6, 3000, 6000, 100, 5000, 1024, true);
     assert(v3.size() == 1 && v3[0] == "org.stress.app4");
+
+    // Asymmetric ARMv9 aarch32_el0 safety: when little cores (0-3) lack AArch32 and mid cores
+    // (4-6) expose `aarch32_el0`, background/critical cpuset MUST retain lowest-capacity core 4!
+    SdCpuTopology asym_topo{};
+    asym_topo.uniform = false;
+    asym_topo.online_count = 8;
+    for (int c = 0; c < 8; ++c) {
+      CPU_SET(c, &asym_topo.all_online);
+      double cap = (c < 4) ? 1804800.0 : ((c < 7) ? 2496000.0 : 2918400.0);
+      asym_topo.cpus.push_back({c, cap});
+      if (c < 4) CPU_SET(c, &asym_topo.little);
+      else if (c < 7) {
+        CPU_SET(c, &asym_topo.mid);
+        CPU_SET(c, &asym_topo.aarch32_el0);
+      } else {
+        CPU_SET(c, &asym_topo.big);
+      }
+    }
+    auto asym_bg = compute_cpu_qos_plan(asym_topo, true, 0, false);
+    assert(asym_bg.cpuset == "0-4" && asym_bg.uclamp_max_pct == "35");
+    auto asym_crit = compute_cpu_qos_plan(asym_topo, false, 4, false);
+    assert(asym_crit.cpuset == "0-4");
   }
 
   std::cout << "CONTAINER_MEM_GOVERNOR=PASS|auto=ok|idle_reclaim=ok|pressure=ok|manual=ok|psi=ok|"
-               "mstat=ok|cpu_qos=ok|bg_app_freezer=ok|lru_cold_evict=ok\n";
+               "mstat=ok|cpu_qos=ok|bg_app_freezer=ok|lru_cold_evict=ok|aarch32_asym=ok\n";
   return 0;
 }
