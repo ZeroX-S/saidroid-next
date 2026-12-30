@@ -1,22 +1,42 @@
 # SaiDroid Next
 
-Sailfish OS 上的独立 ART / Android 9（API 28）兼容运行时。Android 应用分别运行在普通用户进程中，通过原生 Wayland 窗口、输入、服务适配和 bionic 兼容层接入 Sailfish。
+面向 Sailfish OS 5.x（`aarch64`）的现代 Android 应用兼容与深度融合系统，采用 **「Android 13（API 33）定制原生容器 + Android 9（API 28）独立 ART 宿主」** 双引擎架构：
 
-这是独立 ART 路线，与旧的容器后端项目不同。当前为实验性开发版本，仅维护 Android 9（API 28）运行时目标。
+- **Android 13（API 33）原生容器主引擎**：基于深度裁剪与特征净化的定制 Android 13 镜像与纯 C++17 宿主监督器（`saildroid-containerd`），实现 Wayland `dma-buf` 零拷贝合成、5:8 Switcher 实时动态封面与卡片顺序锁定、Adreno GPU / Vulkan 直通、Maliit 原生输入法、Geoclue2 卫星 + Wi-Fi 场强加权室内定位、`sensorfwd` 9 轴硬件传感器与 64 位计步器、`org.sailfishos.fingerprint1` 系统指纹识别、Lipstick 通知与双向剪贴板、SFOS 氛围深浅色联动、`~/Pictures/Android` 等用户目录互通，以及 Cgroup v2 动态内存与 `standby_frozen` 开机常驻零功耗秒开。
+- **Android 9（API 28）独立 ART 引擎**：随基础 RPM 内置（无需容器镜像即可启动），运行原生 **SailDroid 管理器**，并在不具备容器内核特性的设备上提供独立用户态应用运行支持。
 
-## 下载与安装
+## 快速安装（单包直装 + GitHub 在线安装 API 33）
 
-- [开发版安装包与校验文件](https://github.com/ZeroX-S/saidroid-next/releases)
-- [安装、激活与回退说明](docs/INSTALL.md)
-- [当前验证范围与已知问题](docs/STATUS.md)
+- [安装包与校验文件（GitHub Releases）](https://github.com/ZeroX-S/saidroid-next/releases)
+- [详细安装、在线槽位管理与回退说明](docs/INSTALL.md)
+- [当前功能融合矩阵与验证范围](docs/STATUS.md)
 
-RPM 的最低宿主依赖包括 glibc 2.38、libstdc++ 13.2、Qt 5、Wayland、EGL/GLES、PulseAudio、GStreamer 和 Python 3.9。系统版本号本身不足以确认兼容性；本包面向已具备项目 ART/Binder 基础环境的 aarch64 Sailfish OS 测试设备。
+### 1. 安装基础运行时 RPM
 
-本包不包含 QQ、微信、小红书、知乎或其他商业应用 APK、账号数据、用户签名密钥及应用 AOT 缓存。
+从 [Releases](https://github.com/ZeroX-S/saidroid-next/releases) 下载最新的 `saildroid-runtime-*.aarch64.rpm` 与 `SHA256SUMS`，在设备上通过 `devel-su` 安装（零 Python 运行时依赖，自动完成完整性校验与激活）：
 
-### WPE WebView 依赖
+```sh
+sha256sum -c SHA256SUMS
+devel-su zypper in ./saildroid-runtime-*.aarch64.rpm
+```
 
-启用 WPE WebView 的运行时需要安装以下 aarch64 软件包。RPM 使用 `>=` 声明版本下限，下限取自随包的 `share/build/webview-runtime-20261109/runtime-manifest.json`。
+### 2. 在线安装 Android 13（API 33）容器槽位
+
+基础 RPM 安装完成后，无需手动拷入大体积容器包：
+
+- **图形界面一键安装**：打开旗鱼桌面上的 **SailDroid** 管理器，在「应用」或「引擎」页点击 **「通过 GitHub 安装 Android 13 容器 (API 33)」**（网络受限时可在卡片上点击「镜像 / 仓库设置」填写加速前缀）。
+- **命令行安装**：普通用户直接执行：
+  ```sh
+  /home/art/current/bin/saildroidctl slot install api33
+  ```
+
+安装器会从 `ZeroX-S/saidroid-next` 的 GitHub Releases 流式下载、实时校验 SHA-256 并直接解压至用户大分区 **`/home/art/runtimes/api33`**（不占用 `/` 系统根分区，也不产生双份临时压缩包占用），完成后自动切换全局主引擎为 API 33 并在后台静默预热待命。
+
+---
+
+### WPE WebView 依赖（仅 API 28 独立引擎使用 WebView 时可选）
+
+API 33 容器自带完整 Android Chromium WebView；若在 API 28 独立 ART 引擎中使用 WPE WebView，可从 Atlantic Engine 仓库安装以下 `aarch64` 软件包：
 
 | 软件包 | 最低版本 |
 | --- | --- |
@@ -26,10 +46,6 @@ RPM 的最低宿主依赖包括 glibc 2.38、libstdc++ 13.2、Qt 5、Wayland、E
 | wpewebkit2 | 2.54.2-768.1 |
 | wpewebkit2-qt5 | 2.54.2-768.1 |
 
-这些软件包由 Atlantic Engine 仓库提供。手动下载时，从 aarch64 下载目录选择达到上述版本下限的五个 RPM。仓库持续更新构建号，较新的构建也满足对应的最低版本要求。[aarch64 下载目录](https://specsierra.github.io/atlantic-engine/aarch64/) · [软件源配置](https://specsierra.github.io/atlantic-engine/atlantic-ci.repo) · [上游项目](https://github.com/SpecSierra/atlantic-engine)
-
-也可以在设备上以 root 身份添加软件源并安装依赖。
-
 ```sh
 rpm --import https://specsierra.github.io/atlantic-engine/RPM-GPG-KEY-atlantic-ci
 zypper ar -f https://specsierra.github.io/atlantic-engine/atlantic-ci.repo
@@ -37,31 +53,27 @@ zypper ref atlantic-ci
 zypper in libepoxy libwpe wpebackend-fdo wpewebkit2 wpewebkit2-qt5
 ```
 
-软件源公钥的完整指纹为 `A6CCF45E59F159B687BF268C5AE893A84F8F9C4B`。手动下载的 RPM 可与 SailDroid RPM 一起通过 `zypper in` 安装，所需版本由包管理器检查。
+软件源公钥完整指纹为 `A6CCF45E59F159B687BF268C5AE893A84F8F9C4B`（[aarch64 下载目录](https://specsierra.github.io/atlantic-engine/aarch64/) · [上游项目](https://github.com/SpecSierra/atlantic-engine)）。
 
-## 当前状态
+本仓库与发布包不包含任何第三方商业应用 APK、账号凭据、用户签名私钥或调试密钥。
 
-主线已收敛至 Android 9（API 28）兼容运行时，包含框架与 SDK 公共成员恢复、JNI 与跨进程组件（Activity / Service / Provider / ManifestReceiver）管理、Wayland 显示事件与全屏/平板视口适配、Atlantic/WPE WebView 恢复、PulseAudio 麦克风及 RTP/SIP 语音支持、本地只读文件选择器，以及 QQ 登录等待、相册回传聊天、接收文件显式广播与非聚焦弹窗触摸路由修复。
-
-完整应用内长时稳定性、微信服务号/小程序端到端验收及完整 CTS 仍待在目标设备上持续验证。
-
-## 源码
+## 源码结构
 
 ```text
-native/                 原生宿主、兼容层、窗口、输入、媒体、RTP 与 WebView
-scripts/device/         Java 运行时与系统服务适配
-scripts/api28/          API 28 框架、SDK 公共成员、SIP/RTP 与原生加载器构建工具
-scripts/runtime/        共享核心覆盖层、组件打包与回归用例（目标固定为 API 28）
-scripts/compat/         JNI、服务路由、SDK 覆盖率与打包 ART 预检工具
-scripts/packaging/      版本隔离 RPM、Binder 配置、激活和回退工具
-scripts/cts/            CTS 执行与统计工具
-scripts/perf/           性能与窗口回归工具
+native/container/       Android 13 容器监督器、Wayland 代理、5:8 封面卡片、传感器/定位/指纹/音频 HAL 与 GitHub 流式槽位安装器
+native/host/            API 28 独立宿主、多槽位策略路由（/home 与 /opt 双路径发现）、调度与特权桥接
+native/commands/        原生零脚本激活工具（saildroid-setup）与统一 CLI（saildroidctl）
+android/                容器侧系统融合组件（Maliit 输入法桥、网络定位 Provider、外部链接路由、无导航栏静态 RRO）
+scripts/device/         Java 运行时服务适配与 SailDroid Manager v2 管理器界面
+scripts/api28/          API 28 框架、SDK 公共成员与原生加载器构建工具
+scripts/runtime/        共享核心覆盖层、组件打包与回归测试套件
+scripts/packaging/      版本隔离零脚本 RPM 打包、ELF 依赖白名单校验与清单封签工具
+tools/                  定制容器裁剪与 GitHub Release 槽位分卷/清单打包工具（pack-slot-github-release.py）
 third_party/            固定版本的上游 Git 子模块
-patches/third-party/    上游依赖的本地改动
 ```
 
-构建流程与依赖说明见 [docs/BUILD.md](docs/BUILD.md)，端口与兼容性回归测试见 [docs/TESTING-PORT-COMPATIBILITY.md](docs/TESTING-PORT-COMPATIBILITY.md)，架构演进路线与分阶段实操手册见 [docs/ROADMAP.md](docs/ROADMAP.md) 及 [docs/OPTIMIZATION-HANDBOOK.md](docs/OPTIMIZATION-HANDBOOK.md)。
+构建说明见 [docs/BUILD.md](docs/BUILD.md)，安装与槽位管理见 [docs/INSTALL.md](docs/INSTALL.md)，当前验证状态见 [docs/STATUS.md](docs/STATUS.md)。
 
 ## 许可
 
-项目原创代码采用 Apache-2.0。已有上游代码和衍生文件继续遵循各自的文件头、LICENSE 和 NOTICE，包括 Apache、BSD/MIT、GPL Classpath exception 及 LGPL 等许可。[第三方来源与许可说明](THIRD-PARTY.md)。根目录许可证不替代这些上游许可。
+项目原创代码采用 Apache-2.0。已有上游代码和衍生文件继续遵循各自的文件头、LICENSE 和 NOTICE，包括 Apache、BSD/MIT、GPL Classpath exception 及 LGPL 等许可，详见 [THIRD-PARTY.md](THIRD-PARTY.md)。

@@ -1,64 +1,93 @@
-# 安装开发版 RPM
+# 安装、激活与在线安装 Android 13（API 33）
 
-发布包是面向 Sailfish OS 的 aarch64 独立 Android 9（API 28）运行时，不是 Android 系统镜像。当前仅支持 API 28 运行时包，需要普通用户 `defaultuser` 及其活跃的 Wayland / D-Bus 会话。
+SaiDroid Next 采用 **基础运行时单 RPM + GitHub 在线安装 Android 13（API 33）容器槽位** 的分发方式：
 
-## 1. 核对包和依赖
+- **基础包 `saildroid-runtime-<release>.aarch64.rpm`**：全部由原生编译的 `aarch64` 可执行文件、运行库与内置 API 28 运行时组成（包内零 Python / Shell 运行时脚本），安装后即可直接打开 **SailDroid** 管理器。
+- **Android 13 容器槽位（`api33`）**：通过管理器界面或 `saildroidctl` 从 GitHub Releases 流式下载并直接部署到 **`/home/art/runtimes/api33`**，避免占用容量较小的 `/` 系统根分区。
 
-从对应 Release 下载 RPM 与 `SHA256SUMS`，在保存文件的目录执行：
+---
+
+## 1. 核对与安装基础 RPM
+
+从 [GitHub Releases](https://github.com/ZeroX-S/saidroid-next/releases) 下载 `saildroid-runtime-<release>.aarch64.rpm` 与 `SHA256SUMS`：
 
 ```sh
 sha256sum -c SHA256SUMS
-rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' saildroid-runtime-api28-<release>.aarch64.rpm
-rpm -qpR saildroid-runtime-api28-<release>.aarch64.rpm
+rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' saildroid-runtime-*.aarch64.rpm
 ```
 
-包需要 glibc >= 2.38、libstdc++ >= 13.2、Python >= 3.9，以及 Qt 5 / Wayland / EGL / PulseAudio / GStreamer 等宿主依赖；启用 WPE WebView 时还要求 Atlantic Engine 的最低版本组件（见根目录 `README.md`）。缺失依赖时先处理平台适配；不要使用 `--nodeps` 或直接替换系统 libc。
-
-## 2. 安装与激活
-
-先正常关闭所有 SailDroid 应用和管理器。已有安装的设备尤其需要在更新前退出所有相关进程。
-
-通过 Sailfish 的 `devel-su` 进入 root shell 后安装并校验：
+先正常关闭正在运行的 SailDroid 应用与管理器，再通过 `devel-su` 安装或升级（包内 `%posttrans` 会自动调用原生 `saildroid-setup activate` 完成完整性校验、Binder 节点挂载、用户 systemd 服务注册及 `/home/art/current` 原子切换）：
 
 ```sh
-rpm -Uvh saildroid-runtime-api28-<release>.aarch64.rpm
-rpm -V saildroid-runtime-api28-<release-id>
-python3 /opt/saildroid/releases/<release-id>/bin/saildroid-setup status
+devel-su zypper in ./saildroid-runtime-*.aarch64.rpm
 ```
 
-若软件包采用显式激活策略（无自动激活脚本），或需要手动切换到指定已安装版本，执行：
+安装后可随时查看激活状态：
 
 ```sh
-python3 /opt/saildroid/releases/<release-id>/bin/saildroid-setup activate <release-id>
+/opt/saildroid/releases/<release-id>/bin/saildroid-setup status
+/home/art/current/bin/saildroidctl slot list
 ```
 
-若软件包在封签的 `runtime.json` 中声明了 `saildroid-rpm-activation-v1`（`posttrans` 模式），RPM 仅包含固定的 `%pre`（检查任意已安装版本无运行中的 SailDroid 进程）与 `%posttrans`（调用该版本的 `saildroid-setup activate`）脚本，由 `saildroid-setup` 精确核对脚本内容。激活会校验完整性、配置私有 Binder（`binderfs` 或受信任的 `/dev/anbox-binder`、`/dev/puddlejumper` 节点）、原子切换兼容运行根链接 `/home/art/current` 并通过真实应用注册表刷新桌面入口。
+> **提示**：宿主依赖仅限 Sailfish OS 5.x 基础库（`glibc >= 2.38`、`libstdc++`、Wayland、EGL/GLES、PulseAudio、D-Bus、`libcurl`、`zlib`、`libcrypto`），请勿使用 `--nodeps` 强装。
 
-包中唯一带文件 capability 的可执行文件是原生 bootstrap `libexec/saildroid-app`（`cap_dac_override,cap_sys_resource=ep`，用于在 `0400` 权限内核上重置继承自桌面会话的 `oom_score_adj` 并设置 `RLIMIT_NICE=40`，随后在 `exec` 无特权宿主前清空全部 capability 并启用 `no_new_privs`）。应用宿主不会以 root 身份运行。
+---
 
-## 3. 回退或恢复中断的激活
+## 2. 通过 GitHub 在线安装或更新 Android 13（API 33）
 
-正常关闭 SailDroid 应用和管理器后，以 root 执行所安装版本的 helper：
+### 方式一：SailDroid 管理器图形界面（推荐）
+
+1. 在旗鱼应用网格中打开 **SailDroid**。
+2. 在 **「应用」** 首页顶部或 **「引擎」** 页找到 **「Android 13 原生容器 (API 33)」** 卡片：
+   - 若网络访问 GitHub 较慢，可先点击 **「镜像 / 仓库设置」** 填写加速镜像前缀（留空则直连 `ZeroX-S/saidroid-next`）。
+   - 点击 **「通过 GitHub 安装 Android 13 容器 (API 33)」**，界面会实时展示流式下载与解压进度、传输速率，支持中途取消。
+3. 下载与 SHA-256 校验通过后，系统原子激活 `/home/art/runtimes/api33`，自动将主引擎切换为 **Android 13 (API 33)** 并在后台静默预热至 `standby_frozen` 常驻待命态。
+4. 后续可在「引擎」页点击 **「检查 GitHub 更新」** 在线升级容器镜像。
+
+### 方式二：`saildroidctl` 命令行
+
+以普通用户 `defaultuser` 执行：
 
 ```sh
-python3 /opt/saildroid/releases/<release-id>/bin/saildroid-setup rollback
+# 检查 GitHub 最新可用的 API 33 容器镜像版本
+/home/art/current/bin/saildroidctl slot check-update api33
+
+# 流式下载并安装 API 33 到 /home/art/runtimes/api33（支持 --repo 与 --mirror）
+/home/art/current/bin/saildroidctl slot install api33
+
+# 查看槽位状态与激活引擎
+/home/art/current/bin/saildroidctl slot list
 ```
 
-如果激活事务被中断，使用 `recover` 恢复事务后再检查 `status`。回退保留 APK 和应用数据。若部署了与特定运行时绑定的应用 AOT 缓存，必须确保运行时与应用缓存的输入哈希匹配，不要混用不同版本的缓存。
-
-## 4. 显示尺寸、底包链接与硬件身份
-
-启动器会优先读取宿主 Wayland 输出尺寸；无法读取时回退到 1080x2160。其他面板可在启动应用前显式设置环境变量（可写入 `~/.config/environment.d/saildroid.conf`）：
+若需移除通过在线安装部署在 `/home/art/runtimes/api33` 的容器镜像以释放空间（不影响用户应用数据目录 `/home/art/containers/api33/data`）：
 
 ```sh
-SAILDROID_DISPLAY_WIDTH=1080
-SAILDROID_DISPLAY_HEIGHT=2340
+/home/art/current/bin/saildroidctl slot remove api33
 ```
 
-Android 9（API 28）底包上 `libsdcompat.so` 会把 ART 自带的 `libjavacore.so`/`libopenjdk*.so` 交给 glibc 加载，以匹配随包发布的 Java 核心。WebView 的 Qt/WPE 宿主视口上限为宽 2160、高 4096（RGBA 帧预算 33.75 MiB），超限时按比例缩放并换算触摸坐标。
+---
 
-机型/厂商等公开身份由 `scripts/runtime/capture-hardware-identity-phone.py` 在目标机抓取，打包时经 `package-component.py --hardware-profile` 写入组件 `build.prop`（端口别名登记在 `scripts/runtime/hardware-identity-aliases.json`）。
+## 3. 内核与存储说明
 
-## 开发认证
+- **内核要求（API 33 容器）**：宿主机 Linux 内核需开启 `binderfs`（或可用 Binder 节点）、挂载/PID/UTS/IPC 命名空间、`loop` 块设备及 `cgroup v2`（含 `cgroup.freeze`）。可通过 `saildroidctl slot list` 检查 `kernel_eligible`。
+- **目录布局**：
+  - 基础运行时版本目录：`/opt/saildroid/releases/<release-id>`（活动软链 `/home/art/current`）
+  - 在线安装的容器镜像：`/home/art/runtimes/api33`（优先于 `/opt/saildroid/runtimes/api33`）
+  - Android 13 容器数据与用户文件：`/home/art/containers/api33/data`（自动建立 `~/Pictures/Android`、`~/Pictures/AndroidCamera`、`~/Downloads/Android`、`~/Documents/Android` 快捷软链）
 
-远程与设备测试脚本从环境变量（如 `SSHPASS` 或 `SAILDROID_TEST_PASSWORD`）读取认证凭据，或使用 SSH 密钥。公开源码和安装包均不携带调试密码或签名私钥。
+---
+
+## 4. 版本回退与故障恢复
+
+正常关闭所有 SailDroid 应用与管理器后，以 root 执行当前版本的原生 `saildroid-setup` 即可原子回退到上一激活版本（保留已安装的 APK、容器槽位与应用数据）：
+
+```sh
+devel-su /opt/saildroid/releases/<release-id>/bin/saildroid-setup rollback
+```
+
+若激活事务因意外断电中断，执行 `recover` 恢复事务后再检查 `status`：
+
+```sh
+devel-su /opt/saildroid/releases/<release-id>/bin/saildroid-setup recover
+/opt/saildroid/releases/<release-id>/bin/saildroid-setup status
+```
