@@ -122,19 +122,20 @@ int main() {
            q_boost.uclamp_max_pct == "max");
 
     auto q_fg = compute_cpu_qos_plan(tri, false, 0, false);
-    assert(q_fg.tier == "foreground" && q_fg.cpuset == "0-6" && q_fg.uclamp_max_pct == "58" &&
-           q_fg.cpu_max == "280000 100000");
+    assert(q_fg.tier == "foreground" && q_fg.cpuset == "0-6" && q_fg.uclamp_max_pct == "85" &&
+           q_fg.cpu_max == "max 100000");
 
     auto q_t1 = compute_cpu_qos_plan(tri, false, 1, false);
-    assert(q_t1.tier == "thermal_light" && q_t1.cpuset == "0-6" && q_t1.uclamp_max_pct == "65");
+    assert(q_t1.tier == "thermal_light" && q_t1.cpuset == "0-6" && q_t1.uclamp_max_pct == "72" &&
+           q_t1.cpu_max == "max 100000");
 
     auto q_t2 = compute_cpu_qos_plan(tri, false, 2, false);
-    assert(q_t2.tier == "thermal_moderate" && q_t2.cpuset == "0-6" && q_t2.uclamp_max_pct == "55" &&
-           q_t2.cpu_max == "260000 100000");
+    assert(q_t2.tier == "thermal_moderate" && q_t2.cpuset == "0-6" && q_t2.uclamp_max_pct == "60" &&
+           q_t2.cpu_max == "450000 100000");
 
     auto q_t3 = compute_cpu_qos_plan(tri, false, 3, false);
-    assert(q_t3.tier == "thermal_severe" && q_t3.cpuset == "0-6" && q_t3.uclamp_max_pct == "45" &&
-           q_t3.cpu_max == "220000 100000");
+    assert(q_t3.tier == "thermal_severe" && q_t3.cpuset == "0-6" && q_t3.uclamp_max_pct == "48" &&
+           q_t3.cpu_max == "300000 100000");
 
     auto q_t4 = compute_cpu_qos_plan(tri, false, 4, false);
     assert(q_t4.tier == "thermal_critical" && q_t4.cpuset == "0-3" && q_t4.uclamp_max_pct == "38");
@@ -151,9 +152,14 @@ int main() {
     }
     uni.uniform = true;
     auto q_uni_fg = compute_cpu_qos_plan(uni, false, 0, false);
-    assert(q_uni_fg.cpuset == "0-3" && q_uni_fg.uclamp_max_pct == "75");
+    assert(q_uni_fg.cpuset == "0-3" && q_uni_fg.uclamp_max_pct == "max");
     auto q_uni = compute_cpu_qos_plan(uni, false, 2, false);
-    assert(q_uni.cpuset == "0-3" && q_uni.uclamp_max_pct == "55");
+    assert(q_uni.cpuset == "0-3" && q_uni.uclamp_max_pct == "60");
+
+    // Clean APK page cache (cur=4400 MB, working_set=900 MB) must NOT falsely trigger kill_cached
+    auto b_clean_cache = compute_container_budget(h12, 4400, false, auto_cfg, 900);
+    assert(b_clean_cache.android_factor == "NORMAL" && !b_clean_cache.kill_cached &&
+           b_clean_cache.high_mb >= 4900);
   }
 
   // 8. Per-app sub-cgroup background freezer cmdline extraction & audio/nav safety rules

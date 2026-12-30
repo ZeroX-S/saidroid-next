@@ -131,29 +131,29 @@ inline uint32_t parse_mce_display_status(const std::string &s) {
 }
 
 inline uint32_t compute_thermal_level(int soc_temp_decic, int bat_temp_decic) {
-  // Proactive mobile SoC die + battery skin thermal ladder engineered to keep chassis/back-cover
-  // temperature < 40C (matching native Android thermal-engine / mi_thermald behavior) rather
-  // than waiting until 75-85C SoC die overheating:
-  //   - Level 1 (LIGHT):    >= 62.0C SoC die or >= 41.0C battery -> shave top turbo voltage bins
-  //   - Level 2 (MODERATE): >= 68.0C SoC die or >= 43.5C battery -> shed prime core + uclamp 55%
-  //   - Level 3 (SEVERE):   >= 75.0C SoC die or >= 46.0C battery -> uclamp 45% + 2.2-core cap
-  //   - Level 4 (CRITICAL): >= 85.0C SoC die or >= 49.5C battery -> efficiency cores only
-  if (soc_temp_decic >= 850 || bat_temp_decic >= 495) return 4;  // CRITICAL
-  if (soc_temp_decic >= 750 || bat_temp_decic >= 460) return 3;  // SEVERE
-  if (soc_temp_decic >= 680 || bat_temp_decic >= 435) return 2;  // MODERATE
-  if (soc_temp_decic >= 620 || bat_temp_decic >= 410) return 1;  // LIGHT
+  // Balanced mobile SoC die + battery skin thermal ladder:
+  // Keeps chassis/back-cover < 40.5C via strict battery-skin thresholds while avoiding false
+  // throttling on normal 2-second 4nm die-junction bursts (60-72C when chassis is cool 33-37C):
+  //   - Level 1 (LIGHT):    >= 74.0C SoC die or >= 40.5C battery -> shave top turbo voltage bins
+  //   - Level 2 (MODERATE): >= 80.0C SoC die or >= 42.5C battery -> uclamp 60% + 4.5-core cap
+  //   - Level 3 (SEVERE):   >= 86.0C SoC die or >= 45.0C battery -> uclamp 48% + 3.0-core cap
+  //   - Level 4 (CRITICAL): >= 92.0C SoC die or >= 48.0C battery -> efficiency cores only
+  if (soc_temp_decic >= 920 || bat_temp_decic >= 480) return 4;  // CRITICAL
+  if (soc_temp_decic >= 860 || bat_temp_decic >= 450) return 3;  // SEVERE
+  if (soc_temp_decic >= 800 || bat_temp_decic >= 425) return 2;  // MODERATE
+  if (soc_temp_decic >= 740 || bat_temp_decic >= 405) return 1;  // LIGHT
   return 0;
 }
 
 // Hysteresis-stabilized thermal level transition: steps up immediately on heat spikes,
-// and steps down only once BOTH SoC die (-4.0C..-5.0C) and battery skin (-1.5C) cool cleanly
+// and steps down only once BOTH SoC die (-5.0C) and battery skin (-1.5C) cool cleanly
 // below the threshold so CPU/cpuset QoS never oscillates rapidly.
 inline uint32_t compute_thermal_level_with_hysteresis(uint32_t prev_level, int soc_temp_decic,
                                                       int bat_temp_decic) {
   uint32_t raw = compute_thermal_level(soc_temp_decic, bat_temp_decic);
   if (raw >= prev_level) return raw;
-  static constexpr int kDownSoc[5] = {0, 580, 640, 710, 800};
-  static constexpr int kDownBat[5] = {0, 395, 420, 445, 480};
+  static constexpr int kDownSoc[5] = {0, 690, 750, 810, 870};
+  static constexpr int kDownBat[5] = {0, 390, 410, 435, 465};
   uint32_t lvl = std::min<uint32_t>(prev_level, 4u);
   while (lvl > raw && soc_temp_decic <= kDownSoc[lvl] && bat_temp_decic <= kDownBat[lvl]) {
     --lvl;
@@ -162,20 +162,18 @@ inline uint32_t compute_thermal_level_with_hysteresis(uint32_t prev_level, int s
 }
 
 // Pure proportional cpufreq cooling_device target calculator (zero SoC hardcoding):
-// Many Sailfish OS hardware adaptations run without Android's userspace thermal daemon and
-// leave kernel passive trip points at >= 90C (`cooling_device*/cur_state == 0`). Gently stepping
-// `cpufreq-*` cooling states between 58C..76C SoC die shaves top high-voltage turbo OPPs before
-// heat accumulates in the chassis, with 3.0C cool-down hysteresis.
+// Gently steps `cpufreq-*` cooling states between 72C..87C sustained SoC die temperature
+// with 3.0C cool-down hysteresis (never clamping cold 35C phones on transient bursts).
 inline int compute_cpufreq_cooling_target(int max_state, int soc_temp_decic, int prev_target = 0) {
   if (max_state <= 0) return 0;
   auto pct_state = [max_state](int pct) -> int {
     return std::clamp((max_state * pct + 50) / 100, 1, max_state);
   };
   int raw_band = 0;
-  if (soc_temp_decic >= 760) raw_band = 4;
-  else if (soc_temp_decic >= 700) raw_band = 3;
-  else if (soc_temp_decic >= 640) raw_band = 2;
-  else if (soc_temp_decic >= 580) raw_band = 1;
+  if (soc_temp_decic >= 870) raw_band = 4;
+  else if (soc_temp_decic >= 820) raw_band = 3;
+  else if (soc_temp_decic >= 770) raw_band = 2;
+  else if (soc_temp_decic >= 720) raw_band = 1;
 
   int prev_band = 0;
   if (prev_target > 0) {
@@ -187,7 +185,7 @@ inline int compute_cpufreq_cooling_target(int max_state, int soc_temp_decic, int
 
   int band = raw_band;
   if (raw_band < prev_band) {
-    static constexpr int kReleaseSoc[5] = {0, 550, 610, 670, 730};
+    static constexpr int kReleaseSoc[5] = {0, 690, 740, 790, 840};
     band = prev_band;
     while (band > raw_band && soc_temp_decic <= kReleaseSoc[band]) {
       --band;

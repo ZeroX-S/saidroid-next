@@ -390,11 +390,19 @@ int attach_loop_ro(const fs::path &img_path, std::string &loop_dev_out, bool *di
   if (ctl < 0) {
     throw std::runtime_error("open(/dev/loop-control) failed: " + std::string(std::strerror(errno)));
   }
+  // Use O_DIRECT + LOOP_SET_DIRECT_IO only on memory-constrained hosts (<= 6 GB RAM).
+  // On > 6 GB RAM hosts, buffered loop I/O + 256 KiB read-ahead serves system.img/vendor.img
+  // mmap page faults from RAM in microseconds (eliminating synchronous UFS DIO stalls on UI
+  // threads), while the Linux kernel reclaims clean backing pages automatically if RAM tightens.
+  SdMemInfo host_mem = sd_read_meminfo();
+  const bool want_dio = (host_mem.valid && host_mem.ram_total_mb > 0 && host_mem.ram_total_mb <= 6144);
   bool opened_odirect = false;
   int img_fd = -1;
 #ifdef O_DIRECT
-  img_fd = ::open(img_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-  if (img_fd >= 0) opened_odirect = true;
+  if (want_dio) {
+    img_fd = ::open(img_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (img_fd >= 0) opened_odirect = true;
+  }
 #endif
   if (img_fd < 0) {
     img_fd = ::open(img_path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -421,7 +429,7 @@ int attach_loop_ro(const fs::path &img_path, std::string &loop_dev_out, bool *di
       std::strncpy(reinterpret_cast<char *>(info.lo_file_name), img_path.filename().c_str(),
                    LO_NAME_SIZE - 1);
       (void)::ioctl(loop_fd, LOOP_SET_STATUS64, &info);
-      if (::ioctl(loop_fd, kLoopSetDirectIo, 1UL) == 0) {
+      if (want_dio && ::ioctl(loop_fd, kLoopSetDirectIo, 1UL) == 0) {
         dio_enabled = true;
       } else if (opened_odirect) {
         // Graceful fallback if backing filesystem sector alignment rejects loop DIO
@@ -446,7 +454,7 @@ int attach_loop_ro(const fs::path &img_path, std::string &loop_dev_out, bool *di
   if (chosen_num >= 0) {
     std::ofstream ra("/sys/block/loop" + std::to_string(chosen_num) + "/queue/read_ahead_kb",
                      std::ios::trunc);
-    if (ra) ra << "128\n";
+    if (ra) ra << (dio_enabled ? "128\n" : "256\n");
   }
   if (dio_out) *dio_out = dio_enabled;
   return loop_fd;

@@ -1125,6 +1125,25 @@ int main() {
       sout.clear();
       st_dma.process_s2c(ev120_dma, sout);
       assert(sout.size() == 24 && static_cast<int32_t>(rd_u32(sout.data() + 20)) == 120000);
+
+      // 9c. Compositor WITH libhybris android_wlegl (SFOS zero-copy GPU path): 120Hz passes through uncapped
+      WireState st_wlegl;
+      st_wlegl.registry_id = 2;
+      auto g_wlegl = make_global_event(2, 10, "android_wlegl", 2);
+      auto g_out3 = make_global_event(2, 11, "wl_output", 2);
+      std::vector<uint8_t> s_wlegl;
+      s_wlegl.insert(s_wlegl.end(), g_wlegl.begin(), g_wlegl.end());
+      s_wlegl.insert(s_wlegl.end(), g_out3.begin(), g_out3.end());
+      sout.clear();
+      st_wlegl.process_s2c(s_wlegl, sout);
+      assert(st_wlegl.seen_android_wlegl && st_wlegl.wl_output_global == 11);
+      auto b_out3 = make_bind_req(2, 11, "wl_output", 2, 72);
+      cout.clear();
+      st_wlegl.process_c2s(b_out3, cout);
+      auto ev120_wlegl = make_output_mode(72, 3u, 1080, 2400, 120000);
+      sout.clear();
+      st_wlegl.process_s2c(ev120_wlegl, sout);
+      assert(sout.size() == 24 && static_cast<int32_t>(rd_u32(sout.data() + 20)) == 120000);
     }
 
     // --- Case 11: Wire-level stale initial FramebufferSurface commit dropper on cross-app switch ---

@@ -196,8 +196,10 @@ inline bool save_memory_config(const MemoryPolicyConfig &cfg, const std::filesys
 
 inline ContainerMemoryBudget compute_container_budget(const SdMemInfo &host,
                                                       int64_t container_cur_mb, bool is_idle,
-                                                      const MemoryPolicyConfig &cfg) {
+                                                      const MemoryPolicyConfig &cfg,
+                                                      int64_t working_set_mb = -1) {
   ContainerMemoryBudget b;
+  const int64_t eff_ws_mb = (working_set_mb >= 0) ? working_set_mb : container_cur_mb;
   SdHostMemoryThresholds th = sd_compute_host_memory_thresholds(host);
   int64_t ram = std::max<int64_t>(1024, th.ram_total_mb);
   int64_t max_allowed = std::max<int64_t>(768, ram - std::max<int64_t>(256, th.tombstone_floor_mb));
@@ -265,7 +267,7 @@ inline ContainerMemoryBudget compute_container_budget(const SdMemInfo &host,
                                       healthy_min, hard_cap);
       b.android_factor = "NORMAL";
       int64_t cem_sweep_mb = std::max<int64_t>(2048, (active_soft_cap * 55) / 100);
-      if (container_cur_mb >= cem_sweep_mb) {
+      if (eff_ws_mb >= cem_sweep_mb) {
         b.kill_cached = true;
       }
     }
@@ -353,23 +355,23 @@ inline CpuQosPlan compute_cpu_qos_plan(const SdCpuTopology &topo, bool clamp_bg,
   if (thermal_level >= 4) {
     plan.tier = "thermal_critical";
     plan.cpuset = sd_sched_format_cpu_list(eff_set);
-    plan.cpu_max = "150000 100000";
+    plan.cpu_max = "180000 100000";
     plan.uclamp_max_pct = "38";
   } else if (thermal_level == 3) {
     plan.tier = "thermal_severe";
     plan.cpuset = sd_sched_format_cpu_list(no_prime);
-    plan.cpu_max = "220000 100000";
-    plan.uclamp_max_pct = "45";
+    plan.cpu_max = "300000 100000";
+    plan.uclamp_max_pct = "48";
   } else if (thermal_level == 2) {
     plan.tier = "thermal_moderate";
     plan.cpuset = sd_sched_format_cpu_list(no_prime);
-    plan.cpu_max = "260000 100000";
-    plan.uclamp_max_pct = "55";
+    plan.cpu_max = "450000 100000";
+    plan.uclamp_max_pct = "60";
   } else if (thermal_level == 1) {
     plan.tier = "thermal_light";
     plan.cpuset = sd_sched_format_cpu_list(no_prime);
-    plan.cpu_max = "300000 100000";
-    plan.uclamp_max_pct = "65";
+    plan.cpu_max = "max 100000";
+    plan.uclamp_max_pct = "72";
   } else if (launch_boost) {
     plan.tier = "foreground_boost";
     plan.cpuset = sd_sched_format_cpu_list(topo.all_online);
@@ -379,8 +381,8 @@ inline CpuQosPlan compute_cpu_qos_plan(const SdCpuTopology &topo, bool clamp_bg,
   } else {
     plan.tier = "foreground";
     plan.cpuset = sd_sched_format_cpu_list(no_prime);
-    plan.cpu_max = asym ? "280000 100000" : "max 100000";
-    plan.uclamp_max_pct = asym ? "58" : "75";
+    plan.cpu_max = "max 100000";
+    plan.uclamp_max_pct = asym ? "85" : "max";
   }
   return plan;
 }
@@ -1152,6 +1154,8 @@ class ContainerMemoryController {
     SdHostMemoryThresholds th = sd_compute_host_memory_thresholds(host);
     last_cur_mb = read_bytes_mb(cgroup_dir / "memory.current");
     last_swap_mb = read_bytes_mb(cgroup_dir / "memory.swap.current");
+    MemoryStatBreakdown mstat = parse_memory_stat(read_file_text(cgroup_dir / "memory.stat"));
+    int64_t eff_ws_mb = mstat.working_set_mb() > 0 ? mstat.working_set_mb() : last_cur_mb;
     int max_hot = compute_max_hot_frozen_apps(host.ram_total_mb);
 
     uint64_t now_ms = steady_ms();
@@ -1172,7 +1176,7 @@ class ContainerMemoryController {
       }
       cands.push_back(LruEvictCandidate{pkg, ts, std::max<int64_t>(96, g.rss_mb)});
     }
-    auto victims = plan_lru_cold_evictions(cands, max_hot, last_cur_mb, last_budget.high_mb,
+    auto victims = plan_lru_cold_evictions(cands, max_hot, eff_ws_mb, last_budget.high_mb,
                                            last_swap_mb, host.ram_avail_mb, th.trim_floor_mb,
                                            prelaunch_headroom);
     for (const auto &vp : victims) {
@@ -1381,11 +1385,14 @@ class ContainerMemoryController {
 
   void apply_step_locked(bool is_idle, bool allow_reclaim) {
     SdMemInfo host = sd_read_meminfo();
+    int64_t ws_mb = -1;
     if (cgroup_ready) {
       last_cur_mb = read_bytes_mb(cgroup_dir / "memory.current");
       last_swap_mb = read_bytes_mb(cgroup_dir / "memory.swap.current");
+      MemoryStatBreakdown mstat = parse_memory_stat(read_file_text(cgroup_dir / "memory.stat"));
+      if (mstat.working_set_mb() > 0) ws_mb = mstat.working_set_mb();
     }
-    ContainerMemoryBudget b = compute_container_budget(host, last_cur_mb, is_idle, cfg);
+    ContainerMemoryBudget b = compute_container_budget(host, last_cur_mb, is_idle, cfg, ws_mb);
     last_budget = b;
     if (cgroup_ready) {
       (void)write_text(cgroup_dir / "memory.high", std::to_string(b.high_mb * 1024LL * 1024LL));
@@ -1595,12 +1602,12 @@ class ContainerMemoryController {
           last_applied_factor = want_factor;
         }
         // Run `am kill-all` (reaps empty cached CEM processes only; never kills active
-        // foreground apps) on idle entry, high swap buildup, or budget pressure,
-        // rate-limited by reclaim_cooldown to avoid tight fork loops.
-        bool high_swap_sweep = (!now_idle && do_reclaim && last_swap_mb >= 256);
+        // foreground apps) on idle entry or real budget/swap pressure (never during healthy
+        // foreground interaction just because clean APK page cache inflated memory.current!).
+        bool high_swap_sweep = (!now_idle && do_reclaim && last_swap_mb >= 512);
         bool trigger_kill = (last_budget.kill_cached &&
                              ((now_idle && !was_idle) ||
-                              (do_reclaim && (last_budget.reclaim_mb > 0 || !now_idle)))) ||
+                              (do_reclaim && last_budget.reclaim_mb > 0))) ||
                             high_swap_sweep;
         if (trigger_kill || (do_reclaim && last_budget.reclaim_mb > 0)) {
           reclaim_cooldown = now_idle ? 60 : (last_budget.reclaim_mb > 0 ? 15 : 45);

@@ -900,6 +900,7 @@ struct WireState {
   uint32_t wl_shm_global = 0;
   uint32_t wl_output_global = 0;
   bool seen_linux_dmabuf = false;
+  bool seen_android_wlegl = false;
   // When the host Wayland compositor does not advertise zwp_linux_dmabuf_v1, Waydroid HWC
   // must transfer full-screen buffers via CPU wl_shm memcpy + compositor texture upload.
   // Capping wl_output.mode refresh to 60.00 Hz on the CPU wl_shm path halves memcpy,
@@ -2584,6 +2585,8 @@ struct WireState {
             wl_output_global = gname;
           } else if (iface == "zwp_linux_dmabuf_v1") {
             seen_linux_dmabuf = true;
+          } else if (iface == "android_wlegl") {
+            seen_android_wlegl = true;
           } else if (iface == "wl_shell") {
             wl_shell_global = gname;
           } else if (iface == "wl_seat") {
@@ -2598,10 +2601,11 @@ struct WireState {
         }
       } else if (wl_outputs.count(oid) && op == 1 && sz == 24) {
         // wl_output.mode(flags:u32, width:i32, height:i32, refresh:i32 mHz):
-        // Cap refresh rate on CPU wl_shm compositors lacking zwp_linux_dmabuf_v1 so Android
-        // SurfaceFlinger/HWC does not burn 120Hz CPU memcpy + texture uploads.
+        // Cap refresh rate ONLY on pure CPU wl_shm compositors lacking both zwp_linux_dmabuf_v1
+        // and libhybris android_wlegl hardware zero-copy GPU buffer sharing.
         int32_t raw_refresh = static_cast<int32_t>(detail::rd_u32(msg + 20));
-        if (!seen_linux_dmabuf && max_shm_refresh_mhz > 0 && raw_refresh > max_shm_refresh_mhz) {
+        if (!seen_linux_dmabuf && !seen_android_wlegl && max_shm_refresh_mhz > 0 &&
+            raw_refresh > max_shm_refresh_mhz) {
           std::vector<uint8_t> rew(msg, msg + 24);
           detail::wr_u32(rew.data() + 20, static_cast<uint32_t>(max_shm_refresh_mhz));
           out_buf.insert(out_buf.end(), rew.begin(), rew.end());

@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -266,6 +267,7 @@ class ContainerSensorBridge {
     bool enabled = false;
     int period_ms = 50;
     int32_t sfos_sid = -1;
+    int sock_fd = -1;
     int64_t next_sample_ms = 0;
     bool has_last_scalar = false;
     float last_scalar = -9999.0f;
@@ -432,6 +434,10 @@ class ContainerSensorBridge {
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto &d : catalog_) {
       auto &st = states_[d.handle];
+      if (st.sock_fd >= 0) {
+        ::close(st.sock_fd);
+        st.sock_fd = -1;
+      }
       if (st.sfos_sid >= 0) {
         if (sys) stop_sfos_sensor(sys, d, st.sfos_sid);
         st.sfos_sid = -1;
@@ -442,7 +448,46 @@ class ContainerSensorBridge {
   }
 
 #ifdef SAILDROID_ENABLE_MALIIT_GDBUS
-  static int32_t start_sfos_sensor(GDBusConnection *sys, const SensorDescriptor &d) {
+  static int connect_sensord_session_socket(int32_t sid) {
+    if (sid < 0) return -1;
+    for (const char *sp : {"/run/sensord.sock", "/var/run/sensord.sock"}) {
+      int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (fd < 0) continue;
+      struct sockaddr_un addr{};
+      addr.sun_family = AF_UNIX;
+      std::strncpy(addr.sun_path, sp, sizeof(addr.sun_path) - 1);
+      if (::connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        continue;
+      }
+      struct timeval tv{0, 400000};
+      (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      if (::send(fd, &sid, sizeof(sid), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(sid))) {
+        ::close(fd);
+        return -1;
+      }
+      uint8_t ack = 0;
+      if (::recv(fd, &ack, 1, 0) != 1) {
+        ::close(fd);
+        return -1;
+      }
+      int fl = ::fcntl(fd, F_GETFL, 0);
+      if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+      return fd;
+    }
+    return -1;
+  }
+
+  static void drain_sensord_socket(int fd) {
+    if (fd < 0) return;
+    char discard[4096];
+    while (::recv(fd, discard, sizeof(discard), MSG_DONTWAIT) > 0) {}
+  }
+
+  static int32_t start_sfos_sensor(GDBusConnection *sys, const SensorDescriptor &d, int period_ms,
+                                   int &sock_fd_out) {
+    sock_fd_out = -1;
     GError *err = nullptr;
     GVariant *lr = g_dbus_connection_call_sync(
         sys, "com.nokia.SensorService", "/SensorManager", "local.SensorManager", "loadPlugin",
@@ -467,7 +512,21 @@ class ContainerSensorBridge {
     g_variant_unref(rr);
     if (sid < 0) return -1;
 
+    // Establish and acknowledge /run/sensord.sock data channel for `sid` BEFORE starting the
+    // sensor so sensorfwd's SocketHandler never fails writes or drops the session after 8s!
+    sock_fd_out = connect_sensord_session_socket(sid);
+
     std::string path = "/SensorManager/" + d.plugin;
+    int clamped_ms = std::clamp(period_ms, 20, 1000);
+    GVariant *ir = g_dbus_connection_call_sync(
+        sys, "com.nokia.SensorService", path.c_str(), d.dbus_iface.c_str(), "setInterval",
+        g_variant_new("(ii)", sid, clamped_ms), nullptr, G_DBUS_CALL_FLAGS_NONE, 600, nullptr, &err);
+    if (ir) g_variant_unref(ir);
+    if (err) {
+      g_error_free(err);
+      err = nullptr;
+    }
+
     GVariant *sr = g_dbus_connection_call_sync(
         sys, "com.nokia.SensorService", path.c_str(), d.dbus_iface.c_str(), "start",
         g_variant_new("(i)", sid), nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, &err);
@@ -592,9 +651,9 @@ class ContainerSensorBridge {
 
     while (!stop_.load()) {
       int wait_ms = -1;
-      std::vector<SensorDescriptor> to_start;
-      std::vector<std::pair<SensorDescriptor, int32_t>> to_stop;
-      std::vector<SensorDescriptor> to_sample;
+      std::vector< std::pair<SensorDescriptor, int> > to_start;
+      std::vector<std::tuple<SensorDescriptor, int32_t, int>> to_stop;
+      std::vector<std::pair<SensorDescriptor, int>> to_sample;
 
       int64_t now_ms = boottime_ns() / 1000000LL;
       {
@@ -604,13 +663,16 @@ class ContainerSensorBridge {
           auto &st = states_[d.handle];
           bool want = st.enabled && !is_paused;
           if (want && st.sfos_sid < 0) {
-            to_start.push_back(d);
+            int eff_p = std::max(st.period_ms, min_poll_period_ms_for_handle(d.handle));
+            to_start.emplace_back(d, eff_p);
           } else if (!want && st.sfos_sid >= 0) {
-            to_stop.emplace_back(d, st.sfos_sid);
+            to_stop.emplace_back(d, st.sfos_sid, st.sock_fd);
             st.sfos_sid = -1;
+            st.sock_fd = -1;
           } else if (want && st.sfos_sid >= 0) {
+            drain_sensord_socket(st.sock_fd);
             if (now_ms >= st.next_sample_ms) {
-              to_sample.push_back(d);
+              to_sample.emplace_back(d, st.sock_fd);
               int eff_period = std::max(st.period_ms, min_poll_period_ms_for_handle(d.handle));
               st.next_sample_ms = now_ms + eff_period;
             }
@@ -641,16 +703,25 @@ class ContainerSensorBridge {
         }
       }
 
-      for (const auto &[d, sid] : to_stop) stop_sfos_sensor(sys, d, sid);
-      for (const auto &d : to_start) {
-        int32_t sid = start_sfos_sensor(sys, d);
+      for (const auto &[d, sid, sfd] : to_stop) {
+        if (sfd >= 0) ::close(sfd);
+        stop_sfos_sensor(sys, d, sid);
+      }
+      for (const auto &[d, eff_p] : to_start) {
+        int sfd = -1;
+        int32_t sid = start_sfos_sensor(sys, d, eff_p, sfd);
         if (sid >= 0) {
           std::lock_guard<std::mutex> lk(mu_);
+          if (states_[d.handle].sock_fd >= 0) ::close(states_[d.handle].sock_fd);
           states_[d.handle].sfos_sid = sid;
+          states_[d.handle].sock_fd = sfd;
           states_[d.handle].next_sample_ms = boottime_ns() / 1000000LL + 30;
+        } else if (sfd >= 0) {
+          ::close(sfd);
         }
       }
-      for (const auto &d : to_sample) {
+      for (const auto &[d, sfd] : to_sample) {
+        drain_sensord_socket(sfd);
         float vals[4] = {0, 0, 0, 0};
         int cnt = 0;
         if (!sample_sfos_sensor(sys, d, vals, cnt) || cnt <= 0) continue;
