@@ -250,7 +250,7 @@ def main() -> int:
             # 10. Multi-API policy CLI (when testing native C++ saildroidctl ELF)
             if ctl_override:
                 ap0 = json.loads(run_ctl('api', 'status', '--json'))
-                assert ap0['schema'] == 'saildroid-api-policy-v1' and len(ap0['slots']) == 3, ap0
+                assert ap0['schema'] == 'saildroid-api-policy-v1' and len(ap0['slots']) == 2, ap0
                 assert ap0.get('single_slot_only') is True, ap0
                 ap1 = json.loads(run_ctl('api', 'set', '28', '--json'))
                 assert ap1['global_mode'] == 'manual' and ap1['manual_api'] == 28, ap1
@@ -259,7 +259,7 @@ def main() -> int:
                 ap3 = json.loads(run_ctl('api', 'set', 'auto', '--json'))
                 assert ap3['global_mode'] == 'auto', ap3
                 sl = json.loads(run_ctl('slot', 'list', '--json'))
-                assert [s['slot_id'] for s in sl] == ['api28', 'api33', 'api35'], sl
+                assert [s['slot_id'] for s in sl] == ['api28', 'api33'], sl
         finally:
             stop_ev.set()
             srv_thread.join(timeout=2)

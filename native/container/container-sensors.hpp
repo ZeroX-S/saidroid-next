@@ -1,13 +1,15 @@
 #pragma once
 // Pure C++17 Sailfish OS sensorfw (com.nokia.SensorService) host bridge for
-// high-API Android container slots (API 33 / API 35).
+// the high-API Android container slot (API 33).
 // Zero hardcoding, zero idle drain:
 // - Dynamically discovers available sensor plugins from com.nokia.SensorService.
 // - Activates/deactivates each SFOS hardware sensor strictly on demand when
 //   Android's ISensors@1.0 HAL enables/disables it, and immediately releases
 //   all sensors when the container enters screen-off freeze.
 // - Converts SFOS sensorfw units to Android SensorEvent SI units (m/s^2, uT,
-//   rad/s, degrees, lux, cm, unit quaternion).
+//   rad/s, degrees, lux, hPa, cm, step count, device orientation, unit quaternion).
+// - Preserves AOSP native 9-axis Kalman SensorFusion (Rotation Vector & 3-axis
+//   Orientation) whenever physical Accel + Gyro (+ Mag) are available.
 
 #include "../host/third_party/json.hpp"
 #include <algorithm>
@@ -47,8 +49,14 @@ constexpr int32_t kSensorTypeMag = 2;
 constexpr int32_t kSensorTypeOrient = 3;
 constexpr int32_t kSensorTypeGyro = 4;
 constexpr int32_t kSensorTypeLight = 5;
+constexpr int32_t kSensorTypePressure = 6;
 constexpr int32_t kSensorTypeProx = 8;
 constexpr int32_t kSensorTypeRotVec = 11;
+constexpr int32_t kSensorTypeHumidity = 12;
+constexpr int32_t kSensorTypeAmbientTemp = 13;
+constexpr int32_t kSensorTypeStepDetector = 18;
+constexpr int32_t kSensorTypeStepCounter = 19;
+constexpr int32_t kSensorTypeDeviceOrient = 27;
 
 constexpr int32_t kHandleAccel = 1;
 constexpr int32_t kHandleMag = 2;
@@ -57,6 +65,12 @@ constexpr int32_t kHandleGyro = 4;
 constexpr int32_t kHandleLight = 5;
 constexpr int32_t kHandleProx = 6;
 constexpr int32_t kHandleRotVec = 7;
+constexpr int32_t kHandleStepCounter = 8;
+constexpr int32_t kHandleStepDetector = 9;
+constexpr int32_t kHandlePressure = 10;
+constexpr int32_t kHandleDevOrient = 11;
+constexpr int32_t kHandleHumidity = 12;
+constexpr int32_t kHandleAmbientTemp = 13;
 
 struct SensorDescriptor {
   int32_t handle = 0;
@@ -102,17 +116,26 @@ inline void convert_sfos_gyro_to_android(double dx_mdeg, double dy_mdeg, double 
 
 inline void convert_sfos_euler_to_quaternion(double rx_deg, double ry_deg, double rz_deg,
                                              float out[4]) {
+  // SFOS MeeGo sensorfw RotationFilter reports flat face-up (+1G on +Z) as
+  // rx ≈ atan2(-ay, az), ry ≈ ±180 deg, and rz ≈ 180 - compass_azimuth_deg.
+  // Convert to Android's East-North-Up (ENU) body-to-world unit quaternion
+  // q = q_z(yaw_enu) * q_y(roll_enu) * q_x(pitch_enu).
   constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
-  double hx = rx_deg * kDegToRad * 0.5;
-  double hy = ry_deg * kDegToRad * 0.5;
-  double hz = rz_deg * kDegToRad * 0.5;
+  double pitch_deg = -rx_deg;
+  double roll_deg = 180.0 - ry_deg;
+  while (roll_deg > 180.0) roll_deg -= 360.0;
+  while (roll_deg < -180.0) roll_deg += 360.0;
+  double yaw_deg = rz_deg - 180.0;
+  double hx = pitch_deg * kDegToRad * 0.5;
+  double hy = roll_deg * kDegToRad * 0.5;
+  double hz = yaw_deg * kDegToRad * 0.5;
   double cx = std::cos(hx), sx = std::sin(hx);
   double cy = std::cos(hy), sy = std::sin(hy);
   double cz = std::cos(hz), sz = std::sin(hz);
-  double qx = sx * cy * cz - cx * sy * sz;
-  double qy = cx * sy * cz + sx * cy * sz;
-  double qz = cx * cy * sz - sx * sy * cz;
-  double qw = cx * cy * cz + sx * sy * sz;
+  double qx = cz * cy * sx - sz * sy * cx;
+  double qy = cz * sy * cx + sz * cy * sx;
+  double qz = sz * cy * cx - cz * sy * sx;
+  double qw = cz * cy * cx + sz * sy * sx;
   double norm = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
   if (norm > 1e-6) {
     qx /= norm;
@@ -129,28 +152,58 @@ inline void convert_sfos_euler_to_quaternion(double rx_deg, double ry_deg, doubl
   out[3] = static_cast<float>(qw);
 }
 
+inline float convert_sfos_pressure_pa_to_hpa(uint32_t pressure_pa) {
+  // SFOS sensorfw PressureSensor reports Pascals; Android TYPE_PRESSURE uses hPa (mbar).
+  return static_cast<float>(pressure_pa) / 100.0f;
+}
+
+inline bool map_sfos_pose_to_android_device_orientation(uint32_t sfos_pose, int &rot_out) {
+  // SFOS PoseData::Orientation: 1=BottomUp(180), 2=BottomDown(0), 3=LeftUp(270), 4=RightUp(90),
+  // 5=FaceDown, 6=FaceUp, 0=Undefined. Android TYPE_DEVICE_ORIENTATION uses Surface.ROTATION_0..270.
+  switch (sfos_pose) {
+    case 2: rot_out = 0; return true;
+    case 4: rot_out = 1; return true;
+    case 1: rot_out = 2; return true;
+    case 3: rot_out = 3; return true;
+    default: return false;
+  }
+}
+
 inline std::vector<SensorDescriptor> build_sensor_catalog_from_plugins(
     const std::set<std::string> &plugins) {
   std::vector<SensorDescriptor> out;
-  if (plugins.count("accelerometersensor")) {
+  const bool has_accel = plugins.count("accelerometersensor") > 0;
+  const bool has_mag = plugins.count("magnetometersensor") > 0;
+  const bool has_gyro = plugins.count("gyroscopesensor") > 0;
+
+  if (has_accel) {
     out.push_back({kHandleAccel, kSensorTypeAccel, "accelerometersensor",
                    "local.AccelerometerSensor", "xyz", "SailDroid Accelerometer", "Sailfish OS",
                    "android.sensor.accelerometer", 78.4532f, 0.001f, 0.25f, 20000, 1000000, 0});
   }
-  if (plugins.count("magnetometersensor")) {
+  if (has_mag) {
     out.push_back({kHandleMag, kSensorTypeMag, "magnetometersensor", "local.MagnetometerSensor",
                    "magneticField", "SailDroid Magnetometer", "Sailfish OS",
                    "android.sensor.magnetic_field", 4912.0f, 0.01f, 0.5f, 20000, 1000000, 0});
   }
-  if (plugins.count("compasssensor")) {
+  if (has_gyro) {
+    out.push_back({kHandleGyro, kSensorTypeGyro, "gyroscopesensor", "local.GyroscopeSensor",
+                   "value", "SailDroid Gyroscope", "Sailfish OS", "android.sensor.gyroscope",
+                   34.9066f, 0.001f, 0.5f, 20000, 1000000, 0});
+  }
+  // When physical Accel + Mag + Gyro exist, let AOSP SensorService synthesize calibrated 9-axis
+  // Kalman Rotation Vector (type 11) and full 3-axis Orientation (type 3) natively instead of
+  // shadowing getDefaultSensor() with low-DOF D-Bus virtual plugins. Expose them as fallbacks only
+  // on devices missing gyroscope/magnetometer hardware.
+  if (plugins.count("compasssensor") && !(has_accel && has_mag && has_gyro)) {
     out.push_back({kHandleOrient, kSensorTypeOrient, "compasssensor", "local.CompassSensor",
                    "value", "SailDroid Orientation", "Sailfish OS", "android.sensor.orientation",
                    360.0f, 0.1f, 0.5f, 20000, 1000000, 0});
   }
-  if (plugins.count("gyroscopesensor")) {
-    out.push_back({kHandleGyro, kSensorTypeGyro, "gyroscopesensor", "local.GyroscopeSensor",
-                   "value", "SailDroid Gyroscope", "Sailfish OS", "android.sensor.gyroscope",
-                   34.9066f, 0.001f, 0.5f, 20000, 1000000, 0});
+  if (plugins.count("rotationsensor") && !(has_accel && has_gyro)) {
+    out.push_back({kHandleRotVec, kSensorTypeRotVec, "rotationsensor", "local.RotationSensor",
+                   "rotation", "SailDroid Rotation Vector", "Sailfish OS",
+                   "android.sensor.rotation_vector", 1.0f, 0.0001f, 0.6f, 20000, 1000000, 0});
   }
   if (plugins.count("alssensor")) {
     out.push_back({kHandleLight, kSensorTypeLight, "alssensor", "local.ALSSensor", "lux",
@@ -162,10 +215,34 @@ inline std::vector<SensorDescriptor> build_sensor_catalog_from_plugins(
                    "proximity", "SailDroid Proximity", "Sailfish OS", "android.sensor.proximity",
                    5.0f, 5.0f, 0.1f, 0, 0, 3});
   }
-  if (plugins.count("rotationsensor")) {
-    out.push_back({kHandleRotVec, kSensorTypeRotVec, "rotationsensor", "local.RotationSensor",
-                   "rotation", "SailDroid Rotation Vector", "Sailfish OS",
-                   "android.sensor.rotation_vector", 1.0f, 0.0001f, 0.6f, 20000, 1000000, 0});
+  if (plugins.count("stepcountersensor")) {
+    out.push_back({kHandleStepCounter, kSensorTypeStepCounter, "stepcountersensor",
+                   "local.StepCounterSensor", "steps", "SailDroid Step Counter", "Sailfish OS",
+                   "android.sensor.step_counter", 10000000.0f, 1.0f, 0.1f, 0, 0, 2});
+    out.push_back({kHandleStepDetector, kSensorTypeStepDetector, "stepcountersensor",
+                   "local.StepCounterSensor", "steps", "SailDroid Step Detector", "Sailfish OS",
+                   "android.sensor.step_detector", 1.0f, 1.0f, 0.1f, 0, 0, 6});
+  }
+  if (plugins.count("pressuresensor")) {
+    out.push_back({kHandlePressure, kSensorTypePressure, "pressuresensor", "local.PressureSensor",
+                   "pressure", "SailDroid Barometer", "Sailfish OS", "android.sensor.pressure",
+                   1260.0f, 0.01f, 0.15f, 50000, 1000000, 0});
+  }
+  if (plugins.count("orientationsensor")) {
+    out.push_back({kHandleDevOrient, kSensorTypeDeviceOrient, "orientationsensor",
+                   "local.OrientationSensor", "orientation", "SailDroid Device Orientation",
+                   "Sailfish OS", "android.sensor.device_orientation", 3.0f, 1.0f, 0.1f, 0, 0, 2});
+  }
+  if (plugins.count("humiditysensor")) {
+    out.push_back({kHandleHumidity, kSensorTypeHumidity, "humiditysensor", "local.HumiditySensor",
+                   "humidity", "SailDroid Relative Humidity", "Sailfish OS",
+                   "android.sensor.relative_humidity", 100.0f, 0.1f, 0.1f, 0, 0, 2});
+  }
+  if (plugins.count("temperaturesensor")) {
+    out.push_back({kHandleAmbientTemp, kSensorTypeAmbientTemp, "temperaturesensor",
+                   "local.TemperatureSensor", "temperature", "SailDroid Ambient Temperature",
+                   "Sailfish OS", "android.sensor.ambient_temperature", 85.0f, 0.1f, 0.1f, 0, 0,
+                   2});
   }
   return out;
 }
@@ -218,12 +295,19 @@ class ContainerSensorBridge {
     }
   }
 
+  std::set<std::string> discovered_plugins() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return plugins_;
+  }
+
   Json status_json() {
     std::lock_guard<std::mutex> lk(mu_);
     int act_hw = 0;
     int req_guest = 0;
+    for (const auto &[_, ps] : plugin_sessions_) {
+      if (ps.sid >= 0) ++act_hw;
+    }
     for (const auto &[_, st] : states_) {
-      if (st.sfos_sid >= 0) ++act_hw;
       if (st.enabled) ++req_guest;
     }
     return Json{{"available_count", static_cast<int>(catalog_.size())},
@@ -266,11 +350,18 @@ class ContainerSensorBridge {
   struct ActiveState {
     bool enabled = false;
     int period_ms = 50;
-    int32_t sfos_sid = -1;
-    int sock_fd = -1;
     int64_t next_sample_ms = 0;
     bool has_last_scalar = false;
     float last_scalar = -9999.0f;
+    bool has_last_u64 = false;
+    uint64_t last_u64 = 0;
+  };
+
+  struct PluginSession {
+    std::string plugin;
+    std::string dbus_iface;
+    int32_t sid = -1;
+    int sock_fd = -1;
   };
 
   void discover_sensors() {
@@ -301,12 +392,18 @@ class ContainerSensorBridge {
     }
 #endif
     std::lock_guard<std::mutex> lk(mu_);
+    plugins_ = plugins;
     catalog_ = build_sensor_catalog_from_plugins(plugins);
     states_.clear();
+    plugin_sessions_.clear();
     for (const auto &d : catalog_) {
       states_[d.handle] = ActiveState{};
+      if (!plugin_sessions_.count(d.plugin)) {
+        plugin_sessions_[d.plugin] = PluginSession{d.plugin, d.dbus_iface, -1, -1};
+      }
     }
-    std::cerr << "SAILDROID_SENSORS=discovered|count=" << catalog_.size() << "\n";
+    std::cerr << "SAILDROID_SENSORS=discovered|count=" << catalog_.size()
+              << "|plugins=" << plugins_.size() << "\n";
   }
 
   void send_json_locked(const Json &j) {
@@ -344,7 +441,14 @@ class ContainerSensorBridge {
   }
 
   static int min_poll_period_ms_for_handle(int32_t handle) {
-    if (handle == kHandleLight || handle == kHandleProx) return 500;
+    if (handle == kHandleLight || handle == kHandleProx || handle == kHandleHumidity ||
+        handle == kHandleAmbientTemp) {
+      return 500;
+    }
+    if (handle == kHandleStepCounter || handle == kHandleStepDetector ||
+        handle == kHandleDevOrient || handle == kHandlePressure) {
+      return 250;
+    }
     if (handle == kHandleMag || handle == kHandleOrient) return 100;
     return 60;  // ~16.7 Hz for accel/gyro/rotvec: smooth UX with 5x lower D-Bus CPU
   }
@@ -393,6 +497,7 @@ class ContainerSensorBridge {
                   it->second.enabled = en;
                   it->second.next_sample_ms = 0;
                   it->second.has_last_scalar = false;
+                  it->second.has_last_u64 = false;
                 }
               }
               cv_.notify_all();
@@ -432,15 +537,14 @@ class ContainerSensorBridge {
     GDBusConnection *sys = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, &err);
     if (err) g_error_free(err);
     std::lock_guard<std::mutex> lk(mu_);
-    for (const auto &d : catalog_) {
-      auto &st = states_[d.handle];
-      if (st.sock_fd >= 0) {
-        ::close(st.sock_fd);
-        st.sock_fd = -1;
+    for (auto &[_, ps] : plugin_sessions_) {
+      if (ps.sock_fd >= 0) {
+        ::close(ps.sock_fd);
+        ps.sock_fd = -1;
       }
-      if (st.sfos_sid >= 0) {
-        if (sys) stop_sfos_sensor(sys, d, st.sfos_sid);
-        st.sfos_sid = -1;
+      if (ps.sid >= 0) {
+        if (sys) stop_sfos_plugin(sys, ps.plugin, ps.dbus_iface, ps.sid);
+        ps.sid = -1;
       }
     }
     if (sys) g_object_unref(sys);
@@ -485,14 +589,15 @@ class ContainerSensorBridge {
     while (::recv(fd, discard, sizeof(discard), MSG_DONTWAIT) > 0) {}
   }
 
-  static int32_t start_sfos_sensor(GDBusConnection *sys, const SensorDescriptor &d, int period_ms,
+  static int32_t start_sfos_plugin(GDBusConnection *sys, const std::string &plugin,
+                                   const std::string &dbus_iface, int period_ms,
                                    int &sock_fd_out) {
     sock_fd_out = -1;
     GError *err = nullptr;
     GVariant *lr = g_dbus_connection_call_sync(
         sys, "com.nokia.SensorService", "/SensorManager", "local.SensorManager", "loadPlugin",
-        g_variant_new("(s)", d.plugin.c_str()), G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE,
-        800, nullptr, &err);
+        g_variant_new("(s)", plugin.c_str()), G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 800,
+        nullptr, &err);
     if (lr) g_variant_unref(lr);
     if (err) {
       g_error_free(err);
@@ -501,7 +606,7 @@ class ContainerSensorBridge {
     gint64 mypid = static_cast<gint64>(::getpid());
     GVariant *rr = g_dbus_connection_call_sync(
         sys, "com.nokia.SensorService", "/SensorManager", "local.SensorManager", "requestSensor",
-        g_variant_new("(sx)", d.plugin.c_str(), mypid), G_VARIANT_TYPE("(i)"),
+        g_variant_new("(sx)", plugin.c_str(), mypid), G_VARIANT_TYPE("(i)"),
         G_DBUS_CALL_FLAGS_NONE, 800, nullptr, &err);
     if (!rr) {
       if (err) g_error_free(err);
@@ -516,10 +621,10 @@ class ContainerSensorBridge {
     // sensor so sensorfwd's SocketHandler never fails writes or drops the session after 8s!
     sock_fd_out = connect_sensord_session_socket(sid);
 
-    std::string path = "/SensorManager/" + d.plugin;
+    std::string path = "/SensorManager/" + plugin;
     int clamped_ms = std::clamp(period_ms, 20, 1000);
     GVariant *ir = g_dbus_connection_call_sync(
-        sys, "com.nokia.SensorService", path.c_str(), d.dbus_iface.c_str(), "setInterval",
+        sys, "com.nokia.SensorService", path.c_str(), dbus_iface.c_str(), "setInterval",
         g_variant_new("(ii)", sid, clamped_ms), nullptr, G_DBUS_CALL_FLAGS_NONE, 600, nullptr, &err);
     if (ir) g_variant_unref(ir);
     if (err) {
@@ -528,19 +633,20 @@ class ContainerSensorBridge {
     }
 
     GVariant *sr = g_dbus_connection_call_sync(
-        sys, "com.nokia.SensorService", path.c_str(), d.dbus_iface.c_str(), "start",
+        sys, "com.nokia.SensorService", path.c_str(), dbus_iface.c_str(), "start",
         g_variant_new("(i)", sid), nullptr, G_DBUS_CALL_FLAGS_NONE, 800, nullptr, &err);
     if (sr) g_variant_unref(sr);
     if (err) g_error_free(err);
     return sid;
   }
 
-  static void stop_sfos_sensor(GDBusConnection *sys, const SensorDescriptor &d, int32_t sid) {
+  static void stop_sfos_plugin(GDBusConnection *sys, const std::string &plugin,
+                               const std::string &dbus_iface, int32_t sid) {
     if (!sys || sid < 0) return;
     GError *err = nullptr;
-    std::string path = "/SensorManager/" + d.plugin;
+    std::string path = "/SensorManager/" + plugin;
     GVariant *sr = g_dbus_connection_call_sync(
-        sys, "com.nokia.SensorService", path.c_str(), d.dbus_iface.c_str(), "stop",
+        sys, "com.nokia.SensorService", path.c_str(), dbus_iface.c_str(), "stop",
         g_variant_new("(i)", sid), nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 600, nullptr, &err);
     if (sr) g_variant_unref(sr);
     if (err) {
@@ -550,15 +656,17 @@ class ContainerSensorBridge {
     gint64 mypid = static_cast<gint64>(::getpid());
     GVariant *rr = g_dbus_connection_call_sync(
         sys, "com.nokia.SensorService", "/SensorManager", "local.SensorManager", "releaseSensor",
-        g_variant_new("(six)", d.plugin.c_str(), sid, mypid), nullptr,
+        g_variant_new("(six)", plugin.c_str(), sid, mypid), nullptr,
         G_DBUS_CALL_FLAGS_NO_AUTO_START, 600, nullptr, &err);
     if (rr) g_variant_unref(rr);
     if (err) g_error_free(err);
   }
 
   static bool sample_sfos_sensor(GDBusConnection *sys, const SensorDescriptor &d, float out[4],
-                                 int &out_cnt) {
+                                 int &out_cnt, uint64_t &out_u64, bool &has_u64) {
     out_cnt = 0;
+    out_u64 = 0;
+    has_u64 = false;
     GError *err = nullptr;
     std::string path = "/SensorManager/" + d.plugin;
     GVariant *res = g_dbus_connection_call_sync(
@@ -636,6 +744,79 @@ class ContainerSensorBridge {
       out[0] = (dist == 0) ? 0.0f : 5.0f;
       out_cnt = 1;
       ok = true;
+    } else if ((d.handle == kHandleStepCounter || d.handle == kHandleStepDetector) &&
+               g_variant_is_of_type(v, G_VARIANT_TYPE("(tu)"))) {
+      guint64 ts = 0;
+      guint32 steps = 0;
+      g_variant_get(v, "(tu)", &ts, &steps);
+      out_u64 = static_cast<uint64_t>(steps);
+      has_u64 = true;
+      out[0] = static_cast<float>(steps);
+      out_cnt = 1;
+      ok = true;
+    } else if (d.handle == kHandlePressure && g_variant_is_of_type(v, G_VARIANT_TYPE("(tu)"))) {
+      guint64 ts = 0;
+      guint32 pa = 0;
+      g_variant_get(v, "(tu)", &ts, &pa);
+      if (pa > 0) {
+        out[0] = convert_sfos_pressure_pa_to_hpa(pa);
+        out_cnt = 1;
+        ok = true;
+      }
+    } else if (d.handle == kHandleDevOrient && g_variant_is_of_type(v, G_VARIANT_TYPE("(tu)"))) {
+      guint64 ts = 0;
+      guint32 pose = 0;
+      g_variant_get(v, "(tu)", &ts, &pose);
+      int rot = 0;
+      if (map_sfos_pose_to_android_device_orientation(pose, rot)) {
+        out[0] = static_cast<float>(rot);
+        out_cnt = 1;
+        ok = true;
+      } else {
+        // Flat/undefined pose: mark out_u64=1 sentinel so first-activation baseline can emit 0 deg
+        out_u64 = 1;
+        out[0] = 0.0f;
+        out_cnt = 1;
+        ok = true;
+      }
+    } else if (d.handle == kHandleHumidity && g_variant_is_of_type(v, G_VARIANT_TYPE("(tu)"))) {
+      guint64 ts = 0;
+      guint32 rh = 0;
+      g_variant_get(v, "(tu)", &ts, &rh);
+      if (ts > 0) {
+        out[0] = static_cast<float>(rh);
+        out_cnt = 1;
+        ok = true;
+      }
+    } else if (d.handle == kHandleAmbientTemp) {
+      if (g_variant_is_of_type(v, G_VARIANT_TYPE("(td)"))) {
+        guint64 ts = 0;
+        gdouble c = 0.0;
+        g_variant_get(v, "(td)", &ts, &c);
+        if (ts > 0) {
+          out[0] = static_cast<float>(c);
+          out_cnt = 1;
+          ok = true;
+        }
+      } else if (g_variant_is_of_type(v, G_VARIANT_TYPE("(ti)"))) {
+        guint64 ts = 0;
+        gint32 mc = 0;
+        g_variant_get(v, "(ti)", &ts, &mc);
+        if (ts > 0) {
+          out[0] = static_cast<float>(mc);
+          out_cnt = 1;
+          ok = true;
+        }
+      } else if (g_variant_is_of_type(v, G_VARIANT_TYPE("(tu)"))) {
+        guint64 ts = 0;
+        guint32 uc = 0;
+        g_variant_get(v, "(tu)", &ts, &uc);
+        if (ts > 0) {
+          out[0] = static_cast<float>(uc);
+          out_cnt = 1;
+          ok = true;
+        }
+      }
     }
     g_variant_unref(v);
     return ok;
@@ -651,34 +832,60 @@ class ContainerSensorBridge {
 
     while (!stop_.load()) {
       int wait_ms = -1;
-      std::vector< std::pair<SensorDescriptor, int> > to_start;
-      std::vector<std::tuple<SensorDescriptor, int32_t, int>> to_stop;
-      std::vector<std::pair<SensorDescriptor, int>> to_sample;
+      struct StartReq {
+        std::string plugin;
+        std::string dbus_iface;
+        int period_ms;
+      };
+      struct StopReq {
+        std::string plugin;
+        std::string dbus_iface;
+        int32_t sid;
+        int sock_fd;
+      };
+      std::vector<StartReq> to_start;
+      std::vector<StopReq> to_stop;
+      std::vector<SensorDescriptor> to_sample;
+      std::vector<int> fds_to_drain;
 
       int64_t now_ms = boottime_ns() / 1000000LL;
       {
         std::unique_lock<std::mutex> lk(mu_);
         bool is_paused = paused_.load() || client_fd_ < 0;
+        for (auto &[pname, ps] : plugin_sessions_) {
+          bool any_want = false;
+          int best_p = 1000;
+          for (const auto &d : catalog_) {
+            if (d.plugin != pname) continue;
+            const auto &st = states_[d.handle];
+            if (st.enabled && !is_paused) {
+              any_want = true;
+              best_p = std::min(best_p, std::max(st.period_ms, min_poll_period_ms_for_handle(d.handle)));
+            }
+          }
+          if (any_want && ps.sid < 0) {
+            to_start.push_back({ps.plugin, ps.dbus_iface, best_p});
+          } else if (!any_want && ps.sid >= 0) {
+            to_stop.push_back({ps.plugin, ps.dbus_iface, ps.sid, ps.sock_fd});
+            ps.sid = -1;
+            ps.sock_fd = -1;
+          } else if (any_want && ps.sid >= 0 && ps.sock_fd >= 0) {
+            fds_to_drain.push_back(ps.sock_fd);
+          }
+        }
         for (const auto &d : catalog_) {
           auto &st = states_[d.handle];
           bool want = st.enabled && !is_paused;
-          if (want && st.sfos_sid < 0) {
-            int eff_p = std::max(st.period_ms, min_poll_period_ms_for_handle(d.handle));
-            to_start.emplace_back(d, eff_p);
-          } else if (!want && st.sfos_sid >= 0) {
-            to_stop.emplace_back(d, st.sfos_sid, st.sock_fd);
-            st.sfos_sid = -1;
-            st.sock_fd = -1;
-          } else if (want && st.sfos_sid >= 0) {
-            drain_sensord_socket(st.sock_fd);
-            if (now_ms >= st.next_sample_ms) {
-              to_sample.emplace_back(d, st.sock_fd);
-              int eff_period = std::max(st.period_ms, min_poll_period_ms_for_handle(d.handle));
-              st.next_sample_ms = now_ms + eff_period;
-            }
-            int rem = static_cast<int>(std::max<int64_t>(20, st.next_sample_ms - now_ms));
-            wait_ms = (wait_ms < 0) ? rem : std::min(wait_ms, rem);
+          if (!want) continue;
+          auto pit = plugin_sessions_.find(d.plugin);
+          if (pit == plugin_sessions_.end() || pit->second.sid < 0) continue;
+          if (now_ms >= st.next_sample_ms) {
+            to_sample.push_back(d);
+            int eff_period = std::max(st.period_ms, min_poll_period_ms_for_handle(d.handle));
+            st.next_sample_ms = now_ms + eff_period;
           }
+          int rem = static_cast<int>(std::max<int64_t>(20, st.next_sample_ms - now_ms));
+          wait_ms = (wait_ms < 0) ? rem : std::min(wait_ms, rem);
         }
         if (to_start.empty() && to_stop.empty() && to_sample.empty()) {
           if (wait_ms < 0) {
@@ -686,8 +893,8 @@ class ContainerSensorBridge {
             cv_.wait(lk, [this]() {
               if (stop_.load()) return true;
               if (paused_.load() || client_fd_ < 0) {
-                for (const auto &[_, s] : states_) {
-                  if (s.sfos_sid >= 0) return true;
+                for (const auto &[_, ps] : plugin_sessions_) {
+                  if (ps.sid >= 0) return true;
                 }
                 return false;
               }
@@ -703,31 +910,75 @@ class ContainerSensorBridge {
         }
       }
 
-      for (const auto &[d, sid, sfd] : to_stop) {
-        if (sfd >= 0) ::close(sfd);
-        stop_sfos_sensor(sys, d, sid);
+      for (int sfd : fds_to_drain) drain_sensord_socket(sfd);
+      for (const auto &sr : to_stop) {
+        if (sr.sock_fd >= 0) ::close(sr.sock_fd);
+        stop_sfos_plugin(sys, sr.plugin, sr.dbus_iface, sr.sid);
       }
-      for (const auto &[d, eff_p] : to_start) {
+      for (const auto &sr : to_start) {
         int sfd = -1;
-        int32_t sid = start_sfos_sensor(sys, d, eff_p, sfd);
+        int32_t sid = start_sfos_plugin(sys, sr.plugin, sr.dbus_iface, sr.period_ms, sfd);
         if (sid >= 0) {
           std::lock_guard<std::mutex> lk(mu_);
-          if (states_[d.handle].sock_fd >= 0) ::close(states_[d.handle].sock_fd);
-          states_[d.handle].sfos_sid = sid;
-          states_[d.handle].sock_fd = sfd;
-          states_[d.handle].next_sample_ms = boottime_ns() / 1000000LL + 30;
+          auto &ps = plugin_sessions_[sr.plugin];
+          if (ps.sock_fd >= 0) ::close(ps.sock_fd);
+          ps.sid = sid;
+          ps.sock_fd = sfd;
+          int64_t ready_ms = boottime_ns() / 1000000LL + 30;
+          for (const auto &d : catalog_) {
+            if (d.plugin == sr.plugin) states_[d.handle].next_sample_ms = ready_ms;
+          }
         } else if (sfd >= 0) {
           ::close(sfd);
         }
       }
-      for (const auto &[d, sfd] : to_sample) {
-        drain_sensord_socket(sfd);
+      for (const auto &d : to_sample) {
         float vals[4] = {0, 0, 0, 0};
         int cnt = 0;
-        if (!sample_sfos_sensor(sys, d, vals, cnt) || cnt <= 0) continue;
+        uint64_t u64_val = 0;
+        bool has_u64 = false;
+        if (!sample_sfos_sensor(sys, d, vals, cnt, u64_val, has_u64) || cnt <= 0) continue;
         std::lock_guard<std::mutex> lk(mu_);
         auto &st = states_[d.handle];
-        // On-change sensors (Light / Proximity): emit only on first sample or value change
+        if (d.handle == kHandleStepCounter && has_u64) {
+          if (st.has_last_u64 && st.last_u64 == u64_val) continue;
+          st.has_last_u64 = true;
+          st.last_u64 = u64_val;
+          send_json_locked({{"op", "event"},
+                            {"handle", d.handle},
+                            {"type", d.type},
+                            {"ts", boottime_ns()},
+                            {"u64", u64_val},
+                            {"v", Json::array({static_cast<double>(u64_val)})}});
+          continue;
+        }
+        if (d.handle == kHandleStepDetector && has_u64) {
+          if (!st.has_last_u64) {
+            st.has_last_u64 = true;
+            st.last_u64 = u64_val;
+            continue;
+          }
+          if (u64_val <= st.last_u64) {
+            st.last_u64 = u64_val;
+            continue;
+          }
+          uint64_t delta = std::min<uint64_t>(u64_val - st.last_u64, 4);
+          st.last_u64 = u64_val;
+          for (uint64_t k = 0; k < delta; ++k) {
+            send_json_locked({{"op", "event"},
+                              {"handle", d.handle},
+                              {"type", d.type},
+                              {"ts", boottime_ns()},
+                              {"v", Json::array({1.0f})}});
+          }
+          continue;
+        }
+        if (d.handle == kHandleDevOrient) {
+          // Flat/undefined sentinel (u64_val == 1): only emit 0.0f if no baseline sent yet
+          if (u64_val == 1 && st.has_last_scalar) continue;
+        }
+        // On-change sensors (Light / Proximity / Humidity / AmbientTemp / DevOrient):
+        // emit only on initial activation or when scalar changes.
         if (d.flags >= 2) {
           if (st.has_last_scalar && std::fabs(st.last_scalar - vals[0]) < 0.01f) continue;
           st.has_last_scalar = true;
@@ -753,8 +1004,10 @@ class ContainerSensorBridge {
   std::atomic<bool> paused_{false};
   std::mutex mu_;
   std::condition_variable cv_;
+  std::set<std::string> plugins_;
   std::vector<SensorDescriptor> catalog_;
   std::map<int32_t, ActiveState> states_;
+  std::map<std::string, PluginSession> plugin_sessions_;
   std::thread accept_thread_;
   std::thread poll_thread_;
 };

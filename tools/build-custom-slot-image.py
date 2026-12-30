@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lightweight, reproducible SailDroid Custom AOSP Container Image Builder.
 
-Transforms a baseline Android 13 (api33) / Android 15 (api35) system.img +
+Transforms a baseline Android 13 (api33) system.img +
 vendor.img into a lean, de-bloated, Waydroid-remnant-free SailDroid Fusion
 slot image without requiring a 300+ GiB full AOSP source tree (~3-5 GiB peak
 temp space, cleaned immediately upon completion):
@@ -422,7 +422,7 @@ def main() -> None:
                    help='Baseline slot directory containing system.img & vendor.img')
     p.add_argument('--output-dir', type=Path, required=True,
                    help='Destination staged custom slot directory')
-    p.add_argument('--slot-id', choices=('api33', 'api35'), default='api33')
+    p.add_argument('--slot-id', choices=('api33',), default='api33')
     p.add_argument('--version', default='13.1-saildroid-custom')
     p.add_argument('--fs', choices=('auto', 'ext4', 'erofs'), default='auto')
     p.add_argument('--guestd', type=Path, required=True,
@@ -661,12 +661,12 @@ def main() -> None:
         new_vnd_bytes = out_vnd.stat().st_size
         saved_mb = round(((orig_sys_bytes + orig_vnd_bytes) - (new_sys_bytes + new_vnd_bytes)) / (1024 * 1024), 1)
 
-        api = 33 if a.slot_id == 'api33' else 35
+        api = 33
         slot_meta = {
             'schema': 'saildroid-runtime-slot-v1',
             'slot_id': a.slot_id,
             'api': api,
-            'android_version': '15' if api == 35 else '13',
+            'android_version': '13',
             'engine': 'aosp-container',
             'version': a.version,
             'custom_image': True,

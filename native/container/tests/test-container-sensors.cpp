@@ -31,17 +31,48 @@ int main() {
   assert(std::fabs(gyro[0] - 3.1415926f) < 0.001f);
   assert(std::fabs(gyro[2] - (-1.5707963f)) < 0.001f);
 
-  // 4. Rotation vector Euler -> unit quaternion
+  // 4. Rotation vector SFOS MeeGo Euler (flat face-up ry=180, compass=141 -> rz=39) -> ENU quaternion
   float q[4] = {};
-  convert_sfos_euler_to_quaternion(30.0, -45.0, 90.0, q);
+  convert_sfos_euler_to_quaternion(2.0, 180.0, 39.0, q);
   float norm = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
   assert(std::fabs(norm - 1.0f) < 0.001f);
+  // Flat face-up with 141 deg heading must have near-zero qx/qy and qz ≈ -0.942, qw ≈ +0.334
+  assert(std::fabs(q[0]) < 0.05f && std::fabs(q[1]) < 0.05f);
+  assert(std::fabs(q[2] - (-0.9425f)) < 0.02f && std::fabs(q[3] - 0.3338f) < 0.02f);
 
-  // 5. Dynamic catalog discovery (zero hardcoding)
+  // 4b. Pressure Pa -> hPa & SFOS PoseData -> Android Surface.ROTATION_0..270
+  assert(std::fabs(convert_sfos_pressure_pa_to_hpa(101325) - 1013.25f) < 0.01f);
+  int rot = -1;
+  assert(map_sfos_pose_to_android_device_orientation(2, rot) && rot == 0);
+  assert(map_sfos_pose_to_android_device_orientation(4, rot) && rot == 1);
+  assert(map_sfos_pose_to_android_device_orientation(1, rot) && rot == 2);
+  assert(map_sfos_pose_to_android_device_orientation(3, rot) && rot == 3);
+  assert(!map_sfos_pose_to_android_device_orientation(6, rot));
+
+  // 5. Dynamic catalog discovery:
+  // Full 9-axis IMU + ALS + Proximity + StepCounter + Orientation + Barometer:
+  // compasssensor & rotationsensor must NOT shadow AOSP native 9-axis Kalman SensorFusion,
+  // while stepcountersensor exposes both STEP_COUNTER (19) and STEP_DETECTOR (18).
   auto cat = build_sensor_catalog_from_plugins(
       {"accelerometersensor", "magnetometersensor", "gyroscopesensor", "compasssensor",
-       "rotationsensor", "alssensor", "proximitysensor"});
-  assert(cat.size() == 7);
+       "rotationsensor", "alssensor", "proximitysensor", "stepcountersensor",
+       "orientationsensor", "pressuresensor"});
+  assert(cat.size() == 9);
+  bool saw_step_cnt = false, saw_step_det = false, saw_baro = false, saw_dev_ori = false;
+  for (const auto &d : cat) {
+    assert(d.type != kSensorTypeOrient && d.type != kSensorTypeRotVec);
+    if (d.type == kSensorTypeStepCounter) saw_step_cnt = true;
+    if (d.type == kSensorTypeStepDetector) saw_step_det = true;
+    if (d.type == kSensorTypePressure) saw_baro = true;
+    if (d.type == kSensorTypeDeviceOrient) saw_dev_ori = true;
+  }
+  assert(saw_step_cnt && saw_step_det && saw_baro && saw_dev_ori);
+
+  // Gyro-less device fallback: compasssensor & rotationsensor ARE exposed when gyro is absent.
+  auto fallback_cat = build_sensor_catalog_from_plugins(
+      {"accelerometersensor", "magnetometersensor", "compasssensor", "rotationsensor"});
+  assert(fallback_cat.size() == 4);
+
   auto empty_cat = build_sensor_catalog_from_plugins({});
   assert(empty_cat.empty());
 

@@ -44,24 +44,21 @@ inline const std::vector<TierSpec> &supported_tiers() {
   static const std::vector<TierSpec> kTiers = {
       {28, "api28", "Android 9 (轻量进程引擎)", "process", 4, 4, false, false, false, 2048},
       {33, "api33", "Android 13 (原生容器槽位)", "aosp-container", 4, 19, true, false, true, 3500},
-      {35, "api35", "Android 15 (原生容器槽位)", "aosp-container", 5, 10, true, true, true, 5500},
   };
   return kTiers;
 }
 
 inline bool is_supported_api(int api) {
-  return api == 28 || api == 33 || api == 35;
+  return api == 28 || api == 33;
 }
 
 inline std::string slot_id_for_api(int api) {
   if (api == 33) return "api33";
-  if (api == 35) return "api35";
   return "api28";
 }
 
 inline int api_for_slot_id(const std::string &slot_id) {
   if (slot_id == "api33") return 33;
-  if (slot_id == "api35") return 35;
   if (slot_id == "api28") return 28;
   return 0;
 }
@@ -266,9 +263,8 @@ inline int recommended_api(const std::vector<TierEligibility> &slots, bool requi
     return false;
   };
   // Prefer API 33 (Android 13) as the modern default golden tier on capable
-  // kernels, falling back to API 35 if only 35 is installed, else API 28.
+  // kernels, falling back to API 28 on legacy kernels or when api33 is absent.
   if (usable(33)) return 33;
-  if (usable(35)) return 35;
   return 28;
 }
 

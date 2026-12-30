@@ -54,6 +54,7 @@ typedef struct {
       float x, y, z, w;
     } vec4;
     float scalar;
+    uint64_t step_count;
     struct {
       uint32_t what;
     } meta;
@@ -77,7 +78,7 @@ enum {
   ISENSORS_CONFIG_DIRECT_REPORT = 10,
 };
 
-#define MAX_SENSORS 16
+#define MAX_SENSORS 20
 #define EVENT_RING_CAP 256
 
 typedef struct {
@@ -146,6 +147,17 @@ static double json_get_num(const char *s, const char *key, double def) {
   return strtod(p, NULL);
 }
 
+static uint64_t json_get_u64(const char *s, const char *key, uint64_t def) {
+  char pat[64];
+  snprintf(pat, sizeof(pat), "\"%s\":", key);
+  const char *p = strstr(s, pat);
+  if (!p) return def;
+  p += strlen(pat);
+  char *ep = NULL;
+  unsigned long long v = strtoull(p, &ep, 10);
+  return (ep && ep != p) ? (uint64_t)v : def;
+}
+
 static void parse_sensor_list(const char *line) {
   const char *arr = strstr(line, "\"sensors\":[");
   if (!arr) return;
@@ -209,7 +221,12 @@ static void parse_sensor_event(const char *line) {
     vp = ep;
     while (*vp == ',' || *vp == ' ') ++vp;
   }
-  if (ev.sensorType == 5 || ev.sensorType == 8) {
+  if (ev.sensorType == 19) {
+    uint64_t fallback = vals[0] >= 0.0f ? (uint64_t)vals[0] : 0ULL;
+    ev.u.step_count = json_get_u64(line, "u64", fallback);
+  } else if (ev.sensorType == 5 || ev.sensorType == 6 || ev.sensorType == 8 ||
+             ev.sensorType == 12 || ev.sensorType == 13 || ev.sensorType == 18 ||
+             ev.sensorType == 27) {
     ev.u.scalar = vals[0];
   } else if (ev.sensorType == 11) {
     ev.u.vec4.x = vals[0];
@@ -334,7 +351,11 @@ static void on_isensors_tx(HwbState *st, const struct binder_transaction_data *t
         hwb_write_embedded_hidl_string(rep, &arr[i].vendor, snap[i].vendor, e_idx, base + 0x18);
         hwb_write_embedded_hidl_string(rep, &arr[i].typeAsString, snap[i].type_str, e_idx,
                                        base + 0x30);
-        hwb_write_embedded_hidl_string(rep, &arr[i].requiredPermission, "", e_idx, base + 0x58);
+        const char *req_perm = (snap[i].type == 18 || snap[i].type == 19)
+                                   ? "android.permission.ACTIVITY_RECOGNITION"
+                                   : "";
+        hwb_write_embedded_hidl_string(rep, &arr[i].requiredPermission, req_perm, e_idx,
+                                       base + 0x58);
       }
       break;
     }

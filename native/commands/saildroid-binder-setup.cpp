@@ -1,5 +1,5 @@
 // Provision private SailDroid Binder devices (single-slot API 28 and isolated
-// multi-slot binderfs domains for API 33 / API 35) without runtime scripts.
+// binderfs domain for API 33) without runtime scripts.
 #include "../host/third_party/json.hpp"
 #include <gio/gio.h>
 #include <cerrno>
@@ -609,7 +609,7 @@ void provision_binderfs(const Paths &paths, const Account &account) {
 }
 
 bool valid_slot(const std::string &s) {
-  return s == "api28" || s == "api33" || s == "api35";
+  return s == "api28" || s == "api33";
 }
 }  // namespace
 
@@ -634,7 +634,7 @@ int main(int argc, char **argv) {
       } else if (a == "--prefix" && i + 1 < argc) {
         prefix = argv[++i];
       } else if (a == "--help" || a == "-h") {
-        std::cout << "Usage: saildroid-binder-setup [--slot api28|api33|api35] "
+        std::cout << "Usage: saildroid-binder-setup [--slot api28|api33] "
                      "[--install-service] [--check] [--user NAME]\n";
         return 0;
       } else {

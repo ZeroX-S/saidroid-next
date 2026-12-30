@@ -3595,10 +3595,10 @@ static int32_t force_stop_package_on_host(const std::string &pkg) {
   cancel_all_host_notifications(pkg);
   clear_mpris_for_package(pkg);
   pending_host_events.erase(pkg);
-  // Also force-stop the package inside any active high-API container slot (api33/api35).
+  // Also force-stop the package inside the active high-API container slot (api33).
   fs::path contd = component / "libexec/saildroid-containerd";
   if (fs::is_regular_file(contd)) {
-    for (const char *slot : {"api33", "api35"}) {
+    for (const char *slot : {"api33"}) {
       if (saildroid::policy::is_container_slot_running(slot)) {
         pid_t cp = fork();
         if (cp == 0) {
@@ -3678,7 +3678,7 @@ static int32_t stop_all_api28_user_apps() {
 static void stop_other_container_slots(int keep_api, bool wait_exit) {
   fs::path contd = component / "libexec/saildroid-containerd";
   if (!fs::is_regular_file(contd)) return;
-  for (const char *other : {"api33", "api35"}) {
+  for (const char *other : {"api33"}) {
     if (saildroid::policy::api_for_slot_id(other) != keep_api &&
         saildroid::policy::is_container_slot_running(other)) {
       pid_t cp = fork();
@@ -4271,8 +4271,8 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (!is_privileged_host_caller(caller_pkg))
         throw std::runtime_error("ForceStopPackage requires manager privilege");
       gint32 count = force_stop_package_on_host(a);
-      // Also stop matching package inside any active container slot.
-      for (const char *slot_name : {"api33", "api35"}) {
+      // Also stop matching package inside the active container slot.
+      for (const char *slot_name : {"api33"}) {
         if (saildroid::policy::is_container_slot_running(slot_name)) {
           int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
           if (cfd >= 0) {
@@ -4359,7 +4359,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       if (mode != "auto" && mode != "manual") {
         detail = "Unsupported global_mode (expected auto|manual)";
       } else if (mode == "manual" && !saildroid::policy::is_supported_api(req_api)) {
-        detail = "Unsupported API tier (expected 28|33|35)";
+        detail = "Unsupported API tier (expected 28|33)";
       } else {
         bool eligible = true;
         if (mode == "manual") {
@@ -4444,7 +4444,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       bool ok = false;
       std::string detail;
       if (api == 0 || api == 28) {
-        detail = "仅高版本容器槽位 (api33/api35) 需要启停控制，API 28 为按需无常驻进程";
+        detail = "仅高版本容器槽位 (api33) 需要启停控制，API 28 为按需无常驻进程";
       } else if (action != "start" && action != "stop" && action != "status") {
         detail = "Unsupported slot action (expected start|stop|status)";
       } else if (action == "status") {
@@ -4509,7 +4509,7 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
       Json rep;
       try {
         int api = saildroid::policy::api_for_slot_id(slot_id);
-        if (api != 33 && api != 35) {
+        if (api != 33) {
           rep = Json{{"ok", false}, {"detail", "Unsupported container slot"}};
         } else {
           Json req = Json::parse(req_raw);

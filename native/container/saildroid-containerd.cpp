@@ -1,5 +1,5 @@
-// saildroid-containerd — Native C++17 zero-script supervisor for high-API
-// AOSP container runtime slots (API 33 / Android 13 and API 35 / Android 15).
+// saildroid-containerd — Native C++17 zero-script supervisor for the high-API
+// AOSP container runtime slot (API 33 / Android 13).
 // Uses pure Linux syscalls (loopback ioctl, clone namespaces, pivot_root,
 // private per-slot binderfs via BINDER_CTL_ADD, SELinux-free /sys/fs/selinux
 // tmpfs masking, Wayland + PulseAudio bind mounts, and SDHB v1 HAL broker).
@@ -341,8 +341,8 @@ void write_pid_file(const fs::path &p, pid_t pid) {
 
 Json validate_slot_ready(const std::string &slot_id, bool require_images) {
   int api = policy::api_for_slot_id(slot_id);
-  if (api < 33) {
-    throw std::runtime_error("Container supervisor only manages high-API container slots (API >= 33)");
+  if (api != 33) {
+    throw std::runtime_error("Container supervisor only manages the API 33 container slot");
   }
   auto kc = sfos::probe_kernel_caps();
   auto slots = policy::discover_slots(kc);
@@ -943,7 +943,8 @@ saildroid::cid::DeviceIdentityProfile build_host_identity_profile(int api) {
   cid.device = id.device;
   cid.platform = saildroid::cid::probe_host_soc_platform(id.device);
   cid.locale = sfos::detect_sfos_locale({});
-  cid.release = (api >= 35) ? "15" : "13";
+  cid.release = "13";
+  (void)api;
   cid.serialno = saildroid::cid::probe_host_serialno(cid.brand + ":" + cid.device);
   saildroid::cid::finalize_identity_profile(cid);
   return cid;
@@ -999,11 +1000,9 @@ fs::path generate_slot_props(const std::string &slot_id, int api, const HostUser
     // Android 13 (API 33) libhwui SkiaVulkanPipeline has an upstream heap-corruption crash in
     // `ShaderCache::onVkFrameFlushed -> GrVkResourceProvider::storePipelineCacheData -> BlobCache`
     // on large Turnip pipeline caches (triggering signal-handler infinite loops in short-video
-    // apps); enable SkiaVulkan only on API 34+ while `libEGL_gpu.so` prevents ANGLE GlobalMutex
-    // deadlocks on API 33 SkiaOpenGLPipeline.
-    if (api >= 34) {
-      out << "ro.hwui.use_vulkan=true\n";
-    }
+    // apps); keep HWUI on SkiaOpenGLPipeline where `libEGL_gpu.so` prevents ANGLE GlobalMutex
+    // deadlocks, while `ro.hardware.vulkan=freedreno` still exposes hardware Vulkan to apps.
+    (void)api;
     out << "debug.renderengine.backend=skiaglthreaded\n"
         << "ro.surface_flinger.use_color_management=false\n"
         << "ro.saildroid.gpu_backend=" << (has_wlegl_zc ? "kgsl-turnip-wlegl" : "kgsl-turnip")
@@ -1245,6 +1244,7 @@ struct ContainerChildArgs {
   fs::path vibrator_hal_bin;
   fs::path fingerprint_hal_bin;
   bool enable_fingerprint_hal = false;
+  std::set<std::string> sensor_plugins;
   fs::path ime_apk_host;
   fs::path privapp_perms_xml;
   fs::path broker_sock;
@@ -1851,14 +1851,89 @@ int container_child_entry(void *arg) {
           "        <fqname>@2.1::IBiometricsFingerprint/default</fqname>\n"
           "    </hal>\n"
           "</manifest>\n");
-      stage_vendor_xml_dir(
-          rootfs / "vendor/etc/permissions", "vendor-perms-stage",
-          "android.hardware.fingerprint.xml",
-          "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-          "<permissions>\n"
-          "    <feature name=\"android.hardware.fingerprint\" />\n"
-          "</permissions>\n");
-      log_msg("Staged real SFOS IBiometricsFingerprint@2.1 HAL + VINTF + permission feature");
+      log_msg("Staged real SFOS IBiometricsFingerprint@2.1 HAL + VINTF");
+    }
+    // Dynamically align /vendor/etc/permissions hardware feature XMLs 1-to-1 with actual
+    // SFOS hardware capabilities (sensorfwd plugins + fingerprintd), eliminating phantom
+    // barometer/temperature/humidity/ethernet features and exposing real stepcounter/stepdetector.
+    {
+      fs::path vp_dir = rootfs / "vendor/etc/permissions";
+      if (fs::is_directory(vp_dir, ec)) {
+        fs::path stg = cfg->prop_file.parent_path() / "vendor-perms-stage";
+        fs::create_directories(stg, ec);
+        if (::mount("tmpfs", stg.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") ==
+            0) {
+          auto bind_ro_entry = [&](const fs::path &s, const fs::path &d) {
+            int efd = ::open(d.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+            if (efd >= 0) ::close(efd);
+            if (::mount(s.c_str(), d.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+              (void)::mount(nullptr, d.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+            }
+          };
+          auto write_and_bind_feature = [&](const char *xml_name, const char *feat_name) {
+            if (fs::exists(stg / xml_name, ec)) return;
+            fs::path host_xml = cfg->prop_file.parent_path() / xml_name;
+            {
+              std::ofstream xo(host_xml, std::ios::trunc | std::ios::binary);
+              xo << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                    "<permissions>\n"
+                    "    <feature name=\""
+                 << feat_name
+                 << "\" />\n"
+                    "</permissions>\n";
+            }
+            ::chmod(host_xml.c_str(), 0644);
+            bind_ro_entry(host_xml, stg / xml_name);
+          };
+          const auto &sp = cfg->sensor_plugins;
+          for (const auto &ent : fs::directory_iterator(vp_dir, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            std::string fn = ent.path().filename().string();
+            if (fn == "android.hardware.ethernet.xml") continue;
+            if (!sp.empty()) {
+              if (fn == "android.hardware.sensor.barometer.xml" && !sp.count("pressuresensor"))
+                continue;
+              if (fn == "android.hardware.sensor.ambient_temperature.xml" &&
+                  !sp.count("temperaturesensor"))
+                continue;
+              if (fn == "android.hardware.sensor.relative_humidity.xml" &&
+                  !sp.count("humiditysensor"))
+                continue;
+              if (fn == "android.hardware.sensor.gyroscope.xml" && !sp.count("gyroscopesensor"))
+                continue;
+              if (fn == "android.hardware.sensor.light.xml" && !sp.count("alssensor")) continue;
+              if (fn == "android.hardware.sensor.proximity.xml" && !sp.count("proximitysensor"))
+                continue;
+            }
+            bind_ro_entry(ent.path(), stg / fn);
+          }
+          if (cfg->enable_fingerprint_hal) {
+            write_and_bind_feature("android.hardware.fingerprint.xml",
+                                   "android.hardware.fingerprint");
+          }
+          if (sp.count("stepcountersensor")) {
+            write_and_bind_feature("android.hardware.sensor.stepcounter.xml",
+                                   "android.hardware.sensor.stepcounter");
+            write_and_bind_feature("android.hardware.sensor.stepdetector.xml",
+                                   "android.hardware.sensor.stepdetector");
+          }
+          if (sp.count("pressuresensor")) {
+            write_and_bind_feature("android.hardware.sensor.barometer.xml",
+                                   "android.hardware.sensor.barometer");
+          }
+          if (sp.count("temperaturesensor")) {
+            write_and_bind_feature("android.hardware.sensor.ambient_temperature.xml",
+                                   "android.hardware.sensor.ambient_temperature");
+          }
+          if (sp.count("humiditysensor")) {
+            write_and_bind_feature("android.hardware.sensor.relative_humidity.xml",
+                                   "android.hardware.sensor.relative_humidity");
+          }
+          if (::mount(stg.c_str(), vp_dir.c_str(), nullptr, MS_MOVE, nullptr) != 0) {
+            (void)::umount2(stg.c_str(), MNT_DETACH);
+          }
+        }
+      }
     }
     if (!cfg->ime_apk_host.empty() && fs::is_regular_file(cfg->ime_apk_host, ec)) {
       fs::path bridge_dst =
@@ -4199,8 +4274,8 @@ class ContainerSupervisor {
     auto cfg = std::make_unique<ContainerChildArgs>(ContainerChildArgs{
         slot_id, api, slot_root, mount_root, ddir, cdir, prop_file, no_ff_xml, nonav_apk_host,
         cutout_apk_host, guestd_host, sensors_hal_host, gnss_hal_host, vibrator_hal_host,
-        fingerprint_hal_host, enable_fp_hal, ime_apk_host, privapp_xml, bsock, wl_dir, ime_dir,
-        log_file, host_user, host_id, exec_pipe[1]});
+        fingerprint_hal_host, enable_fp_hal, slot->sensors.discovered_plugins(), ime_apk_host,
+        privapp_xml, bsock, wl_dir, ime_dir, log_file, host_user, host_id, exec_pipe[1]});
     std::vector<char> stack(2 * 1024 * 1024);
 
     // Full namespace isolation including CLONE_NEWNET so guest Android netd can never

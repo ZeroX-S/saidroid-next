@@ -14,11 +14,6 @@ int main() {
   assert(c33.host_ip == "10.203.33.1");
   assert(c33.guest_ip == "10.203.33.2");
 
-  auto c35 = config_for_slot("api35");
-  assert(c35.host_if == "ifb-sd35");
-  assert(c35.host_ip == "10.203.35.1");
-  assert(c35.guest_ip == "10.203.35.2");
-
   // Synthesize minimal DHCPDISCOVER packet
   uint8_t req[300]{};
   req[0] = 1;  // BOOTREQUEST

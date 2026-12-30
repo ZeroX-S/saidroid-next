@@ -41,7 +41,7 @@ final class InstallAot {
         int runtimeApi = runtime.optInt("api", 28);
         int effectiveApi = resolveEffectiveApiForPackage(pkg.packageName, runtimeApi);
         if (effectiveApi != 28) {
-            SdAppRegistry.emitProgress(progress, "container", "由 Android " + (effectiveApi == 35 ? "15" : "13") + " 容器托管运行",
+            SdAppRegistry.emitProgress(progress, "container", "由 Android 13 容器托管运行",
                     "无需 API 28 本地 AOT", 100, false, 0);
             return new JSONObject()
                     .put("status", "container-managed")
@@ -348,7 +348,7 @@ final class InstallAot {
             if (raw == null || raw.isEmpty()) return fallbackApi;
             JSONObject pol = new JSONObject(raw);
             int eff = pol.optInt("effective_global_api", fallbackApi);
-            return (eff == 28 || eff == 33 || eff == 35) ? eff : fallbackApi;
+            return (eff == 28 || eff == 33) ? eff : fallbackApi;
         } catch (Throwable ignored) {
             return fallbackApi;
         }

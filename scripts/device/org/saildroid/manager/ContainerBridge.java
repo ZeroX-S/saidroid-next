@@ -114,13 +114,12 @@ final class ContainerBridge {
     private ContainerBridge() {}
 
     static String slotIdForApi(int api) {
-        if (api == 35) return "api35";
         if (api == 33) return "api33";
         return "api28";
     }
 
     static JSONObject call(String slotId, JSONObject req) {
-        if (slotId == null || (!"api33".equals(slotId) && !"api35".equals(slotId))) {
+        if (!"api33".equals(slotId)) {
             return fallbackErr("非容器槽位");
         }
         try {
@@ -141,7 +140,7 @@ final class ContainerBridge {
     }
 
     static ContainerAppsSnapshot appsStatus(String slotId) {
-        if (slotId == null || (!"api33".equals(slotId) && !"api35".equals(slotId))) {
+        if (!"api33".equals(slotId)) {
             return ContainerAppsSnapshot.empty(slotId == null ? "api33" : slotId);
         }
         try {

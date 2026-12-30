@@ -435,8 +435,6 @@ struct ApiBuildMeta {
 
 inline ApiBuildMeta api_build_meta(int api) {
   switch (api) {
-    case 35:
-      return {35, "15", "AP3A.241105.007", "12470370", "2024-11-05", "1730764800"};
     case 33:
       return {33, "13", "TQ3A.230901.001", "10750268", "2023-09-01", "1693526400"};
     case 28:

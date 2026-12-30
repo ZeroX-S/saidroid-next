@@ -149,7 +149,7 @@ public final class CompatStatusProbe {
             }
         }
         String activeSlotId = ContainerBridge.slotIdForApi(effGlobalApi);
-        boolean containerPrimary = (effGlobalApi == 33 || effGlobalApi == 35);
+        boolean containerPrimary = (effGlobalApi == 33);
         String containerProbeSlot = containerPrimary ? activeSlotId : "api33";
 
         JSONObject containerStatus = null;
@@ -198,8 +198,7 @@ public final class CompatStatusProbe {
         // Section 1: Active Multi-API Runtime Engine & Container Supervisor
         // ---------------------------------------------------------------------
         List<StatusItem> engineItems = new ArrayList<StatusItem>();
-        String androidLabel = effGlobalApi == 35 ? "Android 15 原生容器"
-                : (effGlobalApi == 33 ? "Android 13 原生容器" : "Android 9 轻量引擎");
+        String androidLabel = effGlobalApi == 33 ? "Android 13 原生容器" : "Android 9 轻量引擎";
         StringBuilder slotSummary = new StringBuilder();
         slotSummary.append("策略: ").append("auto".equals(globalMode) ? "自动匹配" : "手动指定")
                 .append(" · 生效 ").append(androidLabel).append(" (API ").append(effGlobalApi).append(")");
@@ -540,9 +539,9 @@ public final class CompatStatusProbe {
                     : "动态内存 (自动)";
             String runSummary = containerRunning
                     ? ("standby_frozen".equals(prewarmState)
-                        ? ("Android " + (effGlobalApi == 35 ? "15" : "13") + " 常驻待命 (秒开)")
-                        : ("Android " + (effGlobalApi == 35 ? "15" : "13") + " 容器运行中"))
-                    : ("Android " + (effGlobalApi == 35 ? "15" : "13") + " 容器待命");
+                        ? "Android 13 常驻待命 (秒开)"
+                        : "Android 13 容器运行中")
+                    : "Android 13 容器待命";
             engineSummary = runSummary + " · 5:8 实时封面 · " + memModeLabel;
         } else {
             engineSummary = "Android 9 轻量引擎 · " + gpuSummary + " · " + codecSummary;

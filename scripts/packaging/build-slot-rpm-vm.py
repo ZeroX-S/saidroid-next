@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a version-isolated add-on RPM for a high-API container slot (api33 / api35).
+"""Build a version-isolated add-on RPM for the high-API container slot (api33).
 
 Enforces the exact same zero-runtime-script gate as build-runtime-rpm-vm.py:
 zero .py/.sh/.qml files in the packaged slot and native RPM `-p` ELF activation.
@@ -50,7 +50,7 @@ def inventory(root: Path) -> dict:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--root', type=Path, required=True, help='Staged slot directory containing slot.json & system.img/rootfs')
-    p.add_argument('--slot-id', choices=('api33', 'api35'), required=True)
+    p.add_argument('--slot-id', choices=('api33',), required=True)
     p.add_argument('--version', required=True)
     p.add_argument('--rpm-release', default='1')
     p.add_argument('--output', type=Path, required=True)
@@ -60,7 +60,7 @@ def main():
         raise ValueError('Output already exists')
     root = a.root.resolve()
     slot_meta = json.loads((root / 'slot.json').read_text(encoding='utf-8'))
-    expected_api = 33 if a.slot_id == 'api33' else 35
+    expected_api = 33
     assert slot_meta.get('schema') == 'saildroid-runtime-slot-v1'
     assert slot_meta.get('slot_id') == a.slot_id and slot_meta.get('api') == expected_api
     assert (root / 'system.img').is_file() or (root / 'rootfs').is_dir(), 'Slot missing system.img or rootfs'

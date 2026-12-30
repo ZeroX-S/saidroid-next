@@ -1,6 +1,6 @@
 #pragma once
 // Pure C++17 dynamic cgroup v2 + Android MemoryFactor governor for SailDroid
-// high-API container slots (API 33 / API 35). Zero scripts, zero hardcoding:
+// high-API container slot (API 33). Zero scripts, zero hardcoding:
 // - Adapts container memory.high / memory.max in real time to host RAM + zram swap
 //   headroom (reusing host-memory-policy.hpp) and active vs idle window state.
 // - Supports live manual override (`--memory-limit <MB|auto>`) and instant reclaim

@@ -897,7 +897,7 @@ class SetupManager {
     if (!fs::is_directory(sysd_dir)) return false;
     std::string unit =
         "[Unit]\n"
-        "Description=SailDroid Native Container Supervisor (API 33 / API 35)\n"
+        "Description=SailDroid Native Container Supervisor (API 33)\n"
         "After=local-fs.target saildroid-binder.service\n\n"
         "[Service]\n"
         "Type=simple\n"

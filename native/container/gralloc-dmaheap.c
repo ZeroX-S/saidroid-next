@@ -2,7 +2,7 @@
  * gralloc-dmaheap.c — Freestanding ARM64 Android Gralloc 0.3 HAL backed by
  * standard Linux /dev/dma_heap/system DMA-BUF allocations.
  *
- * Designed for SailDroid high-API AOSP container slots (API 33 / API 35):
+ * Designed for SailDroid high-API AOSP container slot (API 33):
  * - Zero libc/glibc/Bionic symbol dependencies (direct Linux aarch64 syscalls)
  *   so the exact same ~12 KB shared object loads cleanly under Android Bionic.
  * - Allocates real Linux DMA-BUF fds via DMA_HEAP_IOCTL_ALLOC so open-source

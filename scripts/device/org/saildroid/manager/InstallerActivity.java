@@ -619,7 +619,7 @@ public final class InstallerActivity extends Activity {
             setTextIfChanged(topTitleView, appName);
             setTextIfChanged(topSubtitleView,
                     subpagePermApi == 28 ? "API 28 权限代理与 Lipstick 通知"
-                            : ("Android " + (subpagePermApi == 35 ? "15" : "13") + " 容器权限与通知"));
+                            : "Android 13 容器权限与通知");
             setTextIfChanged(topActionChip, "刷新");
             topActionChip.setEnabled(!subpagePermLoading);
             topActionChip.setAlpha(subpagePermLoading ? 0.55f : 1.0f);
@@ -639,10 +639,9 @@ public final class InstallerActivity extends Activity {
             if (report == null) {
                 sub = "正在检测运行时引擎…";
             } else if (report.containerPrimary) {
-                String ver = report.activeEngineApi == 35 ? "15" : "13";
                 sub = report.containerRunning
-                        ? ("Android " + ver + " 原生容器 · 运行中")
-                        : ("Android " + ver + " 原生容器 · 待命");
+                        ? "Android 13 原生容器 · 运行中"
+                        : "Android 13 原生容器 · 待命";
             } else {
                 sub = "Android 9 轻量引擎 · 按需运行";
             }
@@ -930,12 +929,11 @@ public final class InstallerActivity extends Activity {
                 int tasks = cApps != null ? Math.max(cApps.activeTaskCount(), runningCount) : runningCount;
                 boolean standbyFrozen = "standby_frozen".equals(report.prewarmState);
                 activeVal = tasks > 0 ? (tasks + " 活跃") : (standbyFrozen ? "常驻待命" : "运行中");
-                activeCap = "Android " + (report.activeEngineApi == 35 ? "15" : "13")
-                        + (tasks == 0 && standbyFrozen ? " · 秒开" : " 容器");
+                activeCap = "Android 13" + (tasks == 0 && standbyFrozen ? " · 秒开" : " 容器");
                 activeColor = ManagerTheme.OK_FG;
             } else {
                 activeVal = report.bootAutostart ? "待预热" : "待命";
-                activeCap = "Android " + (report.activeEngineApi == 35 ? "15" : "13") + " 容器";
+                activeCap = "Android 13 容器";
                 activeColor = ManagerTheme.ON_SURFACE_VARIANT;
             }
         } else {
@@ -1165,7 +1163,7 @@ public final class InstallerActivity extends Activity {
 
         // 2. Engine tier chip
         String engineLabel = (snap != null && snap.pinnedApi ? "固定 " : "")
-                + (effApi == 35 ? "Android 15" : (effApi == 33 ? "Android 13" : "Android 9"));
+                + (effApi == 33 ? "Android 13" : "Android 9");
         ManagerTheme.addChip(this, chips, engineLabel,
                 (snap != null && snap.pinnedApi) ? ManagerTheme.INFO_BG : ManagerTheme.NEUTRAL_BG,
                 (snap != null && snap.pinnedApi) ? ManagerTheme.INFO_FG : ManagerTheme.NEUTRAL_FG);
@@ -1479,8 +1477,7 @@ public final class InstallerActivity extends Activity {
                 if (effApi != 28) {
                     String slotId = ContainerBridge.slotIdForApi(effApi);
                     JSONObject res = ContainerBridge.getAppLogs(slotId, pkg);
-                    report.append("=== Android ").append(effApi == 35 ? "15" : "13")
-                            .append(" 容器实时日志 (").append(pkg).append(") ===\n");
+                    report.append("=== Android 13 容器实时日志 (").append(pkg).append(") ===\n");
                     if (res.optBoolean("ok", false)) {
                         String pid = res.optString("pid", "");
                         if (!pid.isEmpty()) report.append("PID: ").append(pid).append('\n');
@@ -1832,10 +1829,6 @@ public final class InstallerActivity extends Activity {
             labels.add(recApi == 33 ? "Android 13 (推荐)" : "Android 13");
             apis.add(33);
         }
-        if (isSlotInstalled(pol, 35)) {
-            labels.add(recApi == 35 ? "Android 15 (推荐)" : "Android 15");
-            apis.add(35);
-        }
         labels.add(recApi == 28 ? "Android 9 (轻量 · 推荐)" : "Android 9 (轻量)");
         apis.add(28);
 
@@ -1882,8 +1875,6 @@ public final class InstallerActivity extends Activity {
                 final boolean installed = s.optBoolean("installed", false);
                 final boolean running = s.optBoolean("running", false);
                 final boolean isSelected = (sApi == effGlobal);
-                // Skip uninstalled experimental slots (e.g. API 35 when not installed) to keep UI crisp
-                if (sApi == 35 && !installed) continue;
 
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1893,8 +1884,7 @@ public final class InstallerActivity extends Activity {
                 LinearLayout infoCol = new LinearLayout(this);
                 infoCol.setOrientation(LinearLayout.VERTICAL);
                 String slotTitle = sApi == 33 ? "Android 13 · 原生容器 (API 33)"
-                        : (sApi == 35 ? "Android 15 · 原生容器 (API 35)"
-                        : "Android 9 · 轻量内置引擎 (API 28)");
+                        : "Android 9 · 轻量内置引擎 (API 28)";
                 infoCol.addView(ManagerTheme.label(this, slotTitle, 13.5f, ManagerTheme.ON_SURFACE, true));
                 String detailLine;
                 if (!eligible) detailLine = "不可用: " + s.optString("block_reason", "内核不满足条件");
@@ -2471,7 +2461,7 @@ public final class InstallerActivity extends Activity {
             stBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
             stBtn.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    forceStopApp(pkg, lbl, "api35".equals(cApps.slotId) ? 35 : 33);
+                    forceStopApp(pkg, lbl, 33);
                 }
             });
             row.addView(stBtn);
@@ -2923,7 +2913,7 @@ public final class InstallerActivity extends Activity {
         ContainerBridge.ContainerPermsResult res = subpageContainerPerms;
         if (res == null || !res.running) {
             LinearLayout card = ManagerTheme.card(this);
-            card.addView(ManagerTheme.label(this, "Android " + (subpagePermApi == 35 ? "15" : "13") + " 容器当前处于待命状态",
+            card.addView(ManagerTheme.label(this, "Android 13 容器当前处于待命状态",
                     15f, ManagerTheme.ON_SURFACE, true));
             TextView sub = ManagerTheme.label(this, "运行时权限由 Android 容器托管，启动容器后即可实时授予或撤回权限。",
                     12.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
@@ -3272,8 +3262,7 @@ public final class InstallerActivity extends Activity {
         boolean containerPrimary = rep != null && rep.containerPrimary;
         String sizeInfo = file.isFile() ? (" (" + ManagerTheme.formatBytes(file.length()) + ")") : "";
         String note = containerPrimary
-                ? "\n\n将校验安装包并注册到 Sailfish 桌面，启动时由 Android "
-                  + (rep.activeEngineApi == 35 ? "15" : "13") + " 原生容器直接运行。"
+                ? "\n\n将校验安装包并注册到 Sailfish 桌面，启动时由 Android 13 原生容器直接运行。"
                 : "\n\n将校验安装包签名并注册到 Sailfish 桌面。";
         activeDialog = new AlertDialog.Builder(this)
                 .setTitle("安装 Android 应用")

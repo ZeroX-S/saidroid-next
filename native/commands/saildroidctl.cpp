@@ -710,7 +710,7 @@ int cmd_api(const std::vector<std::string> &args) {
     std::string mode = (target == "auto") ? "auto" : "manual";
     int api = (target == "auto") ? policy::recommended_api(slots, true) : std::atoi(target.c_str());
     if (mode == "manual" && !policy::is_supported_api(api)) {
-      std::cerr << "Unsupported API level: " << target << " (expected auto|28|33|35)\n";
+      std::cerr << "Unsupported API level: " << target << " (expected auto|28|33)\n";
       return 2;
     }
     if (mode == "manual") {
@@ -879,8 +879,6 @@ int cmd_slot(const std::vector<std::string> &args) {
   }
   if (sub == "autostart") {
     std::string slot_id = "api33";
-    int eff = policy::resolve_global_api(pol, slots);
-    if (eff == 35) slot_id = "api35";
     std::string mode_arg;
     bool prewarm_now = false;
     for (size_t i = 1; i < args.size(); ++i) {

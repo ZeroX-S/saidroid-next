@@ -8,7 +8,7 @@ and static data/config assets) with zero Python/Shell/QML runtime scripts.
 from pathlib import Path
 import re
 
-SUPPORTED_APIS = (28, 33, 35)
+SUPPORTED_APIS = (28, 33)
 FORBIDDEN_SUFFIXES = ('.py', '.pyc', '.pyo', '.sh', '.bash', '.zsh', '.pl', '.rb', '.lua', '.qml')
 FORBIDDEN_REQUIRES = {'/usr/bin/python3', 'python3', 'python3-base', '/bin/sh', '/usr/bin/sh', '/bin/bash'}
 ELF_REQUIRED_PREFIXES = ('bin/', 'libexec/', 'compiler/bin/')

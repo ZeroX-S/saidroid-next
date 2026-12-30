@@ -44,14 +44,13 @@ struct SlotNetConfig {
   uint8_t prefix_len = 24;
 };
 
-inline SlotNetConfig config_for_slot(const std::string &slot_id) {
-  std::string oct = (slot_id == "api35") ? "35" : "33";
+inline SlotNetConfig config_for_slot(const std::string & /*slot_id*/) {
   return SlotNetConfig{
-      "ifb-sd" + oct,
+      "ifb-sd33",
       "eth0",
-      "10.203." + oct + ".1",
-      "10.203." + oct + ".2",
-      "10.203." + oct + ".0/24",
+      "10.203.33.1",
+      "10.203.33.2",
+      "10.203.33.0/24",
       24,
   };
 }
