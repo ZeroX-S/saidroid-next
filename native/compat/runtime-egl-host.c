@@ -553,6 +553,47 @@ static EGLBoolean mesa_tex_destroy(EGLDisplay d, EGLSurface surf) {
     free(m);
     return 1;
 }
+/* Mesa Wayland EGL configs only advertise EGL_WINDOW_BIT (no EGL_PBUFFER_BIT),
+ * so eglCreatePbufferSurface fails with EGL_BAD_MATCH. Android HWUI's
+ * EglManager unconditionally creates a 1x1 pbuffer and calls makeCurrent on it;
+ * emulate pbuffer surfaces on Mesa Wayland via EGL_KHR_surfaceless_context. */
+struct mesa_fake_pbuffer {
+    EGLDisplay dpy;
+    EGLConfig cfg;
+    EGLint w;
+    EGLint h;
+    struct mesa_fake_pbuffer *next;
+};
+static struct mesa_fake_pbuffer *mesa_fake_pbuffers;
+static pthread_mutex_t mesa_fake_pbuffer_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local EGLSurface g_sd_bound_read;
+
+static struct mesa_fake_pbuffer *find_mesa_fake_pbuffer(EGLSurface surf) {
+    if (!surf) return NULL;
+    pthread_mutex_lock(&mesa_fake_pbuffer_lock);
+    struct mesa_fake_pbuffer *fp = mesa_fake_pbuffers;
+    while (fp && (EGLSurface)fp != surf) fp = fp->next;
+    pthread_mutex_unlock(&mesa_fake_pbuffer_lock);
+    return fp;
+}
+static int take_mesa_fake_pbuffer(EGLSurface surf) {
+    if (!surf) return 0;
+    struct mesa_fake_pbuffer *fp = NULL;
+    pthread_mutex_lock(&mesa_fake_pbuffer_lock);
+    struct mesa_fake_pbuffer **at = &mesa_fake_pbuffers;
+    while (*at) {
+        if ((EGLSurface)(*at) == surf) {
+            fp = *at;
+            *at = fp->next;
+            break;
+        }
+        at = &(*at)->next;
+    }
+    pthread_mutex_unlock(&mesa_fake_pbuffer_lock);
+    if (!fp) return 0;
+    free(fp);
+    return 1;
+}
 struct texture_surface_node { EGLSurface surface; struct texture_surface_node *next; };
 static struct texture_surface_node *texture_surfaces;
 static pthread_mutex_t texture_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -773,7 +814,54 @@ EGLBoolean bionic_eglGetFrameTimestampsANDROID(
 
 EGLBoolean bionic_eglGetConfigAttrib(EGLDisplay d,EGLConfig c,EGLint attr,EGLint *value){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLConfig,EGLint,EGLint*),fn,"eglGetConfigAttrib");return fn?fn(d,c,attr,value):unsupported(0x3001);}
 EGLBoolean bionic_eglGetConfigs(EGLDisplay d,EGLConfig *configs,EGLint size,EGLint *count){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLConfig*,EGLint,EGLint*),fn,"eglGetConfigs");return fn?fn(d,configs,size,count):unsupported(0x3001);}
-EGLBoolean bionic_eglChooseConfig(EGLDisplay d,const EGLint *attrs,EGLConfig *configs,EGLint size,EGLint *count){CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,const EGLint*,EGLConfig*,EGLint,EGLint*),fn,"eglChooseConfig");return fn?fn(d,attrs,configs,size,count):unsupported(0x3001);}
+EGLBoolean bionic_eglChooseConfig(EGLDisplay d,const EGLint *attrs,EGLConfig *configs,EGLint size,EGLint *count){
+    CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,const EGLint*,EGLConfig*,EGLint,EGLint*),fn,"eglChooseConfig");
+    if(!fn)return unsupported(0x3001);
+    EGLBoolean res=fn(d,attrs,configs,size,count);
+    if(res&&count&&*count==0&&!has_hybris_egl()&&attrs){
+        EGLint patched[129];
+        int i=0,modified=0;
+        while(i<126&&attrs[i]!=0x3038 /* EGL_NONE */){
+            EGLint k=attrs[i],v=attrs[i+1];
+            if(k==0x3033 /* EGL_SURFACE_TYPE */&&(v&1 /* EGL_PBUFFER_BIT */)){
+                v&=~1;
+                if(!v)v=4 /* EGL_WINDOW_BIT */;
+                modified=1;
+            }
+            patched[i]=k;patched[i+1]=v;i+=2;
+        }
+        if(modified&&attrs[i]==0x3038){
+            patched[i]=0x3038;
+            res=fn(d,patched,configs,size,count);
+        }
+    }
+    return res;
+}
+EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay d,EGLConfig c,const EGLint *attrs){
+    CACHED_ENTRY(EGLSurface(*)(EGLDisplay,EGLConfig,const EGLint*),fn,"eglCreatePbufferSurface");
+    if(!fn){unsupported(0x3001);return NULL;}
+    EGLSurface pb=fn(d,c,attrs);
+    if(pb||has_hybris_egl())return pb;
+    /* Clear host EGL_BAD_MATCH before falling back to surfaceless emulation. */
+    CACHED_ENTRY(EGLint(*)(void),get_err,"eglGetError");
+    if(get_err)(void)get_err();
+    EGLint w=1,h=1;
+    if(attrs){
+        for(int i=0;i<126&&attrs[i]!=0x3038;i+=2){
+            if(attrs[i]==0x3057 /* EGL_WIDTH */&&attrs[i+1]>0)w=attrs[i+1];
+            else if(attrs[i]==0x3056 /* EGL_HEIGHT */&&attrs[i+1]>0)h=attrs[i+1];
+        }
+    }
+    struct mesa_fake_pbuffer *fp=calloc(1,sizeof(*fp));
+    if(!fp){unsupported(0x3003);return NULL;}
+    fp->dpy=d;fp->cfg=c;fp->w=w;fp->h=h;
+    pthread_mutex_lock(&mesa_fake_pbuffer_lock);
+    fp->next=mesa_fake_pbuffers;
+    mesa_fake_pbuffers=fp;
+    pthread_mutex_unlock(&mesa_fake_pbuffer_lock);
+    fprintf(stderr,"SDEGL=mesa_surfaceless_pbuffer|surface=%p|size=%dx%d\n",(void*)fp,w,h);
+    return (EGLSurface)fp;
+}
 struct display_state {EGLDisplay display;int refs;EGLint major;EGLint minor;struct display_state *next;};
 static pthread_mutex_t displays_lock=PTHREAD_MUTEX_INITIALIZER;
 static struct display_state *displays;
@@ -853,6 +941,7 @@ EGLBoolean bionic_eglTerminate(EGLDisplay d){
         pthread_mutex_unlock(&displays_lock);
         g_sd_bound_ctx=NULL;
         g_sd_bound_draw=NULL;
+        g_sd_bound_read=NULL;
         g_sd_ctx_tracked=0;
         g_sd_rot_fbo=0;
     }
@@ -873,6 +962,25 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay d,EGLSurface draw,EGLSurface read,EG
     }
     if(!has_hybris_egl()&&g_sd_bound_ctx!=NULL&&g_sd_bound_draw!=NULL&&g_sd_bound_draw!=draw){
         mesa_drain_before_surface_change();
+    }
+    struct mesa_fake_pbuffer *fpd = find_mesa_fake_pbuffer(draw);
+    struct mesa_fake_pbuffer *fpr = (read == draw) ? fpd : find_mesa_fake_pbuffer(read);
+    if (fpd || fpr) {
+        EGLSurface real_draw = fpd ? NULL : draw;
+        EGLSurface real_read = fpr ? NULL : read;
+        CACHED_ENTRY(EGLBoolean(*)(EGLDisplay,EGLSurface,EGLSurface,EGLContext),fn,"eglMakeCurrent");
+        if(!fn)return unsupported(0x3001);
+        wm_rdlock();
+        EGLBoolean result=fn(d,real_draw,real_read,ctx);
+        wm_rdunlock();
+        if(result){
+            g_sd_bound_ctx=ctx;
+            g_sd_bound_draw=ctx?draw:NULL;
+            g_sd_bound_read=ctx?read:NULL;
+            g_sd_ctx_tracked=1;
+            g_sd_rot_fbo=0;
+        }
+        return result;
     }
     struct mesa_tex_surface *md = find_mesa_tex(draw);
     struct mesa_tex_surface *mr = (read == draw) ? md : find_mesa_tex(read);
@@ -922,6 +1030,7 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay d,EGLSurface draw,EGLSurface read,EG
     if(result){
         g_sd_bound_ctx=ctx;
         g_sd_bound_draw=ctx?draw:NULL;
+        g_sd_bound_read=ctx?read:NULL;
         g_sd_ctx_tracked=1;
         if(ctx&&draw)rot_sync_current_surface(draw,ctx);
         else g_sd_rot_fbo=0;
@@ -932,6 +1041,10 @@ EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw){
     CACHED_ENTRY(EGLSurface(*)(EGLint),fn,"eglGetCurrentSurface");
     if(!fn){unsupported(0x3001);return NULL;}
     EGLSurface cur=fn(readdraw);
+    if(!cur&&!has_hybris_egl()&&g_sd_bound_ctx){
+        if(readdraw==0x3059 /* EGL_DRAW */&&find_mesa_fake_pbuffer(g_sd_bound_draw))return g_sd_bound_draw;
+        if(readdraw==0x305a /* EGL_READ */&&find_mesa_fake_pbuffer(g_sd_bound_read))return g_sd_bound_read;
+    }
     if(!cur||has_hybris_egl())return cur;
     EGLSurface wrapped=find_mesa_tex_by_pbuf(cur);
     return wrapped?wrapped:cur;
@@ -957,7 +1070,7 @@ EGLBoolean bionic_eglReleaseThread(void){
         mesa_drain_before_surface_change();
     }
     EGLBoolean result=fn();
-    if(result){g_sd_bound_ctx=NULL;g_sd_bound_draw=NULL;g_sd_ctx_tracked=1;g_sd_rot_fbo=0;}
+    if(result){g_sd_bound_ctx=NULL;g_sd_bound_draw=NULL;g_sd_bound_read=NULL;g_sd_ctx_tracked=1;g_sd_rot_fbo=0;}
     return result;
 }
 /* Android's EGLImpl asks for display initialization references. Expose the
@@ -2498,6 +2611,21 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
         *value = 0;
         return unsupported(0x3004 /* EGL_BAD_ATTRIBUTE */);
     }
+    struct mesa_fake_pbuffer *fp = find_mesa_fake_pbuffer(surface);
+    if (fp) {
+        if (!value) return unsupported(0x300c);
+        if (attribute == 0x3057 /* EGL_WIDTH */) { *value = fp->w; return 1; }
+        if (attribute == 0x3056 /* EGL_HEIGHT */) { *value = fp->h; return 1; }
+        if (attribute == EGL_BUFFER_AGE_EXT) { *value = 0; return 1; }
+        if (attribute == 0x3086 /* EGL_RENDER_BUFFER */) { *value = 0x3084 /* EGL_BACK_BUFFER */; return 1; }
+        if (attribute == 0x3093 /* EGL_SWAP_BEHAVIOR */) { *value = 0x3095 /* EGL_BUFFER_DESTROYED */; return 1; }
+        if (attribute == 0x3028 /* EGL_CONFIG_ID */ && fp->cfg) {
+            CACHED_ENTRY(EGLBoolean(*)(EGLDisplay, EGLConfig, EGLint, EGLint *), get_cfg, "eglGetConfigAttrib");
+            if (get_cfg && get_cfg(display, fp->cfg, 0x3028, value)) return 1;
+        }
+        *value = 0;
+        return 1;
+    }
     struct mesa_tex_surface *m = find_mesa_tex(surface);
     if (m) {
         if (!value) return unsupported(0x300c);
@@ -2592,6 +2720,7 @@ EGLBoolean bionic_eglSurfaceAttrib(EGLDisplay display, EGLSurface surface, EGLin
         if (value == 0) return 1;
         return unsupported(0x3004 /* EGL_BAD_ATTRIBUTE */);
     }
+    if (find_mesa_fake_pbuffer(surface)) return 1;
     struct mesa_tex_surface *m = find_mesa_tex(surface);
     if (m) {
         if (attribute == 0x3093 /* EGL_SWAP_BEHAVIOR */) {
@@ -2622,6 +2751,11 @@ EGLBoolean sd_egl_host_destroy_surface(EGLDisplay display,EGLSurface surface){
     return result;
 }
 EGLBoolean bionic_eglDestroySurface(EGLDisplay display,EGLSurface surface){
+    if(take_mesa_fake_pbuffer(surface)){
+        if(g_sd_bound_draw==surface)g_sd_bound_draw=NULL;
+        if(g_sd_bound_read==surface)g_sd_bound_read=NULL;
+        return 1;
+    }
     if(find_mesa_tex(surface)){
         return mesa_tex_destroy(display,surface);
     }
@@ -2785,6 +2919,7 @@ EGL_FORWARD(EGLBoolean,eglWaitSyncKHR,(EGLDisplay d,EGLSync sync,EGLint flags),(
 EGL_FORWARD(EGLBoolean,eglDestroyImageKHR,(EGLDisplay d,EGLImage image),(d,image),0)
 EGL_FORWARD(EGLint,eglDupNativeFenceFDANDROID,(EGLDisplay d,EGLSync sync),(d,sync),-1)
 EGLBoolean bionic_eglSetDamageRegionKHR(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count){
+    if(find_mesa_fake_pbuffer(surface))return 1;
     if(find_mesa_tex(surface))return 1;
     if(g_sd_rot_fbo!=0&&surface==g_sd_bound_draw)return 1;
     if(is_texture_surface(surface)){
@@ -2858,6 +2993,7 @@ static EGLBoolean hwui_swapped(EGLSurface surface,EGLBoolean result) {
     return result;
 }
 EGLBoolean bionic_eglSwapBuffers(EGLDisplay d,EGLSurface surface) {
+    if(find_mesa_fake_pbuffer(surface))return 1;
     struct mesa_tex_surface *m = find_mesa_tex(surface);
     if(m)return mesa_tex_swap(d,m);
     if(is_texture_surface(surface)){
@@ -2877,6 +3013,7 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay d,EGLSurface surface) {
     return res;
 }
 EGLBoolean bionic_eglSwapBuffersWithDamageKHR(EGLDisplay d,EGLSurface surface,const EGLint *rects,EGLint count) {
+    if(find_mesa_fake_pbuffer(surface))return 1;
     struct mesa_tex_surface *m = find_mesa_tex(surface);
     if(m)return mesa_tex_swap(d,m);
     if(is_texture_surface(surface)){
@@ -3365,6 +3502,7 @@ OVERRIDE(eglClientWaitSync)
 OVERRIDE(eglClientWaitSyncKHR)
 OVERRIDE(eglCreateImage)
 OVERRIDE(eglCreateImageKHR)
+OVERRIDE(eglCreatePbufferSurface)
 OVERRIDE(eglCreatePlatformWindowSurface)
 OVERRIDE(eglCreateSync)
 OVERRIDE(eglCreateSyncKHR)
