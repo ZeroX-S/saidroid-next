@@ -124,6 +124,7 @@ class DynamicCurl {
   static constexpr int kOptWritedata = 10001;
   static constexpr int kOptUrl = 10002;
   static constexpr int kOptProxy = 10004;
+  static constexpr int kOptRange = 10007;
   static constexpr int kOptUserAgent = 10018;
   static constexpr int kOptHttpHeader = 10023;
   static constexpr int kOptLowSpeedLimit = 19;
@@ -176,7 +177,9 @@ class DynamicCurl {
   bool stream_get(const std::string &url, const std::string &proxy,
                   const std::vector<std::string> &headers, const std::atomic<bool> *cancel,
                   const std::function<bool(const uint8_t *, size_t)> &on_chunk,
-                  std::string &err_out, long *http_code_out = nullptr) const {
+                  std::string &err_out, long *http_code_out = nullptr,
+                  uint64_t range_start = 0, bool *aborted_by_sink_out = nullptr) const {
+    if (aborted_by_sink_out) *aborted_by_sink_out = false;
     if (!ok_) {
       err_out = "libcurl unavailable: " + err_;
       return false;
@@ -188,10 +191,15 @@ class DynamicCurl {
     }
 
     struct SinkCtx {
+      const DynamicCurl *self;
+      void *curl_handle;
+      uint64_t range_start;
       const std::atomic<bool> *cancel;
       const std::function<bool(const uint8_t *, size_t)> *cb;
+      bool checked_range_status = false;
+      bool range_rejected = false;
       bool aborted_by_cb = false;
-    } ctx{cancel, &on_chunk, false};
+    } ctx{this, curl, range_start, cancel, &on_chunk, false, false, false};
 
     WriteCb wcb = [](char *ptr, size_t size, size_t nmemb, void *ud) -> size_t {
       auto *c = static_cast<SinkCtx *>(ud);
@@ -200,6 +208,18 @@ class DynamicCurl {
       if (c->cancel && c->cancel->load()) {
         c->aborted_by_cb = true;
         return 0;
+      }
+      if (c->range_start > 0 && !c->checked_range_status) {
+        c->checked_range_status = true;
+        long rcode = 0;
+        if (c->self->easy_getinfo_) {
+          c->self->easy_getinfo_(c->curl_handle, kInfoResponseCode, &rcode);
+        }
+        if (rcode != 206) {
+          c->range_rejected = true;
+          c->aborted_by_cb = true;
+          return 0;
+        }
       }
       if (!(*c->cb)(reinterpret_cast<const uint8_t *>(ptr), total)) {
         c->aborted_by_cb = true;
@@ -219,6 +239,11 @@ class DynamicCurl {
     easy_setopt_(curl, kOptFailOnError, 1L);
     easy_setopt_(curl, kOptUserAgent, "SailDroid-SlotInstaller/1.0 (SailfishOS; aarch64)");
     easy_setopt_(curl, kOptNoProxy, "127.0.0.1,localhost");
+    std::string range_spec;
+    if (range_start > 0) {
+      range_spec = std::to_string(range_start) + "-";
+      easy_setopt_(curl, kOptRange, range_spec.c_str());
+    }
     if (!proxy.empty()) {
       easy_setopt_(curl, kOptProxy, proxy.c_str());
     }
@@ -237,12 +262,15 @@ class DynamicCurl {
     long code = 0;
     if (easy_getinfo_) easy_getinfo_(curl, kInfoResponseCode, &code);
     if (http_code_out) *http_code_out = code;
+    if (aborted_by_sink_out) *aborted_by_sink_out = ctx.aborted_by_cb;
     if (hlist && slist_free_all_) slist_free_all_(hlist);
     easy_cleanup_(curl);
 
     if (rc != 0) {
       if (cancel && cancel->load()) {
         err_out = "已取消下载";
+      } else if (ctx.range_rejected) {
+        err_out = "远端服务器不支持断点续传 (HTTP " + std::to_string(code) + ")";
       } else if (ctx.aborted_by_cb) {
         if (err_out.empty()) err_out = "流式解压或写入中止";
       } else {
@@ -1104,28 +1132,46 @@ class SlotInstallManager {
         const auto &part = mf.parts[pi];
         Sha256Hasher hasher;
         std::string part_err;
-        bool ok = DynamicCurl::instance().stream_get(
-            part.url, proxy, {}, &cancel_flag_,
-            [&](const uint8_t *chunk, size_t len) -> bool {
-              hasher.update(chunk, len);
-              if (!extractor.feed_gzip_bytes(chunk, len, part_err)) {
-                return false;
-              }
-              uint64_t cur = downloaded_bytes_.fetch_add(len, std::memory_order_relaxed) + len;
-              win_bytes += len;
-              auto now = std::chrono::steady_clock::now();
-              auto dt_ms =
-                  std::chrono::duration_cast<std::chrono::milliseconds>(now - t_win).count();
-              if (dt_ms >= 400) {
-                uint64_t bps = (win_bytes * 1000ULL) / static_cast<uint64_t>(dt_ms);
-                speed_bps_.store(bps, std::memory_order_relaxed);
-                win_bytes = 0;
-                t_win = now;
-              }
-              (void)cur;
-              return true;
-            },
-            part_err);
+        uint64_t part_got = 0;
+        constexpr int kMaxPartAttempts = 6;
+        bool ok = false;
+        for (int attempt = 0; attempt < kMaxPartAttempts; ++attempt) {
+          part_err.clear();
+          bool aborted_by_sink = false;
+          ok = DynamicCurl::instance().stream_get(
+              part.url, proxy, {}, &cancel_flag_,
+              [&](const uint8_t *chunk, size_t len) -> bool {
+                hasher.update(chunk, len);
+                if (!extractor.feed_gzip_bytes(chunk, len, part_err)) {
+                  return false;
+                }
+                part_got += len;
+                uint64_t cur = downloaded_bytes_.fetch_add(len, std::memory_order_relaxed) + len;
+                win_bytes += len;
+                auto now = std::chrono::steady_clock::now();
+                auto dt_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - t_win).count();
+                if (dt_ms >= 400) {
+                  uint64_t bps = (win_bytes * 1000ULL) / static_cast<uint64_t>(dt_ms);
+                  speed_bps_.store(bps, std::memory_order_relaxed);
+                  win_bytes = 0;
+                  t_win = now;
+                }
+                (void)cur;
+                return true;
+              },
+              part_err, /*http_code_out=*/nullptr, /*range_start=*/part_got, &aborted_by_sink);
+          if (ok && part_got >= part.size) break;
+          if (cancel_flag_.load() || aborted_by_sink) {
+            ok = false;
+            break;
+          }
+          if (ok && part_got < part.size) {
+            ok = false;
+            part_err = "分片流提前结束 (" + std::to_string(part_got) + "/" +
+                       std::to_string(part.size) + " bytes)";
+          }
+        }
         if (!ok) {
           fail_worker(staging_dir, part_err, cancel_flag_.load());
           return;

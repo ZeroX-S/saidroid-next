@@ -1869,6 +1869,23 @@ int container_child_entry(void *arg) {
           "</manifest>\n");
       log_msg("Staged real SFOS IBiometricsFingerprint@2.1 HAL + VINTF");
     }
+    // Helper: identify pure org.lineageos.* feature declaration XMLs without ever touching
+    // privapp-permissions / privapp_whitelist / shared <library> / hiddenapi allowlist files.
+    auto is_pure_lineage_feature_xml = [](const fs::path &p) -> bool {
+      std::string fn = p.filename().string();
+      if (fn.rfind("org.lineageos.", 0) != 0) return false;
+      if (fn.size() <= 4 || fn.substr(fn.size() - 4) != ".xml") return false;
+      std::ifstream in(p, std::ios::binary);
+      if (!in) return false;
+      std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (content.find("<privapp-permissions") != std::string::npos ||
+          content.find("<library") != std::string::npos ||
+          content.find("<hiddenapi-") != std::string::npos) {
+        return false;
+      }
+      return content.find("<feature") != std::string::npos;
+    };
+
     // Dynamically align /vendor/etc/permissions hardware feature XMLs 1-to-1 with actual
     // SFOS hardware capabilities (sensorfwd plugins + fingerprintd), eliminating phantom
     // barometer/temperature/humidity/ethernet features and exposing real stepcounter/stepdetector.
@@ -1906,7 +1923,7 @@ int container_child_entry(void *arg) {
             if (!ent.is_regular_file(ec)) continue;
             std::string fn = ent.path().filename().string();
             if (fn == "android.hardware.ethernet.xml" ||
-                fn.find("lineage") != std::string::npos) {
+                is_pure_lineage_feature_xml(ent.path())) {
               continue;
             }
             if (!sp.empty()) {
@@ -1954,23 +1971,22 @@ int container_child_entry(void *arg) {
         }
       }
     }
-    // Strip remnant org.lineageos.* feature XMLs from system/product/system_ext permission dirs
-    // so `pm list features` presents a clean AOSP device surface to anti-fraud SDKs.
+    // Strip remnant pure org.lineageos.* feature XMLs from system/product/system_ext permission
+    // dirs while keeping all privapp_whitelist / privapp-permissions / library XMLs intact.
     {
       int idx = 0;
       for (const char *rel_p : {"system/etc/permissions", "system/product/etc/permissions",
                                 "system/system_ext/etc/permissions"}) {
         fs::path pdir = rootfs / rel_p;
         if (!fs::is_directory(pdir, ec)) continue;
-        bool has_lineage = false;
+        bool has_lineage_feat = false;
         for (const auto &ent : fs::directory_iterator(pdir, ec)) {
-          std::string fn = ent.path().filename().string();
-          if (fn.find("lineage") != std::string::npos) {
-            has_lineage = true;
+          if (ent.is_regular_file(ec) && is_pure_lineage_feature_xml(ent.path())) {
+            has_lineage_feat = true;
             break;
           }
         }
-        if (!has_lineage) continue;
+        if (!has_lineage_feat) continue;
         fs::path stg = cfg->prop_file.parent_path() / ("sys-perms-stage-" + std::to_string(idx++));
         fs::create_directories(stg, ec);
         if (::mount("tmpfs", stg.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") !=
@@ -1979,8 +1995,8 @@ int container_child_entry(void *arg) {
         }
         for (const auto &ent : fs::directory_iterator(pdir, ec)) {
           if (!ent.is_regular_file(ec)) continue;
+          if (is_pure_lineage_feature_xml(ent.path())) continue;
           std::string fn = ent.path().filename().string();
-          if (fn.find("lineage") != std::string::npos) continue;
           fs::path dst = stg / fn;
           int efd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
           if (efd >= 0) ::close(efd);

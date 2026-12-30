@@ -155,6 +155,21 @@ int main() {
                           {"sha256", std::string(64, '0')}}})}}
           .dump();
 
+  std::string flaky_manifest =
+      Json{{"schema", kSlotReleaseSchema},
+           {"slot_id", "api33"},
+           {"api", 33},
+           {"version", "13.3-4-saildroid-custom"},
+           {"release_tag", "v0.4.4-test"},
+           {"unpacked_size_bytes", 35ULL << 20},
+           {"parts",
+            Json::array({{{"name", "flaky-slot-api33.tar.gz"},
+                          {"url", base_url + "/flaky-slot-api33.tar.gz"},
+                          {"size", valid_gz.size()},
+                          {"sha256", gz_sha}}})}}
+          .dump();
+
+  std::atomic<int> flaky_hits{0};
   std::atomic<bool> srv_stop{false};
   std::thread srv([&]() {
     while (!srv_stop.load()) {
@@ -172,6 +187,10 @@ int main() {
           body_str = good_manifest;
           ptr = reinterpret_cast<const uint8_t *>(body_str.data());
           blen = body_str.size();
+        } else if (r.find("GET /flaky-manifest.json") == 0) {
+          body_str = flaky_manifest;
+          ptr = reinterpret_cast<const uint8_t *>(body_str.data());
+          blen = body_str.size();
         } else if (r.find("GET /bad-manifest.json") == 0) {
           body_str = bad_manifest;
           ptr = reinterpret_cast<const uint8_t *>(body_str.data());
@@ -180,6 +199,44 @@ int main() {
           ctype = "application/gzip";
           ptr = valid_gz.data();
           blen = valid_gz.size();
+        } else if (r.find("GET /flaky-slot-api33.tar.gz") == 0) {
+          int hit = flaky_hits.fetch_add(1);
+          auto rpos = r.find("Range: bytes=");
+          if (hit == 0 && rpos == std::string::npos) {
+            // Simulate mid-stream CDN TCP reset at 50%
+            size_t cut = valid_gz.size() / 2;
+            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: " +
+                              std::to_string(valid_gz.size()) + "\r\nConnection: close\r\n\r\n";
+            (void)::send(cfd, hdr.data(), hdr.size(), 0);
+            size_t sent = 0;
+            while (sent < cut) {
+              ssize_t wn = ::send(cfd, valid_gz.data() + sent, cut - sent, 0);
+              if (wn <= 0) break;
+              sent += static_cast<size_t>(wn);
+            }
+            ::close(cfd);
+            continue;
+          } else if (rpos != std::string::npos) {
+            size_t start_off = static_cast<size_t>(
+                std::strtoull(r.c_str() + rpos + std::strlen("Range: bytes="), nullptr, 10));
+            if (start_off < valid_gz.size()) {
+              size_t rem = valid_gz.size() - start_off;
+              std::string hdr =
+                  "HTTP/1.1 206 Partial Content\r\nContent-Type: application/gzip\r\nContent-Range: bytes " +
+                  std::to_string(start_off) + "-" + std::to_string(valid_gz.size() - 1) + "/" +
+                  std::to_string(valid_gz.size()) + "\r\nContent-Length: " + std::to_string(rem) +
+                  "\r\nConnection: close\r\n\r\n";
+              (void)::send(cfd, hdr.data(), hdr.size(), 0);
+              size_t sent = 0;
+              while (sent < rem) {
+                ssize_t wn = ::send(cfd, valid_gz.data() + start_off + sent, rem - sent, 0);
+                if (wn <= 0) break;
+                sent += static_cast<size_t>(wn);
+              }
+              ::close(cfd);
+              continue;
+            }
+          }
         }
         if (ptr) {
           std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
@@ -232,13 +289,14 @@ int main() {
     assert(!fs::exists(home_rt / "api33"));
   }
 
-  // 5. Valid manifest + archive must stream-extract, verify SHA-256, and atomically activate
+  // 5. Valid manifest + flaky HTTP stream (mid-stream drop -> HTTP 206 Range resume) must
+  // stream-extract seamlessly, verify SHA-256, and atomically activate
   {
     SlotInstallManager mgr;
     std::mutex done_mu;
     std::condition_variable done_cv;
     bool activated = false;
-    mgr.start_install("api33", "", "", base_url + "/good-manifest.json", home_rt, nullptr,
+    mgr.start_install("api33", "", "", base_url + "/flaky-manifest.json", home_rt, nullptr,
                       [&](const std::string &sid) {
                         std::lock_guard<std::mutex> lk(done_mu);
                         if (sid == "api33") activated = true;
@@ -249,6 +307,7 @@ int main() {
       std::unique_lock<std::mutex> lk(done_mu);
       assert(done_cv.wait_for(lk, std::chrono::seconds(10), [&]() { return activated; }));
     }
+    assert(flaky_hits.load() >= 2);
     auto st = mgr.status();
     assert(st["state"] == "completed");
     assert(st["percent"] == 100);
