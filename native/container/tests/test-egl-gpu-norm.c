@@ -92,8 +92,18 @@ typedef struct {
   int disconnect_saw_angle_lock;
   int last_disconnect_api;
   int other_perform_calls;
+  int queues_to_composer;
   sd_anw_perform_interceptor_fn interceptor;
 } MockAnw;
+
+static int mock_anw_query(const void *w, int what, int *value) {
+  const MockAnw *m = (const MockAnw *)w;
+  if (what == SD_NATIVE_WINDOW_QUEUES_TO_WINDOW_COMPOSER) {
+    *value = m->queues_to_composer;
+    return 0;
+  }
+  return -22;
+}
 
 static int mock_anw_set_interceptor(void *w, sd_anw_perform_interceptor_fn ic, void *d) {
   (void)d;
@@ -196,11 +206,11 @@ int main(void) {
     g_anw_acquire = mock_anw_acquire;
     g_anw_release = mock_anw_release;
 
-    MockAnw bad_win = {0x12345678U, 1, 0, 0, 0, 0, 0, NULL};
+    MockAnw bad_win = {0x12345678U, 1, 0, 0, 0, 0, 0, 1, NULL};
     sd_maybe_attach_anw_interceptor(&bad_win);
     assert(bad_win.interceptor == NULL);
 
-    MockAnw win = {SD_ANW_MAGIC, 1, 0, 0, 0, 0, 0, NULL};
+    MockAnw win = {SD_ANW_MAGIC, 1, 0, 0, 0, 0, 0, 1, NULL};
     sd_maybe_attach_anw_interceptor(&win);
     assert(win.interceptor == &sd_anw_perform_interceptor);
 
@@ -233,6 +243,31 @@ int main(void) {
     assert(win.refcount == 0);
   }
 
-  printf("CONTAINER_EGL_GPU_NORM=PASS|adreno=ok|mali=ok|passthrough=ok|caller_filter=ok|msaa_remap=ok|anw_defer_disconnect=ok\n");
+  /* Case 7: In-process BufferQueue (SurfaceTexture, queues_to_composer == 0) tracking for
+   * non-blocking MAILBOX swapInterval=0, leaving SurfaceFlinger windows (qtc == 1) untouched */
+  {
+    g_test_anw_query_fn = mock_anw_query;
+    sd_clear_all_inproc_surfaces();
+
+    MockAnw sf_win = {SD_ANW_MAGIC, 1, 0, 0, 0, 0, 0, 1, NULL};
+    MockAnw st_win = {SD_ANW_MAGIC, 1, 0, 0, 0, 0, 0, 0, NULL};
+    void *sf_surf = (void *)(uintptr_t)0x1001;
+    void *st_surf = (void *)(uintptr_t)0x1002;
+    void *st_surf2 = (void *)(uintptr_t)0x1003;
+
+    sd_track_inproc_surface_if_needed(sf_surf, &sf_win);
+    assert(sd_consume_inproc_surface(sf_surf) == 0);
+
+    sd_track_inproc_surface_if_needed(st_surf, &st_win);
+    assert(sd_consume_inproc_surface(st_surf) == 1);
+    /* Consumed once on first eglMakeCurrent so subsequent explicit app calls are respected */
+    assert(sd_consume_inproc_surface(st_surf) == 0);
+
+    sd_track_inproc_surface_if_needed(st_surf2, &st_win);
+    sd_clear_all_inproc_surfaces();
+    assert(sd_consume_inproc_surface(st_surf2) == 0);
+  }
+
+  printf("CONTAINER_EGL_GPU_NORM=PASS|adreno=ok|mali=ok|passthrough=ok|caller_filter=ok|msaa_remap=ok|anw_defer_disconnect=ok|inproc_async_swap=ok\n");
   return 0;
 }

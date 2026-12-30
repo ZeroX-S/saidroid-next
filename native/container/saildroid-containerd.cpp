@@ -995,9 +995,16 @@ fs::path generate_slot_props(const std::string &slot_id, int api, const HostUser
       << (has_mesa_drm ? "minigbm_gbm_mesa" : (has_wlegl_zc ? "dmaheap" : "default")) << "\n"
       << "ro.hardware.egl=" << (has_mesa_drm ? "mesa" : (has_egl_norm ? "gpu" : "angle")) << "\n";
   if (has_kgsl_hw) {
-    out << "ro.hardware.vulkan=freedreno\n"
-        << "ro.hwui.use_vulkan=true\n"
-        << "debug.renderengine.backend=skiaglthreaded\n"
+    out << "ro.hardware.vulkan=freedreno\n";
+    // Android 13 (API 33) libhwui SkiaVulkanPipeline has an upstream heap-corruption crash in
+    // `ShaderCache::onVkFrameFlushed -> GrVkResourceProvider::storePipelineCacheData -> BlobCache`
+    // on large Turnip pipeline caches (triggering signal-handler infinite loops in short-video
+    // apps); enable SkiaVulkan only on API 34+ while `libEGL_gpu.so` prevents ANGLE GlobalMutex
+    // deadlocks on API 33 SkiaOpenGLPipeline.
+    if (api >= 34) {
+      out << "ro.hwui.use_vulkan=true\n";
+    }
+    out << "debug.renderengine.backend=skiaglthreaded\n"
         << "ro.surface_flinger.use_color_management=false\n"
         << "ro.saildroid.gpu_backend=" << (has_wlegl_zc ? "kgsl-turnip-wlegl" : "kgsl-turnip")
         << "\n";
