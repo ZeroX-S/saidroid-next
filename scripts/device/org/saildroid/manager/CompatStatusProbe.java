@@ -376,7 +376,7 @@ public final class CompatStatusProbe {
         // Section 3: Audio / Video Codecs & Multimedia
         // ---------------------------------------------------------------------
         List<StatusItem> mediaItems = new ArrayList<StatusItem>();
-        CodecInventory codecs = probeCodecs(root);
+        CodecInventory codecs = probeCodecs(root, containerPrimary);
         try {
             ClassLoader sysCl = ClassLoader.getSystemClassLoader();
             Class<?> codecCls = Class.forName("SdMediaCodec", true, sysCl);
@@ -772,7 +772,7 @@ public final class CompatStatusProbe {
         String hwNodeNote = "标准多媒体节点";
     }
 
-    private static CodecInventory probeCodecs(File root) {
+    private static CodecInventory probeCodecs(File root, boolean containerPrimary) {
         CodecInventory inv = new CodecInventory();
         String[] xmlPaths = new String[]{
                 "/vendor/etc/media_codecs.xml",
@@ -834,9 +834,8 @@ public final class CompatStatusProbe {
         List<String> nodes = new ArrayList<String>();
         if (hasDevicePrefix("/dev", "vidc") || hasDevicePrefix("/dev", "video")) nodes.add("V4L2");
         if (new File("/dev/dma_heap").exists() || new File("/dev/ion").exists()) nodes.add("DMA-Heap");
-        if (new File("/usr/lib64/libdroidmedia.so").isFile()
-                || new File("/usr/lib64/gstreamer-1.0/libgstdroid.so").isFile()) {
-            nodes.add("DroidMedia");
+        if (containerPrimary) {
+            nodes.add("Codec2");
         }
         if (!nodes.isEmpty()) inv.hwNodeNote = joinList(nodes);
         return inv;

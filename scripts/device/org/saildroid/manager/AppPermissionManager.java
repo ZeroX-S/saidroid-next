@@ -153,7 +153,7 @@ public final class AppPermissionManager {
         if (!supported) {
             return "SFOS 隐私安全隔离 · 默认拒绝且不暴露宿主隐私数据";
         }
-        if ("android.permission.CAMERA".equals(perm)) return "映射至 SFOS DroidMedia Camera HAL · Lipstick 原生确认";
+        if ("android.permission.CAMERA".equals(perm)) return "映射至 SFOS 相机硬件桥接 · Lipstick 原生确认";
         if ("android.permission.RECORD_AUDIO".equals(perm)) return "映射至 SFOS PulseAudio 录音通道 · Lipstick 原生确认";
         if (READ_STORAGE.equals(perm)) return "映射至 SFOS 用户共享存储目录 · Lipstick 原生确认";
         if (WRITE_STORAGE.equals(perm)) return "映射至 SFOS 用户共享存储写入 · Lipstick 原生确认";
