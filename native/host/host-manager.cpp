@@ -4517,8 +4517,9 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
           static const std::set<std::string> kAllowed = {
               "status", "apps_status", "memory_status", "memory_set",
               "memory_reclaim", "power_status", "power_set", "power_freeze",
-              "power_thaw", "force_stop", "clear_cache", "uninstall",
-              "app_perms", "app_logs", "set_app_notifications",
+              "power_thaw", "autostart_status", "autostart_set",
+              "fusion_status", "fusion_set", "force_stop", "clear_cache",
+              "uninstall", "app_perms", "app_logs", "set_app_notifications",
               "open_app_settings", "start", "stop"};
           if (kAllowed.count(act) == 0) {
             rep = Json{{"ok", false}, {"detail", "Unsupported container action"}};

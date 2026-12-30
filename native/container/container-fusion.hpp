@@ -63,8 +63,48 @@ inline bool is_safe_external_uri(const std::string &uri) {
     }
     return true;
   };
-  return has_prefix_ci("tel:") || has_prefix_ci("mailto:") || has_prefix_ci("http://") ||
+  return has_prefix_ci("tel:") || has_prefix_ci("mailto:") || has_prefix_ci("sms:") ||
+         has_prefix_ci("smsto:") || has_prefix_ci("geo:") || has_prefix_ci("http://") ||
          has_prefix_ci("https://");
+}
+
+struct FusionPolicyConfig {
+  bool clipboard_sync_enabled = true;
+  bool open_web_in_sfos_browser = false;
+};
+
+inline FusionPolicyConfig load_fusion_config(
+    const std::filesystem::path &path = "/home/art/data/settings/container-fusion.json") {
+  FusionPolicyConfig cfg;
+  std::ifstream in(path);
+  if (!in) return cfg;
+  try {
+    Json j = Json::parse(in);
+    cfg.clipboard_sync_enabled = j.value("clipboard_sync_enabled", true);
+    cfg.open_web_in_sfos_browser = j.value("open_web_in_sfos_browser", false);
+  } catch (...) {
+  }
+  return cfg;
+}
+
+inline bool save_fusion_config(
+    const FusionPolicyConfig &cfg,
+    const std::filesystem::path &path = "/home/art/data/settings/container-fusion.json") {
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  Json j = {
+      {"schema", "saildroid-container-fusion-v1"},
+      {"clipboard_sync_enabled", cfg.clipboard_sync_enabled},
+      {"open_web_in_sfos_browser", cfg.open_web_in_sfos_browser},
+  };
+  std::ofstream out(tmp, std::ios::trunc);
+  if (!out) return false;
+  out << j.dump(2) << "\n";
+  out.close();
+  ::chmod(tmp.c_str(), 0644);
+  return ::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 inline uint32_t map_android_vol_to_sfos_step(int idx, int max_idx, uint32_t step_count) {
@@ -291,6 +331,18 @@ class SfosFusionBridge {
   std::set<int> active_client_fds;
   int active_client_threads = 0;
   int guest_svc_fd = -1;
+  int fp_hal_fd = -1;
+  std::atomic<bool> clipboard_sync_enabled{true};
+
+  // Ambience live dark/light theme subscription
+  guint sub_ambience = 0;
+  guint sub_dconf = 0;
+  int last_color_scheme = -1;
+
+  // SFOS Fingerprint (`org.sailfishos.fingerprint1`) state (accessed on GMainContext thread)
+  guint sub_fp_signals = 0;
+  bool fp_auth_active = false;
+  std::vector<std::string> fp_keys_cache;
 
   // Notification mappings (accessed on GMainContext thread)
   std::map<std::string, uint32_t> key_to_host_id;
@@ -337,6 +389,11 @@ class SfosFusionBridge {
     setup_notification_signals();
     setup_mpris_objects();
     setup_volume_and_profile_signals();
+    setup_ambience_and_fingerprint_signals();
+    {
+      auto fcfg = load_fusion_config();
+      clipboard_sync_enabled.store(fcfg.clipboard_sync_enabled);
+    }
 
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(sock_path).parent_path(), ec);
@@ -377,6 +434,7 @@ class SfosFusionBridge {
         ::shutdown(fd, SHUT_RDWR);
       }
       guest_svc_fd = -1;
+      fp_hal_fd = -1;
       client_cv.wait(lk, [this]() { return active_client_threads == 0; });
     }
     if (stop_efd >= 0) {
@@ -389,6 +447,8 @@ class SfosFusionBridge {
       if (sub_notif_action) g_dbus_connection_signal_unsubscribe(session_bus, sub_notif_action);
       if (sub_notif_closed) g_dbus_connection_signal_unsubscribe(session_bus, sub_notif_closed);
       if (sub_profiled) g_dbus_connection_signal_unsubscribe(session_bus, sub_profiled);
+      if (sub_ambience) g_dbus_connection_signal_unsubscribe(session_bus, sub_ambience);
+      if (sub_dconf) g_dbus_connection_signal_unsubscribe(session_bus, sub_dconf);
       if (mpris_reg_root) g_dbus_connection_unregister_object(session_bus, mpris_reg_root);
       if (mpris_reg_player) g_dbus_connection_unregister_object(session_bus, mpris_reg_player);
       release_mpris_name();
@@ -405,10 +465,19 @@ class SfosFusionBridge {
       pa_conn = nullptr;
     }
     if (system_bus) {
+      if (fp_auth_active) {
+        fp_auth_active = false;
+        g_dbus_connection_call(system_bus, "org.sailfishos.fingerprint1",
+                               "/org/sailfishos/fingerprint1", "org.sailfishos.fingerprint1",
+                               "Abort", nullptr, nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 400,
+                               nullptr, nullptr, nullptr);
+      }
+      if (sub_fp_signals) g_dbus_connection_signal_unsubscribe(system_bus, sub_fp_signals);
       g_object_unref(system_bus);
       system_bus = nullptr;
     }
     sub_notif_action = sub_notif_closed = sub_profiled = sub_vol_steps = 0;
+    sub_ambience = sub_dconf = sub_fp_signals = 0;
     mpris_reg_root = mpris_reg_player = 0;
     key_to_host_id.clear();
     host_id_to_notif.clear();
@@ -429,8 +498,23 @@ class SfosFusionBridge {
 
   // Called from host-ctrl reader when Wayland wl_data_device receives host SFOS clipboard text.
   void forward_host_clipboard(const std::string &text) {
-    if (text.empty()) return;
+    if (text.empty() || !clipboard_sync_enabled.load()) return;
     send_to_guest(Json{{"op", "clip_host"}, {"text", text}});
+  }
+
+  void set_clipboard_sync_enabled(bool enabled) { clipboard_sync_enabled.store(enabled); }
+
+  void send_to_fp_hal(const Json &msg) {
+    std::string line = msg.dump() + "\n";
+    std::lock_guard<std::mutex> lk(client_mu);
+    if (fp_hal_fd < 0) return;
+    size_t off = 0;
+    while (off < line.size()) {
+      ssize_t n = ::send(fp_hal_fd, line.data() + off, line.size() - off, MSG_NOSIGNAL);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      off += static_cast<size_t>(n);
+    }
   }
 
   // Trigger a crisp SFOS NGFD haptic tick from host-side gestures (e.g. BackGesture arm).
@@ -513,9 +597,13 @@ class SfosFusionBridge {
         if (line.empty()) continue;
         try {
           Json req = Json::parse(line);
-          if (req.value("op", "") == "fusion_hello") {
+          std::string rop = req.value("op", "");
+          if (rop == "fusion_hello") {
             std::lock_guard<std::mutex> lk(client_mu);
             guest_svc_fd = cfd;
+          } else if (rop == "fp_hello" || rop == "fp_query" || rop == "fp_auth") {
+            std::lock_guard<std::mutex> lk(client_mu);
+            fp_hal_fd = cfd;
           }
           if (ctx) {
             g_main_context_invoke(ctx, dispatch_on_main, new DispatchJob{this, cfd, std::move(req)});
@@ -527,6 +615,7 @@ class SfosFusionBridge {
     {
       std::lock_guard<std::mutex> lk(client_mu);
       if (guest_svc_fd == cfd) guest_svc_fd = -1;
+      if (fp_hal_fd == cfd) fp_hal_fd = -1;
       active_client_fds.erase(cfd);
       --active_client_threads;
     }
@@ -538,12 +627,11 @@ class SfosFusionBridge {
     std::string op = req.value("op", "");
     if (op == "fusion_hello") {
       std::cerr << "SAILDROID_FUSION=guest_connected\n";
+      auto fcfg = load_fusion_config();
+      clipboard_sync_enabled.store(fcfg.clipboard_sync_enabled);
       query_and_push_sfos_volume();
       query_and_push_profiled();
-      int cs = read_sfos_color_scheme();
-      if (cs == 0 || cs == 1) {
-        if (emit_ctrl) emit_ctrl(Json{{"op", "theme_sync"}, {"dark", cs == 0}});
-      }
+      sync_ambience_color_scheme(true);
       send_to_guest(Json{{"op", "lock_statusbar"}});
     } else if (op == "notif_post") {
       handle_notif_post(req);
@@ -554,6 +642,7 @@ class SfosFusionBridge {
     } else if (op == "vol_guest") {
       handle_guest_volume(req.value("idx", -1), req.value("max", 15));
     } else if (op == "clip_guest") {
+      if (!clipboard_sync_enabled.load()) return;
       std::string txt = req.value("text", "");
       if (!txt.empty() && emit_ctrl) {
         emit_ctrl(Json{{"op", "clip_guest"}, {"text", txt}});
@@ -566,6 +655,12 @@ class SfosFusionBridge {
       handle_vibra_off();
     } else if (op == "open_uri") {
       handle_open_uri(req.value("uri", ""));
+    } else if (op == "fp_hello" || op == "fp_query") {
+      handle_fp_query();
+    } else if (op == "fp_auth") {
+      handle_fp_auth();
+    } else if (op == "fp_cancel") {
+      handle_fp_cancel();
     }
   }
 
@@ -1061,6 +1156,185 @@ class SfosFusionBridge {
       int st = 0;
       (void)::waitpid(pid, &st, 0);
     }
+  }
+
+  // --- 6. Live SFOS Ambience Dark/Light Theme Sync + SFOS Fingerprint1 Bridge ---
+
+  void sync_ambience_color_scheme(bool force_emit) {
+    int cs = read_sfos_color_scheme();
+    if (cs != 0 && cs != 1) return;
+    if (!force_emit && cs == last_color_scheme) return;
+    last_color_scheme = cs;
+    if (emit_ctrl) emit_ctrl(Json{{"op", "theme_sync"}, {"dark", cs == 0}});
+  }
+
+  static void on_ambience_changed_signal(GDBusConnection *, const gchar *, const gchar *,
+                                         const gchar *, const gchar *, GVariant *,
+                                         gpointer user_data) {
+    auto *self = static_cast<SfosFusionBridge *>(user_data);
+    self->sync_ambience_color_scheme(false);
+  }
+
+  static int map_sfos_fp_acquired(const std::string &s) {
+    if (s == "FPACQUIRE_GOOD" || s == "FPACQUIRE_WAITING_FOR_INPUT") return 0;
+    if (s == "FPACQUIRE_PARTIAL") return 1;
+    if (s == "FPACQUIRE_INSUFFICIENT") return 2;
+    if (s == "FPACQUIRE_IMAGER_DIRTY") return 3;
+    if (s == "FPACQUIRE_TOO_SLOW") return 4;
+    if (s == "FPACQUIRE_TOO_FAST") return 5;
+    return -1;
+  }
+
+  static int map_sfos_fp_error(const std::string &s) {
+    if (s == "FPERROR_HW_UNAVAILABLE") return 1;
+    if (s == "FPERROR_UNABLE_TO_PROCESS") return 2;
+    if (s == "FPERROR_TIMEOUT") return 3;
+    if (s == "FPERROR_NO_SPACE") return 4;
+    if (s == "FPERROR_CANCELED") return 5;
+    if (s == "FPERROR_UNABLE_TO_REMOVE") return 6;
+    if (s == "FPERROR_LOCKOUT") return 7;
+    if (s == "FPERROR_LOCKOUT_PERMANENT") return 9;
+    return 5;
+  }
+
+  int resolve_fp_id_for_key(const std::string &key) const {
+    for (size_t i = 0; i < fp_keys_cache.size(); ++i) {
+      if (fp_keys_cache[i] == key) return static_cast<int>(i + 1);
+    }
+    return 1;
+  }
+
+  static void on_fp_dbus_signal(GDBusConnection *, const gchar *, const gchar *, const gchar *,
+                                const gchar *sig_name, GVariant *params, gpointer user_data) {
+    auto *self = static_cast<SfosFusionBridge *>(user_data);
+    if (!self || !sig_name) return;
+    std::string sig(sig_name);
+    if (sig == "Added" || sig == "Removed") {
+      self->handle_fp_query();
+      return;
+    }
+    if (!self->fp_auth_active) return;
+
+    std::string arg_s;
+    if (params && g_variant_n_children(params) >= 1) {
+      GVariant *c0 = g_variant_get_child_value(params, 0);
+      if (c0) {
+        if (g_variant_is_of_type(c0, G_VARIANT_TYPE_STRING)) {
+          const gchar *s = g_variant_get_string(c0, nullptr);
+          if (s) arg_s = s;
+        }
+        g_variant_unref(c0);
+      }
+    }
+
+    if (sig == "Identified" || sig == "Verified") {
+      self->fp_auth_active = false;
+      int fid = arg_s.empty() ? 1 : self->resolve_fp_id_for_key(arg_s);
+      self->send_to_fp_hal(Json{{"op", "fp_event"}, {"event", "authenticated"}, {"fid", fid}});
+    } else if (sig == "Failed" || sig == "VerificationFailed") {
+      self->send_to_fp_hal(Json{{"op", "fp_event"}, {"event", "failed"}});
+    } else if (sig == "Aborted") {
+      self->fp_auth_active = false;
+      self->send_to_fp_hal(Json{{"op", "fp_event"}, {"event", "error"}, {"code", 5}});
+    } else if (sig == "AcquisitionInfo") {
+      int acq = map_sfos_fp_acquired(arg_s);
+      if (acq >= 0 && arg_s != "FPACQUIRE_WAITING_FOR_INPUT") {
+        self->send_to_fp_hal(Json{{"op", "fp_event"}, {"event", "acquired"}, {"code", acq}});
+      }
+    } else if (sig == "ErrorInfo") {
+      self->fp_auth_active = false;
+      self->send_to_fp_hal(
+          Json{{"op", "fp_event"}, {"event", "error"}, {"code", map_sfos_fp_error(arg_s)}});
+    }
+  }
+
+  void setup_ambience_and_fingerprint_signals() {
+    if (session_bus) {
+      sub_ambience = g_dbus_connection_signal_subscribe(
+          session_bus, "com.jolla.ambienced", "com.jolla.ambienced", "contentChanged",
+          "/com/jolla/ambienced", nullptr, G_DBUS_SIGNAL_FLAGS_NONE, on_ambience_changed_signal,
+          this, nullptr);
+      sub_dconf = g_dbus_connection_signal_subscribe(
+          session_bus, nullptr, "ca.desrt.dconf.Writer", "Notify", nullptr, nullptr,
+          G_DBUS_SIGNAL_FLAGS_NONE, on_ambience_changed_signal, this, nullptr);
+    }
+    if (system_bus) {
+      sub_fp_signals = g_dbus_connection_signal_subscribe(
+          system_bus, "org.sailfishos.fingerprint1", "org.sailfishos.fingerprint1", nullptr,
+          "/org/sailfishos/fingerprint1", nullptr, G_DBUS_SIGNAL_FLAGS_NONE, on_fp_dbus_signal,
+          this, nullptr);
+    }
+  }
+
+  void handle_fp_query() {
+    fp_keys_cache.clear();
+    if (system_bus) {
+      GError *err = nullptr;
+      GVariant *res = g_dbus_connection_call_sync(
+          system_bus, "org.sailfishos.fingerprint1", "/org/sailfishos/fingerprint1",
+          "org.sailfishos.fingerprint1", "GetAll", nullptr, G_VARIANT_TYPE("(as)"),
+          G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000, nullptr, &err);
+      if (res) {
+        GVariant *arr = g_variant_get_child_value(res, 0);
+        GVariantIter it;
+        const gchar *k = nullptr;
+        g_variant_iter_init(&it, arr);
+        while (g_variant_iter_next(&it, "&s", &k)) {
+          if (k && k[0]) fp_keys_cache.emplace_back(k);
+        }
+        g_variant_unref(arr);
+        g_variant_unref(res);
+      } else if (err) {
+        g_clear_error(&err);
+      }
+    }
+    Json ids = Json::array();
+    for (size_t i = 0; i < fp_keys_cache.size() && i < 8; ++i) {
+      ids.push_back(static_cast<int>(i + 1));
+    }
+    send_to_fp_hal(Json{{"op", "fp_templates"}, {"ids", ids}});
+  }
+
+  void handle_fp_auth() {
+    if (!system_bus) {
+      send_to_fp_hal(Json{{"op", "fp_event"}, {"event", "error"}, {"code", 1}});
+      return;
+    }
+    if (fp_keys_cache.empty()) handle_fp_query();
+    if (fp_auth_active) {
+      g_dbus_connection_call_sync(
+          system_bus, "org.sailfishos.fingerprint1", "/org/sailfishos/fingerprint1",
+          "org.sailfishos.fingerprint1", "Abort", nullptr, nullptr,
+          G_DBUS_CALL_FLAGS_NO_AUTO_START, 400, nullptr, nullptr);
+    }
+    fp_auth_active = true;
+    GError *err = nullptr;
+    GVariant *res = g_dbus_connection_call_sync(
+        system_bus, "org.sailfishos.fingerprint1", "/org/sailfishos/fingerprint1",
+        "org.sailfishos.fingerprint1", "Identify", nullptr, G_VARIANT_TYPE("(i)"),
+        G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &err);
+    if (!res) {
+      if (err) g_clear_error(&err);
+      fp_auth_active = false;
+      send_to_fp_hal(Json{{"op", "fp_event"}, {"event", "error"}, {"code", 1}});
+      return;
+    }
+    gint32 rc = 0;
+    g_variant_get(res, "(i)", &rc);
+    g_variant_unref(res);
+    if (rc != 0) {
+      fp_auth_active = false;
+      send_to_fp_hal(Json{{"op", "fp_event"}, {"event", "error"}, {"code", 2}});
+    }
+  }
+
+  void handle_fp_cancel() {
+    fp_auth_active = false;
+    if (!system_bus) return;
+    g_dbus_connection_call(
+        system_bus, "org.sailfishos.fingerprint1", "/org/sailfishos/fingerprint1",
+        "org.sailfishos.fingerprint1", "Abort", nullptr, nullptr,
+        G_DBUS_CALL_FLAGS_NO_AUTO_START, 500, nullptr, nullptr, nullptr);
   }
 };
 #endif  // SAILDROID_ENABLE_MALIIT_GDBUS

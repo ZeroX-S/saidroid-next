@@ -901,6 +901,47 @@ class ContainerMemoryController {
     return st;
   }
 
+  // Lightweight non-disruptive cgroup v2 page-cache/anon reclaim used right after
+  // silent boot-resident pre-warm completes (zero `am kill-all` / zero guest wakeups).
+  int64_t reclaim_cold_boot_cache(int64_t target_mb = 384) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!cgroup_ready || cgroup_dir.empty()) return 0;
+    int64_t before_mb = read_bytes_mb(cgroup_dir / "memory.current");
+    int64_t req_mb = target_mb > 0 ? target_mb : std::clamp<int64_t>(before_mb / 3, 128, 512);
+    if (req_mb > 0) {
+      (void)write_text(cgroup_dir / "memory.reclaim", std::to_string(req_mb * 1024LL * 1024LL));
+    }
+    int64_t after_mb = read_bytes_mb(cgroup_dir / "memory.current");
+    last_cur_mb = after_mb;
+    last_swap_mb = read_bytes_mb(cgroup_dir / "memory.swap.current");
+    return std::max<int64_t>(0, before_mb - after_mb);
+  }
+
+  // Fast <0.5ms host-side package & running-process snapshot from `/data/system/packages.list`
+  // + container cgroup `/proc/<pid>` — zero `nsenter` forks and NEVER thaws a frozen container!
+  void snapshot_user_packages(std::vector<std::string> &installed_out,
+                              std::vector<std::string> &running_out) {
+    installed_out.clear();
+    running_out.clear();
+    std::lock_guard<std::mutex> lk(mu);
+    refresh_uid_map_locked();
+    std::set<std::string> inst_set;
+    for (const auto &[uid, pkg] : uid_to_pkg_) {
+      (void)uid;
+      if (!pkg.empty() && !is_system_exempt_android_pkg(pkg)) {
+        inst_set.insert(pkg);
+      }
+    }
+    installed_out.assign(inst_set.begin(), inst_set.end());
+    if (!cgroup_ready || cgroup_dir.empty()) return;
+    auto by_pkg = scan_all_user_app_procs_locked();
+    for (const auto &[pkg, grp] : by_pkg) {
+      if (grp.has_any && !pkg.empty() && !is_system_exempt_android_pkg(pkg)) {
+        running_out.push_back(pkg);
+      }
+    }
+  }
+
   Json status_json() {
     std::lock_guard<std::mutex> lk(mu);
     return status_json_locked();

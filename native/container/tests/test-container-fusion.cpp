@@ -14,6 +14,9 @@ int main() {
   assert(is_safe_external_uri("tel:+15551234567"));
   assert(is_safe_external_uri("TEL:10086"));
   assert(is_safe_external_uri("mailto:hello@example.com"));
+  assert(is_safe_external_uri("sms:10086"));
+  assert(is_safe_external_uri("smsto:+8613800138000"));
+  assert(is_safe_external_uri("geo:31.913591,118.804799?z=16"));
   assert(is_safe_external_uri("https://example.org/path?q=1"));
   assert(is_safe_external_uri("http://example.org"));
   assert(!is_safe_external_uri(""));
@@ -109,6 +112,21 @@ int main() {
     fs::remove(ltmp, ec);
   }
 
-  std::cout << "CONTAINER_FUSION_BRIDGE=PASS|uri=ok|vol=ok|ngfd=ok|notif_policy=ok|sanitize=ok|loc_filter=ok\n";
+  // 7. FusionPolicyConfig (clipboard sync & Sailfish native browser handoff) persistence
+  {
+    fs::path ftmp = fs::temp_directory_path() / "sd-test-fusion-policy.json";
+    fs::remove(ftmp, ec);
+    auto def_cfg = load_fusion_config(ftmp);
+    assert(def_cfg.clipboard_sync_enabled && !def_cfg.open_web_in_sfos_browser);
+    FusionPolicyConfig next_cfg;
+    next_cfg.clipboard_sync_enabled = false;
+    next_cfg.open_web_in_sfos_browser = true;
+    assert(save_fusion_config(next_cfg, ftmp));
+    auto rd_cfg = load_fusion_config(ftmp);
+    assert(!rd_cfg.clipboard_sync_enabled && rd_cfg.open_web_in_sfos_browser);
+    fs::remove(ftmp, ec);
+  }
+
+  std::cout << "CONTAINER_FUSION_BRIDGE=PASS|uri=ok|vol=ok|ngfd=ok|notif_policy=ok|sanitize=ok|loc_filter=ok|fusion_policy=ok\n";
   return 0;
 }

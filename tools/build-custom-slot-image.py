@@ -205,6 +205,33 @@ GNSS_VINTF_XML = """<manifest version="1.0" type="device">
 </manifest>
 """
 
+FINGERPRINT_INIT_RC = """# SailDroid native SFOS fingerprintd -> Android IBiometricsFingerprint@2.1 HIDL HAL
+service vendor.fps_hal /vendor/bin/hw/android.hardware.biometrics.fingerprint@2.1-service.saildroid
+    class late_start
+    user system
+    group system
+"""
+
+FINGERPRINT_VINTF_XML = """<manifest version="1.0" type="device">
+    <hal format="hidl">
+        <name>android.hardware.biometrics.fingerprint</name>
+        <transport>hwbinder</transport>
+        <version>2.1</version>
+        <interface>
+            <name>IBiometricsFingerprint</name>
+            <instance>default</instance>
+        </interface>
+        <fqname>@2.1::IBiometricsFingerprint/default</fqname>
+    </hal>
+</manifest>
+"""
+
+FINGERPRINT_PERM_XML = """<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.fingerprint" />
+</permissions>
+"""
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -406,6 +433,8 @@ def main() -> None:
                    help='Built static ARM64 saildroid-gnss-hal (IGnss@1.0 HIDL)')
     p.add_argument('--vibrator-hal', type=Path, default=None,
                    help='Built static ARM64 saildroid-vibrator-hal (IVibrator@1.0 HIDL)')
+    p.add_argument('--fingerprint-hal', type=Path, default=None,
+                   help='Built static ARM64 saildroid-fingerprint-hal (IBiometricsFingerprint@2.1 HIDL)')
     p.add_argument('--bridge-apk', type=Path, required=True,
                    help='Built saildroid-ime.apk (Home + Maliit IME + LocationProvider bridge)')
     p.add_argument('--nonav-apk', type=Path, required=True,
@@ -429,6 +458,8 @@ def main() -> None:
         assert a.gnss_hal.is_file(), f'Missing GNSS HAL binary: {a.gnss_hal}'
     if a.vibrator_hal is not None:
         assert a.vibrator_hal.is_file(), f'Missing Vibrator HAL binary: {a.vibrator_hal}'
+    if a.fingerprint_hal is not None:
+        assert a.fingerprint_hal.is_file(), f'Missing Fingerprint HAL binary: {a.fingerprint_hal}'
     assert a.bridge_apk.is_file(), f'Missing bridge APK: {a.bridge_apk}'
     assert a.nonav_apk.is_file(), f'Missing nonav RRO APK: {a.nonav_apk}'
     if out.exists():
@@ -537,6 +568,7 @@ def main() -> None:
             or (a.sensors_hal is not None)
             or (a.gnss_hal is not None)
             or (a.vibrator_hal is not None)
+            or (a.fingerprint_hal is not None)
         )
         sfos_audio_patched = False
         if need_vendor_patch:
@@ -583,6 +615,27 @@ def main() -> None:
                     os.chown(vh_dst, 0, 2000)
                 except PermissionError:
                     pass
+            if a.fingerprint_hal is not None:
+                fh_dst = vnd_stage / 'bin/hw/android.hardware.biometrics.fingerprint@2.1-service.saildroid'
+                fh_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(a.fingerprint_hal, fh_dst)
+                os.chmod(fh_dst, 0o755)
+                try:
+                    os.chown(fh_dst, 0, 2000)
+                except PermissionError:
+                    pass
+                fh_rc = vnd_stage / 'etc/init/android.hardware.biometrics.fingerprint@2.1-service.saildroid.rc'
+                fh_rc.parent.mkdir(parents=True, exist_ok=True)
+                fh_rc.write_text(FINGERPRINT_INIT_RC, encoding='utf-8')
+                os.chmod(fh_rc, 0o644)
+                fh_vintf = vnd_stage / 'etc/vintf/manifest/android.hardware.biometrics.fingerprint@2.1-service.saildroid.xml'
+                fh_vintf.parent.mkdir(parents=True, exist_ok=True)
+                fh_vintf.write_text(FINGERPRINT_VINTF_XML, encoding='utf-8')
+                os.chmod(fh_vintf, 0o644)
+                fh_perm = vnd_stage / 'etc/permissions/android.hardware.fingerprint.xml'
+                fh_perm.parent.mkdir(parents=True, exist_ok=True)
+                fh_perm.write_text(FINGERPRINT_PERM_XML, encoding='utf-8')
+                os.chmod(fh_perm, 0o644)
             pack_image(vnd_stage, out_vnd, fs_used, 'vendor')
         else:
             shutil.copy2(vnd_src, out_vnd)
@@ -623,6 +676,7 @@ def main() -> None:
             'sensors_hal_baked': a.sensors_hal is not None,
             'gnss_hal_baked': a.gnss_hal is not None,
             'vibrator_hal_baked': a.vibrator_hal is not None,
+            'fingerprint_hal_baked': a.fingerprint_hal is not None,
             'sfos_audio_unity': sfos_audio_patched,
             'pruned_count': len(pruned),
             'saved_mb': saved_mb,

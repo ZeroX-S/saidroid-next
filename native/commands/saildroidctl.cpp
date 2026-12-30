@@ -877,6 +877,50 @@ int cmd_slot(const std::vector<std::string> &args) {
     if (pid > 0) ::waitpid(pid, &st, 0);
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
   }
+  if (sub == "autostart") {
+    std::string slot_id = "api33";
+    int eff = policy::resolve_global_api(pol, slots);
+    if (eff == 35) slot_id = "api35";
+    std::string mode_arg;
+    bool prewarm_now = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--json") continue;
+      if (args[i] == "--prewarm-now") {
+        prewarm_now = true;
+      } else if (args[i] == "on" || args[i] == "1" || args[i] == "true" ||
+                 args[i] == "off" || args[i] == "0" || args[i] == "false" ||
+                 args[i] == "status") {
+        mode_arg = args[i];
+      } else if (policy::api_for_slot_id(args[i]) >= 33) {
+        slot_id = args[i];
+      }
+    }
+    fs::path contd = runtime_root() / "libexec/saildroid-containerd";
+    if (!fs::is_regular_file(contd)) {
+      std::cerr << "saildroid-containerd binary not found: " << contd << "\n";
+      return 1;
+    }
+    std::vector<std::string> cmd = {contd.string(), "--slot", slot_id};
+    if (mode_arg.empty() || mode_arg == "status") {
+      cmd.push_back("--autostart-status");
+    } else {
+      bool en = (mode_arg == "on" || mode_arg == "1" || mode_arg == "true");
+      cmd.push_back("--autostart");
+      cmd.push_back(en ? "1" : "0");
+      if (prewarm_now) cmd.push_back("--prewarm-now");
+    }
+    pid_t pid = ::fork();
+    if (pid == 0) {
+      std::vector<char *> c_argv;
+      for (auto &s : cmd) c_argv.push_back(s.data());
+      c_argv.push_back(nullptr);
+      ::execv(contd.c_str(), c_argv.data());
+      _exit(127);
+    }
+    int st = 0;
+    if (pid > 0) ::waitpid(pid, &st, 0);
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+  }
   if (sub == "power" && args.size() >= 2) {
     std::string slot_id = args[1];
     if (policy::api_for_slot_id(slot_id) == 0) return 2;

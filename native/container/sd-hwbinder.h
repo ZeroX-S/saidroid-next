@@ -147,6 +147,8 @@ static inline void hwb_write_raw(HwbParcel *p, const void *src, size_t len) {
 
 static inline void hwb_write_int32(HwbParcel *p, int32_t v) { hwb_write_raw(p, &v, sizeof(v)); }
 static inline void hwb_write_uint32(HwbParcel *p, uint32_t v) { hwb_write_raw(p, &v, sizeof(v)); }
+static inline void hwb_write_int64(HwbParcel *p, int64_t v) { hwb_write_raw(p, &v, sizeof(v)); }
+static inline void hwb_write_uint64(HwbParcel *p, uint64_t v) { hwb_write_raw(p, &v, sizeof(v)); }
 static inline void hwb_write_bool(HwbParcel *p, bool v) {
   int32_t iv = v ? 1 : 0;
   hwb_write_int32(p, iv);

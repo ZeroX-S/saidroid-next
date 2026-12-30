@@ -63,6 +63,11 @@ struct PowerPolicyConfig {
   std::vector<std::string> keepalive_whitelist;
 };
 
+struct ContainerAutostartConfig {
+  bool enabled = true;
+  bool prewarm_freeze = true;
+};
+
 struct HostPowerThermalTelemetry {
   bool battery_valid = false;
   int battery_pct = -1;
@@ -83,6 +88,7 @@ struct PowerEvalInputs {
   int screen_off_elapsed_sec = 0;
   bool zero_app_idle = false;
   int zero_app_idle_elapsed_sec = 0;
+  bool prewarm_fast_standby = false;
   uint32_t active_audio_streams = 0;
   uint32_t active_nav_sessions = 0;
   uint32_t active_wakelock_leases = 0;
@@ -357,6 +363,40 @@ inline bool save_power_config(const PowerPolicyConfig &cfg, const std::filesyste
   return ::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
+inline ContainerAutostartConfig load_autostart_config(
+    const std::filesystem::path &path = "/home/art/data/settings/container-autostart.json") {
+  ContainerAutostartConfig cfg;
+  std::ifstream in(path);
+  if (!in) return cfg;
+  try {
+    Json j = Json::parse(in);
+    cfg.enabled = j.value("enabled", true);
+    cfg.prewarm_freeze = j.value("prewarm_freeze", true);
+  } catch (...) {
+  }
+  return cfg;
+}
+
+inline bool save_autostart_config(
+    const ContainerAutostartConfig &cfg,
+    const std::filesystem::path &path = "/home/art/data/settings/container-autostart.json") {
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::filesystem::path tmp = path;
+  tmp += ".tmp";
+  Json j = {
+      {"schema", "saildroid-container-autostart-v1"},
+      {"enabled", cfg.enabled},
+      {"prewarm_freeze", cfg.prewarm_freeze},
+  };
+  std::ofstream out(tmp, std::ios::trunc);
+  if (!out) return false;
+  out << j.dump(2) << "\n";
+  out.close();
+  ::chmod(tmp.c_str(), 0644);
+  return ::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
 // Pure deterministic state transition evaluator (unit-tested without D-Bus/root).
 inline PowerDecision evaluate_power_transition(const PowerPolicyConfig &cfg,
                                                const PowerEvalInputs &in) {
@@ -386,6 +426,7 @@ inline PowerDecision evaluate_power_transition(const PowerPolicyConfig &cfg,
         int eff_idle_delay =
             in.sfos_psm_enabled ? std::min(cfg.zero_app_freeze_delay_sec, 5)
                                 : cfg.zero_app_freeze_delay_sec;
+        if (in.prewarm_fast_standby) eff_idle_delay = std::min(eff_idle_delay, 3);
         if (in.zero_app_idle_elapsed_sec >= eff_idle_delay) {
           d.target_state = SDHB_PWR_FROZEN;
           d.want_cgroup_freeze = true;
@@ -434,6 +475,7 @@ inline PowerDecision evaluate_power_transition(const PowerPolicyConfig &cfg,
   int eff_zero_delay =
       in.sfos_psm_enabled ? std::min(cfg.zero_app_freeze_delay_sec, 5)
                           : cfg.zero_app_freeze_delay_sec;
+  if (in.prewarm_fast_standby) eff_zero_delay = std::min(eff_zero_delay, 3);
   bool zero_idle_ready = in.zero_app_idle && (in.zero_app_idle_elapsed_sec >= eff_zero_delay);
 
   // If the container was ALREADY frozen in `zero_app_standby` before display turned off, stay
@@ -801,6 +843,7 @@ class ContainerPowerController {
       manual_freeze_forced_ = false;
       zero_app_idle_ = false;
       zero_app_idle_since_ms_ = 0;
+      prewarm_fast_standby_ = false;
       wake_requested_ = false;
       mce_keepalive_held_ = false;
       guest_audio_streams_ = 0;
@@ -834,6 +877,7 @@ class ContainerPowerController {
     if (reason == "launch" || reason == "card_activate") {
       zero_app_idle_ = false;
       zero_app_idle_since_ms_ = 0;
+      prewarm_fast_standby_ = false;
     } else if (zero_app_idle_) {
       // Transient status/cleanup poke while 0 apps remain open: restart short idle grace timer
       zero_app_idle_since_ms_ = mono_ms();
@@ -868,6 +912,20 @@ class ContainerPowerController {
     }
     lk.unlock();
     cv_.notify_all();
+  }
+
+  void set_prewarm_fast_standby(bool fast) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      prewarm_fast_standby_ = fast;
+      wake_requested_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  bool is_prewarm_fast_standby() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return prewarm_fast_standby_;
   }
 
   // Update whether 0 Android user apps/cards are currently open or launching.
@@ -1483,6 +1541,7 @@ class ContainerPowerController {
       } else if (zero_app_idle_ && !manual_freeze_forced_) {
         int eff_delay = sfos_psm_ ? std::min(cfg_.zero_app_freeze_delay_sec, 5)
                                   : cfg_.zero_app_freeze_delay_sec;
+        if (prewarm_fast_standby_) eff_delay = std::min(eff_delay, 3);
         int elapsed = zero_app_idle_since_ms_ > 0
                           ? static_cast<int>((mono_ms() - zero_app_idle_since_ms_) / 1000ULL)
                           : 0;
@@ -1592,6 +1651,7 @@ class ContainerPowerController {
           (zero_app_idle_ && zero_app_idle_since_ms_ > 0 && mono_ms() >= zero_app_idle_since_ms_)
               ? static_cast<int>((mono_ms() - zero_app_idle_since_ms_) / 1000ULL)
               : 0;
+      in.prewarm_fast_standby = prewarm_fast_standby_;
       in.active_audio_streams = std::max(host_audio_streams_, guest_audio_streams_);
       in.active_nav_sessions = guest_nav_sessions_;
       in.active_wakelock_leases = wakelocks_.active_count(mono_ms());
@@ -1705,6 +1765,7 @@ class ContainerPowerController {
   uint64_t screen_off_since_ms_ = 0;
   bool zero_app_idle_ = false;
   uint64_t zero_app_idle_since_ms_ = 0;
+  bool prewarm_fast_standby_ = false;
   bool wake_requested_ = false;
   bool is_frozen_ = false;
   bool doze_applied_ = false;

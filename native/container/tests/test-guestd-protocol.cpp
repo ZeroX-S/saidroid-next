@@ -302,6 +302,22 @@ int main(int argc, char **argv) {
     assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
            hdr.op == saildroid::hal::SDHB_OP_POWER_STATE_ACK && hdr.seq == 901);
 
+    // Also verify zero-nsenter fast commands (key_back, trim_ui_hidden, set_night_mode, set_browser_handoff)
+    const char *fast_cmds[] = {
+        "{\"event\":\"key_back\"}",
+        "{\"event\":\"trim_ui_hidden\",\"pkg\":\"com.phoenix.read\"}",
+        "{\"event\":\"set_night_mode\",\"dark\":true}",
+        "{\"event\":\"set_browser_handoff\",\"enabled\":true}",
+    };
+    for (uint32_t fi = 0; fi < 4; ++fi) {
+      ev.seq = 910 + fi;
+      ev.payload_len = static_cast<uint32_t>(std::strlen(fast_cmds[fi]));
+      assert(saildroid::hal::sdhb_send_msg(cfd, ev, fast_cmds[fi]));
+      assert(saildroid::hal::sdhb_recv_msg(cfd, hdr, payload, fds) &&
+             hdr.op == saildroid::hal::SDHB_OP_POWER_STATE_ACK && hdr.seq == ev.seq &&
+             hdr.status == 0);
+    }
+
     const char splash_ln[] =
         "I/input_focus( 6665): [Focus entering 6a8f1c2 Splash Screen com.phoenix.read (server),reason=Window became focusable]\n";
     assert(::write(ffd, splash_ln, sizeof(splash_ln) - 1) ==

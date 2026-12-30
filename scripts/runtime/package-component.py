@@ -58,7 +58,7 @@ def copy(source,relative):
 for name in ['runtime.jar','libsdbridge.so','libsdwindow.so','libsdcompat.so','libsdmediaresources.so','libsdmaliit.so','libsdhostapi.so','libsdvoip.so','libsdkeystore.so']:copy(a.product/name,'lib/'+name)
 for opt_lib in ['libsdmediaplayer-host.so','libsdcamera-host.so','libsdtexture-host.so']:
  if (a.product/opt_lib).is_file():copy(a.product/opt_lib,'lib/'+opt_lib)
-for name in ['saildroid-app','saildroid-launch','saildroid-host','saildroid-binder-broker','saildroid-binder-setup','saildroid-containerd']:
+for name in ['saildroid-app','saildroid-launch','saildroid-host','saildroid-binder-broker','saildroid-binder-setup','saildroid-containerd','saildroid-guestd','saildroid-sensors-hal','saildroid-gnss-hal','saildroid-vibrator-hal','saildroid-fingerprint-hal','gralloc.dmaheap.so','libEGL_gpu.so','libGLESv2_gpu.so','libGLESv1_CM_gpu.so']:
  if (a.product/name).is_file():copy(a.product/name,'libexec/'+name).chmod(0o755)
 if (a.product/'sdcamera-helper').is_file():copy(a.product/'sdcamera-helper','libexec/sdcamera-helper').chmod(0o755)
 for name in ['sdwebviewd','sdwebview-host','webview-host-env.json']:

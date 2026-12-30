@@ -13,9 +13,9 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Transparent zero-UI handoff Activity that forwards Android tel: and mailto:
- * intents directly to Sailfish OS native Phone / Mail apps via xdg-open on the
- * host fusion bridge.
+ * Transparent zero-UI handoff Activity that forwards Android tel:, mailto:, sms:/smsto:,
+ * geo:, and (when SailDroidBrowserLinkActivity alias is opted-in) http:/https: intents
+ * directly to Sailfish OS native apps via xdg-open on the host fusion bridge.
  */
 public final class SailDroidExternalLinkActivity extends Activity {
     private static final String FUSION_SOCK = "/run/ime/saildroid_fusion.sock";
@@ -41,7 +41,11 @@ public final class SailDroidExternalLinkActivity extends Activity {
         String scheme = uri.getScheme();
         if (scheme == null) return;
         String low = scheme.toLowerCase();
-        if (!"tel".equals(low) && !"mailto".equals(low)) return;
+        if (!"tel".equals(low) && !"mailto".equals(low) && !"sms".equals(low)
+                && !"smsto".equals(low) && !"geo".equals(low)
+                && !"http".equals(low) && !"https".equals(low)) {
+            return;
+        }
         final String uriStr = uri.toString();
         if (uriStr.length() > 1024) return;
         new Thread(new Runnable() {

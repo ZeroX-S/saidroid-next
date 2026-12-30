@@ -746,23 +746,25 @@ public final class InstallerActivity extends Activity {
         int runFg = ManagerTheme.INFO_FG;
         boolean containerSynced = false;
 
-        if (effApi != 28 && cApps != null && cApps.running) {
+        if (effApi != 28 && cApps != null) {
             containerSynced = cApps.installedPkgs.contains(pkg);
-            if (pkg.equals(cApps.foregroundPkg)) {
-                isRunning = true;
-                runBadge = "前台运行";
-                runBg = ManagerTheme.INFO_BG;
-                runFg = ManagerTheme.INFO_FG;
-            } else if (cApps.parkedPkgs.contains(pkg)) {
-                isRunning = true;
-                runBadge = "后台停靠";
-                runBg = ManagerTheme.TEAL_BG;
-                runFg = ManagerTheme.TEAL_FG;
-            } else if (cApps.runningPkgs.contains(pkg)) {
-                isRunning = true;
-                runBadge = "后台驻留";
-                runBg = ManagerTheme.NEUTRAL_BG;
-                runFg = ManagerTheme.NEUTRAL_FG;
+            if (cApps.running) {
+                if (pkg.equals(cApps.foregroundPkg)) {
+                    isRunning = true;
+                    runBadge = "前台运行";
+                    runBg = ManagerTheme.INFO_BG;
+                    runFg = ManagerTheme.INFO_FG;
+                } else if (cApps.parkedPkgs.contains(pkg)) {
+                    isRunning = true;
+                    runBadge = "后台停靠";
+                    runBg = ManagerTheme.TEAL_BG;
+                    runFg = ManagerTheme.TEAL_FG;
+                } else if (cApps.runningPkgs.contains(pkg)) {
+                    isRunning = true;
+                    runBadge = "后台驻留";
+                    runBg = ManagerTheme.NEUTRAL_BG;
+                    runFg = ManagerTheme.NEUTRAL_FG;
+                }
             }
         }
         // Only query API 28 host process state when API 28 is the active single engine.
@@ -829,7 +831,7 @@ public final class InstallerActivity extends Activity {
                 });
                 CompatStatusProbe.Report report = CompatStatusProbe.collect(apps);
                 String probeSlot = report.containerPrimary ? report.activeSlotId : "api33";
-                ContainerBridge.ContainerAppsSnapshot cApps = report.containerRunning
+                ContainerBridge.ContainerAppsSnapshot cApps = (report.containerRunning || report.containerPrimary)
                         ? ContainerBridge.appsStatus(probeSlot)
                         : ContainerBridge.ContainerAppsSnapshot.empty(probeSlot);
 
@@ -926,11 +928,13 @@ public final class InstallerActivity extends Activity {
         if (report != null && report.containerPrimary) {
             if (report.containerRunning) {
                 int tasks = cApps != null ? Math.max(cApps.activeTaskCount(), runningCount) : runningCount;
-                activeVal = tasks > 0 ? (tasks + " 活跃") : "运行中";
-                activeCap = "Android " + (report.activeEngineApi == 35 ? "15" : "13") + " 容器";
+                boolean standbyFrozen = "standby_frozen".equals(report.prewarmState);
+                activeVal = tasks > 0 ? (tasks + " 活跃") : (standbyFrozen ? "常驻待命" : "运行中");
+                activeCap = "Android " + (report.activeEngineApi == 35 ? "15" : "13")
+                        + (tasks == 0 && standbyFrozen ? " · 秒开" : " 容器");
                 activeColor = ManagerTheme.OK_FG;
             } else {
-                activeVal = "待命";
+                activeVal = report.bootAutostart ? "待预热" : "待命";
                 activeCap = "Android " + (report.activeEngineApi == 35 ? "15" : "13") + " 容器";
                 activeColor = ManagerTheme.ON_SURFACE_VARIANT;
             }
@@ -951,9 +955,11 @@ public final class InstallerActivity extends Activity {
             if (report.containerPrimary && report.containerRunning && report.containerMemory != null
                     && report.containerMemory.optBoolean("cgroup_active", false)) {
                 long curMb = report.containerMemory.optLong("current_mb", 0L);
+                long wsMb = report.containerMemory.optLong("working_set_mb", 0L);
+                long effMb = wsMb > 0 ? wsMb : curMb;
                 String factor = report.containerMemory.optString("memory_factor", "NORMAL");
-                memVal = ManagerTheme.formatMb(curMb);
-                memCap = "容器占用";
+                memVal = ManagerTheme.formatMb(effMb);
+                memCap = "实际独占";
                 memColor = "CRITICAL".equalsIgnoreCase(factor) ? ManagerTheme.ERR_FG
                         : ("LOW".equalsIgnoreCase(factor) ? ManagerTheme.WARN_FG : ManagerTheme.PRIMARY);
             } else {
@@ -1166,6 +1172,14 @@ public final class InstallerActivity extends Activity {
 
         // 3. Container sync / API 28 AOT chip (engine-appropriate!)
         if (effApi != 28) {
+            if (cachedData != null && cachedData.report != null) {
+                if (ContainerBridge.isPackageFrozenBg(cachedData.report.containerMemory, pkg)) {
+                    ManagerTheme.addChip(this, chips, "已冻结省电", ManagerTheme.OK_BG, ManagerTheme.OK_FG);
+                }
+                if (ContainerBridge.isPackageKeepAlive(cachedData.report.containerPower, pkg)) {
+                    ManagerTheme.addChip(this, chips, "保活白名单", ManagerTheme.INFO_BG, ManagerTheme.INFO_FG);
+                }
+            }
             if (snap != null && snap.containerSynced && !snap.running) {
                 ManagerTheme.addChip(this, chips, "容器已就绪", ManagerTheme.OK_BG, ManagerTheme.OK_FG);
             }
@@ -1768,6 +1782,7 @@ public final class InstallerActivity extends Activity {
 
         renderMultiApiEngineCard(body, report);
         if (report == null || report.containerPrimary) {
+            renderBootPrewarmAndFusionCard(body, report);
             renderContainerMemoryCard(body, report);
             renderContainerPowerCard(body, report);
         }
@@ -1932,6 +1947,210 @@ public final class InstallerActivity extends Activity {
         ManagerTheme.addSpaced(this, body, card, 12);
     }
 
+    private void renderBootPrewarmAndFusionCard(LinearLayout body, final CompatStatusProbe.Report report) {
+        final String slotId = (report != null && report.containerPrimary) ? report.activeSlotId : "api33";
+        final boolean bootAuto = report == null || report.bootAutostart;
+        final boolean running = report != null && report.containerRunning;
+        final String preState = report != null ? report.prewarmState : "scheduled";
+        JSONObject fus = report != null ? report.containerFusion : null;
+        final boolean clipSync = fus == null || fus.optBoolean("clipboard_sync_enabled", true);
+        final boolean webSfos = fus != null && fus.optBoolean("open_web_in_sfos_browser", false);
+
+        LinearLayout card = ManagerTheme.card(this);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(ManagerTheme.label(this, "开机常驻与系统深度融合", 16f, ManagerTheme.ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        String pillTxt;
+        int pillLvl = CompatStatusProbe.LEVEL_OK;
+        if ("standby_frozen".equals(preState)) {
+            pillTxt = "常驻待命 · 0% CPU";
+        } else if ("prewarming".equals(preState)) {
+            pillTxt = "后台预热中";
+        } else if (running) {
+            pillTxt = "已热启动";
+        } else if (bootAuto) {
+            pillTxt = "开机自启已开";
+        } else {
+            pillTxt = "按需冷启动";
+            pillLvl = CompatStatusProbe.LEVEL_WARN;
+        }
+        head.addView(ManagerTheme.semanticPill(this, pillTxt, pillLvl));
+        card.addView(head);
+
+        // Row 1: Boot-Time Resident Pre-Warm
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
+        r1.setGravity(Gravity.CENTER_VERTICAL);
+        r1.setPadding(0, dp(10), 0, dp(6));
+        LinearLayout c1 = new LinearLayout(this);
+        c1.setOrientation(LinearLayout.VERTICAL);
+        c1.addView(ManagerTheme.label(this, "开机自动常驻预热", 14f, ManagerTheme.ON_SURFACE, true));
+        c1.addView(ManagerTheme.label(this,
+                "进入 Sailfish 桌面后静默初始化容器并自动切入 0% CPU 深度冻结，首次打开应用仅需 ~1 秒",
+                11.5f, ManagerTheme.ON_SURFACE_VARIANT, false));
+        r1.addView(c1, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch swBoot = new Switch(this);
+        swBoot.setChecked(bootAuto);
+        swBoot.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                applyBootAutostartPolicy(slotId, isChecked, isChecked && !running);
+            }
+        });
+        r1.addView(swBoot);
+        card.addView(r1);
+
+        if (!running) {
+            Button prewarmBtn = ManagerTheme.tonalButton(this, "立即后台预热并进入 0% CPU 待命",
+                    new View.OnClickListener() {
+                        @Override public void onClick(View v) { prewarmSlotNow(slotId); }
+                    });
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            plp.topMargin = dp(4);
+            plp.bottomMargin = dp(4);
+            card.addView(prewarmBtn, plp);
+        }
+
+        View div1 = ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW);
+        LinearLayout.LayoutParams d1lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        d1lp.topMargin = dp(6);
+        d1lp.bottomMargin = dp(6);
+        card.addView(div1, d1lp);
+
+        // Row 2: Bidirectional Wayland <-> Android Clipboard Sync
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
+        r2.setGravity(Gravity.CENTER_VERTICAL);
+        r2.setPadding(0, dp(4), 0, dp(4));
+        LinearLayout c2 = new LinearLayout(this);
+        c2.setOrientation(LinearLayout.VERTICAL);
+        c2.addView(ManagerTheme.label(this, "SFOS 双向剪贴板同步", 14f, ManagerTheme.ON_SURFACE, true));
+        c2.addView(ManagerTheme.label(this, "Sailfish 原生应用与 Android 容器间实时共享复制文本",
+                11.5f, ManagerTheme.ON_SURFACE_VARIANT, false));
+        r2.addView(c2, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch swClip = new Switch(this);
+        swClip.setChecked(clipSync);
+        swClip.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                applyFusionPolicy(slotId, Boolean.valueOf(isChecked), null);
+            }
+        });
+        r2.addView(swClip);
+        card.addView(r2);
+
+        View div2 = ManagerTheme.hairline(this, ManagerTheme.SURFACE_LOW);
+        LinearLayout.LayoutParams d2lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        d2lp.topMargin = dp(6);
+        d2lp.bottomMargin = dp(6);
+        card.addView(div2, d2lp);
+
+        // Row 3: External Web Links -> Sailfish OS Browser Handoff
+        LinearLayout r3 = new LinearLayout(this);
+        r3.setOrientation(LinearLayout.HORIZONTAL);
+        r3.setGravity(Gravity.CENTER_VERTICAL);
+        r3.setPadding(0, dp(4), 0, dp(4));
+        LinearLayout c3 = new LinearLayout(this);
+        c3.setOrientation(LinearLayout.VERTICAL);
+        c3.addView(ManagerTheme.label(this, "外部网页调用 Sailfish 原生浏览器", 14f, ManagerTheme.ON_SURFACE, true));
+        c3.addView(ManagerTheme.label(this, "开启后 Android 应用点击外部 http/https 链接将移交原生浏览器打开",
+                11.5f, ManagerTheme.ON_SURFACE_VARIANT, false));
+        r3.addView(c3, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Switch swWeb = new Switch(this);
+        swWeb.setChecked(webSfos);
+        swWeb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                applyFusionPolicy(slotId, null, Boolean.valueOf(isChecked));
+            }
+        });
+        r3.addView(swWeb);
+        card.addView(r3);
+
+        TextView foot = ManagerTheme.label(this,
+                "共享存储: ~/android_storage (双向直通) · 氛围明暗色、音量、MPRIS2、指纹与电话/短信链接已实时融合",
+                11f, ManagerTheme.ON_SURFACE_VARIANT, false);
+        foot.setPadding(0, dp(8), 0, 0);
+        card.addView(foot);
+
+        ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private void applyBootAutostartPolicy(final String slotId, final boolean enabled, final boolean prewarmNow) {
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject res = ContainerBridge.setBootAutostart(slotId, enabled, prewarmNow);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean ok = res != null && res.optBoolean("ok", false);
+                        Toast.makeText(InstallerActivity.this,
+                                ok ? (enabled
+                                        ? (prewarmNow ? "已开启开机常驻，正在后台静默预热…" : "已开启开机自动常驻预热")
+                                        : "已关闭开机自动常驻预热")
+                                   : "更新开机常驻设置失败",
+                                Toast.LENGTH_SHORT).show();
+                        if (ok) requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
+    }
+
+    private void prewarmSlotNow(final String slotId) {
+        if (busy) return;
+        setBusy(true, "正在后台预热 Android 容器并准备深度待命…");
+        taskExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject res = ContainerBridge.prewarmSlot(slotId);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        setBusy(false, "");
+                        boolean ok = res != null && res.optBoolean("ok", false);
+                        Toast.makeText(InstallerActivity.this,
+                                ok ? "容器已启动后台预热，初始化完成后自动进入 0% CPU 待命"
+                                   : ("预热失败: " + (res != null ? res.optString("detail", "") : "")),
+                                Toast.LENGTH_LONG).show();
+                        requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
+    }
+
+    private void applyFusionPolicy(final String slotId, final Boolean clipSync, final Boolean webBrowser) {
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject res = ContainerBridge.setFusionPolicy(slotId, clipSync, webBrowser);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean ok = res != null && res.optBoolean("ok", false);
+                        String msg = "融合设置更新失败";
+                        if (ok) {
+                            if (clipSync != null) {
+                                msg = clipSync.booleanValue() ? "已开启双向剪贴板同步" : "已关闭双向剪贴板同步";
+                            } else if (webBrowser != null) {
+                                msg = webBrowser.booleanValue() ? "外部网页将由 Sailfish 原生浏览器打开"
+                                        : "外部网页将由容器内浏览器处理";
+                            }
+                        }
+                        Toast.makeText(InstallerActivity.this, msg, Toast.LENGTH_SHORT).show();
+                        if (ok) requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
+    }
+
     private void renderContainerMemoryCard(LinearLayout body, final CompatStatusProbe.Report report) {
         final String slotId = (report != null && report.containerPrimary) ? report.activeSlotId : "api33";
         JSONObject cmem = report != null ? report.containerMemory : null;
@@ -2069,7 +2288,11 @@ public final class InstallerActivity extends Activity {
         long freezeCount = pwr != null ? pwr.optLong("freeze_count", 0L) : 0L;
         long frozenSec = pwr != null ? pwr.optLong("frozen_total_sec", 0L) : 0L;
         double socTemp = pwr != null ? pwr.optDouble("soc_temp_c", 0.0) : 0.0;
+        double batTemp = pwr != null ? pwr.optDouble("battery_temp_c", 0.0) : 0.0;
         String exempt = pwr != null ? pwr.optString("exemption_reason", "") : "";
+        JSONObject cmem = report != null ? report.containerMemory : null;
+        String qosTier = cmem != null ? cmem.optString("cpu_qos_tier", "") : "";
+        String cpusetEff = cmem != null ? cmem.optString("cpuset_effective", "") : "";
         JSONArray wl = pol != null ? pol.optJSONArray("keepalive_whitelist") : null;
         int wlCount = wl != null ? wl.length() : 0;
 
@@ -2099,9 +2322,21 @@ public final class InstallerActivity extends Activity {
         statsRow.setPadding(0, 0, 0, dp(10));
         ManagerTheme.addSubStatBox(this, statsRow, freezeCount + " 次", "累计冻结", ManagerTheme.PRIMARY, true);
         ManagerTheme.addSubStatBox(this, statsRow, frozenSec + " 秒", "累计深休眠", ManagerTheme.OK_FG, true);
-        String thermStr = socTemp > 1.0 ? String.format(Locale.US, "%.1f°C", socTemp) : "--";
-        ManagerTheme.addSubStatBox(this, statsRow, thermStr, "SoC 温度", ManagerTheme.ON_SURFACE, false);
+        String thermStr = batTemp > 1.0
+                ? String.format(Locale.US, "%.1f°C", batTemp)
+                : (socTemp > 1.0 ? String.format(Locale.US, "%.1f°C", socTemp) : "--");
+        String thermLbl = batTemp > 1.0 ? "电池温度" : "SoC 温度";
+        ManagerTheme.addSubStatBox(this, statsRow, thermStr, thermLbl, ManagerTheme.ON_SURFACE, false);
         card.addView(statsRow);
+
+        if (running && (!qosTier.isEmpty() || socTemp > 1.0)) {
+            String qosLine = "CPU 调度: " + (qosTier.isEmpty() ? "auto" : qosTier)
+                    + (!cpusetEff.isEmpty() ? (" (核心 " + cpusetEff + ")") : "")
+                    + (socTemp > 1.0 ? String.format(Locale.US, " · SoC %.1f°C", socTemp) : "");
+            TextView qosTv = ManagerTheme.label(this, qosLine, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            qosTv.setPadding(0, 0, 0, dp(8));
+            card.addView(qosTv);
+        }
 
         TextView polLbl = ManagerTheme.label(this, "息屏深度冻结策略", 12f, ManagerTheme.ON_SURFACE_VARIANT, true);
         polLbl.setPadding(0, dp(2), 0, dp(8));

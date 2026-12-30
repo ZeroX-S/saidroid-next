@@ -146,7 +146,7 @@ for name in ('saildroid-launch', 'private-pm/pm', 'libsdmediaplayer-host.so',
              'dex2oat-wrapper', 'saildroid-binder-setup', 'saildroid-permissions',
              'saildroid-setup', 'saildroidctl', 'saildroid-containerd',
              'saildroid-guestd', 'saildroid-sensors-hal', 'saildroid-gnss-hal',
-             'saildroid-vibrator-hal'):
+             'saildroid-vibrator-hal', 'saildroid-fingerprint-hal'):
     if (args.output / name).is_file():
         record['files'][name] = hashlib.sha256((args.output / name).read_bytes()).hexdigest()
 if (args.output / 'saildroid-permission-broker').is_file():

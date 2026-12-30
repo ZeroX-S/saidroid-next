@@ -897,4 +897,17 @@ if(SD_TARGET_ARCH STREQUAL "aarch64")
     VERBATIM
   )
   add_custom_target(saildroid-vibrator-hal ALL DEPENDS "${SD_VIBRATOR_HAL_OUT}")
+
+  set(SD_FINGERPRINT_HAL_OUT "${SD_OUTPUT_DIR}/saildroid-fingerprint-hal")
+  add_custom_command(
+    OUTPUT "${SD_FINGERPRINT_HAL_OUT}"
+    COMMAND "${CMAKE_C_COMPILER}" -std=c11 -static -Os -pthread -Wall -Wextra -Werror=return-type
+      -Wl,-s "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-fingerprint-hal.c" -o "${SD_FINGERPRINT_HAL_OUT}"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/saildroid-fingerprint-hal.c"
+      "${CMAKE_CURRENT_SOURCE_DIR}/container/sd-hwbinder.h"
+    COMMENT "Building static ARM64 saildroid-fingerprint-hal (IBiometricsFingerprint@2.1)"
+    VERBATIM
+  )
+  add_custom_target(saildroid-fingerprint-hal ALL DEPENDS "${SD_FINGERPRINT_HAL_OUT}")
 endif()

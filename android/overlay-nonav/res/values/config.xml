@@ -25,4 +25,11 @@
         <item>org.saildroid.ime</item>
         <item>com.android.location.fused</item>
     </string-array>
+
+    <!-- Register Android 11+ Biometric HIDL sensor 0 (TYPE_FINGERPRINT=2, BIOMETRIC_STRONG=15)
+         so AuthService / FingerprintService binds IBiometricsFingerprint@2.1/default whenever
+         host Sailfish OS fingerprint1 hardware feature XML is staged. -->
+    <string-array name="config_biometric_sensors" translatable="false">
+        <item>0:2:15</item>
+    </string-array>
 </resources>

@@ -191,6 +191,36 @@ int main() {
            zd.exemption_reason == "zero_app_standby");
   }
 
+  // 10c. Boot-resident `ContainerAutostartConfig` persistence & 3s `prewarm_fast_standby` freeze
+  {
+    auto atmp = std::filesystem::temp_directory_path() / "sd-test-autostart.json";
+    std::error_code ec;
+    std::filesystem::remove(atmp, ec);
+    assert(load_autostart_config(atmp).enabled == true);
+    ContainerAutostartConfig acfg;
+    acfg.enabled = false;
+    acfg.prewarm_freeze = true;
+    assert(save_autostart_config(acfg, atmp));
+    assert(load_autostart_config(atmp).enabled == false);
+    acfg.enabled = true;
+    assert(save_autostart_config(acfg, atmp));
+    assert(load_autostart_config(atmp).enabled == true);
+    std::filesystem::remove(atmp, ec);
+
+    PowerPolicyConfig pcfg;
+    pcfg.zero_app_freeze_delay_sec = 12;
+    PowerEvalInputs pin;
+    pin.display_state = SDHB_DISP_ON;
+    pin.zero_app_idle = true;
+    pin.zero_app_idle_elapsed_sec = 3;
+    pin.prewarm_fast_standby = false;
+    assert(!evaluate_power_transition(pcfg, pin).want_cgroup_freeze);
+    pin.prewarm_fast_standby = true;
+    auto pd = evaluate_power_transition(pcfg, pin);
+    assert(pd.target_state == SDHB_PWR_FROZEN && pd.want_cgroup_freeze &&
+           pd.exemption_reason == "zero_app_standby");
+  }
+
   // 11. EPOLLWAKEUP fdinfo parser + live kernel stripping via pidfd_getfd + unshare(CLONE_FILES)
   {
     std::istringstream sample(

@@ -78,11 +78,16 @@ public final class CompatStatusProbe {
         public JSONObject containerStatus;
         public JSONObject containerMemory;
         public JSONObject containerPower;
+        public JSONObject containerFusion;
         public int activeEngineApi = 28;
         public String activeSlotId = "api28";
         public boolean containerPrimary = false;
         public boolean containerRunning = false;
         public boolean containerBootCompleted = false;
+        public boolean bootAutostart = true;
+        public String prewarmState = "scheduled";
+        public boolean loopDirectIo = false;
+        public boolean fingerprintHal = false;
         public String engineSummary = "";
 
         Report(String headline, String subheadline, int okCount, int warnCount, int errCount,
@@ -150,8 +155,13 @@ public final class CompatStatusProbe {
         JSONObject containerStatus = null;
         JSONObject containerMem = null;
         JSONObject containerPower = null;
+        JSONObject containerFusion = null;
         boolean containerRunning = false;
         boolean containerBootCompleted = false;
+        boolean bootAutostart = true;
+        String prewarmState = "scheduled";
+        boolean loopDirectIo = false;
+        boolean fingerprintHal = false;
         boolean daemonOnline = false;
         if (hasInstalledSlot(apiPolicyObj, containerProbeSlot) || containerPrimary) {
             JSONObject st = ContainerBridge.status(containerProbeSlot);
@@ -160,8 +170,13 @@ public final class CompatStatusProbe {
                 containerStatus = st;
                 containerRunning = st.optBoolean("running", false);
                 containerBootCompleted = st.optBoolean("boot_completed", false);
+                bootAutostart = st.optBoolean("boot_autostart", true);
+                prewarmState = st.optString("prewarm_state", bootAutostart ? "scheduled" : "disabled");
+                loopDirectIo = st.optBoolean("loop_direct_io", false);
+                fingerprintHal = st.optBoolean("fingerprint_hal", false);
                 containerMem = st.optJSONObject("memory");
                 containerPower = st.optJSONObject("power");
+                containerFusion = st.optJSONObject("fusion");
             } else if (st != null && !st.optBoolean("daemon_offline", false)) {
                 containerStatus = st;
             }
@@ -213,18 +228,23 @@ public final class CompatStatusProbe {
             String sfSvc = containerStatus != null ? containerStatus.optString("surfaceflinger", "") : "";
             String fgPkg = containerStatus != null ? containerStatus.optString("foreground_pkg", "") : "";
             int parkedCount = containerStatus != null ? containerStatus.optInt("parked_count", 0) : 0;
+            boolean standbyFrozen = "standby_frozen".equals(prewarmState);
             String cBadge = !daemonOnline ? "守护未响应"
-                    : (containerRunning ? (containerBootCompleted ? "运行中" : "启动中") : "已就绪 · 待命");
+                    : (containerRunning
+                        ? (standbyFrozen ? "常驻冻结 · 秒开" : (containerBootCompleted ? "运行中" : "预热中"))
+                        : (bootAutostart ? "开机常驻已开启" : "已就绪 · 待命"));
             String cDetail;
             if (!daemonOnline) {
                 cDetail = "未连接到 /run/saildroid/containerd.sock（请检查 saildroid-containerd 服务）";
             } else if (containerRunning) {
-                cDetail = "槽位 " + containerProbeSlot + " 已启动 · SurfaceFlinger: "
+                cDetail = "槽位 " + containerProbeSlot + " 已就绪 · SurfaceFlinger: "
                         + (sfSvc.isEmpty() ? "running" : sfSvc)
-                        + " · 前台: " + (fgPkg.isEmpty() ? "桌面/无" : fgPkg)
-                        + " · 后台停靠卡片: " + parkedCount + " 张";
+                        + " · 前台: " + (fgPkg.isEmpty() ? (standbyFrozen ? "零应用 0% CPU 待命" : "桌面/无") : fgPkg)
+                        + " · 后台停靠卡片: " + parkedCount + " 张"
+                        + " · 开机常驻: " + (bootAutostart ? "已开启" : "已关闭");
             } else {
-                cDetail = "saildroid-containerd 在线 · 容器按需秒级唤醒，闲置时零内存占用";
+                cDetail = "saildroid-containerd 在线 · 开机常驻预热: " + (bootAutostart ? "已开启" : "已关闭")
+                        + " · 闲置时零内存占用";
             }
             engineItems.add(new StatusItem(
                     "原生容器监督器 (saildroid-containerd)",
@@ -232,27 +252,32 @@ public final class CompatStatusProbe {
                     cDetail,
                     daemonOnline ? LEVEL_OK : LEVEL_ERR));
 
-            // Dynamic Container Memory (cgroup v2)
+            // Dynamic Container Memory (cgroup v2) + Loop Direct-IO
             String memMode = containerMem != null ? containerMem.optString("mode", "auto") : "auto";
             long limMb = containerMem != null ? containerMem.optLong("limit_mb", 0L) : 0L;
             long curMb = containerMem != null ? containerMem.optLong("current_mb", 0L) : 0L;
+            long wsMb = containerMem != null ? containerMem.optLong("working_set_mb", 0L) : 0L;
+            long fileMb = containerMem != null ? containerMem.optLong("file_mb", 0L) : 0L;
+            long effMb = wsMb > 0 ? wsMb : curMb;
             long highMb = containerMem != null ? containerMem.optLong("high_mb", 0L) : 0L;
             long maxMb = containerMem != null ? containerMem.optLong("max_mb", 0L) : 0L;
             long swapMb = containerMem != null ? containerMem.optLong("swap_mb", 0L) : 0L;
             String factor = containerMem != null ? containerMem.optString("memory_factor", "NORMAL") : "NORMAL";
             boolean cgActive = containerMem != null && containerMem.optBoolean("cgroup_active", false);
             String mBadge = containerRunning
-                    ? (ManagerTheme.formatMb(curMb) + " · " + ("auto".equals(memMode) ? "自动" : "限额"))
+                    ? (ManagerTheme.formatMb(effMb) + " · " + ("auto".equals(memMode) ? "自动" : "限额"))
                     : ("auto".equals(memMode) ? "自动动态" : ("上限 " + ManagerTheme.formatMb(limMb)));
             String mDetail;
             if (containerRunning && cgActive) {
-                mDetail = "Cgroup v2 动态水位已生效 · 容器当前 " + ManagerTheme.formatMb(curMb)
+                mDetail = "实际独占 " + ManagerTheme.formatMb(effMb)
+                        + " · 文件缓存 " + ManagerTheme.formatMb(fileMb)
                         + " / 软上限 " + ManagerTheme.formatMb(highMb)
                         + " / 硬上限 " + ManagerTheme.formatMb(maxMb)
-                        + " · Swap " + swapMb + " MB · 压力等级 " + factor;
+                        + " · Swap " + swapMb + " MB · 压力 " + factor
+                        + (loopDirectIo ? " · Loop Direct-IO 零双缓存已生效" : "");
             } else {
                 mDetail = "策略: " + ("auto".equals(memMode) ? "根据宿主可用内存实时动态伸缩" : ("手动上限 " + ManagerTheme.formatMb(limMb)))
-                        + " · 容器启动后自动应用 Cgroup v2 内存治理";
+                        + " · 容器启动后自动启用 Cgroup v2 与 Loop Direct-IO 零双缓存";
             }
             int mLvl = ("CRITICAL".equalsIgnoreCase(factor) && containerRunning) ? LEVEL_WARN : LEVEL_OK;
             engineItems.add(new StatusItem("动态容器内存治理 (Cgroup v2)", mBadge, mDetail, mLvl));
@@ -448,16 +473,19 @@ public final class CompatStatusProbe {
             } catch (Throwable ignored) {
             }
         }
+        JSONObject locObj = containerStatus != null ? containerStatus.optJSONObject("location") : null;
+        String locSrc = locObj != null ? locObj.optString("last_source", "") : "";
+        boolean locHasFix = locObj != null && locObj.optBoolean("has_fix", false);
         int hwLiveCount = (locAvail ? 1 : 0) + (sensorPlugins.length > 0 ? 1 : 0)
                 + (btAvail ? 1 : 0) + (ngfAvail ? 1 : 0) + (fpAvail ? 1 : 0);
         bridgeItems.add(new StatusItem(
                 "SFOS 硬件服务桥接",
                 hwLiveCount >= 2 ? "已连通 (" + hwLiveCount + "/5)" : "按需连接",
-                "定位(Geoclue): " + (locAvail ? "在线" : "离线")
+                "定位(Geoclue/Wi-Fi): " + (locAvail ? (locHasFix && !locSrc.isEmpty() ? ("已定位:" + locSrc) : "在线") : "离线")
                         + " · 传感器: " + (sensorPlugins.length > 0 ? (sensorPlugins.length + " 项") : "待机")
                         + " · 蓝牙: " + (btAvail ? (btPowered ? "已开启" : "待机") : "离线")
                         + " · 触感震动: " + (ngfAvail ? "在线" : "离线")
-                        + " · 指纹: " + (fpAvail ? (fpEnrolled + " 枚") : "未检测"),
+                        + " · 指纹: " + (fpAvail ? (fpEnrolled + " 枚" + (fingerprintHal ? " · HIDL 已接通" : "")) : "未检测"),
                 hwLiveCount >= 1 ? LEVEL_OK : LEVEL_WARN));
         sections.add(new StatusSection("四、SFOS 系统服务桥接", bridgeItems));
 
@@ -510,9 +538,12 @@ public final class CompatStatusProbe {
             String memModeLabel = (containerMem != null && "manual".equals(containerMem.optString("mode", "auto")))
                     ? ("手动限额 " + ManagerTheme.formatMb(containerMem.optLong("limit_mb", 0L)))
                     : "动态内存 (自动)";
-            engineSummary = (containerRunning ? "Android " + (effGlobalApi == 35 ? "15" : "13") + " 容器运行中"
-                    : "Android " + (effGlobalApi == 35 ? "15" : "13") + " 容器待命")
-                    + " · 5:8 实时封面 · " + memModeLabel;
+            String runSummary = containerRunning
+                    ? ("standby_frozen".equals(prewarmState)
+                        ? ("Android " + (effGlobalApi == 35 ? "15" : "13") + " 常驻待命 (秒开)")
+                        : ("Android " + (effGlobalApi == 35 ? "15" : "13") + " 容器运行中"))
+                    : ("Android " + (effGlobalApi == 35 ? "15" : "13") + " 容器待命");
+            engineSummary = runSummary + " · 5:8 实时封面 · " + memModeLabel;
         } else {
             engineSummary = "Android 9 轻量引擎 · " + gpuSummary + " · " + codecSummary;
         }
@@ -532,11 +563,16 @@ public final class CompatStatusProbe {
         outReport.containerStatus = containerStatus;
         outReport.containerMemory = containerMem;
         outReport.containerPower = containerPower;
+        outReport.containerFusion = containerFusion;
         outReport.activeEngineApi = effGlobalApi;
         outReport.activeSlotId = activeSlotId;
         outReport.containerPrimary = containerPrimary;
         outReport.containerRunning = containerRunning;
         outReport.containerBootCompleted = containerBootCompleted;
+        outReport.bootAutostart = bootAutostart;
+        outReport.prewarmState = prewarmState;
+        outReport.loopDirectIo = loopDirectIo;
+        outReport.fingerprintHal = fingerprintHal;
         outReport.engineSummary = engineSummary;
         return outReport;
     }

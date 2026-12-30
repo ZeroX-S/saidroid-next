@@ -146,12 +146,12 @@ final class ContainerBridge {
         }
         try {
             JSONObject res = call(slotId, new JSONObject().put("action", "apps_status"));
-            if (!res.optBoolean("ok", false) || !res.optBoolean("running", false)) {
+            if (!res.optBoolean("ok", false)) {
                 return ContainerAppsSnapshot.empty(slotId);
             }
             return new ContainerAppsSnapshot(
                     slotId,
-                    true,
+                    res.optBoolean("running", false),
                     res.optString("foreground_pkg", ""),
                     toSet(res.optJSONArray("parked_pkgs")),
                     toSet(res.optJSONArray("installed_pkgs")),
@@ -230,6 +230,56 @@ final class ContainerBridge {
         } catch (Throwable t) {
             return fallbackErr(t.getMessage());
         }
+    }
+
+    static JSONObject autostartStatus(String slotId) {
+        try {
+            return call(slotId, new JSONObject().put("action", "autostart_status"));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject setBootAutostart(String slotId, boolean enabled, boolean prewarmNow) {
+        try {
+            return call(slotId, new JSONObject()
+                    .put("action", "autostart_set")
+                    .put("enabled", enabled)
+                    .put("prewarm_now", prewarmNow));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject prewarmSlot(String slotId) {
+        try {
+            return call(slotId, new JSONObject()
+                    .put("action", "start")
+                    .put("prewarm", true));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject setFusionPolicy(String slotId, Boolean clipboardSync, Boolean openWebInSfosBrowser) {
+        try {
+            JSONObject req = new JSONObject().put("action", "fusion_set");
+            if (clipboardSync != null) req.put("clipboard_sync_enabled", clipboardSync.booleanValue());
+            if (openWebInSfosBrowser != null) req.put("open_web_in_sfos_browser", openWebInSfosBrowser.booleanValue());
+            return call(slotId, req);
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static boolean isPackageFrozenBg(JSONObject memoryJson, String pkg) {
+        if (memoryJson == null || pkg == null || pkg.isEmpty()) return false;
+        JSONArray arr = memoryJson.optJSONArray("frozen_bg_apps");
+        if (arr == null) return false;
+        for (int i = 0; i < arr.length(); i++) {
+            if (pkg.equals(arr.optString(i, ""))) return true;
+        }
+        return false;
     }
 
     static boolean isPackageKeepAlive(JSONObject powerJson, String pkg) {

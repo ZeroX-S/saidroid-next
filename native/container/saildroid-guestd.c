@@ -775,6 +775,39 @@ static void handle_host_event(int sock_fd, uint32_t ev_seq, const char *payload,
       const char *cmd[] = {"/system/bin/cmd", "activity", "make-uid-idle", pkg, NULL};
       rc = run_cmd(cmd);
     }
+  } else if (strcmp(ev_name, "key_back") == 0) {
+    if (!dry_run) {
+      // Pure native C++ Binder `cmd input keyevent 4` (~3ms, zero ART JVM spawn!)
+      const char *cmd[] = {"/system/bin/cmd", "input", "keyevent", "4", NULL};
+      rc = run_cmd(cmd);
+    }
+  } else if (strcmp(ev_name, "trim_ui_hidden") == 0) {
+    char pkg[128] = {0};
+    if (!dry_run && json_extract_string(payload, "pkg", pkg, sizeof(pkg)) &&
+        is_safe_pkg_name(pkg)) {
+      const char *cmd[] = {"/system/bin/cmd", "activity", "send-trim-memory", pkg, "UI_HIDDEN",
+                           NULL};
+      rc = run_cmd(cmd);
+    }
+  } else if (strcmp(ev_name, "set_night_mode") == 0) {
+    if (!dry_run) {
+      bool dark = json_has_bool_true(payload, "dark");
+      const char *cmd[] = {"/system/bin/cmd", "uimode", "night", dark ? "yes" : "no", NULL};
+      rc = run_cmd(cmd);
+    }
+  } else if (strcmp(ev_name, "set_browser_handoff") == 0) {
+    if (!dry_run) {
+      bool en = json_has_bool_true(payload, "enabled");
+      if (en) {
+        const char *cmd[] = {"/system/bin/pm", "enable", "--user", "0",
+                             "org.saildroid.ime/.SailDroidBrowserLinkActivity", NULL};
+        rc = run_cmd(cmd);
+      } else {
+        const char *cmd[] = {"/system/bin/pm", "disable-user", "--user", "0",
+                             "org.saildroid.ime/.SailDroidBrowserLinkActivity", NULL};
+        rc = run_cmd(cmd);
+      }
+    }
   } else if (strcmp(ev_name, "launch_app") == 0) {
     char pkg[128] = {0};
     char comp[256] = {0};

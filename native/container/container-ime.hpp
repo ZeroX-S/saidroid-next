@@ -888,6 +888,8 @@ inline void run_session_ctrl_thread(std::atomic<bool> *stop, int stop_efd, uid_t
               }
             } else if (op == "clip_host") {
               fusion.forward_host_clipboard(req.value("text", ""));
+            } else if (op == "fusion_policy") {
+              fusion.set_clipboard_sync_enabled(req.value("clipboard_sync_enabled", true));
             } else if (op == "haptic") {
               fusion.trigger_haptic(req.value("effect", 0), req.value("strength", 2),
                                     req.value("ms", 18));
