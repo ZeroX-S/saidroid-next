@@ -1018,6 +1018,7 @@ struct WireState {
   // HWC wl_surfaces without any client-ID rewriting or collision risk.
   std::vector<uint32_t> reserved_ids;
   std::set<uint32_t> proxy_owned_ids;
+  std::map<uint32_t, uint64_t> proxy_retain_sync_cbs;
   std::set<uint32_t> ext_surfs;
   std::set<uint32_t> retired_ext_surfs;
   std::map<uint32_t, uint32_t> wl_surf_to_ext;
@@ -1052,6 +1053,7 @@ struct WireState {
   // Callbacks from proxy-injected qt_extended_surface on the live HWC surface
   std::function<void(int32_t)> on_live_visibility;
   std::function<void()> on_live_close;
+  std::function<void(uint64_t)> on_retain_sync_done;
   // Callback when host SFOS clipboard selection text is received via wl_data_device
   std::function<void(const std::string &)> on_host_clipboard;
   // Callbacks for 1:1 API 28 BackGesture haptic tick and fallback KEYCODE_BACK
@@ -1516,13 +1518,23 @@ struct WireState {
     return out;
   }
 
-  std::vector<uint8_t> build_retain_cover_for_all_ext(bool retain) {
+  std::vector<uint8_t> build_retain_cover_for_all_ext(bool retain, uint64_t seq = 0,
+                                                      bool *awaited_sync = nullptr) {
+    if (awaited_sync) *awaited_sync = false;
     std::vector<uint8_t> out;
     retain_cover_active = retain && !ext_surfs.empty();
     if (retain_cover_active) retain_cover_armed_at = std::chrono::steady_clock::now();
     for (uint32_t ext_id : ext_surfs) {
       auto msg = detail::build_qt_ext_update_bool_prop_msg(ext_id, "SAILFISH_RETAIN_COVER", retain);
       out.insert(out.end(), msg.begin(), msg.end());
+    }
+    if (!out.empty() && seq > 0 && !reserved_ids.empty()) {
+      uint32_t cb_id = reserved_ids.back();
+      reserved_ids.pop_back();
+      proxy_retain_sync_cbs[cb_id] = seq;
+      auto sm = detail::build_wl_display_sync_msg(cb_id);
+      out.insert(out.end(), sm.begin(), sm.end());
+      if (awaited_sync) *awaited_sync = true;
     }
     return out;
   }
@@ -2341,10 +2353,16 @@ struct WireState {
       } else if (oid == 1 && op == 1 && sz >= 12) {
         // wl_display.delete_id(id:u32)
         uint32_t del_id = detail::rd_u32(msg + 8);
-        if (proxy_owned_ids.count(del_id)) {
+          if (proxy_owned_ids.count(del_id)) {
           // Server freed one of our proxy-owned IDs (e.g. qt_extended_surface or wp_viewport
           // after wl_surface destroy): swallow it and recycle back into reserved_ids!
           drop = true;
+          if (auto rit = proxy_retain_sync_cbs.find(del_id);
+              rit != proxy_retain_sync_cbs.end()) {
+            uint64_t done_seq = rit->second;
+            proxy_retain_sync_cbs.erase(rit);
+            if (on_retain_sync_done) on_retain_sync_done(done_seq);
+          }
           ext_surfs.erase(del_id);
           retired_ext_surfs.erase(del_id);
           vp_ids.erase(del_id);
@@ -2791,8 +2809,16 @@ struct WireState {
         next_sync_nudge_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
       } else if (proxy_owned_ids.count(oid)) {
         // Swallow server events addressed to proxy-owned objects (e.g., wl_shm.format,
-        // wl_buffer.release on back_ind_buf_id, wl_surface.enter/leave on back_ind_surf_id)
+        // wl_buffer.release on back_ind_buf_id, wl_surface.enter/leave on back_ind_surf_id,
+        // and proxy wl_display.sync callbacks confirming SAILFISH_RETAIN_COVER roundtrips)
         drop = true;
+        if (op == 0 && sz == 12) {
+          if (auto rit = proxy_retain_sync_cbs.find(oid); rit != proxy_retain_sync_cbs.end()) {
+            uint64_t done_seq = rit->second;
+            proxy_retain_sync_cbs.erase(rit);
+            if (on_retain_sync_done) on_retain_sync_done(done_seq);
+          }
+        }
       }
 
       if (!drop && !handled) {
@@ -3311,6 +3337,13 @@ class WaylandProxy {
     st.log_event = [](const std::string &msg) {
       std::cerr << "SAILDROID_WLPROXY=" << msg << "\n";
     };
+    st.on_retain_sync_done = [shared](uint64_t done_seq) {
+      {
+        std::lock_guard<std::mutex> rlk(shared->retain_mu);
+        if (done_seq > shared->retain_done_seq) shared->retain_done_seq = done_seq;
+      }
+      shared->retain_cv.notify_all();
+    };
 
     int wpipe[2] = {-1, -1};
     if (::pipe2(wpipe, O_NONBLOCK | O_CLOEXEC) == 0) {
@@ -3417,19 +3450,23 @@ class WaylandProxy {
       if (cur_ret_seq != last_retain_seq) {
         last_retain_seq = cur_ret_seq;
         bool ret_val = shared->retain_cover_val.load();
-        auto ret_req = st.build_retain_cover_for_all_ext(ret_val);
+        bool awaited_sync = false;
+        auto ret_req = st.build_retain_cover_for_all_ext(ret_val, cur_ret_seq, &awaited_sync);
         if (!ret_req.empty()) {
           if (st.log_event) {
             st.log_event(std::string("live_retain_cover ") + (ret_val ? "1" : "0") +
-                         " exts=" + std::to_string(st.ext_surfs.size()));
+                         " exts=" + std::to_string(st.ext_surfs.size()) +
+                         " sync=" + (awaited_sync ? "1" : "0"));
           }
           if (!detail::send_all_with_fds(sfd, ret_req.data(), ret_req.size(), no_fds)) break;
         }
-        {
-          std::lock_guard<std::mutex> rlk(shared->retain_mu);
-          if (cur_ret_seq > shared->retain_done_seq) shared->retain_done_seq = cur_ret_seq;
+        if (!awaited_sync) {
+          {
+            std::lock_guard<std::mutex> rlk(shared->retain_mu);
+            if (cur_ret_seq > shared->retain_done_seq) shared->retain_done_seq = cur_ret_seq;
+          }
+          shared->retain_cv.notify_all();
         }
-        shared->retain_cv.notify_all();
       }
 
       uint64_t cur_fseq = shared->flush_seq.load();
@@ -3577,6 +3614,12 @@ class WaylandProxy {
     if (!st.wl_shell_surfaces.empty() || !st.xdg_surfaces.empty()) {
       if (st.on_live_unmap) st.on_live_unmap();
     }
+    {
+      uint64_t cur_ret = shared->retain_cover_seq.load();
+      std::lock_guard<std::mutex> rlk(shared->retain_mu);
+      if (cur_ret > shared->retain_done_seq) shared->retain_done_seq = cur_ret;
+    }
+    shared->retain_cv.notify_all();
     if (wpipe[1] >= 0) {
       std::lock_guard<std::mutex> lk(shared->wake_mu);
       auto &wf = shared->wake_fds;

@@ -341,6 +341,49 @@ int main() {
     assert(rmsg.size() == 8 && rd_u32(rmsg.data()) == 4 &&
            rd_u32(rmsg.data() + 4) == ((8u << 16) | 3u));
 
+    // Retain-cover roundtrip barrier: when reserved_ids has a proxy ID (recycle id=5),
+    // build_retain_cover_for_all_ext(true, seq=77) appends wl_display.sync(5) and fires
+    // on_retain_sync_done(77) when server replies wl_callback.done(5), swallowing done(5)
+    // and recycling delete_id(5) back into reserved_ids!
+    auto d5 = make_del(5);
+    sout.clear();
+    st.process_s2c(d5, sout);
+    assert(sout.empty() && st.reserved_ids.size() == 1 && st.reserved_ids[0] == 5);
+    uint64_t retain_synced_seq = 0;
+    st.on_retain_sync_done = [&](uint64_t s) { retain_synced_seq = s; };
+    bool awaited_sync = false;
+    auto ret_msg = st.build_retain_cover_for_all_ext(true, 77u, &awaited_sync);
+    assert(awaited_sync && st.retain_cover_active && st.reserved_ids.empty());
+    assert(ret_msg.size() > 12);
+    size_t sync_off = ret_msg.size() - 12;
+    assert(rd_u32(ret_msg.data() + sync_off) == 1u &&
+           rd_u32(ret_msg.data() + sync_off + 4) == ((12u << 16) | 0u) &&
+           rd_u32(ret_msg.data() + sync_off + 8) == 5u);
+    s2c.assign(12, 0);
+    wr_u32(s2c.data(), 5u);
+    wr_u32(s2c.data() + 4, (12u << 16) | 0u);  // wl_callback.done(5)
+    wr_u32(s2c.data() + 8, 99u);
+    auto d5_ret = make_del(5);
+    s2c.insert(s2c.end(), d5_ret.begin(), d5_ret.end());
+    sout.clear();
+    st.process_s2c(s2c, sout);
+    assert(sout.empty() && retain_synced_seq == 77u && st.reserved_ids.size() == 1 &&
+           st.reserved_ids[0] == 5u);
+    // Reset retain_cover=false via roundtrip seq=78 before testing non-retained surface destroy
+    awaited_sync = false;
+    auto ret_off_msg = st.build_retain_cover_for_all_ext(false, 78u, &awaited_sync);
+    assert(awaited_sync && !st.retain_cover_active && st.reserved_ids.empty());
+    assert(!ret_off_msg.empty());
+    s2c.assign(12, 0);
+    wr_u32(s2c.data(), 5u);
+    wr_u32(s2c.data() + 4, (12u << 16) | 0u);
+    wr_u32(s2c.data() + 8, 100u);
+    s2c.insert(s2c.end(), d5_ret.begin(), d5_ret.end());
+    sout.clear();
+    st.process_s2c(s2c, sout);
+    assert(sout.empty() && retain_synced_seq == 78u && st.reserved_ids.size() == 1 &&
+           st.reserved_ids[0] == 5u);
+
     // Server sends qt_extended_surface.onscreen_visibility(4, 5), (4, 3), and close(4):
     // ALL swallowed (never leaked to HWC), callbacks invoked accurately!
     s2c.assign(12 + 12 + 8, 0);
@@ -367,8 +410,8 @@ int main() {
     s2c = make_del(4);
     sout.clear();
     st.process_s2c(s2c, sout);
-    assert(sout.empty() && st.retired_ext_surfs.empty() && st.reserved_ids.size() == 1 &&
-           st.reserved_ids[0] == 4);
+    assert(sout.empty() && st.retired_ext_surfs.empty() && st.reserved_ids.size() == 2 &&
+           st.reserved_ids[0] == 5 && st.reserved_ids[1] == 4);
   }
 
   // --- Case 5: Zero-hotplug wp_viewporter GPU Cover switching (set_source + set_destination +

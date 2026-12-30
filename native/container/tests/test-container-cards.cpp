@@ -348,6 +348,48 @@ int main() {
     sim_home();
     sim_switch("org.example.b");
     sim_vis3();
+
+    // Simulate saildroid-containerd daemon restart / compositor reconnect where persisted covers
+    // must re-register `LauncherItem` via `notify_launching` BEFORE `map_surface` so even if
+    // Lipstick cleared or lost slots during restart, every restored card has `has_launcher_item`
+    // and keeps canonical `app_order` across all subsequent switches!
+    {
+      std::vector<std::string> persisted = app_order;
+      // Case A: Lipstick retained inactive slots for all 4 apps across graceful detach
+      if (!live_pkg.empty()) {
+        unmap_surface(live_win_id, true);
+        live_win_id = 0;
+        live_pkg.clear();
+      }
+      for (auto &[_, wid] : parked_win_ids) unmap_surface(wid, true);
+      parked_win_ids.clear();
+      for (const auto &p : persisted) {
+        notify_launching(p);  // idempotent via findInactiveCover!
+        parked_win_ids[p] = map_surface(p, false);
+      }
+      assert(current_names() == app_order);
+      for (const char *seq : {"org.example.c", "org.example.a", "org.example.d", "org.example.b"}) {
+        sim_switch(seq);
+        sim_vis3();
+      }
+
+      // Case B: Lipstick restarted (model wiped empty) -> notify_launching + map_surface rebuilds
+      // all `has_launcher_item = true` rows in exact `app_order` and locks order across switches!
+      model.clear();
+      parked_win_ids.clear();
+      live_win_id = 0;
+      live_pkg.clear();
+      for (const auto &p : persisted) {
+        notify_launching(p);
+        parked_win_ids[p] = map_surface(p, false);
+      }
+      assert(current_names() == app_order);
+      for (const char *seq : {"org.example.d", "org.example.a", "org.example.c", "org.example.b"}) {
+        sim_switch(seq);
+        sim_vis3();
+      }
+    }
+
     sim_close("org.example.c");
     sim_close("org.example.b");
     assert((app_order == std::vector<std::string>{"org.example.a", "org.example.d"}));

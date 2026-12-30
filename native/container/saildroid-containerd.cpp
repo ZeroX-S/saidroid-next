@@ -2081,6 +2081,7 @@ struct ActiveSlot {
   std::mutex snap_mu;
   std::mutex order_mu;
   std::mutex ctrl_mu;
+  std::condition_variable ctrl_cv;
   std::mutex map_mu;
   std::condition_variable map_cv;
   uint64_t live_map_seq = 0;
@@ -2170,6 +2171,7 @@ struct ActiveSlot {
   std::condition_variable notify_q_cv;
   uint64_t notify_q_seq = 0;
   uint64_t notify_ack_seq = 0;
+  bool notify_ack_ok = false;
 
   bool push_guest_event(const Json &ev, uint32_t *seq_out = nullptr) {
     std::lock_guard<std::mutex> lk(guestd_mu);
@@ -2236,30 +2238,55 @@ struct ActiveSlot {
     audio_q_cv.notify_all();
   }
 
-  void notify_launch_acked(uint64_t seq) {
+  void notify_launch_acked(uint64_t seq, bool ok) {
     {
       std::lock_guard<std::mutex> nlk(notify_q_mu);
-      if (seq > notify_ack_seq) notify_ack_seq = seq;
+      if (seq >= notify_ack_seq) {
+        notify_ack_seq = seq;
+        notify_ack_ok = ok;
+      }
     }
     notify_q_cv.notify_all();
   }
 
+  bool wait_for_ctrl_client(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(ctrl_mu);
+    if (ctrl_client_fd >= 0) return true;
+    if (timeout_ms <= 0 || stop.load()) return false;
+    return ctrl_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                            [&]() { return ctrl_client_fd >= 0 || stop.load(); }) &&
+           ctrl_client_fd >= 0 && !stop.load();
+  }
+
   bool send_notify_launch_sync(const std::string &host_uname, const std::string &desktop_id,
-                               int timeout_ms = 500) {
+                               int timeout_ms = 800) {
     if (desktop_id.empty()) return false;
+    auto t0 = std::chrono::steady_clock::now();
+    if (!wait_for_ctrl_client(timeout_ms)) {
+      std::cerr << "SAILDROID_CARDS=notify_launch|did=" << desktop_id << "|acked=0|ctrl=0\n";
+      return false;
+    }
+    int elapsed = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count());
+    int rem_ms = std::max(120, timeout_ms - elapsed);
     std::string df = "/home/" + host_uname + "/.local/share/applications/" + desktop_id + ".desktop";
     uint64_t seq = 0;
     {
       std::lock_guard<std::mutex> nlk(notify_q_mu);
       seq = ++notify_q_seq;
     }
-    send_ctrl_json({{"op", "notify_launch"}, {"desktop_file", df}, {"seq", seq}});
+    if (!send_ctrl_json_checked({{"op", "notify_launch"}, {"desktop_file", df}, {"seq", seq}})) {
+      std::cerr << "SAILDROID_CARDS=notify_launch|did=" << desktop_id << "|acked=0|send=0\n";
+      return false;
+    }
     std::unique_lock<std::mutex> nlk(notify_q_mu);
-    bool acked = notify_q_cv.wait_for(nlk, std::chrono::milliseconds(timeout_ms),
+    bool acked = notify_q_cv.wait_for(nlk, std::chrono::milliseconds(rem_ms),
                                       [&]() { return notify_ack_seq >= seq || stop.load(); });
+    bool ok = acked && !stop.load() && notify_ack_ok;
     std::cerr << "SAILDROID_CARDS=notify_launch|did=" << desktop_id
-              << "|acked=" << (acked ? 1 : 0) << "\n";
-    return acked;
+              << "|acked=" << (acked ? 1 : 0) << "|ok=" << (ok ? 1 : 0) << "\n";
+    return ok;
   }
 
   bool wait_for_live_unmap(uint64_t prev_seq, int timeout_ms) {
@@ -2323,6 +2350,7 @@ struct ActiveSlot {
   std::vector<std::string> app_order;
   std::vector<std::string> pending_park_pkgs;
   std::set<std::string> retained_pkgs;
+  std::set<std::string> lipstick_registered_pkgs;
   std::map<std::string, ParkedAppMeta> app_meta;
   std::map<std::string, std::string> comp_cache;
   saildroid::cnet::SlotNetwork net;
@@ -2334,6 +2362,43 @@ struct ActiveSlot {
   saildroid::cime::ContainerImeBridge ime_bridge;
   saildroid::ccards::MultiCardManager cards;
 
+  bool is_lipstick_registered(const std::string &pkg) {
+    if (pkg.empty()) return false;
+    std::lock_guard<std::mutex> lk(order_mu);
+    return lipstick_registered_pkgs.count(pkg) > 0;
+  }
+
+  void mark_lipstick_registered(const std::string &pkg) {
+    if (pkg.empty()) return;
+    std::lock_guard<std::mutex> lk(order_mu);
+    lipstick_registered_pkgs.insert(pkg);
+  }
+
+  void clear_all_lipstick_registered() {
+    std::lock_guard<std::mutex> lk(order_mu);
+    lipstick_registered_pkgs.clear();
+  }
+
+  std::string resolve_pkg_desktop_id(const std::string &pkg, const std::string &host_uname) {
+    if (pkg.empty()) return "";
+    {
+      std::lock_guard<std::mutex> lk(order_mu);
+      auto it = app_meta.find(pkg);
+      if (it != app_meta.end() && !it->second.desktop_id.empty()) return it->second.desktop_id;
+    }
+    return saildroid::wlproxy::lookup_desktop_entry(pkg, host_uname).desktop_id;
+  }
+
+  void ensure_lipstick_launcher_item(const std::string &pkg, const std::string &host_uname,
+                                     const std::string &known_did = "", int timeout_ms = 1200) {
+    if (pkg.empty() || is_lipstick_registered(pkg)) return;
+    std::string did = !known_did.empty() ? known_did : resolve_pkg_desktop_id(pkg, host_uname);
+    if (did.empty()) return;
+    if (send_notify_launch_sync(host_uname, did, timeout_ms)) {
+      mark_lipstick_registered(pkg);
+    }
+  }
+
   void forget_app(const std::string &pkg) {
     if (pkg.empty()) return;
     std::lock_guard<std::mutex> lk(order_mu);
@@ -2342,6 +2407,7 @@ struct ActiveSlot {
         std::remove(pending_park_pkgs.begin(), pending_park_pkgs.end(), pkg),
         pending_park_pkgs.end());
     retained_pkgs.erase(pkg);
+    lipstick_registered_pkgs.erase(pkg);
     app_meta.erase(pkg);
     {
       std::lock_guard<std::mutex> llk(lifecycle_mu);
@@ -2453,8 +2519,19 @@ struct ActiveSlot {
           !queued.insert(p).second) {
         return;
       }
+      bool needed_reg = !is_lipstick_registered(p);
+      std::string did = needed_reg ? resolve_pkg_desktop_id(p, host_uname) : "";
+      if (needed_reg && !did.empty()) {
+        ensure_lipstick_launcher_item(p, host_uname, did, 1000);
+      }
       park_from_meta(p, host_uname, true);
       parked_any = true;
+      if (needed_reg) {
+        // Complete immediate slot bind in order so each newly registered LauncherItem row
+        // binds its exact package surface before the next app registers.
+        cards.sync_barrier(250);
+        if (!did.empty()) send_cancel_launch(host_uname, did);
+      }
     };
     for (const auto &p : order) try_park(p);
     for (const auto &p : pending) try_park(p);
@@ -2625,18 +2702,21 @@ struct ActiveSlot {
     }
   }
 
-  void send_ctrl_json(const Json &j) {
+  bool send_ctrl_json_checked(const Json &j) {
     std::string line = j.dump() + "\n";
     std::lock_guard<std::mutex> lk(ctrl_mu);
-    if (ctrl_client_fd < 0) return;
+    if (ctrl_client_fd < 0) return false;
     size_t off = 0;
     while (off < line.size()) {
       ssize_t n = ::send(ctrl_client_fd, line.data() + off, line.size() - off, MSG_NOSIGNAL);
       if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) break;
+      if (n <= 0) return false;
       off += static_cast<size_t>(n);
     }
+    return true;
   }
+
+  void send_ctrl_json(const Json &j) { (void)send_ctrl_json_checked(j); }
 
   void send_cancel_launch(const std::string &host_uname, const std::string &desktop_id) {
     if (desktop_id.empty()) return;
@@ -4360,9 +4440,31 @@ class ContainerSupervisor {
     slot->cards.on_reconnected = [raw, host_uname]() {
       if (raw->stop.load() || raw->in_app_switch.load()) return;
       std::lock_guard<std::mutex> lmu(raw->launch_mu);
-      if (!raw->stop.load() && !raw->in_app_switch.load()) {
-        raw->flush_pending_parks(host_uname);
+      if (raw->stop.load() || raw->in_app_switch.load()) return;
+      // Lipstick compositor restarted: its PersistentSwitcherModel starts empty, so clear cached
+      // LauncherItem registrations and re-register + re-park all tracked apps in canonical order.
+      raw->clear_all_lipstick_registered();
+      std::vector<std::string> order;
+      std::string fg;
+      {
+        std::lock_guard<std::mutex> slk(raw->snap_mu);
+        fg = raw->active_fg_pkg;
       }
+      {
+        std::lock_guard<std::mutex> olk(raw->order_mu);
+        order = raw->app_order;
+      }
+      for (const auto &p : order) {
+        if (p.empty()) continue;
+        std::string did = raw->resolve_pkg_desktop_id(p, host_uname);
+        if (!did.empty()) raw->ensure_lipstick_launcher_item(p, host_uname, did, 1200);
+        if (p != fg && !raw->cards.has_card(p)) {
+          raw->park_from_meta(p, host_uname, true);
+          raw->cards.sync_barrier(250);
+          if (!did.empty()) raw->send_cancel_launch(host_uname, did);
+        }
+      }
+      raw->flush_pending_parks(host_uname);
     };
     slot->cards.on_occluded = [raw](const std::string &pkg) {
       {
@@ -4386,7 +4488,6 @@ class ContainerSupervisor {
       raw->reconcile_zero_app_and_bridges();
     };
     (void)slot->cards.start("/run/display/wayland-0", slot->disp_w, slot->disp_h);
-    restore_persisted_covers_from_tmpfs(slot_id, slot.get(), host_user.name);
     slot->wl_proxy.set_focus_callback([raw](const std::string &) {
       raw->power.notify_wake("surface_focus");
       raw->mem.notify_active();
@@ -4761,6 +4862,7 @@ class ContainerSupervisor {
             if (raw->ctrl_client_fd >= 0) ::close(raw->ctrl_client_fd);
             raw->ctrl_client_fd = cfd;
           }
+          raw->ctrl_cv.notify_all();
           std::string buf;
           char tmp[1024];
           while (!raw->stop.load()) {
@@ -4788,7 +4890,8 @@ class ContainerSupervisor {
                   continue;
                 }
                 if (mop == "notify_launch_ack") {
-                  raw->notify_launch_acked(msg.value("seq", uint64_t{0}));
+                  raw->notify_launch_acked(msg.value("seq", uint64_t{0}),
+                                           msg.value("ok", false));
                   continue;
                 }
                 if (mop == "loc_fix") {
@@ -4911,6 +5014,11 @@ class ContainerSupervisor {
         }
       }
     });
+
+    // Restore any persisted Switcher Cover cards AFTER ctrl_thread is listening on host-ctrl.sock
+    // so --ime-bridge immediately services LauncherModel.notifyLaunching() for every restored row,
+    // guaranteeing `item->launcherItem != nullptr` + permanent slot-index retention in Lipstick.
+    restore_persisted_covers_from_tmpfs(slot_id, slot.get(), host_user.name);
 
     active[slot_id] = std::move(slot);
 
@@ -5639,23 +5747,23 @@ class ContainerSupervisor {
       raw_slot->retained_pkgs.erase(pkg);
     }
     bool had_parked_target = raw_slot->cards.has_card(pkg);
-    bool already_in_switcher = had_parked_target || reuse_live_same_app;
-    if (!already_in_switcher) {
-      std::lock_guard<std::mutex> olk(raw_slot->order_mu);
-      already_in_switcher =
-          (std::find(raw_slot->app_order.begin(), raw_slot->app_order.end(), pkg) !=
-           raw_slot->app_order.end());
-    }
-
     bool cold_cover_resume = (had_parked_target && !target_was_alive && !reuse_live_same_app);
+    if (from_launcher) {
+      raw_slot->mark_lipstick_registered(pkg);
+    }
     if (!reuse_live_same_app) {
-      // Register ONLY brand-new non-Launcher apps (`!already_in_switcher && !from_launcher`) via
-      // LauncherModel.notifyLaunching() so Lipstick binds `item->launcherItem` on initial creation
-      // (enabling `SAILFISH_RETAIN_COVER` to pin that slot forever, including across cold-evicted
-      // Cover taps!) without duplicating LaunchManager's own launching Cover or creating a second
-      // tail spinner card when resuming an existing Cover card!
-      if (!already_in_switcher && !from_launcher && !from_card_activate && !eff_did.empty()) {
-        (void)raw_slot->send_notify_launch_sync(host_user.name, eff_did, 500);
+      // Ensure every Switcher slot in Lipstick's PersistentSwitcherModel has a valid
+      // `item->launcherItem != nullptr` (registered either by Lipstick LaunchManager when
+      // `from_launcher == true`, or synchronously via `LauncherModel.notifyLaunching()`).
+      // Without `launcherItem != nullptr`, Lipstick's `PersistentSwitcherModel::handleRowsRemoved`
+      // ignores `SAILFISH_RETAIN_COVER=true` and removes + appends the card at the tail on switch!
+      if (!from_launcher && !raw_slot->is_lipstick_registered(pkg) && !eff_did.empty()) {
+        // If upgrading a legacy unregistered parked card (`launcherItem == nullptr`), unmap it
+        // first so Lipstick clears the raw slot before `notifyLaunching` creates the pinned slot.
+        if (had_parked_target && !from_card_activate) {
+          raw_slot->cards.unmap_card_retain(pkg, 200);
+        }
+        raw_slot->ensure_lipstick_launcher_item(pkg, host_user.name, eff_did, 1500);
       }
 
       saildroid::ccards::DeferredSwitcherPlan sw_plan;
@@ -6582,7 +6690,16 @@ class ContainerSupervisor {
             }
           }
           s->save_app_meta(pkg, did, title, snap.xrgb_pixels.empty() ? nullptr : &snap);
+          // Register `LauncherItem` in Lipstick BEFORE mapping the restored Cover card:
+          // - If Lipstick's inactive retained cover survived restart, `findInactiveCover` reuses
+          //   its exact index in-place;
+          // - If Lipstick lost the slot (e.g. previous raw window or compositor restart),
+          //   `switcherModel.append(launcherItem)` creates a proper `launcherItem != nullptr` row
+          //   in exact persisted `app_order` so `SAILFISH_RETAIN_COVER` pins it forever!
+          s->ensure_lipstick_launcher_item(pkg, host_uname, did, 1500);
           s->park_from_meta(pkg, host_uname, true);
+          s->cards.sync_barrier(250);
+          s->send_cancel_launch(host_uname, did);
           ++restored;
         }
       }
@@ -6590,7 +6707,6 @@ class ContainerSupervisor {
     }
     fs::remove_all(dir, ec);
     if (restored > 0) {
-      s->cards.sync_barrier(300);
       s->reconcile_zero_app_and_bridges();
       std::cerr << "SAILDROID_CARDS=restored_after_restart|slot=" << slot_id
                 << "|count=" << restored << "\n";
@@ -6619,6 +6735,9 @@ class ContainerSupervisor {
       s->stop.store(true);
       s->arm_snap_timer_ms(0);
       s->signal_stop_efd();
+      s->ctrl_cv.notify_all();
+      s->notify_q_cv.notify_all();
+      s->audio_q_cv.notify_all();
       s->lifecycle_cv.notify_all();
       s->map_cv.notify_all();
       if (s->home_fd >= 0) ::shutdown(s->home_fd, SHUT_RDWR);

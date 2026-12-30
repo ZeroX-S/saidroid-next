@@ -1182,13 +1182,30 @@ class MultiCardManager {
     if (preserve_retained) {
       bool armed_any = false;
       for (auto &[_, c] : cards_) {
-        if (c && !c->retain_armed && c->ext_surf) {
+        if (c && !c->retain_armed && !c->unmapped_retained && c->ext_surf) {
           set_card_retain_cover(c.get(), true);
           c->retain_armed = true;
           armed_any = true;
         }
       }
       if (armed_any) (void)roundtrip_bounded(120, true);
+      // Cleanly detach buffers via attach(NULL)+commit while SAILFISH_RETAIN_COVER=true and
+      // complete a Lipstick roundtrip BEFORE wl_surface_destroy / socket close so Lipstick's
+      // PersistentSwitcherModel transitions every slot to sourceRow=-1 (inactive retained cover).
+      bool unmapped_any = false;
+      for (auto &[_, c] : cards_) {
+        if (c && !c->unmapped_retained && c->surf) {
+          if (c->viewport) {
+            wp_viewport_destroy(c->viewport);
+            c->viewport = nullptr;
+          }
+          wl_surface_attach(c->surf, nullptr, 0, 0);
+          wl_surface_commit(c->surf);
+          c->unmapped_retained = true;
+          unmapped_any = true;
+        }
+      }
+      if (unmapped_any) (void)roundtrip_bounded(120, true);
     } else {
       for (auto &[_, c] : cards_) {
         if (!c) continue;
@@ -1465,6 +1482,22 @@ class MultiCardManager {
                 conn_ok = false;
                 break;
               }
+            }
+            // Now that the first Wayland roundtrip has mapped any newly created cards and bound
+            // Switcher.qml's WindowProperty("SAILFISH_RETAIN_COVER") at initial `false`, toggle
+            // `false -> true` and complete one fast roundtrip so Lipstick latches setRetainCover
+            // synchronously before sync_barrier() returns (eliminating any post-map race window).
+            bool armed_in_sync = false;
+            for (auto &[_, c] : cards_) {
+              if (!c->retain_armed && !c->unmapped_retained && c->ext_surf) {
+                set_card_retain_cover(c.get(), true);
+                c->retain_armed = true;
+                armed_in_sync = true;
+              }
+            }
+            if (armed_in_sync && !roundtrip_bounded(150)) {
+              conn_ok = false;
+              break;
             }
             int64_t sync_now = steady_now_ms();
             for (auto &[_, c] : cards_) {
