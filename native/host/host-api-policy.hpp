@@ -69,6 +69,7 @@ struct TierEligibility {
   std::string block_reason;
   bool installed = false;
   std::string root_path;
+  std::string storage_tier;  // "home" | "opt" | "builtin"
   std::string version;
   bool running = false;
 };
@@ -107,6 +108,26 @@ inline fs::path default_runtimes_dir() {
   return fs::path("/opt/saildroid/runtimes");
 }
 
+inline fs::path default_home_runtimes_dir() {
+  if (const char *env = std::getenv("SAILDROID_HOME_RUNTIMES_DIR"); env && env[0] == '/') {
+    return fs::path(env);
+  }
+  return fs::path("/home/art/runtimes");
+}
+
+inline fs::path resolve_slot_root_dir(const std::string &slot_id,
+                                      const fs::path &runtimes_dir = default_runtimes_dir(),
+                                      const fs::path &home_runtimes_dir = default_home_runtimes_dir()) {
+  std::error_code ec;
+  fs::path home_cand = home_runtimes_dir / slot_id;
+  if (fs::is_regular_file(home_cand / "slot.json", ec) &&
+      (fs::is_regular_file(home_cand / "system.img", ec) ||
+       fs::is_directory(home_cand / "rootfs", ec))) {
+    return home_cand;
+  }
+  return runtimes_dir / slot_id;
+}
+
 inline fs::path default_policy_path() {
   if (const char *env = std::getenv("SAILDROID_SETTINGS_DIR"); env && env[0] == '/') {
     return fs::path(env) / "api-policy.json";
@@ -138,27 +159,52 @@ inline bool is_container_slot_running(const std::string &slot_id) {
   return check_pid_file(pid_file);
 }
 
-inline std::vector<TierEligibility> discover_slots(const sfos::KernelCaps &kc,
-                                                   const fs::path &runtimes_dir = default_runtimes_dir(),
-                                                   const fs::path &current_link = default_active_runtime_link()) {
+inline std::vector<TierEligibility> discover_slots(
+    const sfos::KernelCaps &kc,
+    const fs::path &runtimes_dir = default_runtimes_dir(),
+    const fs::path &current_link = default_active_runtime_link(),
+    const fs::path &home_runtimes_dir = default_home_runtimes_dir()) {
   std::vector<TierEligibility> out;
+  const bool check_home =
+      !home_runtimes_dir.empty() &&
+      (runtimes_dir == default_runtimes_dir() || std::getenv("SAILDROID_HOME_RUNTIMES_DIR") != nullptr);
   for (const auto &spec : supported_tiers()) {
     TierEligibility e;
     e.spec = spec;
     e.block_reason = check_tier_kernel_reason(spec, kc);
     e.kernel_eligible = e.block_reason.empty();
 
-    fs::path slot_dir = runtimes_dir / spec.slot_id;
-    fs::path slot_json = slot_dir / "slot.json";
+    std::vector<std::pair<fs::path, const char *>> candidates;
+    if (spec.api != 28 && check_home) {
+      candidates.emplace_back(home_runtimes_dir / spec.slot_id, "home");
+    }
+    candidates.emplace_back(runtimes_dir / spec.slot_id, "opt");
+
     std::error_code ec;
-    if (fs::is_regular_file(slot_json, ec)) {
+    for (const auto &[slot_dir, tier_label] : candidates) {
+      fs::path slot_json = slot_dir / "slot.json";
+      if (!fs::is_regular_file(slot_json, ec)) continue;
+      // For /home online-installed slots, require system.img or rootfs to exist so incomplete dirs never shadow /opt
+      if (std::strcmp(tier_label, "home") == 0 &&
+          !fs::is_regular_file(slot_dir / "system.img", ec) &&
+          !fs::is_directory(slot_dir / "rootfs", ec)) {
+        continue;
+      }
       try {
         std::ifstream in(slot_json);
         Json meta = Json::parse(in);
         if (meta.value("api", 0) == spec.api) {
           e.installed = true;
-          e.root_path = meta.value("root_path", slot_dir.string());
+          std::string rp = meta.value("root_path", "");
+          if (!rp.empty() && (fs::is_regular_file(fs::path(rp) / "system.img", ec) ||
+                              fs::is_directory(fs::path(rp) / "rootfs", ec) || spec.api == 28)) {
+            e.root_path = rp;
+          } else {
+            e.root_path = slot_dir.string();
+          }
+          e.storage_tier = (e.root_path.rfind("/home/", 0) == 0) ? "home" : tier_label;
           e.version = meta.value("version", meta.value("release_id", std::string(spec.slot_id)));
+          break;
         }
       } catch (...) {
       }
@@ -176,6 +222,7 @@ inline std::vector<TierEligibility> discover_slots(const sfos::KernelCaps &kc,
             e.installed = true;
             e.root_path = fs::canonical(current_link, ec).string();
             if (e.root_path.empty()) e.root_path = current_link.string();
+            e.storage_tier = "builtin";
             e.version = rt.value("release_id", rt.value("version", "0.4.4"));
           }
         } catch (...) {
@@ -299,6 +346,7 @@ inline Json build_policy_snapshot_json(const sfos::KernelCaps &kc,
         {"block_reason", s.block_reason},
         {"installed", s.installed},
         {"root_path", s.root_path},
+        {"storage_tier", s.storage_tier},
         {"version", s.version},
         {"running", s.running},
         {"min_kernel", std::to_string(s.spec.min_kernel_major) + "." +

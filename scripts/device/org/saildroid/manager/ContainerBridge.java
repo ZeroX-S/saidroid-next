@@ -260,6 +260,53 @@ final class ContainerBridge {
         }
     }
 
+    static JSONObject slotInstallStatus(String slotId) {
+        try {
+            return call(slotId, new JSONObject().put("action", "slot_install_status"));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject checkGithubSlotUpdate(String slotId, String repo, String mirrorPrefix) {
+        try {
+            JSONObject req = new JSONObject().put("action", "slot_install_check");
+            if (repo != null && !repo.trim().isEmpty()) req.put("repo", repo.trim());
+            if (mirrorPrefix != null && !mirrorPrefix.trim().isEmpty()) req.put("mirror_prefix", mirrorPrefix.trim());
+            return call(slotId, req);
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject startGithubSlotInstall(String slotId, String repo, String mirrorPrefix, String manifestUrl) {
+        try {
+            JSONObject req = new JSONObject().put("action", "slot_install_start");
+            if (repo != null && !repo.trim().isEmpty()) req.put("repo", repo.trim());
+            if (mirrorPrefix != null && !mirrorPrefix.trim().isEmpty()) req.put("mirror_prefix", mirrorPrefix.trim());
+            if (manifestUrl != null && !manifestUrl.trim().isEmpty()) req.put("manifest_url", manifestUrl.trim());
+            return call(slotId, req);
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject cancelGithubSlotInstall(String slotId) {
+        try {
+            return call(slotId, new JSONObject().put("action", "slot_install_cancel"));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
+    static JSONObject removeOnlineSlot(String slotId) {
+        try {
+            return call(slotId, new JSONObject().put("action", "slot_remove"));
+        } catch (Throwable t) {
+            return fallbackErr(t.getMessage());
+        }
+    }
+
     static JSONObject setFusionPolicy(String slotId, Boolean clipboardSync, Boolean openWebInSfosBrowser) {
         try {
             JSONObject req = new JSONObject().put("action", "fusion_set");

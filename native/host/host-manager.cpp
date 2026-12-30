@@ -4520,7 +4520,9 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
               "power_thaw", "autostart_status", "autostart_set",
               "fusion_status", "fusion_set", "force_stop", "clear_cache",
               "uninstall", "app_perms", "app_logs", "set_app_notifications",
-              "open_app_settings", "start", "stop"};
+              "open_app_settings", "start", "stop", "slot_install_start",
+              "slot_install_check", "slot_install_status", "slot_install_cancel",
+              "slot_remove"};
           if (kAllowed.count(act) == 0) {
             rep = Json{{"ok", false}, {"detail", "Unsupported container action"}};
           } else {
@@ -4529,7 +4531,10 @@ static void dispatch(GDBusConnection *, const gchar *sender, const gchar *,
             if (cfd < 0) {
               rep = Json{{"ok", false}, {"detail", "containerd socket() failed"}};
             } else {
-              int tsec = (act == "start" || act == "stop" || act == "uninstall") ? 45 : 10;
+              int tsec = (act == "start" || act == "stop" || act == "uninstall" ||
+                          act == "slot_install_check" || act == "slot_remove")
+                             ? 45
+                             : 10;
               struct timeval tv{tsec, 0};
               ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
               ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));

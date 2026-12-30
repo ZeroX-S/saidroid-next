@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <poll.h>
 #include <pwd.h>
 #include <regex>
 #include <sstream>
@@ -918,6 +919,118 @@ int cmd_slot(const std::vector<std::string> &args) {
     int st = 0;
     if (pid > 0) ::waitpid(pid, &st, 0);
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+  }
+  if (sub == "install" || sub == "check-update" || sub == "install-status" || sub == "cancel" ||
+      sub == "remove") {
+    std::string slot_id = "api33";
+    std::string repo_arg, mirror_arg, url_arg;
+    bool async_only = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+      if (args[i] == "--json") continue;
+      if (args[i] == "--async") async_only = true;
+      else if (args[i] == "--repo" && i + 1 < args.size()) repo_arg = args[++i];
+      else if (args[i] == "--mirror" && i + 1 < args.size()) mirror_arg = args[++i];
+      else if ((args[i] == "--url" || args[i] == "--manifest-url") && i + 1 < args.size())
+        url_arg = args[++i];
+      else if (args[i][0] != '-') slot_id = args[i];
+    }
+    if (slot_id != "api33") {
+      std::cerr << "Online GitHub slot installation only supports api33\n";
+      return 2;
+    }
+    auto call_contd = [&](const Json &req_j) -> Json {
+      int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (fd < 0) return Json{{"ok", false}, {"detail", "socket() failed"}};
+      struct timeval tv{45, 0};
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      sockaddr_un addr{};
+      addr.sun_family = AF_UNIX;
+      std::strncpy(addr.sun_path, "/run/saildroid/containerd.sock", sizeof(addr.sun_path) - 1);
+      if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return Json{{"ok", false},
+                    {"detail", "saildroid-containerd.service 未运行 (/run/saildroid/containerd.sock)"}};
+      }
+      std::string wire = req_j.dump() + "\n";
+      (void)::send(fd, wire.data(), wire.size(), MSG_NOSIGNAL);
+      std::string raw;
+      char buf[4096];
+      for (;;) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+          raw.append(buf, static_cast<size_t>(n));
+          if (raw.find('\n') != std::string::npos) break;
+        } else if (n == 0 || errno != EINTR) {
+          break;
+        }
+      }
+      ::close(fd);
+      if (raw.empty()) return Json{{"ok", false}, {"detail", "empty reply from containerd"}};
+      try {
+        return Json::parse(raw);
+      } catch (const std::exception &e) {
+        return Json{{"ok", false}, {"detail", e.what()}};
+      }
+    };
+
+    if (sub == "check-update") {
+      Json rep = call_contd({{"action", "slot_install_check"},
+                             {"slot_id", slot_id},
+                             {"repo", repo_arg},
+                             {"mirror_prefix", mirror_arg},
+                             {"manifest_url", url_arg}});
+      std::cout << (as_json ? rep.dump(2) : rep.dump()) << "\n";
+      return rep.value("ok", false) ? 0 : 1;
+    }
+    if (sub == "install-status") {
+      Json rep = call_contd({{"action", "slot_install_status"}, {"slot_id", slot_id}});
+      std::cout << (as_json ? rep.dump(2) : rep.dump()) << "\n";
+      return rep.value("ok", false) ? 0 : 1;
+    }
+    if (sub == "cancel") {
+      Json rep = call_contd({{"action", "slot_install_cancel"}, {"slot_id", slot_id}});
+      std::cout << (as_json ? rep.dump(2) : rep.dump()) << "\n";
+      return rep.value("ok", false) ? 0 : 1;
+    }
+    if (sub == "remove") {
+      Json rep = call_contd({{"action", "slot_remove"}, {"slot_id", slot_id}});
+      std::cout << (as_json ? rep.dump(2) : rep.dump()) << "\n";
+      return rep.value("ok", false) ? 0 : 1;
+    }
+
+    Json start_rep = call_contd({{"action", "slot_install_start"},
+                                 {"slot_id", slot_id},
+                                 {"repo", repo_arg},
+                                 {"mirror_prefix", mirror_arg},
+                                 {"manifest_url", url_arg}});
+    if (!start_rep.value("ok", false) || async_only) {
+      std::cout << (as_json ? start_rep.dump(2) : start_rep.dump()) << "\n";
+      return start_rep.value("ok", false) ? 0 : 1;
+    }
+
+    int last_pct = -1;
+    for (;;) {
+      Json st = call_contd({{"action", "slot_install_status"}, {"slot_id", slot_id}});
+      bool act = st.value("active", false);
+      int pct = st.value("percent", 0);
+      if (!as_json && pct != last_pct) {
+        last_pct = pct;
+        uint64_t dl_mb = st.value("downloaded_bytes", uint64_t{0}) >> 20;
+        uint64_t tot_mb = st.value("total_bytes", uint64_t{0}) >> 20;
+        double spd_mbs = st.value("speed_bps", uint64_t{0}) / (1024.0 * 1024.0);
+        std::cerr << "\r[" << pct << "%] " << st.value("phase_label", "") << " (" << dl_mb << "/"
+                  << tot_mb << " MB, " << std::fixed << std::setprecision(1) << spd_mbs
+                  << " MB/s)   " << std::flush;
+      }
+      if (!act) {
+        if (!as_json) std::cerr << "\n";
+        std::cout << (as_json ? st.dump(2) : st.dump()) << "\n";
+        return st.value("state", "") == "completed" ? 0 : 1;
+      }
+      struct pollfd dummy{};
+      (void)::poll(&dummy, 0, 500);
+    }
   }
   if (sub == "power" && args.size() >= 2) {
     std::string slot_id = args[1];

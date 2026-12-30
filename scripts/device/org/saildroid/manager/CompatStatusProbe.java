@@ -79,6 +79,7 @@ public final class CompatStatusProbe {
         public JSONObject containerMemory;
         public JSONObject containerPower;
         public JSONObject containerFusion;
+        public JSONObject slotInstaller;
         public int activeEngineApi = 28;
         public String activeSlotId = "api28";
         public boolean containerPrimary = false;
@@ -156,6 +157,7 @@ public final class CompatStatusProbe {
         JSONObject containerMem = null;
         JSONObject containerPower = null;
         JSONObject containerFusion = null;
+        JSONObject slotInstaller = null;
         boolean containerRunning = false;
         boolean containerBootCompleted = false;
         boolean bootAutostart = true;
@@ -177,8 +179,15 @@ public final class CompatStatusProbe {
                 containerMem = st.optJSONObject("memory");
                 containerPower = st.optJSONObject("power");
                 containerFusion = st.optJSONObject("fusion");
+                slotInstaller = st.optJSONObject("slot_installer");
             } else if (st != null && !st.optBoolean("daemon_offline", false)) {
                 containerStatus = st;
+            }
+        } else {
+            JSONObject inst = ContainerBridge.slotInstallStatus("api33");
+            if (inst != null && (inst.has("state") || inst.optBoolean("ok", false))) {
+                daemonOnline = true;
+                slotInstaller = inst;
             }
         }
 
@@ -563,6 +572,7 @@ public final class CompatStatusProbe {
         outReport.containerMemory = containerMem;
         outReport.containerPower = containerPower;
         outReport.containerFusion = containerFusion;
+        outReport.slotInstaller = slotInstaller;
         outReport.activeEngineApi = effGlobalApi;
         outReport.activeSlotId = activeSlotId;
         outReport.containerPrimary = containerPrimary;

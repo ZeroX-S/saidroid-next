@@ -127,6 +127,34 @@ int main() {
     assert(d1.size() == 64 && d1 == d2);
   }
 
+  // Case 5: Online GitHub-installed /home/art/runtimes/api33 discovery & precedence over /opt.
+  {
+    fs::path home_rt = tmp / "home_runtimes";
+    fs::path empty_opt = tmp / "empty_opt_runtimes";
+    fs::create_directories(empty_opt);
+    write_file(home_rt / "api33/slot.json",
+               R"({"schema":"saildroid-runtime-slot-v1","slot_id":"api33","api":33,"engine":"aosp-container","version":"13.3-5-github"})");
+    write_file(home_rt / "api33/system.img", "fake-system-img");
+    ::setenv("SAILDROID_HOME_RUNTIMES_DIR", home_rt.c_str(), 1);
+
+    sfos::KernelCaps kc;
+    kc.major = 6;
+    kc.minor = 1;
+    kc.mem_total_mb = 8192;
+    kc.has_binderfs = true;
+    kc.has_pid_ns = kc.has_mnt_ns = kc.has_ipc_ns = kc.has_uts_ns = kc.has_net_ns = true;
+
+    // Works when /opt/saildroid/runtimes has NO api33 (1-RPM fresh install + GitHub download!)
+    auto s_fresh = policy::discover_slots(kc, empty_opt, current, home_rt);
+    assert(s_fresh[1].installed && s_fresh[1].version == "13.3-5-github");
+    assert(s_fresh[1].root_path == (home_rt / "api33").string());
+
+    // Takes precedence over older /opt/saildroid/runtimes/api33 when updated via GitHub
+    auto s_upd = policy::discover_slots(kc, runtimes, current, home_rt);
+    assert(s_upd[1].installed && s_upd[1].version == "13.3-5-github");
+    ::unsetenv("SAILDROID_HOME_RUNTIMES_DIR");
+  }
+
   fs::remove_all(tmp);
   std::cout << "API_POLICY_MATRIX=PASS|legacy49=28|mid419=33|modern72=28_33|single_slot_only=ok\n";
   return 0;

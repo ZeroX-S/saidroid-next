@@ -600,8 +600,8 @@ class SetupManager {
   }
 
   void prepare_dirs(bool with_binder = true) const {
-    for (const char *d : {"/home/art", "/home/art/bin", "/opt/saildroid", "/opt/saildroid/runtimes",
-                          kStateDir}) {
+    for (const char *d : {"/home/art", "/home/art/bin", "/home/art/runtimes", "/opt/saildroid",
+                          "/opt/saildroid/runtimes", kStateDir}) {
       make_directory(d, 0, std::strcmp(d, kStateDir) == 0 ? 0700 : 0755);
     }
     for (const char *d : {"/home/art/apps", "/home/art/data", "/home/art/data/shared",

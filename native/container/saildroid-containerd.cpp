@@ -17,6 +17,7 @@
 #include "container-net.hpp"
 #include "container-power.hpp"
 #include "container-sensors.hpp"
+#include "container-slot-installer.hpp"
 #include "container-wl-proxy.hpp"
 #include "hal-broker.hpp"
 #include "../host/host-api-policy.hpp"
@@ -275,23 +276,38 @@ inline void ensure_shared_android_storage(const std::string &slot_id, const Host
       set_dir_user_rwx_acl(p, host_user.uid);
     }
   }
-  // Bind /home/<user>/android_storage symlink -> active slot data/media/0 (never overwrite real dir)
-  fs::path home_link = fs::path("/home") / host_user.name / "android_storage";
-  struct stat lst{};
-  if (::lstat(home_link.c_str(), &lst) == 0) {
-    if (S_ISLNK(lst.st_mode)) {
-      fs::path cur = fs::read_symlink(home_link, ec);
-      if (cur != media_zero) {
-        ::unlink(home_link.c_str());
-        if (::symlink(media_zero.c_str(), home_link.c_str()) == 0) {
-          if (::lchown(home_link.c_str(), host_user.uid, host_user.gid) != 0) {}
+  // Bind /home/<user>/android_storage + standard SFOS XDG media folder bridges
+  // (~/Pictures/Android, ~/Pictures/AndroidCamera, ~/Downloads/Android, ~/Documents/Android)
+  // without ever overwriting a non-symlink user directory.
+  auto ensure_user_link = [&](const fs::path &link_path, const fs::path &target) {
+    struct stat lst{};
+    if (::lstat(link_path.c_str(), &lst) == 0) {
+      if (S_ISLNK(lst.st_mode)) {
+        fs::path cur = fs::read_symlink(link_path, ec);
+        if (cur != target) {
+          ::unlink(link_path.c_str());
+          if (::symlink(target.c_str(), link_path.c_str()) == 0) {
+            if (::lchown(link_path.c_str(), host_user.uid, host_user.gid) != 0) {}
+          }
         }
       }
+    } else if (errno == ENOENT) {
+      if (::symlink(target.c_str(), link_path.c_str()) == 0) {
+        if (::lchown(link_path.c_str(), host_user.uid, host_user.gid) != 0) {}
+      }
     }
-  } else if (errno == ENOENT) {
-    if (::symlink(media_zero.c_str(), home_link.c_str()) == 0) {
-      if (::lchown(home_link.c_str(), host_user.uid, host_user.gid) != 0) {}
-    }
+  };
+  fs::path user_home = fs::path("/home") / host_user.name;
+  ensure_user_link(user_home / "android_storage", media_zero);
+  if (fs::is_directory(user_home / "Pictures", ec)) {
+    ensure_user_link(user_home / "Pictures/Android", media_zero / "Pictures");
+    ensure_user_link(user_home / "Pictures/AndroidCamera", media_zero / "DCIM");
+  }
+  if (fs::is_directory(user_home / "Downloads", ec)) {
+    ensure_user_link(user_home / "Downloads/Android", media_zero / "Download");
+  }
+  if (fs::is_directory(user_home / "Documents", ec)) {
+    ensure_user_link(user_home / "Documents/Android", media_zero / "Documents");
   }
 }
 
@@ -1889,7 +1905,10 @@ int container_child_entry(void *arg) {
           for (const auto &ent : fs::directory_iterator(vp_dir, ec)) {
             if (!ent.is_regular_file(ec)) continue;
             std::string fn = ent.path().filename().string();
-            if (fn == "android.hardware.ethernet.xml") continue;
+            if (fn == "android.hardware.ethernet.xml" ||
+                fn.find("lineage") != std::string::npos) {
+              continue;
+            }
             if (!sp.empty()) {
               if (fn == "android.hardware.sensor.barometer.xml" && !sp.count("pressuresensor"))
                 continue;
@@ -1932,6 +1951,45 @@ int container_child_entry(void *arg) {
           if (::mount(stg.c_str(), vp_dir.c_str(), nullptr, MS_MOVE, nullptr) != 0) {
             (void)::umount2(stg.c_str(), MNT_DETACH);
           }
+        }
+      }
+    }
+    // Strip remnant org.lineageos.* feature XMLs from system/product/system_ext permission dirs
+    // so `pm list features` presents a clean AOSP device surface to anti-fraud SDKs.
+    {
+      int idx = 0;
+      for (const char *rel_p : {"system/etc/permissions", "system/product/etc/permissions",
+                                "system/system_ext/etc/permissions"}) {
+        fs::path pdir = rootfs / rel_p;
+        if (!fs::is_directory(pdir, ec)) continue;
+        bool has_lineage = false;
+        for (const auto &ent : fs::directory_iterator(pdir, ec)) {
+          std::string fn = ent.path().filename().string();
+          if (fn.find("lineage") != std::string::npos) {
+            has_lineage = true;
+            break;
+          }
+        }
+        if (!has_lineage) continue;
+        fs::path stg = cfg->prop_file.parent_path() / ("sys-perms-stage-" + std::to_string(idx++));
+        fs::create_directories(stg, ec);
+        if (::mount("tmpfs", stg.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=1m") !=
+            0) {
+          continue;
+        }
+        for (const auto &ent : fs::directory_iterator(pdir, ec)) {
+          if (!ent.is_regular_file(ec)) continue;
+          std::string fn = ent.path().filename().string();
+          if (fn.find("lineage") != std::string::npos) continue;
+          fs::path dst = stg / fn;
+          int efd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+          if (efd >= 0) ::close(efd);
+          if (::mount(ent.path().c_str(), dst.c_str(), nullptr, MS_BIND, nullptr) == 0) {
+            (void)::mount(nullptr, dst.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+          }
+        }
+        if (::mount(stg.c_str(), pdir.c_str(), nullptr, MS_MOVE, nullptr) != 0) {
+          (void)::umount2(stg.c_str(), MNT_DETACH);
         }
       }
     }
@@ -3095,6 +3153,7 @@ class ContainerSupervisor {
   std::mutex mu;
   std::map<std::string, std::unique_ptr<ActiveSlot>> active;
   HostUser host_user = resolve_host_user();
+  saildroid::cinstall::SlotInstallManager slot_installer;
   int autostart_stop_efd = -1;
   std::thread autostart_thr;
   // 0 = idle, 1 = waiting_session, 2 = prewarming, 3 = ready
@@ -3339,6 +3398,9 @@ class ContainerSupervisor {
   }
 
   Json handle_status(const std::string &slot_id) {
+    if (policy::api_for_slot_id(slot_id) != 33) {
+      return Json{{"ok", false}, {"detail", "Unsupported container slot: " + slot_id}};
+    }
     std::lock_guard<std::mutex> lk(mu);
     pid_t ipid = -1;
     bool running = false;
@@ -3432,7 +3494,7 @@ class ContainerSupervisor {
     }
     std::error_code ec_ov;
     bool has_nonav = fs::is_regular_file(
-        resolve_share_asset(saildroid::policy::default_runtimes_dir() / slot_id,
+        resolve_share_asset(saildroid::policy::resolve_slot_root_dir(slot_id),
                             "saildroid-nonav.apk"),
         ec_ov);
     return Json{
@@ -3455,6 +3517,7 @@ class ContainerSupervisor {
         {"fingerprint_hal", fp_hal},
         {"boot_autostart", acfg.enabled},
         {"prewarm_state", describe_prewarm_state_unlocked(slot_id, acfg.enabled)},
+        {"slot_installer", slot_installer.status()},
         {"fusion",
          {{"clipboard_sync_enabled", fcfg.clipboard_sync_enabled},
           {"open_web_in_sfos_browser", fcfg.open_web_in_sfos_browser}}},
@@ -6500,7 +6563,60 @@ class ContainerSupervisor {
                               {"output", sfos::trim_copy(lr.output)}});
   }
 
+  Json handle_slot_install_check(const std::string &slot_id, const Json &req) {
+    if (slot_id != "api33") {
+      return Json{{"ok", false}, {"detail", "Unsupported container slot: " + slot_id}};
+    }
+    return slot_installer.check_remote(req.value("repo", ""), req.value("mirror_prefix", ""),
+                                       req.value("manifest_url", ""));
+  }
+
+  Json handle_slot_install_status(const std::string &slot_id) {
+    if (slot_id != "api33") {
+      return Json{{"ok", false}, {"detail", "Unsupported container slot: " + slot_id}};
+    }
+    return slot_installer.status();
+  }
+
+  Json handle_slot_install_cancel(const std::string &slot_id) {
+    if (slot_id != "api33") {
+      return Json{{"ok", false}, {"detail", "Unsupported container slot: " + slot_id}};
+    }
+    return slot_installer.cancel_install();
+  }
+
+  Json handle_slot_install_start(const std::string &slot_id, const Json &req) {
+    if (slot_id != "api33") {
+      return Json{{"ok", false}, {"detail", "Unsupported container slot: " + slot_id}};
+    }
+    return slot_installer.start_install(
+        slot_id, req.value("repo", ""), req.value("mirror_prefix", ""),
+        req.value("manifest_url", ""), saildroid::policy::default_home_runtimes_dir(),
+        [this](const std::string &sid) { (void)this->handle_stop(sid); },
+        [this](const std::string &sid) {
+          // Automatically promote API 33 to active global engine and prewarm immediately!
+          auto pol = saildroid::policy::load_api_policy();
+          pol.global_mode = "auto";
+          pol.manual_api = 33;
+          pol.per_app.clear();
+          (void)saildroid::policy::save_api_policy(pol);
+          std::thread([this, sid]() {
+            try {
+              (void)this->handle_start(sid, /*is_prewarm=*/true);
+            } catch (...) {
+            }
+          }).detach();
+        });
+  }
+
+  Json handle_slot_remove(const std::string &slot_id) {
+    return slot_installer.remove_installed_slot(
+        slot_id, saildroid::policy::default_home_runtimes_dir(),
+        [this](const std::string &sid) { (void)this->handle_stop(sid); });
+  }
+
   void stop_all() {
+    slot_installer.shutdown();
     shutdown_boot_prewarm_watcher();
     bool preserve = saildroid::cpower::load_autostart_config().enabled;
     std::lock_guard<std::mutex> lk(mu);
@@ -7009,6 +7125,16 @@ int run_daemon() {
                                                  req.value("enabled", true));
         else if (act == "open_app_settings")
           rep = sup.handle_open_app_settings(slot, req.value("package", ""));
+        else if (act == "slot_install_start")
+          rep = sup.handle_slot_install_start(slot, req);
+        else if (act == "slot_install_check")
+          rep = sup.handle_slot_install_check(slot, req);
+        else if (act == "slot_install_status")
+          rep = sup.handle_slot_install_status(slot);
+        else if (act == "slot_install_cancel")
+          rep = sup.handle_slot_install_cancel(slot);
+        else if (act == "slot_remove")
+          rep = sup.handle_slot_remove(slot);
         else
           rep = Json{{"ok", false}, {"detail", "Unknown daemon action: " + act}};
       } catch (const std::exception &ex) {
@@ -7061,11 +7187,16 @@ int main(int argc, char **argv) {
     int power_delay_sec = -1;
     int autostart_enable = -1;
     std::string power_keepalive_arg;
+    std::string gh_repo_arg;
+    std::string gh_mirror_arg;
+    std::string gh_manifest_url_arg;
     std::vector<std::string> exec_argv;
     bool do_daemon = false, do_start = false, do_stop = false, do_status = false,
          do_dry_run = false, foreground = false, do_mem_status = false, do_ime_bridge = false,
          do_power_status = false, do_power_freeze = false, do_power_thaw = false,
-         do_autostart_status = false, do_prewarm_now = false, from_launcher = false;
+         do_autostart_status = false, do_prewarm_now = false, from_launcher = false,
+         do_install_gh = false, do_install_status = false, do_install_cancel = false,
+         do_check_gh = false, do_slot_remove = false;
 
     for (int i = 1; i < argc; ++i) {
       std::string a = argv[i];
@@ -7101,6 +7232,22 @@ int main(int argc, char **argv) {
         autostart_enable = std::atoi(argv[++i]);
       else if (a == "--prewarm-now")
         do_prewarm_now = true;
+      else if (a == "--install-github")
+        do_install_gh = true;
+      else if (a == "--install-status")
+        do_install_status = true;
+      else if (a == "--install-cancel")
+        do_install_cancel = true;
+      else if (a == "--check-github")
+        do_check_gh = true;
+      else if (a == "--slot-remove")
+        do_slot_remove = true;
+      else if (a == "--repo" && i + 1 < argc)
+        gh_repo_arg = argv[++i];
+      else if (a == "--mirror" && i + 1 < argc)
+        gh_mirror_arg = argv[++i];
+      else if (a == "--manifest-url" && i + 1 < argc)
+        gh_manifest_url_arg = argv[++i];
       else if (a == "--launch" && i + 1 < argc) launch_pkg = argv[++i];
       else if (a == "--apk" && i + 1 < argc) apk_path = argv[++i];
       else if (a == "--desktop-id" && i + 1 < argc) desktop_id = argv[++i];
@@ -7181,6 +7328,24 @@ int main(int argc, char **argv) {
              {"apk", apk_path},
              {"desktop_id", desktop_id},
              {"from_launcher", from_launcher}};
+    else if (do_install_gh)
+      req = {{"action", "slot_install_start"},
+             {"slot_id", slot_id},
+             {"repo", gh_repo_arg},
+             {"mirror_prefix", gh_mirror_arg},
+             {"manifest_url", gh_manifest_url_arg}};
+    else if (do_check_gh)
+      req = {{"action", "slot_install_check"},
+             {"slot_id", slot_id},
+             {"repo", gh_repo_arg},
+             {"mirror_prefix", gh_mirror_arg},
+             {"manifest_url", gh_manifest_url_arg}};
+    else if (do_install_status)
+      req = {{"action", "slot_install_status"}, {"slot_id", slot_id}};
+    else if (do_install_cancel)
+      req = {{"action", "slot_install_cancel"}, {"slot_id", slot_id}};
+    else if (do_slot_remove)
+      req = {{"action", "slot_remove"}, {"slot_id", slot_id}};
     else if (!exec_argv.empty())
       req = {{"action", "exec"}, {"slot_id", slot_id}, {"argv", exec_argv}};
     else

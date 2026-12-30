@@ -25,6 +25,7 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -131,6 +132,18 @@ public final class InstallerActivity extends Activity {
     private ExecutorService bgExecutor;
     private ExecutorService taskExecutor;
     private final LruCache<String, Bitmap> iconCache = new LruCache<String, Bitmap>(48);
+    private String githubSlotRepo = "ZeroX-S/saidroid-next";
+    private String githubMirrorPrefix = "";
+    private boolean slotInstallPolling = false;
+    private String lastObservedInstallState = "idle";
+    private final Runnable slotInstallPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            slotInstallPolling = false;
+            if (isFinishing()) return;
+            requestDashboardRefresh(false);
+        }
+    };
 
     // Persistent M3 shell widgets
     private LinearLayout topBar;
@@ -240,6 +253,8 @@ public final class InstallerActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        slotInstallPolling = false;
+        main.removeCallbacks(slotInstallPollRunnable);
         dismissActiveDialog();
         dismissProgressDialog();
         if (bgExecutor != null) bgExecutor.shutdownNow();
@@ -971,6 +986,7 @@ public final class InstallerActivity extends Activity {
                     @Override public void onClick(View v) { selectTab(TAB_ENGINE); }
                 });
         ManagerTheme.addSpaced(this, body, metricsRow, 12);
+        renderGithubSlotInstallCardIfRelevant(body, report, false);
 
         // 2. Live Engine & Health Status Strip
         if (report != null) {
@@ -1777,6 +1793,7 @@ public final class InstallerActivity extends Activity {
         ContainerBridge.ContainerAppsSnapshot cApps = cachedData != null ? cachedData.containerApps : null;
         List<JSONObject> apps = cachedData != null ? cachedData.apps : Collections.<JSONObject>emptyList();
 
+        renderGithubSlotInstallCardIfRelevant(body, report, true);
         renderMultiApiEngineCard(body, report);
         if (report == null || report.containerPrimary) {
             renderBootPrewarmAndFusionCard(body, report);
@@ -1875,6 +1892,8 @@ public final class InstallerActivity extends Activity {
                 final boolean installed = s.optBoolean("installed", false);
                 final boolean running = s.optBoolean("running", false);
                 final boolean isSelected = (sApi == effGlobal);
+                final String storageTier = s.optString("storage_tier", "");
+                final String slotVer = s.optString("version", "");
 
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1887,15 +1906,18 @@ public final class InstallerActivity extends Activity {
                         : "Android 9 · 轻量内置引擎 (API 28)";
                 infoCol.addView(ManagerTheme.label(this, slotTitle, 13.5f, ManagerTheme.ON_SURFACE, true));
                 String detailLine;
+                String tierBadge = "home".equals(storageTier) ? " · /home 分区"
+                        : ("opt".equals(storageTier) ? " · /opt 分区" : "");
+                String verBadge = (sApi == 33 && !slotVer.isEmpty()) ? (" (" + slotVer + ")") : "";
                 if (!eligible) detailLine = "不可用: " + s.optString("block_reason", "内核不满足条件");
-                else if (!installed) detailLine = "尚未安装 saildroid-slot-" + slotId + " 槽位包";
+                else if (!installed) detailLine = "尚未安装 · 可通过上方 GitHub 在线一键安装至 /home";
                 else if (sApi == 28) detailLine = isSelected
                         ? "当前启用 · 按需启动且后台零常驻"
                         : "未启用 · 切换至此引擎将自动停止高版本容器";
-                else detailLine = isSelected
+                else detailLine = (isSelected
                         ? (running ? "当前启用 · 容器运行中，支持实时 5:8 封面"
                                    : "当前启用 · 点击桌面应用或右侧按钮秒级唤醒")
-                        : "未启用 · 切换至此引擎将自动停止其他槽位";
+                        : "未启用 · 切换至此引擎将自动停止其他槽位") + tierBadge + verBadge;
                 infoCol.addView(ManagerTheme.label(this, detailLine, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false));
                 row.addView(infoCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -2556,6 +2578,303 @@ public final class InstallerActivity extends Activity {
             }
         }
         ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private boolean isSlotKernelEligible(JSONObject apiPolicy, int api) {
+        if (apiPolicy == null) return false;
+        JSONArray slots = apiPolicy.optJSONArray("slots");
+        if (slots == null) return false;
+        for (int i = 0; i < slots.length(); i++) {
+            JSONObject s = slots.optJSONObject(i);
+            if (s != null && s.optInt("api", 0) == api) {
+                return s.optBoolean("kernel_eligible", false);
+            }
+        }
+        return false;
+    }
+
+    private void scheduleSlotInstallPollIfNeeded(boolean active, String state) {
+        if ("completed".equals(state) && !"completed".equals(lastObservedInstallState)
+                && ("downloading".equals(lastObservedInstallState)
+                    || "verifying".equals(lastObservedInstallState)
+                    || "activating".equals(lastObservedInstallState)
+                    || "checking".equals(lastObservedInstallState))) {
+            Toast.makeText(this, "Android 13 (API 33) 容器已安装至 /home 并激活！", Toast.LENGTH_LONG).show();
+        }
+        lastObservedInstallState = state == null ? "idle" : state;
+        if (active) {
+            if (!slotInstallPolling) {
+                slotInstallPolling = true;
+                main.removeCallbacks(slotInstallPollRunnable);
+                main.postDelayed(slotInstallPollRunnable, 950L);
+            }
+        } else if (slotInstallPolling) {
+            slotInstallPolling = false;
+            main.removeCallbacks(slotInstallPollRunnable);
+        }
+    }
+
+    private void renderGithubSlotInstallCardIfRelevant(LinearLayout body,
+                                                       CompatStatusProbe.Report report,
+                                                       boolean onEngineTab) {
+        JSONObject pol = report != null ? report.apiPolicy : null;
+        JSONObject inst = report != null ? report.slotInstaller : null;
+        boolean api33Installed = isSlotInstalled(pol, 33);
+        boolean api33Eligible = isSlotKernelEligible(pol, 33);
+        boolean active = inst != null && inst.optBoolean("active", false);
+        String state = inst != null ? inst.optString("state", "idle") : "idle";
+        scheduleSlotInstallPollIfNeeded(active, state);
+
+        if (!active && !api33Eligible) return;
+        if (!active && api33Installed && !onEngineTab) return;
+
+        LinearLayout card = ManagerTheme.card(this);
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+
+        if (active) {
+            int pct = inst.optInt("percent", 0);
+            head.addView(ManagerTheme.label(this, "正在从 GitHub 安装 Android 13 容器",
+                    15.5f, ManagerTheme.ON_SURFACE, true),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            head.addView(ManagerTheme.semanticPill(this, pct + "%", CompatStatusProbe.LEVEL_OK));
+            card.addView(head);
+
+            String phase = inst.optString("phase_label", "正在下载并流式解压…");
+            TextView phaseTv = ManagerTheme.label(this, phase, 12.5f, ManagerTheme.PRIMARY, false);
+            phaseTv.setPadding(0, dp(6), 0, dp(6));
+            card.addView(phaseTv);
+
+            ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            pb.setMax(100);
+            pb.setIndeterminate(pct <= 0);
+            pb.setProgress(Math.max(0, Math.min(100, pct)));
+            card.addView(pb, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            long dlBytes = inst.optLong("downloaded_bytes", 0L);
+            long totBytes = inst.optLong("total_bytes", 0L);
+            long spdBps = inst.optLong("speed_bps", 0L);
+            String spdStr = spdBps > 0
+                    ? String.format(Locale.US, " · %.1f MB/s", spdBps / (1024.0 * 1024.0))
+                    : "";
+            String progDetail = (totBytes > 0
+                    ? (ManagerTheme.formatBytes(dlBytes) + " / " + ManagerTheme.formatBytes(totBytes) + spdStr)
+                    : "正在查询 GitHub Release 清单…")
+                    + " · 目标 /home/art/runtimes/api33";
+            TextView sub = ManagerTheme.label(this, progDetail, 11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            sub.setPadding(0, dp(6), 0, dp(10));
+            card.addView(sub);
+
+            Button cancelBtn = ManagerTheme.outlinedButton(this, "取消下载", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    bgExecutor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            ContainerBridge.cancelGithubSlotInstall("api33");
+                            postSafe(new Runnable() {
+                                @Override public void run() { requestDashboardRefresh(false); }
+                            });
+                        }
+                    });
+                }
+            });
+            card.addView(cancelBtn);
+            ManagerTheme.addSpaced(this, body, card, 12);
+            return;
+        }
+
+        if (!api33Installed) {
+            head.addView(ManagerTheme.label(this, "通过 GitHub 安装 Android 13 容器 (API 33)",
+                    15.5f, ManagerTheme.ON_SURFACE, true),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            head.addView(ManagerTheme.semanticPill(this, "推荐", CompatStatusProbe.LEVEL_OK));
+            card.addView(head);
+
+            String desc = "从 GitHub (" + githubSlotRepo + ") 一键流式下载安装 API 33 原生容器至 /home 分区（不占用系统根分区），完成后自动激活并预热。";
+            if (!githubMirrorPrefix.isEmpty()) {
+                desc += "\n当前已启用加速镜像: " + githubMirrorPrefix;
+            }
+            TextView sub = ManagerTheme.label(this, desc, 12f, ManagerTheme.ON_SURFACE_VARIANT, false);
+            sub.setLineSpacing(dp(2), 1.0f);
+            sub.setPadding(0, dp(6), 0, dp(8));
+            card.addView(sub);
+
+            String lastErr = inst != null ? inst.optString("error", "") : "";
+            if ("failed".equals(state) && !lastErr.isEmpty()) {
+                TextView errTv = ManagerTheme.label(this, "上次下载未完成: " + lastErr,
+                        11.5f, ManagerTheme.ERR_FG, false);
+                errTv.setPadding(0, 0, 0, dp(8));
+                card.addView(errTv);
+            }
+
+            LinearLayout btns = new LinearLayout(this);
+            btns.setOrientation(LinearLayout.HORIZONTAL);
+            Button instBtn = ManagerTheme.filledButton(this, "从 GitHub 一键安装", new View.OnClickListener() {
+                @Override public void onClick(View v) { triggerGithubSlotInstall(); }
+            });
+            Button srcBtn = ManagerTheme.outlinedButton(this, "镜像 / 仓库设置", new View.OnClickListener() {
+                @Override public void onClick(View v) { showGithubSourceDialog(); }
+            });
+            LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f);
+            b1.rightMargin = dp(8);
+            btns.addView(instBtn, b1);
+            btns.addView(srcBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            card.addView(btns);
+            ManagerTheme.addSpaced(this, body, card, 12);
+            return;
+        }
+
+        // api33 already installed & on Engine tab -> compact GitHub online update & source management card
+        head.addView(ManagerTheme.label(this, "GitHub 容器在线更新 (" + githubSlotRepo + ")",
+                14.5f, ManagerTheme.ON_SURFACE, true),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(head);
+        TextView sub = ManagerTheme.label(this,
+                "支持从 GitHub Releases 检查并在线热更新 API 33 容器镜像（自动落盘 /home 分区并校验 SHA-256）。"
+                + (githubMirrorPrefix.isEmpty() ? "" : ("\n加速镜像: " + githubMirrorPrefix)),
+                11.5f, ManagerTheme.ON_SURFACE_VARIANT, false);
+        sub.setPadding(0, dp(5), 0, dp(10));
+        card.addView(sub);
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        Button chkBtn = ManagerTheme.outlinedButton(this, "检查 GitHub 更新", new View.OnClickListener() {
+            @Override public void onClick(View v) { checkGithubSlotUpdateAsync(); }
+        });
+        Button srcBtn = ManagerTheme.outlinedButton(this, "镜像 / 仓库设置", new View.OnClickListener() {
+            @Override public void onClick(View v) { showGithubSourceDialog(); }
+        });
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+        b1.rightMargin = dp(8);
+        btns.addView(chkBtn, b1);
+        btns.addView(srcBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(btns);
+        ManagerTheme.addSpaced(this, body, card, 12);
+    }
+
+    private void triggerGithubSlotInstall() {
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject res = ContainerBridge.startGithubSlotInstall(
+                        "api33", githubSlotRepo, githubMirrorPrefix, "");
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        boolean ok = res.optBoolean("ok", false) || res.optBoolean("active", false);
+                        if (!ok) {
+                            Toast.makeText(InstallerActivity.this,
+                                    res.optString("detail", res.optString("error", "启动在线安装失败")),
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(InstallerActivity.this,
+                                    "已开始从 GitHub 下载并安装 Android 13 容器…",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                        requestDashboardRefresh(false);
+                    }
+                });
+            }
+        });
+    }
+
+    private void checkGithubSlotUpdateAsync() {
+        if (busy) return;
+        setBusy(true, "正在连接 GitHub 检查 API 33 容器版本…");
+        bgExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject res = ContainerBridge.checkGithubSlotUpdate(
+                        "api33", githubSlotRepo, githubMirrorPrefix);
+                postSafe(new Runnable() {
+                    @Override
+                    public void run() {
+                        setBusy(false, "");
+                        if (!res.optBoolean("ok", false)) {
+                            Toast.makeText(InstallerActivity.this,
+                                    res.optString("detail", "连接 GitHub 失败，可配置加速镜像后重试"),
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        final String remVer = res.optString("remote_version", "");
+                        final String locVer = res.optString("installed_version", "");
+                        final long dlBytes = res.optLong("download_bytes", 0L);
+                        boolean hasUpd = res.optBoolean("update_available", false);
+                        dismissActiveDialog();
+                        AlertDialog.Builder b = new AlertDialog.Builder(InstallerActivity.this)
+                                .setTitle(hasUpd ? "发现可用的 API 33 容器版本" : "当前已是最新版本")
+                                .setMessage("GitHub 仓库: " + res.optString("repo", githubSlotRepo)
+                                        + "\n远端版本: " + remVer + " (" + ManagerTheme.formatBytes(dlBytes) + ")"
+                                        + "\n本地版本: " + (locVer.isEmpty() ? "未安装" : locVer)
+                                        + "\n目标路径: /home/art/runtimes/api33")
+                                .setNegativeButton("关闭", null);
+                        if (hasUpd) {
+                            b.setPositiveButton("立即下载安装", new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int w) { triggerGithubSlotInstall(); }
+                            });
+                        } else {
+                            b.setNeutralButton("重新安装", new DialogInterface.OnClickListener() {
+                                @Override public void onClick(DialogInterface d, int w) { triggerGithubSlotInstall(); }
+                            });
+                        }
+                        activeDialog = b.show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void showGithubSourceDialog() {
+        dismissActiveDialog();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+
+        box.addView(ManagerTheme.label(this, "GitHub 仓库 (owner/repo)", 12.5f, ManagerTheme.ON_SURFACE, true));
+        final EditText repoInput = new EditText(this);
+        repoInput.setSingleLine(true);
+        repoInput.setText(githubSlotRepo);
+        repoInput.setHint("ZeroX-S/saidroid-next");
+        box.addView(repoInput);
+
+        TextView mLbl = ManagerTheme.label(this, "GitHub 下载加速前缀（可选，直连留空）",
+                12.5f, ManagerTheme.ON_SURFACE, true);
+        mLbl.setPadding(0, dp(10), 0, 0);
+        box.addView(mLbl);
+        final EditText mirrorInput = new EditText(this);
+        mirrorInput.setSingleLine(true);
+        mirrorInput.setText(githubMirrorPrefix);
+        mirrorInput.setHint("例如 https://ghfast.top/");
+        box.addView(mirrorInput);
+
+        activeDialog = new AlertDialog.Builder(this)
+                .setTitle("GitHub 容器安装源设置")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setNeutralButton("恢复默认", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        githubSlotRepo = "ZeroX-S/saidroid-next";
+                        githubMirrorPrefix = "";
+                        markAllTabsDirty();
+                        showActiveSurface(false);
+                    }
+                })
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        String r = repoInput.getText() != null ? repoInput.getText().toString().trim() : "";
+                        String m = mirrorInput.getText() != null ? mirrorInput.getText().toString().trim() : "";
+                        githubSlotRepo = r.isEmpty() ? "ZeroX-S/saidroid-next" : r;
+                        githubMirrorPrefix = m;
+                        markAllTabsDirty();
+                        showActiveSurface(false);
+                    }
+                })
+                .show();
     }
 
     private void applyGlobalApiPolicy(final String mode, final int api) {

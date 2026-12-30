@@ -62,6 +62,7 @@ set(SD_ART_INCLUDE_DIRS
 # ---------------------------------------------------------------------------
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
@@ -781,6 +782,7 @@ target_link_libraries(saildroid-containerd PRIVATE
   PkgConfig::GIO_UNIX
   PkgConfig::WAYLAND_CLIENT
   PkgConfig::LIBCRYPTO
+  ZLIB::ZLIB
   ${CMAKE_DL_LIBS}
   Threads::Threads
 )
