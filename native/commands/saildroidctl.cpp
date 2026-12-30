@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <grp.h>
 #include <poll.h>
 #include <pwd.h>
 #include <regex>
@@ -491,16 +492,119 @@ int cmd_freeze_thaw(const std::string &method, const std::vector<std::string> &a
   return ok ? 0 : 1;
 }
 
+bool odex_has_legacy_host_dex_location(const fs::path &oat_dir, const fs::path &odex) {
+  std::error_code ec;
+  fs::path mf = oat_dir / "saidroid-cache-manifest.json";
+  if (fs::is_regular_file(mf, ec)) {
+    try {
+      Json j = Json::parse(read_text_lossy(mf));
+      if (j.contains("identity") && j["identity"].is_object()) {
+        std::string loc = j["identity"].value("dex_location", "");
+        if (loc.rfind("/home/art/", 0) == 0) return true;
+        std::string clc = j["identity"].value("class_loader_context", "");
+        if (clc.find("/opt/saildroid/releases/") != std::string::npos ||
+            clc.find("/home/art/releases/") != std::string::npos) {
+          return true;
+        }
+      }
+    } catch (...) {
+    }
+  }
+  int fd = ::open(odex.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+  static constexpr const char kLegacyLoc[] = "--dex-location=/home/art/";
+  static constexpr const char kGuestLoc[] = "--dex-location=/data/app/";
+  static constexpr const char kGuestEntry[] = "\0/data/app/";
+  static constexpr const char kHostApps[] = "/home/art/apps/";
+  constexpr size_t kMaxNeedle = sizeof(kLegacyLoc) - 1;
+  char win[16384 + 64];
+  size_t carry = 0, scanned = 0;
+  bool legacy = false, has_guest_loc = false, has_host_apps = false;
+  while (scanned < 262144) {
+    ssize_t n = ::read(fd, win + carry, 16384);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    size_t tot = carry + static_cast<size_t>(n);
+    if (::memmem(win, tot, kLegacyLoc, sizeof(kLegacyLoc) - 1) != nullptr) {
+      legacy = true;
+      break;
+    }
+    if (::memmem(win, tot, kGuestLoc, sizeof(kGuestLoc) - 1) != nullptr ||
+        ::memmem(win, tot, kGuestEntry, sizeof(kGuestEntry) - 1) != nullptr) {
+      has_guest_loc = true;
+    }
+    if (::memmem(win, tot, kHostApps, sizeof(kHostApps) - 1) != nullptr) {
+      has_host_apps = true;
+    }
+    scanned += static_cast<size_t>(n);
+    carry = (tot >= kMaxNeedle) ? (kMaxNeedle - 1) : tot;
+    std::memmove(win, win + tot - carry, carry);
+  }
+  ::close(fd);
+  return legacy || (has_host_apps && !has_guest_loc);
+}
+
 int cmd_aot(const std::vector<std::string> &args) {
-  bool all = false, check_stale = false, as_json = false;
+  bool all = false, check_stale = false, only_missing = false, as_json = false;
   std::string target_pkg;
   for (const auto &a : args) {
     if (a == "--all") all = true;
     else if (a == "--check-stale") check_stale = true;
-    else if (a == "--only-missing") continue;
+    else if (a == "--only-missing") only_missing = true;
     else if (a == "--json") as_json = true;
     else if (target_pkg.empty()) target_pkg = a;
   }
+  if (!check_stale) {
+    if (!all && target_pkg.empty()) {
+      std::cerr << "Specify <package> or --all\n";
+      return 2;
+    }
+    std::error_code ec;
+    fs::path rt = fs::canonical(runtime_root(), ec);
+    if (ec || rt.empty()) rt = runtime_root();
+    fs::path dvm = rt / "bin/dalvikvm";
+    fs::path mgr_apk = rt / "share/manager.apk";
+    if (!fs::is_regular_file(dvm, ec) || !fs::is_regular_file(mgr_apk, ec)) {
+      std::cerr << "Missing dalvikvm or manager.apk under " << rt << "\n";
+      return 1;
+    }
+    std::vector<std::string> cmd = {
+        dvm.string(), "-cp", mgr_apk.string(), "org.saildroid.manager.InstallAotCli"};
+    if (all) {
+      cmd.push_back("--all");
+      if (only_missing) cmd.push_back("--only-missing");
+    } else {
+      cmd.push_back(target_pkg);
+    }
+    pid_t pid = ::fork();
+    if (pid < 0) return 1;
+    if (pid == 0) {
+      if (::geteuid() == 0) {
+        struct passwd *pw = ::getpwnam("defaultuser");
+        if (!pw) pw = ::getpwuid(100000);
+        if (pw) {
+          ::setenv("HOME", pw->pw_dir, 1);
+          ::setenv("USER", pw->pw_name, 1);
+          ::setenv("LOGNAME", pw->pw_name, 1);
+          std::string xdg = "/run/user/" + std::to_string(pw->pw_uid);
+          ::setenv("XDG_RUNTIME_DIR", xdg.c_str(), 1);
+          (void)::initgroups(pw->pw_name, pw->pw_gid);
+          if (::setgid(pw->pw_gid) != 0 || ::setuid(pw->pw_uid) != 0) _exit(126);
+        }
+      }
+      ::setenv("ANDROID_ROOT", rt.c_str(), 1);
+      if (!std::getenv("ANDROID_DATA")) ::setenv("ANDROID_DATA", "/home/art/data", 1);
+      std::vector<char *> c_argv;
+      for (auto &s : cmd) c_argv.push_back(s.data());
+      c_argv.push_back(nullptr);
+      ::execv(dvm.c_str(), c_argv.data());
+      _exit(127);
+    }
+    int st = 0;
+    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+  }
+
   auto kc = sfos::probe_kernel_caps();
   auto slots = policy::discover_slots(kc);
   auto pol = policy::load_api_policy(settings_dir() / "api-policy.json");
@@ -535,7 +639,8 @@ int cmd_aot(const std::vector<std::string> &args) {
       std::string st_str = "missing_aot";
       struct stat ast{}, ost{};
       if (::stat(apk.c_str(), &ast) == 0 && ::stat(odex.c_str(), &ost) == 0) {
-        if (ost.st_mtime >= ast.st_mtime && ost.st_mtime >= boot_mtime) {
+        if (ost.st_mtime >= ast.st_mtime && ost.st_mtime >= boot_mtime &&
+            !odex_has_legacy_host_dex_location(oat_dir, odex)) {
           st_str = "fresh";
         } else {
           st_str = "stale";

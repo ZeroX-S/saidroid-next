@@ -1491,6 +1491,12 @@ static std::vector<std::string> build_common_art_args(const fs::path &root,
       "-Dsaidroid.window.library=" + (root / "lib/libsdwindow.so").string(),
       "-Dsaidroid.ime.library=" + (root / "lib/libsdmaliit.so").string(),
       "-Dsaidroid.native.runtime=" + (root / "android-libs").string(),
+      // Background freeze (SIGSTOP / cgroup.freeze) pauses all app threads while
+      // CLOCK_MONOTONIC continues advancing; extend ART's 10s monotonic watchdogs
+      // to 7 days so thawing a frozen app never triggers false ThreadList
+      // suspension SIGABRT or FinalizerWatchdogDaemon TimeoutException.
+      "-XX:ThreadSuspendTimeout=604800000",
+      "-XX:FinalizerTimeoutMs=604800000",
       // Host-built ART defaults kDefaultGenerateDebugInfo=true, which writes
       // /tmp/jit-<pid>.dump and /tmp/perf-<pid>.map for every JIT-compiled
       // method. Disable it for both app and helper/manager VMs.

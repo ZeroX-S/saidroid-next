@@ -729,26 +729,41 @@ static int oat_has_legacy_host_dex_location(int oat_fd) {
   int odex_fd = openat(arm64_fd, "base.odex", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   close(arm64_fd);
   if (odex_fd < 0) return 0;
-  static const char kNeedle[] = "/home/art/apps/";
-  const size_t nlen = sizeof(kNeedle) - 1;
-  char window[16384 + 32];
+  /* dex2oat records its full command line (including --dex-file=/home/art/apps/...
+   * and --oat-file=/home/art/apps/...) in OatHeader::kDex2OatCmdLineKey even when
+   * compiled with canonical --dex-location=/data/app/<pkg>-1/base.apk. Only treat
+   * an OAT file as legacy when --dex-location points under /home/art/ or when
+   * /home/art/apps/ appears without any canonical /data/app/ dex location. */
+  static const char kLegacyLoc[] = "--dex-location=/home/art/";
+  static const char kGuestLoc[] = "--dex-location=/data/app/";
+  static const char kGuestEntry[] = "\0/data/app/";
+  static const char kHostApps[] = "/home/art/apps/";
+  const size_t kMaxNeedle = sizeof(kLegacyLoc) - 1;
+  char window[16384 + 64];
   size_t carry = 0, scanned = 0;
-  int legacy = 0;
+  int legacy = 0, has_guest_loc = 0, has_host_apps = 0;
   while (scanned < 262144) {
     ssize_t n = read(odex_fd, window + carry, 16384);
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     size_t total = carry + (size_t)n;
-    if (memmem(window, total, kNeedle, nlen) != NULL) {
+    if (memmem(window, total, kLegacyLoc, sizeof(kLegacyLoc) - 1) != NULL) {
       legacy = 1;
       break;
     }
+    if (memmem(window, total, kGuestLoc, sizeof(kGuestLoc) - 1) != NULL ||
+        memmem(window, total, kGuestEntry, sizeof(kGuestEntry) - 1) != NULL) {
+      has_guest_loc = 1;
+    }
+    if (memmem(window, total, kHostApps, sizeof(kHostApps) - 1) != NULL) {
+      has_host_apps = 1;
+    }
     scanned += (size_t)n;
-    carry = total >= nlen ? (nlen - 1) : total;
+    carry = total >= kMaxNeedle ? (kMaxNeedle - 1) : total;
     memmove(window, window + total - carry, carry);
   }
   close(odex_fd);
-  return legacy;
+  return legacy || (has_host_apps && !has_guest_loc);
 }
 
 static int bind_package_code(int apps, const char *pkg, const char *data_app) {
@@ -1339,10 +1354,7 @@ static void setup_android_namespace(const char *root, int need_layout, const cha
           }
           if (!is_vendor && !strcmp(cname, "framework")) {
             have_framework = 1;
-            char jar[PATH_MAX];
-            struct stat st;
-            if (snprintf(jar, sizeof(jar), "%s/framework.jar", csrc) < (int)sizeof(jar) &&
-                stat(jar, &st) != 0 && populate_system_framework(mntroot, root)) {
+            if (populate_system_framework(mntroot, root)) {
               framework_populated = 1;
               bind_framework_entries(csrc, cdst, 1);
               continue;

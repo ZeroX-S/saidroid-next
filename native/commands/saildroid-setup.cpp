@@ -660,12 +660,51 @@ class SetupManager {
     dbus_systemd_call("StopUnit", g_variant_new("(ss)", "saildroid-permissions.service", "replace"));
   }
 
-  void stop_idle_daemons_for_switch() const {
+  void stop_idle_daemons_for_switch(bool stop_all_managed = false) const {
     if (fixture) return;
-    // Only stop idle background daemons (containerd, --session, --zygote, binder-broker)
-    // when NO foreground Android user app process is running.
-    std::vector<pid_t> idle_pids;
+    // By default, only stop idle background daemons (containerd, --session, --zygote,
+    // binder-broker) when NO foreground Android user app process is running.
+    // During RPM %posttrans upgrades (stop_all_managed=true), gracefully stop all
+    // managed runtime processes (waking SIGSTOP-frozen background apps first) so
+    // /home/art/current always switches atomically to the newly installed release.
+    std::vector<pid_t> stop_pids;
     bool has_containerd = false;
+    struct stat binder_st{};
+    bool have_static_binder =
+        stop_all_managed &&
+        (::stat(p("/home/art/runtime/binder/binder").c_str(), &binder_st) == 0 &&
+         S_ISCHR(binder_st.st_mode));
+    auto holds_static_binder = [&](const fs::path &proc_dir) -> bool {
+      if (!have_static_binder) return false;
+      struct stat pst{};
+      if (::stat(proc_dir.c_str(), &pst) != 0 || pst.st_uid != account.uid) return false;
+      std::error_code ec;
+      fs::path fd_dir = proc_dir / "fd";
+      if (!fs::is_directory(fd_dir, ec)) return false;
+      for (const auto &fde : fs::directory_iterator(fd_dir, ec)) {
+        struct stat fst{};
+        if (::stat(fde.path().c_str(), &fst) == 0 && S_ISCHR(fst.st_mode) &&
+            fst.st_rdev == binder_st.st_rdev) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto collect_binder_holders = [&]() -> std::vector<pid_t> {
+      std::vector<pid_t> out;
+      if (!have_static_binder) return out;
+      for (const auto &entry : fs::directory_iterator("/proc")) {
+        std::string pid_s = entry.path().filename().string();
+        if (pid_s.empty() || pid_s.find_first_not_of("0123456789") != std::string::npos) continue;
+        int pid_i = std::atoi(pid_s.c_str());
+        if (pid_i == ::getpid()) continue;
+        try {
+          if (holds_static_binder(entry.path())) out.push_back(static_cast<pid_t>(pid_i));
+        } catch (...) {
+        }
+      }
+      return out;
+    };
     for (const auto &entry : fs::directory_iterator("/proc")) {
       std::string pid_s = entry.path().filename().string();
       if (pid_s.empty() || pid_s.find_first_not_of("0123456789") != std::string::npos) continue;
@@ -680,22 +719,29 @@ class SetupManager {
         }
         char buf[PATH_MAX];
         ssize_t n = ::readlink((entry.path() / "exe").c_str(), buf, sizeof(buf) - 1);
-        if (n <= 0) continue;
-        std::string exe(buf, static_cast<size_t>(n));
+        std::string exe = (n > 0) ? std::string(buf, static_cast<size_t>(n)) : "";
         if (exe.size() > 10 && exe.compare(exe.size() - 10, 10, " (deleted)") == 0) {
           exe.resize(exe.size() - 10);
         }
-        if (exe.rfind(std::string(kReleasesDir) + "/", 0) != 0) continue;
+        bool in_releases = (exe.rfind(std::string(kReleasesDir) + "/", 0) == 0);
+        if (!in_releases) {
+          if (stop_all_managed && holds_static_binder(entry.path())) {
+            stop_pids.push_back(static_cast<pid_t>(pid_i));
+          }
+          continue;
+        }
         std::string base = fs::path(exe).filename().string();
         if (base == "saildroid-containerd") {
           has_containerd = true;
+        } else if (stop_all_managed) {
+          stop_pids.push_back(static_cast<pid_t>(pid_i));
         } else if (base == "saildroid-binder-broker") {
-          idle_pids.push_back(static_cast<pid_t>(pid_i));
+          stop_pids.push_back(static_cast<pid_t>(pid_i));
         } else if (base == "saildroid-host") {
           std::string cmd = read_file_str(entry.path() / "cmdline");
           if (cmd.find("--session") != std::string::npos ||
               cmd.find("--zygote") != std::string::npos) {
-            idle_pids.push_back(static_cast<pid_t>(pid_i));
+            stop_pids.push_back(static_cast<pid_t>(pid_i));
           } else {
             // Active foreground Android app — do NOT touch anything; let busy check refuse.
             return;
@@ -712,13 +758,31 @@ class SetupManager {
       dbus_systemd_call("StopUnit",
                         g_variant_new("(ss)", "saildroid-containerd.service", "replace"));
     }
-    for (pid_t pid : idle_pids) {
+    for (pid_t pid : stop_pids) {
+      if (stop_all_managed) (void)::kill(pid, SIGCONT);
       (void)::kill(pid, SIGTERM);
     }
-    if (has_containerd || !idle_pids.empty()) {
-      for (int i = 0; i < 40; ++i) {
-        if (find_busy_processes().empty()) break;
+    if (has_containerd || !stop_pids.empty()) {
+      for (int i = 0; i < 35; ++i) {
+        if (find_busy_processes().empty() && collect_binder_holders().empty()) break;
         ::usleep(100000);
+      }
+      if (stop_all_managed) {
+        Json rem = find_busy_processes();
+        auto rem_binder = collect_binder_holders();
+        if (!rem.empty() || !rem_binder.empty()) {
+          for (const auto &it : rem) {
+            int rpid = it.value("pid", 0);
+            if (rpid > 1) (void)::kill(static_cast<pid_t>(rpid), SIGKILL);
+          }
+          for (pid_t bpid : rem_binder) {
+            if (bpid > 1) (void)::kill(bpid, SIGKILL);
+          }
+          for (int i = 0; i < 15; ++i) {
+            if (find_busy_processes().empty() && collect_binder_holders().empty()) break;
+            ::usleep(100000);
+          }
+        }
       }
     }
   }
@@ -1063,13 +1127,13 @@ class SetupManager {
     return Json{{"data", base64_encode(text)}, {"mode", 0644}};
   }
 
-  Json activate(const std::string &release_id) const {
+  Json activate(const std::string &release_id, bool stop_all_managed = false) const {
     require(valid_release_id(release_id), "Unsafe release id: " + release_id);
     fs::path release = p(std::string(kReleasesDir) + "/" + release_id);
     Json target = verify_release(release);
     prepare_dirs(false);
     stop_permissions_if_idle();
-    stop_idle_daemons_for_switch();
+    stop_idle_daemons_for_switch(stop_all_managed);
     Json busy = find_busy_processes();
     require(busy.empty(), "Close SailDroid before switching runtimes: " + busy.dump());
 
@@ -1286,16 +1350,21 @@ int main(int argc, char **argv) {
     std::string prog = fs::path(argv[0]).filename().string();
     // Direct RPM -p ELF trigger handling (zero /bin/sh or python3).
     // Supports RPM 4.18/4.19 `-p "<elf> --rpm-posttrans"` / `--rpm-preun`
-    // as well as numeric RPM transaction counts.
-    if (argc == 2 && (is_rpm_count_arg(argv[1]) || std::string(argv[1]) == "--rpm-posttrans" ||
-                      std::string(argv[1]) == "--rpm-preun")) {
+    // where RPM appends the transaction package count as argv[2] (argc == 3),
+    // as well as 1-arg invocations (argc == 2).
+    const bool is_rpm_flag =
+        (argc >= 2) &&
+        (std::string(argv[1]) == "--rpm-posttrans" || std::string(argv[1]) == "--rpm-preun");
+    if ((argc == 2 && (is_rpm_count_arg(argv[1]) || is_rpm_flag)) ||
+        (argc == 3 && is_rpm_flag && is_rpm_count_arg(argv[2]))) {
       std::string arg1 = argv[1];
+      std::string rpm_count = (argc == 3) ? std::string(argv[2]) : arg1;
       fs::path self = fs::canonical("/proc/self/exe");
       fs::path release_dir = self.parent_path().parent_path();
       std::string id = release_dir.filename().string();
       SetupManager mgr;
       if (prog == "saildroid-rpm-preun" || arg1 == "--rpm-preun") {
-        if (arg1 == "0" || arg1 == "--rpm-preun") {
+        if (rpm_count == "0" || (argc == 2 && arg1 == "--rpm-preun")) {
           mgr.check_system();
           std::cout << mgr.deactivate(id).dump(2) << "\n";
         }
@@ -1305,7 +1374,7 @@ int main(int argc, char **argv) {
       if (release_dir.parent_path() == fs::path(kRuntimesDir)) {
         std::cout << mgr.register_slot(release_dir).dump(2) << "\n";
       } else {
-        std::cout << mgr.activate(id).dump(2) << "\n";
+        std::cout << mgr.activate(id, /*stop_all_managed=*/true).dump(2) << "\n";
       }
       return 0;
     }

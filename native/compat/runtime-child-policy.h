@@ -36,7 +36,8 @@ static inline int sd_is_android_host_binary(const char *exe) {
 
 static inline int sd_child_uses_host_libraries(int same_proc, int newer,
                                                const char *exe, const char *path) {
-    if (same_proc || !newer || !path || !sd_is_android_host_binary(exe)) return 0;
+    (void)newer;
+    if (same_proc || !path || !sd_is_android_host_binary(exe)) return 0;
     if (!strncmp(path, "/android/", 9)) path += 8;
     return !strncmp(path, "/system/lib64/", 14) || !strncmp(path, "/vendor/lib64/", 14) ||
            !strncmp(path, "/system_ext/lib64/", 18) || !strncmp(path, "/system/system_ext/lib64/", 25) ||

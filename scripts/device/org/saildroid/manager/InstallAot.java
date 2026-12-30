@@ -85,7 +85,7 @@ final class InstallAot {
         if (dexSize < SPEED_DEX_LIMIT && memory >= 240 * MIB) {
             preferredFilter = "speed";
         } else if (profileFile != null && memory >= 380 * MIB
-                && (dexSize < SUPER_APP_QUICKEN_DEX_LIMIT || memory >= 1024 * MIB)) {
+                && (dexSize < SUPER_APP_QUICKEN_DEX_LIMIT || memory >= 2560 * MIB)) {
             preferredFilter = "speed-profile";
         } else {
             preferredFilter = "quicken";
@@ -165,14 +165,21 @@ final class InstallAot {
             String[] libraries = app.sharedLibraryFiles == null ? new String[0] : app.sharedLibraryFiles;
             JSONArray libraryInfo = new JSONArray();
             List<String> libraryPaths = new ArrayList<String>();
+            List<String> storedLibraryPaths = new ArrayList<String>();
             File sealManifest = new File(root, "share/packaging/activation-manifest.json");
             JSONObject sealedInputs = sealManifest.isFile()
                     ? readJson(runtimeFile(root, "share/packaging/activation-manifest.json")).optJSONObject("files")
                     : null;
             for (String path : libraries) {
-                File lib = new File(path).getCanonicalFile();
+                File lib = (path != null && path.startsWith("/system/framework/"))
+                        ? new File(root, path.substring(1)).getCanonicalFile()
+                        : new File(path).getCanonicalFile();
                 String relative = runtimeRelative(root, lib);
+                String storedPath = relative.startsWith("system/framework/")
+                        ? ("/" + relative)
+                        : (STABLE_RUNTIME + "/" + relative);
                 libraryPaths.add(lib.getPath());
+                storedLibraryPaths.add(storedPath);
                 JSONArray dex = new JSONArray();
                 try (ZipFile zip = new ZipFile(lib)) {
                     for (ZipEntry entry : Collections.list(zip.entries())) {
@@ -183,11 +190,12 @@ final class InstallAot {
                     }
                 }
                 if (dex.length() == 0) throw new IOException("Shared library has no DEX");
-                libraryInfo.put(new JSONObject().put("relative", relative).put("stored_path", lib.getPath())
+                libraryInfo.put(new JSONObject().put("relative", relative).put("stored_path", storedPath)
                         .put("sha256", inputHash(sealedInputs, root, relative))
                         .put("bytes", lib.length()).put("dex", dex));
             }
-            String context = "PCL[" + String.join(":", libraryPaths) + "]";
+            String hostContext = "PCL[" + String.join(":", libraryPaths) + "]";
+            String context = "PCL[" + String.join(":", storedLibraryPaths) + "]";
             scratch = Files.createTempDirectory(version.toPath(), ".install-aot-").toFile();
             File data = new File(scratch, "data");
             File cache = new File(scratch, "arm64");
@@ -213,7 +221,7 @@ final class InstallAot {
                     "--dex-file=" + apk.getPath(),
                     "--dex-location=" + guestDexLocation,
                     "--oat-file=" + odex.getPath(),
-                    "--class-loader-context=" + context,
+                    "--class-loader-context=" + hostContext,
                     "--stored-class-loader-context=" + context));
             if (profileFile != null) {
                 command.add("--profile-file=" + profileFile.getAbsolutePath());

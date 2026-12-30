@@ -683,8 +683,14 @@ public final class CompatStatusProbe {
 
         JSONObject manifest = readJsonSafe(manifestFile);
         JSONObject id = manifest.optJSONObject("identity");
-        if (id != null && id.optString("dex_location", "").startsWith("/home/art/")) {
-            return AOT_STATE_STALE;
+        if (id != null) {
+            if (id.optString("dex_location", "").startsWith("/home/art/")) {
+                return AOT_STATE_STALE;
+            }
+            String clc = id.optString("class_loader_context", "");
+            if (clc.contains("/opt/saildroid/releases/") || clc.contains("/home/art/releases/")) {
+                return AOT_STATE_STALE;
+            }
         }
         ensureCurrentRuntimeHashes();
         String curRt = cachedRuntimeJarSha;

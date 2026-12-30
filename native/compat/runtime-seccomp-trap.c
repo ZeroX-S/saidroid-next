@@ -1074,11 +1074,11 @@ static int sd_handle_notification(int nfd, pid_t target_pid, const struct seccom
     /* A guest issuing inline *at syscalls can run without a private mount
      * namespace. Leave existing files and child processes in their own VFS. */
     if (!is_write && same_proc && target == norm &&
-        (sd_path_has_prefix(norm, "/system/framework/") ||
-         !strcmp(norm, "/system/bin/app_process64") ||
-         !strcmp(norm, "/system/bin/app_process")) &&
         !((nr == SYS_faccessat || nr == SYS_faccessat2) && (args[2] & W_OK)) &&
-        access(norm, F_OK) != 0)
+        (sd_path_has_prefix(norm, "/system/framework/") ||
+         ((!strcmp(norm, "/system/bin/app_process64") ||
+           !strcmp(norm, "/system/bin/app_process")) &&
+          access(norm, F_OK) != 0)))
         target = sd_compat_remap_android_path(norm, remap, sizeof(remap));
     if (!is_write && target == norm)
         target = sd_remap_halium_system_lib64(norm, remap, sizeof(remap));

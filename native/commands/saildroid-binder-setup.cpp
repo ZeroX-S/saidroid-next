@@ -420,9 +420,14 @@ void prepare_static_binder(const Paths &paths, const Account &account) {
         char exe_buf[PATH_MAX];
         ssize_t en = ::readlink((proc.path() / "exe").c_str(), exe_buf, sizeof(exe_buf) - 1);
         std::string exe = en > 0 ? std::string(exe_buf, static_cast<size_t>(en)) : "";
+        if (exe.size() > 10 && exe.compare(exe.size() - 10, 10, " (deleted)") == 0) {
+          exe.resize(exe.size() - 10);
+        }
+        std::string fn = fs::path(exe).filename().string();
         struct stat pst{};
         bool ok_self = managed && exe.rfind("/opt/saildroid/releases/", 0) == 0 &&
-                       fs::path(exe).filename() == "saildroid-host" &&
+                       (fn == "saildroid-host" || fn == "saildroid-app" ||
+                        fn == "saildroid-binder-broker") &&
                        ::stat(proc.path().c_str(), &pst) == 0 && pst.st_uid == account.uid;
         if (!ok_self) {
           throw std::runtime_error("Dedicated Binder is already in use by PID " + pid_name);

@@ -1564,6 +1564,11 @@ static int sd_is_public_guest_lib_in_root_lib(const char *name) {
     return 1;
 }
 
+/* Redirect guest accesses of /system/lib64/<name> to SailDroid's matching
+ * API 28 payload under $ANDROID_ROOT/{android-libs,lib}/<name> on ALL hosts
+ * (including Android 9 / Halium 9 devices such as Pixel 3a XL where /apex is
+ * absent), keeping on-disk ELF headers and symbol offsets 100% identical to
+ * the DSOs mapped by bionic_translation and virtualized in /proc/self/maps. */
 const char *sd_remap_halium_system_lib64(const char *path, char *buf, size_t buf_sz) {
     if (!path || !buf || buf_sz < 64) return path;
     if (strncmp(path, "/system/lib64/", 14) != 0) return path;
@@ -1571,7 +1576,6 @@ const char *sd_remap_halium_system_lib64(const char *path, char *buf, size_t buf
     if (!name[0] || strchr(name, '/') != NULL || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
         return path;
     }
-    if (!sd_host_system_is_halium_newer()) return path;
     const char *root = atomic_load(&inline_prepared) ? inline_root : getenv("ANDROID_ROOT");
     if (!root || root[0] != '/') return path;
     if (sd_join_parts(buf, buf_sz, root, "/android-libs/", name) && !access(buf, F_OK)) {
@@ -1629,7 +1633,7 @@ const char *sd_inline_remap(const char *path, char *out, int write, int framewor
             access(path, F_OK) &&
             sd_join_parts(out, PATH_MAX, inline_root, "/bin/dalvikvm", "") && !access(out, F_OK))
             return out;
-        if (framework && !strncmp(path, "/system/framework/", 18) && access(path, F_OK) &&
+        if (framework && !strncmp(path, "/system/framework/", 18) &&
             sd_remap_system_framework_jar(inline_root, path + 7, out, PATH_MAX)) return out;
         int prop = sd_prop_index(path);
         if (prop >= 0 && sd_join_parts(out, PATH_MAX, inline_root, "",
@@ -1722,6 +1726,10 @@ const char *sd_compat_remap_android_path(const char *path, char *buf, size_t buf
         if (strncmp(rest, "/lib64/", 7) == 0) {
             const char *lib_map = sd_remap_halium_system_lib64(path, buf, buf_sz);
             if (lib_map != path) return lib_map;
+        }
+        if (root && root[0] == '/' && strncmp(rest, "/framework/", 11) == 0) {
+            const char *jar_map = sd_remap_system_framework_jar(root, rest, buf, buf_sz);
+            if (jar_map) return jar_map;
         }
         if (sd_host_has_system_dir()) {
             /* If the host /system actually has the requested file (e.g. HADK full
@@ -2260,6 +2268,10 @@ static void sd_init_maps_filter_mode(void) {
     if ((mode & 1) &&
         (access("/android/system", F_OK) == 0 ||
          access("/system/lib64/libdroidmedia.so", F_OK) == 0 ||
+         access("/system/lib64/libc.so", F_OK) == 0 ||
+         access("/system/lib/libc.so", F_OK) == 0 ||
+         access("/vendor/lib64", F_OK) == 0 ||
+         access("/vendor/lib", F_OK) == 0 ||
          access("/apex", F_OK) == 0)) {
         mode |= 4;
     }
@@ -3985,7 +3997,10 @@ static const char *sd_checked_query_target(int dirfd, const char *path, int mode
         errno = EACCES;
         return NULL;
     }
-    const char *target = sd_compat_remap_android_path(path, remap, PATH_MAX);
+    const char *target = ((mode & W_OK) && !strncmp(path, "/system/framework/", 18) &&
+                          access(path, F_OK) == 0)
+                             ? path
+                             : sd_compat_remap_android_path(path, remap, PATH_MAX);
     int verdict = sd_lookup_check_at(dirfd, target, (mode & W_OK) != 0);
     if (verdict <= 0) {
         errno = sd_sandbox_deny_errno(verdict);

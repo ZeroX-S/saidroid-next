@@ -331,6 +331,126 @@ int bionic___isinf(double x) { return isinf(x); }
 int bionic___isinff(float x) { return isinf(x); }
 int bionic___isinfl(long double x) { return isinf(x); }
 int *bionic___get_h_errno(void) { return __h_errno_location(); }
+
+/* Android Bionic's gethostbyname/gethostbyname2/gethostbyaddr use per-thread
+ * TLS storage (res_static), whereas glibc uses a single process-wide static
+ * buffer that races and corrupts h_addr_list pointers when apps like WeChat
+ * spawn concurrent DNSThread workers. Back them with per-thread buffers and
+ * glibc's reentrant gethostby*_r entry points. */
+struct sd_tls_hostent {
+    struct hostent ent;
+    size_t cap;
+    char *buf;
+};
+static pthread_key_t g_hostent_tls_key;
+static pthread_once_t g_hostent_tls_once = PTHREAD_ONCE_INIT;
+static void sd_free_tls_hostent(void *ptr) {
+    struct sd_tls_hostent * st = (struct sd_tls_hostent *)ptr;
+    if (st) {
+        free(st->buf);
+        free(st);
+    }
+}
+static void sd_init_tls_hostent_key(void) {
+    (void)pthread_key_create(&g_hostent_tls_key, sd_free_tls_hostent);
+}
+static struct sd_tls_hostent *sd_get_tls_hostent(size_t min_cap) {
+    pthread_once(&g_hostent_tls_once, sd_init_tls_hostent_key);
+    struct sd_tls_hostent *st = (struct sd_tls_hostent *)pthread_getspecific(g_hostent_tls_key);
+    if (!st) {
+        st = (struct sd_tls_hostent *)calloc(1, sizeof(*st));
+        if (!st) return NULL;
+        if (pthread_setspecific(g_hostent_tls_key, st) != 0) {
+            free(st);
+            return NULL;
+        }
+    }
+    if (st->cap < min_cap) {
+        char *nbuf = (char *)realloc(st->buf, min_cap);
+        if (!nbuf) return NULL;
+        st->buf = nbuf;
+        st->cap = min_cap;
+    }
+    return st;
+}
+struct hostent *bionic_gethostbyname2(const char *name, int af) {
+    if (!name) {
+        *__h_errno_location() = HOST_NOT_FOUND;
+        return NULL;
+    }
+    size_t cap = 4096;
+    while (cap <= 65536) {
+        struct sd_tls_hostent *st = sd_get_tls_hostent(cap);
+        if (!st) {
+            *__h_errno_location() = NO_RECOVERY;
+            return NULL;
+        }
+        struct hostent *res = NULL;
+        int herr = 0;
+        int rc = gethostbyname2_r(name, af, &st->ent, st->buf, st->cap, &res, &herr);
+        if (rc == 0 && res) return res;
+        if (rc != ERANGE) {
+            *__h_errno_location() = herr ? herr : HOST_NOT_FOUND;
+            return NULL;
+        }
+        cap *= 2;
+    }
+    *__h_errno_location() = NO_RECOVERY;
+    errno = ERANGE;
+    return NULL;
+}
+struct hostent *bionic_gethostbyname(const char *name) {
+    if (!name) {
+        *__h_errno_location() = HOST_NOT_FOUND;
+        return NULL;
+    }
+    size_t cap = 4096;
+    while (cap <= 65536) {
+        struct sd_tls_hostent *st = sd_get_tls_hostent(cap);
+        if (!st) {
+            *__h_errno_location() = NO_RECOVERY;
+            return NULL;
+        }
+        struct hostent *res = NULL;
+        int herr = 0;
+        int rc = gethostbyname_r(name, &st->ent, st->buf, st->cap, &res, &herr);
+        if (rc == 0 && res) return res;
+        if (rc != ERANGE) {
+            *__h_errno_location() = herr ? herr : HOST_NOT_FOUND;
+            return NULL;
+        }
+        cap *= 2;
+    }
+    *__h_errno_location() = NO_RECOVERY;
+    errno = ERANGE;
+    return NULL;
+}
+struct hostent *bionic_gethostbyaddr(const void *addr, socklen_t len, int type) {
+    if (!addr) {
+        *__h_errno_location() = HOST_NOT_FOUND;
+        return NULL;
+    }
+    size_t cap = 4096;
+    while (cap <= 65536) {
+        struct sd_tls_hostent *st = sd_get_tls_hostent(cap);
+        if (!st) {
+            *__h_errno_location() = NO_RECOVERY;
+            return NULL;
+        }
+        struct hostent *res = NULL;
+        int herr = 0;
+        int rc = gethostbyaddr_r(addr, len, type, &st->ent, st->buf, st->cap, &res, &herr);
+        if (rc == 0 && res) return res;
+        if (rc != ERANGE) {
+            *__h_errno_location() = herr ? herr : HOST_NOT_FOUND;
+            return NULL;
+        }
+        cap *= 2;
+    }
+    *__h_errno_location() = NO_RECOVERY;
+    errno = ERANGE;
+    return NULL;
+}
 /* Bionic exports XSI int strerror_r; glibc's unprefixed strerror_r is the GNU
  * char* variant, whose non-zero pointer return causes libc++ error_code::message()
  * to abort(). Forward to glibc's __xpg_strerror_r while keeping __gnu_strerror_r. */
