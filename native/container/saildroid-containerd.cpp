@@ -1741,9 +1741,13 @@ int container_child_entry(void *arg) {
       return false;
     };
 
-    (void)bind_file("/dev/dri/renderD128", dev / "dri/renderD128");
     // Mirror char nodes with container-local 0666 permissions (without touching host /dev)
     // so SurfaceFlinger, Gralloc, and unprivileged Android apps can access GPU & DMA-BUF heap.
+    if (mirror_chr_dev("/dev/dri/renderD128", "dri/renderD128", 0666)) {
+      log_msg("Exposed container /dev/dri/renderD128 (0666)");
+    } else {
+      (void)bind_file("/dev/dri/renderD128", dev / "dri/renderD128");
+    }
     if (mirror_chr_dev("/dev/dma_heap/system", "dma_heap/system", 0666)) {
       log_msg("Exposed container /dev/dma_heap/system (0666)");
     }
@@ -5267,7 +5271,12 @@ class ContainerSupervisor {
                "    /run/xdg/saildroid-fingerprint-hal >/dev/null 2>&1 & "
                "  fi; "
                "fi; "
-               "/system/bin/setprop ctl.restart vendor.gralloc-2-0; "
+               "if [ \"$(/system/bin/getprop ro.hardware.gralloc)\" = \"minigbm_gbm_mesa\" ]; then "
+               "  /system/bin/setprop ctl.stop vendor.gralloc-2-0; "
+               "  /system/bin/setprop ctl.restart vendor.graphics.allocator-4-0; "
+               "else "
+               "  /system/bin/setprop ctl.restart vendor.gralloc-2-0; "
+               "fi; "
                "/system/bin/setprop ctl.restart vendor.hwcomposer-2-1; "
                "/system/bin/setprop ctl.restart surfaceflinger",
                "_", host_tz, host_locale, enable_fp_hal ? "1" : "0"},
