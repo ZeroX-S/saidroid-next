@@ -207,6 +207,10 @@ fs::path slot_broker_sock(const std::string &slot_id) {
   return runtime_state_dir() / ("hal-broker-" + slot_id + ".sock");
 }
 
+fs::path slot_persisted_covers_dir(const std::string &slot_id) {
+  return runtime_state_dir() / ("persisted-covers-" + slot_id);
+}
+
 fs::path slot_data_dir(const std::string &slot_id) {
   if (const char *env = std::getenv("SAILDROID_CONTAINERS_DIR"); env && env[0] == '/') {
     return fs::path(env) / slot_id / "data";
@@ -2298,6 +2302,7 @@ struct ActiveSlot {
   saildroid::ccards::SnapshotRgba cached_snap;
   std::chrono::steady_clock::time_point cached_snap_at{};
   bool cached_snap_is_cover = false;
+  std::atomic<bool> has_ever_launched_app{false};
   std::vector<std::string> app_order;
   std::vector<std::string> pending_park_pkgs;
   std::set<std::string> retained_pkgs;
@@ -2400,7 +2405,8 @@ struct ActiveSlot {
     loc_hub.set_paused(pause_loc);
 
     bool zero_apps = cached_boot_completed.load() && !switching && !queued_act && fg.empty() &&
-                     order_empty && pending_empty && parked_empty;
+                     pending_empty &&
+                     ((order_empty && parked_empty) || !has_ever_launched_app.load());
     power.set_zero_app_idle(zero_apps);
   }
 
@@ -2894,7 +2900,9 @@ class ContainerSupervisor {
     if (it != active.end() && it->second->init_pid > 1) {
       if (!it->second->cached_boot_completed.load()) return "prewarming";
       if (it->second->power.is_cgroup_frozen()) return "standby_frozen";
-      if (it->second->active_fg_pkg.empty() && it->second->cards.parked_packages().empty()) {
+      if (it->second->active_fg_pkg.empty() &&
+          (it->second->cards.parked_packages().empty() ||
+           !it->second->has_ever_launched_app.load())) {
         return "standby_warm";
       }
       return "active";
@@ -4327,6 +4335,7 @@ class ContainerSupervisor {
       raw->reconcile_zero_app_and_bridges();
     };
     (void)slot->cards.start("/run/display/wayland-0", slot->disp_w, slot->disp_h);
+    restore_persisted_covers_from_tmpfs(slot_id, slot.get(), host_user.name);
     slot->wl_proxy.set_focus_callback([raw](const std::string &) {
       raw->power.notify_wake("surface_focus");
       raw->mem.notify_active();
@@ -5146,6 +5155,7 @@ class ContainerSupervisor {
       }
     }
     if (!raw_slot || ipid <= 1) return Json{{"ok", false}, {"detail", "Container init unavailable"}};
+    raw_slot->has_ever_launched_app.store(true);
 
     // Per-package single-flight launch singleton: coalesce concurrent/double-tap launch requests
     // for the same `pkg` onto the already active launch so two concurrent callers never trigger
@@ -6235,10 +6245,11 @@ class ContainerSupervisor {
 
   void stop_all() {
     shutdown_boot_prewarm_watcher();
+    bool preserve = saildroid::cpower::load_autostart_config().enabled;
     std::lock_guard<std::mutex> lk(mu);
     std::vector<std::string> keys;
     for (const auto &[k, _] : active) keys.push_back(k);
-    for (const auto &k : keys) cleanup_slot_locked(k);
+    for (const auto &k : keys) cleanup_slot_locked(k, preserve);
   }
 
   // Dynamic orphan cgroup & runtime state self-heal sweep on daemon startup (zero hardcoded slot IDs)
@@ -6321,10 +6332,216 @@ class ContainerSupervisor {
     return killed;
   }
 
-  void cleanup_slot_locked(const std::string &slot_id) {
+  void save_persisted_covers_to_tmpfs(const std::string &slot_id, ActiveSlot *s,
+                                      const std::string &host_uname) {
+    if (!s) return;
+    std::string fg_pkg, fg_did;
+    saildroid::ccards::SnapshotRgba fg_snap;
+    {
+      std::lock_guard<std::mutex> slk(s->snap_mu);
+      fg_pkg = s->active_fg_pkg;
+      fg_did = s->active_fg_desktop_id;
+      if (!fg_pkg.empty() && s->cached_snap_pkg == fg_pkg && !s->cached_snap.xrgb_pixels.empty()) {
+        fg_snap = s->cached_snap;
+      }
+    }
+    if (!fg_pkg.empty()) {
+      if (fg_did.empty()) {
+        auto dm = saildroid::wlproxy::lookup_desktop_entry(fg_pkg, host_uname);
+        fg_did = dm.desktop_id;
+      }
+      s->save_app_meta(fg_pkg, fg_did, "", fg_snap.xrgb_pixels.empty() ? nullptr : &fg_snap);
+    }
+    std::vector<std::string> order;
+    std::map<std::string, ParkedAppMeta> meta;
+    {
+      std::lock_guard<std::mutex> olk(s->order_mu);
+      order = s->app_order;
+      meta = s->app_meta;
+    }
+    for (const auto &p : s->cards.parked_packages()) {
+      if (!p.empty() && std::find(order.begin(), order.end(), p) == order.end()) {
+        order.push_back(p);
+      }
+    }
+    if (!fg_pkg.empty() && std::find(order.begin(), order.end(), fg_pkg) == order.end()) {
+      order.push_back(fg_pkg);
+    }
+    std::error_code ec;
+    fs::path dir = slot_persisted_covers_dir(slot_id);
+    fs::remove_all(dir, ec);
+    if (order.empty()) return;
+    fs::create_directories(dir, ec);
+    (void)::chmod(dir.c_str(), 0700);
+    Json apps = Json::array();
+    size_t idx = 0;
+    for (const auto &pkg : order) {
+      if (pkg.empty() || idx >= 16) continue;
+      ParkedAppMeta m;
+      auto mit = meta.find(pkg);
+      if (mit != meta.end()) m = mit->second;
+      if (m.desktop_id.empty() || m.title.empty()) {
+        auto dm = saildroid::wlproxy::lookup_desktop_entry(pkg, host_uname);
+        if (m.desktop_id.empty()) m.desktop_id = dm.desktop_id;
+        if (m.title.empty()) m.title = dm.display_name;
+      }
+      if (m.desktop_id.empty()) continue;
+      if (m.title.empty()) m.title = pkg;
+      std::string raw_fn;
+      int sw = 0, sh = 0, sb = 1;
+      if (m.snap.width > 0 && m.snap.height > 0 &&
+          m.snap.xrgb_pixels.size() ==
+              static_cast<size_t>(m.snap.width) * static_cast<size_t>(m.snap.height)) {
+        raw_fn = "cover_" + std::to_string(idx) + ".xrgb";
+        fs::path rp = dir / raw_fn;
+        int fd = ::open(rp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+          const char *ptr = reinterpret_cast<const char *>(m.snap.xrgb_pixels.data());
+          size_t rem = m.snap.xrgb_pixels.size() * sizeof(uint32_t);
+          while (rem > 0) {
+            ssize_t wn = ::write(fd, ptr, rem);
+            if (wn < 0 && errno == EINTR) continue;
+            if (wn <= 0) break;
+            ptr += wn;
+            rem -= static_cast<size_t>(wn);
+          }
+          ::close(fd);
+          if (rem == 0) {
+            sw = m.snap.width;
+            sh = m.snap.height;
+            sb = std::max(1, m.snap.buf_scale);
+          } else {
+            fs::remove(rp, ec);
+            raw_fn.clear();
+          }
+        } else {
+          raw_fn.clear();
+        }
+      }
+      apps.push_back({{"pkg", pkg},
+                      {"desktop_id", m.desktop_id},
+                      {"title", m.title},
+                      {"width", sw},
+                      {"height", sh},
+                      {"buf_scale", sb},
+                      {"raw_file", raw_fn}});
+      ++idx;
+    }
+    if (apps.empty()) {
+      fs::remove_all(dir, ec);
+      return;
+    }
+    Json mf = {{"schema", "saildroid-persisted-covers-v1"}, {"apps", apps}};
+    std::ofstream out((dir / "manifest.json").string(), std::ios::binary | std::ios::trunc);
+    if (out) {
+      out << mf.dump(2) << "\n";
+      out.close();
+      std::cerr << "SAILDROID_CARDS=persisted_for_restart|slot=" << slot_id
+                << "|count=" << apps.size() << "\n";
+    } else {
+      fs::remove_all(dir, ec);
+    }
+  }
+
+  void restore_persisted_covers_from_tmpfs(const std::string &slot_id, ActiveSlot *s,
+                                           const std::string &host_uname) {
+    if (!s) return;
+    std::error_code ec;
+    fs::path dir = slot_persisted_covers_dir(slot_id);
+    fs::path mf_path = dir / "manifest.json";
+    if (!fs::is_regular_file(mf_path, ec)) {
+      if (fs::exists(dir, ec)) fs::remove_all(dir, ec);
+      return;
+    }
+    size_t restored = 0;
+    try {
+      std::ifstream in(mf_path.string(), std::ios::binary);
+      Json mf = Json::parse(in);
+      if (mf.value("schema", "") == "saildroid-persisted-covers-v1" && mf.contains("apps") &&
+          mf["apps"].is_array()) {
+        for (const auto &ent : mf["apps"]) {
+          std::string pkg = ent.value("pkg", "");
+          std::string did = ent.value("desktop_id", "");
+          std::string title = ent.value("title", pkg);
+          if (pkg.empty()) continue;
+          if (did.empty()) {
+            auto dm = saildroid::wlproxy::lookup_desktop_entry(pkg, host_uname);
+            did = dm.desktop_id;
+            if (title.empty()) title = dm.display_name;
+          }
+          if (did.empty()) continue;
+          saildroid::ccards::SnapshotRgba snap;
+          std::string raw_fn = ent.value("raw_file", "");
+          int sw = ent.value("width", 0);
+          int sh = ent.value("height", 0);
+          int sb = std::max(1, ent.value("buf_scale", 1));
+          if (!raw_fn.empty() && raw_fn.find('/') == std::string::npos && sw > 0 && sw <= 1440 &&
+              sh > 0 && sh <= 3200) {
+            fs::path rp = dir / raw_fn;
+            size_t npx = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+            int fd = ::open(rp.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+              snap.xrgb_pixels.resize(npx);
+              char *ptr = reinterpret_cast<char *>(snap.xrgb_pixels.data());
+              size_t rem = npx * sizeof(uint32_t);
+              while (rem > 0) {
+                ssize_t rn = ::read(fd, ptr, rem);
+                if (rn < 0 && errno == EINTR) continue;
+                if (rn <= 0) break;
+                ptr += rn;
+                rem -= static_cast<size_t>(rn);
+              }
+              ::close(fd);
+              if (rem == 0) {
+                snap.width = sw;
+                snap.height = sh;
+                snap.buf_scale = sb;
+              } else {
+                snap.xrgb_pixels.clear();
+              }
+            }
+          }
+          {
+            std::lock_guard<std::mutex> olk(s->order_mu);
+            if (std::find(s->app_order.begin(), s->app_order.end(), pkg) == s->app_order.end()) {
+              s->app_order.push_back(pkg);
+            }
+          }
+          s->save_app_meta(pkg, did, title, snap.xrgb_pixels.empty() ? nullptr : &snap);
+          s->park_from_meta(pkg, host_uname, true);
+          ++restored;
+        }
+      }
+    } catch (...) {
+    }
+    fs::remove_all(dir, ec);
+    if (restored > 0) {
+      s->cards.sync_barrier(300);
+      s->reconcile_zero_app_and_bridges();
+      std::cerr << "SAILDROID_CARDS=restored_after_restart|slot=" << slot_id
+                << "|count=" << restored << "\n";
+    }
+  }
+
+  void cleanup_slot_locked(const std::string &slot_id, bool preserve_covers = false) {
     auto it = active.find(slot_id);
     if (it != active.end()) {
       auto &s = it->second;
+      if (preserve_covers) {
+        if (s->wl_proxy.has_live_window()) {
+          s->wl_proxy.set_retain_cover(true, 100);
+        }
+        save_persisted_covers_to_tmpfs(slot_id, s.get(), host_user.name);
+        s->cards.set_preserve_retained_on_shutdown(true);
+      } else {
+        std::error_code ec;
+        fs::remove_all(slot_persisted_covers_dir(slot_id), ec);
+        if (s->wl_proxy.has_live_window()) {
+          s->wl_proxy.set_retain_cover(false, 120);
+        }
+        s->wl_proxy.flush_deferred_destroy("");
+        s->cards.set_preserve_retained_on_shutdown(false);
+      }
       s->stop.store(true);
       s->arm_snap_timer_ms(0);
       s->signal_stop_efd();

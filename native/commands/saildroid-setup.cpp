@@ -72,8 +72,24 @@ std::string sha256_str(const std::string &data) {
   return oss.str();
 }
 
+std::string app_desktop_id(const std::string &pkg) {
+  return "org.saildroid.app.p" + sha256_str(pkg).substr(0, 20);
+}
+
 std::string manager_desktop_id() {
-  return "org.saildroid.app.p" + sha256_str(kManagerPkg).substr(0, 20);
+  return app_desktop_id(kManagerPkg);
+}
+
+std::string escape_desktop_text(const std::string &v) {
+  std::string out;
+  out.reserve(v.size() + 8);
+  for (char c : v) {
+    if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else out.push_back(c);
+  }
+  return out;
 }
 
 std::string sha256_file(const fs::path &p) {
@@ -327,7 +343,19 @@ Json run_user_files_op(const std::string &home_str, const std::string &op, const
         ensure_user_dir(fs::path(rel).parent_path());
         std::string decoded = base64_decode(val.at("data").get<std::string>());
         mode_t mode = static_cast<mode_t>(val.value("mode", 0644));
-        atomic_write_file(target, decoded, mode);
+        struct stat cur_st{};
+        bool same_existing = false;
+        if (::lstat(target.c_str(), &cur_st) == 0 && S_ISREG(cur_st.st_mode) &&
+            !S_ISLNK(cur_st.st_mode) && (cur_st.st_mode & 0777) == mode &&
+            static_cast<size_t>(cur_st.st_size) == decoded.size()) {
+          try {
+            same_existing = (read_file_str(target) == decoded);
+          } catch (...) {
+          }
+        }
+        if (!same_existing) {
+          atomic_write_file(target, decoded, mode);
+        }
       }
     }
     return Json{{"ok", true}};
@@ -1073,13 +1101,6 @@ class SetupManager {
 
     auto records = installed_apps();
     if (!fixture) {
-      std::string cp = (release / kRegistryJarRel).string() + ":" + (release / "share/manager.apk").string();
-      auto res = run_direct_exec(
-          {(release / "bin/dalvikvm").string(), "-cp", cp, "org.saildroid.setup.RefreshLaunchers",
-           release.string()},
-          user_env(), &account, nullptr, 120);
-      require(res.exit_code == 0, "RefreshLaunchers failed: " + res.err);
-
       std::string mgr_id = manager_desktop_id();
       Json updates = {
           {std::string(".local/share/applications/") + mgr_id + ".desktop",
@@ -1093,6 +1114,31 @@ class SetupManager {
           {".local/share/dbus-1/services/org.saildroid.HostManager.service",
            session_service_entry("org.saildroid.HostManager")},
       };
+      for (const auto &rec : records) {
+        std::string name = rec.value("package", "");
+        if (name.empty()) continue;
+        std::string service = app_desktop_id(name);
+        std::string desk_rel = ".local/share/applications/" + service + ".desktop";
+        std::string leg_rel = ".local/share/applications/saildroid-" + name + ".desktop";
+        std::string act_rel = ".local/share/dbus-1/services/" + service + ".service";
+        updates[leg_rel] = nullptr;
+        updates[act_rel] = nullptr;
+        if (!rec.contains("launchActivity") || rec["launchActivity"].is_null() ||
+            (rec["launchActivity"].is_string() && rec["launchActivity"].get<std::string>().empty())) {
+          updates[desk_rel] = nullptr;
+        } else {
+          std::string label = rec.value("label", name);
+          std::string icon = rec.value("icon", "");
+          std::string text =
+              "[Desktop Entry]\nType=Application\nName=" + escape_desktop_text(label) + "\nExec=" +
+              kStableRoot + "/libexec/saildroid-app --package " + name + " --desktop-token " +
+              name + "\nIcon=" + icon + "\nStartupNotify=false\nX-apkd-packageName=" + service +
+              "\nX-Sailfish-ApplicationType=generic\n\n[X-Sailjail]\nSandboxing=Disabled\n"
+              "OrganizationName=org.saildroid.app\nApplicationName=" +
+              service.substr(std::strlen("org.saildroid.app.")) + "\n";
+          updates[desk_rel] = Json{{"data", base64_encode(text)}, {"mode", 0644}};
+        }
+      }
       (void)user_files("restore", updates);
       (void)user_files("migrate", Json::object());
     }

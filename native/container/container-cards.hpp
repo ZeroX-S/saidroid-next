@@ -543,6 +543,7 @@ class MultiCardManager {
     sock_path_ = wl_sock_path;
     disp_w_ = disp_w > 0 ? disp_w : 1080;
     disp_h_ = disp_h > 0 ? disp_h : 2400;
+    preserve_retained_on_shutdown_.store(false);
     stop_.store(false);
     if (::pipe2(wake_pipe_, O_NONBLOCK | O_CLOEXEC) != 0) {
       wake_pipe_[0] = wake_pipe_[1] = -1;
@@ -703,6 +704,10 @@ class MultiCardManager {
     return (now - last) <= window_ms;
   }
 
+  void set_preserve_retained_on_shutdown(bool preserve) {
+    preserve_retained_on_shutdown_.store(preserve);
+  }
+
   void shutdown() {
     stop_.store(true);
     wake();
@@ -748,6 +753,7 @@ class MultiCardManager {
   int disp_w_ = 1080;
   int disp_h_ = 2400;
   std::atomic<bool> stop_{false};
+  std::atomic<bool> preserve_retained_on_shutdown_{false};
   std::atomic<int64_t> last_activate_ms_{0};
   int wake_pipe_[2] = {-1, -1};
   std::thread thr_;
@@ -1054,15 +1060,18 @@ class MultiCardManager {
     return buf;
   }
 
-  void destroy_card_internal(const std::string &pkg) {
+  void destroy_card_internal(const std::string &pkg, bool sync_clear_retain = true) {
     auto it = cards_.find(pkg);
     if (it == cards_.end()) return;
     auto &c = it->second;
-    // Clear SAILFISH_RETAIN_COVER=false before destroying a live parked card surface so
-    // PersistentSwitcherModel never leaves an orphan retained slot on close/removal.
-    // (Skip when already unmapped for in-place slot handoff to live HWC surface.)
-    if (!c->unmapped_retained) {
+    // Clear SAILFISH_RETAIN_COVER=false AND complete a Lipstick Wayland roundtrip BEFORE
+    // destroying wl_surface so QML WindowProperty("SAILFISH_RETAIN_COVER") calls
+    // switcherModel.setRetainCover(index, false) while model.window is still alive!
+    // (Skip when already unmapped for in-place slot handoff to live HWC surface, or when
+    // batch-cleared / intentionally preserved across daemon restart.)
+    if (!c->unmapped_retained && sync_clear_retain && c->ext_surf) {
       set_card_retain_cover(c.get(), false);
+      (void)roundtrip_bounded(120, true);
     }
     if (c->viewport) wp_viewport_destroy(c->viewport);
     if (c->ext_surf) qt_extended_surface_destroy(c->ext_surf);
@@ -1168,10 +1177,41 @@ class MultiCardManager {
     }
   }
 
-  void disconnect_wayland() {
+  void clear_all_cards_internal(bool preserve_retained) {
+    if (cards_.empty()) return;
+    if (preserve_retained) {
+      bool armed_any = false;
+      for (auto &[_, c] : cards_) {
+        if (c && !c->retain_armed && c->ext_surf) {
+          set_card_retain_cover(c.get(), true);
+          c->retain_armed = true;
+          armed_any = true;
+        }
+      }
+      if (armed_any) (void)roundtrip_bounded(120, true);
+    } else {
+      for (auto &[_, c] : cards_) {
+        if (!c) continue;
+        if (c->unmapped_retained && c->surf && c->buffer) {
+          wl_surface_attach(c->surf, c->buffer, 0, 0);
+          wl_surface_commit(c->surf);
+          c->unmapped_retained = false;
+        }
+        if (c->ext_surf) {
+          set_card_retain_cover(c.get(), false);
+        }
+      }
+      (void)roundtrip_bounded(150, true);
+    }
     std::vector<std::string> keys;
+    keys.reserve(cards_.size());
     for (const auto &[k, _] : cards_) keys.push_back(k);
-    for (const auto &k : keys) destroy_card_internal(k);
+    for (const auto &k : keys) destroy_card_internal(k, false);
+    (void)roundtrip_bounded(100, true);
+  }
+
+  void disconnect_wayland() {
+    clear_all_cards_internal(preserve_retained_on_shutdown_.load());
     if (touch_) {
       wl_touch_destroy(touch_);
       touch_ = nullptr;
@@ -1221,7 +1261,7 @@ class MultiCardManager {
 
   // Non-blocking bounded Wayland roundtrip using wl_display_prepare_read + poll so
   // MultiCardManager can NEVER hang indefinitely in libwayland's blocking poll(wl_fd, -1).
-  bool roundtrip_bounded(int timeout_ms = 200) {
+  bool roundtrip_bounded(int timeout_ms = 200, bool ignore_stop = false) {
     if (!dpy_) return false;
     bool done = false;
     static const wl_callback_listener kSyncL = {on_sync_done};
@@ -1231,7 +1271,7 @@ class MultiCardManager {
     int wl_fd = wl_display_get_fd(dpy_);
     int64_t deadline = steady_now_ms() + timeout_ms;
     bool ok = true;
-    while (!done && !stop_.load()) {
+    while (!done && (ignore_stop || !stop_.load())) {
       while (wl_display_prepare_read(dpy_) != 0) {
         if (wl_display_dispatch_pending(dpy_) < 0) {
           ok = false;
@@ -1412,9 +1452,7 @@ class MultiCardManager {
               restore_retained_card_internal(it->second.get());
             }
           } else if (op.kind == PendingOp::kClearAll) {
-            std::vector<std::string> ks;
-            for (const auto &[k, _] : cards_) ks.push_back(k);
-            for (const auto &k : ks) destroy_card_internal(k);
+            clear_all_cards_internal(false);
           } else if (op.kind == PendingOp::kSync) {
             saw_lower_bounce_ = false;
             if (!roundtrip_bounded(250)) {
