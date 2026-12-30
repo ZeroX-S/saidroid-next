@@ -4,9 +4,12 @@
 // - Direct execve(/sbin/iptables) NAT masquerading (zero /bin/sh)
 // - Embedded RFC 2131 single-client DHCPv4 responder (UDP 67 on host veth)
 // - Embedded UDP DNS forwarder (UDP 53 on host veth -> host systemd-resolved)
+#include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -16,10 +19,12 @@
 #include <linux/veth.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sched.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -253,32 +258,191 @@ inline void delete_iptables_rule(const std::string &ipt, const std::string &tabl
   (void)run_exec_quiet(del);
 }
 
-inline std::vector<std::string> read_host_upstream_dns() {
+inline std::vector<std::string> parse_resolv_conf_streams(
+    const std::vector<std::string> &contents, const std::string &exclude_ip = {}) {
   std::vector<std::string> out;
-  for (const char *p : {"/run/systemd/resolve/resolv.conf", "/run/connman/resolv.conf",
-                        "/etc/resolv.conf"}) {
-    std::ifstream in(p);
+  auto add_unique = [&](const std::string &ip) {
+    if (ip.empty() || ip == exclude_ip || ip == "0.0.0.0") return;
+    struct in_addr addr{};
+    if (::inet_pton(AF_INET, ip.c_str(), &addr) != 1) return;
+    if (std::find(out.begin(), out.end(), ip) == out.end()) {
+      out.push_back(ip);
+    }
+  };
+  for (const auto &raw : contents) {
+    std::istringstream in(raw);
     std::string line;
     while (std::getline(in, line)) {
-      if (line.rfind("nameserver", 0) != 0) continue;
-      std::istringstream iss(line);
+      size_t first = line.find_first_not_of(" \t");
+      if (first == std::string::npos || line[first] == '#' || line[first] == ';') continue;
+      if (line.compare(first, 10, "nameserver") != 0) continue;
+      std::istringstream iss(line.substr(first));
       std::string kw, ip;
-      if (iss >> kw >> ip) {
-        struct in_addr addr{};
-        if (::inet_pton(AF_INET, ip.c_str(), &addr) == 1 && ip != "127.0.0.53") {
-          out.push_back(ip);
+      if (iss >> kw >> ip && kw == "nameserver") {
+        add_unique(ip);
+      }
+    }
+  }
+  add_unique("223.5.5.5");
+  add_unique("8.8.8.8");
+  return out;
+}
+
+// Read active host DNS resolvers in priority order (Sailfish OS ConnMan /etc/resolv.conf
+// 127.0.0.1 + /run/connman/resolv.conf + systemd-resolved when present), NEVER prepending
+// unbound 127.0.0.53 on ConnMan hosts (which caused 2.0s unconnected UDP timeouts per query).
+inline std::vector<std::string> read_host_upstream_dns(const std::string &exclude_ip = {}) {
+  std::vector<std::string> files;
+  for (const char *p : {"/etc/resolv.conf", "/run/connman/resolv.conf",
+                        "/var/run/connman/resolv.conf", "/run/systemd/resolve/resolv.conf"}) {
+    std::ifstream in(p);
+    if (!in) continue;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    files.push_back(ss.str());
+  }
+  return parse_resolv_conf_streams(files, exclude_ip);
+}
+}  // namespace detail
+
+// --- Pure non-blocking 64-way DNS transaction multiplexer (unit-tested independently) ---
+
+inline uint16_t dns_read_txid(const uint8_t *pkt, size_t len) {
+  if (!pkt || len < 12) return 0;
+  return static_cast<uint16_t>((static_cast<uint16_t>(pkt[0]) << 8) | pkt[1]);
+}
+
+inline void dns_write_txid(uint8_t *pkt, size_t len, uint16_t txid) {
+  if (!pkt || len < 12) return;
+  pkt[0] = static_cast<uint8_t>((txid >> 8) & 0xFFu);
+  pkt[1] = static_cast<uint8_t>(txid & 0xFFu);
+}
+
+class DnsMuxTable {
+ public:
+  static constexpr size_t kSlots = 64;
+  static constexpr uint64_t kRetryMs = 350;
+  static constexpr uint64_t kTotalTimeoutMs = 1800;
+
+  struct Entry {
+    bool active = false;
+    uint16_t orig_txid = 0;
+    uint16_t mux_txid = 0;
+    struct sockaddr_in client{};
+    socklen_t client_len = 0;
+    size_t upstream_idx = 0;
+    uint64_t sent_ms = 0;
+    uint64_t deadline_ms = 0;
+    std::vector<uint8_t> query_pkt;
+  };
+
+  // Register an incoming client DNS query and rewrite its 16-bit txid in-place.
+  size_t insert(uint8_t *pkt, size_t len, const struct sockaddr_in &client, socklen_t client_len,
+                uint64_t now_ms) {
+    if (!pkt || len < 12) return kSlots;
+    size_t chosen = kSlots;
+    uint64_t oldest_sent = UINT64_MAX;
+    size_t oldest_idx = 0;
+    for (size_t i = 0; i < kSlots; ++i) {
+      size_t idx = (rr_cursor_ + i) % kSlots;
+      if (!slots_[idx].active) {
+        chosen = idx;
+        break;
+      }
+      if (slots_[idx].sent_ms < oldest_sent) {
+        oldest_sent = slots_[idx].sent_ms;
+        oldest_idx = idx;
+      }
+    }
+    if (chosen == kSlots) chosen = oldest_idx;
+    rr_cursor_ = (chosen + 1) % kSlots;
+
+    uint16_t orig = dns_read_txid(pkt, len);
+    seq_ = static_cast<uint16_t>((seq_ + 1u) & 0x03FFu);
+    if (seq_ == 0) seq_ = 1;
+    uint16_t mux = static_cast<uint16_t>((seq_ << 6) | static_cast<uint16_t>(chosen & 0x3Fu));
+    dns_write_txid(pkt, len, mux);
+
+    Entry &e = slots_[chosen];
+    e.active = true;
+    e.orig_txid = orig;
+    e.mux_txid = mux;
+    e.client = client;
+    e.client_len = client_len;
+    e.upstream_idx = 0;
+    e.sent_ms = now_ms;
+    e.deadline_ms = now_ms + kTotalTimeoutMs;
+    e.query_pkt.assign(pkt, pkt + len);
+    return chosen;
+  }
+
+  // Match an upstream DNS reply, restore original client txid in-place, and retire the slot.
+  bool complete_reply(uint8_t *pkt, size_t len, struct sockaddr_in &out_client,
+                      socklen_t &out_client_len) {
+    if (!pkt || len < 12) return false;
+    uint16_t mux = dns_read_txid(pkt, len);
+    size_t idx = static_cast<size_t>(mux & 0x3Fu);
+    Entry &e = slots_[idx];
+    if (!e.active || e.mux_txid != mux) return false;
+    dns_write_txid(pkt, len, e.orig_txid);
+    out_client = e.client;
+    out_client_len = e.client_len;
+    e.active = false;
+    e.query_pkt.clear();
+    return true;
+  }
+
+  // Collect slots needing immediate failover retry to next upstream (either due to timer or
+  // instant ICMP ECONNREFUSED on `failed_upstream_idx`) and expire timed-out slots.
+  std::vector<size_t> collect_retries(uint64_t now_ms, size_t upstream_count,
+                                      int failed_upstream_idx = -1) {
+    std::vector<size_t> retry_indices;
+    for (size_t i = 0; i < kSlots; ++i) {
+      Entry &e = slots_[i];
+      if (!e.active) continue;
+      if (now_ms >= e.deadline_ms || upstream_count == 0) {
+        e.active = false;
+        e.query_pkt.clear();
+        continue;
+      }
+      bool fast_fail =
+          (failed_upstream_idx >= 0 && e.upstream_idx == static_cast<size_t>(failed_upstream_idx));
+      if (fast_fail || now_ms >= e.sent_ms + kRetryMs) {
+        if (e.upstream_idx + 1 < upstream_count) {
+          ++e.upstream_idx;
+          e.sent_ms = now_ms;
+          retry_indices.push_back(i);
+        } else if (fast_fail) {
+          e.active = false;
+          e.query_pkt.clear();
         }
       }
     }
-    if (!out.empty()) break;
+    return retry_indices;
   }
-  // Prefer systemd-resolved local stub first so roaming Wi-Fi/5G works dynamically
-  out.insert(out.begin(), "127.0.0.53");
-  out.push_back("223.5.5.5");
-  out.push_back("8.8.8.8");
-  return out;
-}
-}  // namespace detail
+
+  // Next poll() timeout in milliseconds: -1 (zero wakeups!) when idle.
+  int next_timeout_ms(uint64_t now_ms) const {
+    uint64_t earliest = UINT64_MAX;
+    bool any = false;
+    for (const auto &e : slots_) {
+      if (!e.active) continue;
+      any = true;
+      uint64_t next_ev = std::min(e.deadline_ms, e.sent_ms + kRetryMs);
+      if (next_ev < earliest) earliest = next_ev;
+    }
+    if (!any) return -1;
+    if (earliest <= now_ms) return 5;
+    return static_cast<int>(std::clamp<uint64_t>(earliest - now_ms, 5ULL, kRetryMs));
+  }
+
+  const Entry &slot(size_t idx) const { return slots_[idx]; }
+
+ private:
+  std::array<Entry, kSlots> slots_{};
+  size_t rr_cursor_ = 0;
+  uint16_t seq_ = 0;
+};
 
 inline void delete_link_by_name(const std::string &name) {
   unsigned int idx = ::if_nametoindex(name.c_str());
@@ -367,11 +531,13 @@ class SlotNetwork {
  public:
   SlotNetConfig cfg;
   std::atomic<bool> stop{false};
+  int stop_efd = -1;
   std::thread dhcp_thread;
   std::thread dns_thread;
   bool active = false;
 
   bool start(const std::string &slot_id, pid_t guest_pid) {
+    shutdown();
     cfg = config_for_slot(slot_id);
     if (!create_veth_into_netns(cfg, guest_pid)) return false;
 
@@ -393,7 +559,9 @@ class SlotNetwork {
       (void)::waitpid(hp, &st, 0);
     }
 
-    // Enable IPv4 forwarding and idempotent NAT/FORWARD/INPUT rules via direct execve(iptables)
+    // Enable IPv4 forwarding and idempotent NAT/FORWARD/INPUT rules via direct execve(iptables).
+    // Explicitly REJECT TCP 853 (DNS-over-TLS) and TCP 53 with instant TCP RST so Android netd
+    // `DnsTlsDispatcher` fails fast in <0.1ms instead of stalling 3-15s on firewall SYN drops.
     {
       std::ofstream fwd("/proc/sys/net/ipv4/ip_forward");
       if (fwd) fwd << "1\n";
@@ -408,9 +576,18 @@ class SlotNetwork {
     detail::ensure_iptables_rule(
         ipt, "", {"INPUT", "-i", cfg.host_if, "-p", "udp", "--dport", "53", "-j", "ACCEPT"});
     detail::ensure_iptables_rule(
+        ipt, "",
+        {"INPUT", "-i", cfg.host_if, "-p", "tcp", "--dport", "853", "-j", "REJECT",
+         "--reject-with", "tcp-reset"});
+    detail::ensure_iptables_rule(
+        ipt, "",
+        {"INPUT", "-i", cfg.host_if, "-p", "tcp", "--dport", "53", "-j", "REJECT",
+         "--reject-with", "tcp-reset"});
+    detail::ensure_iptables_rule(
         ipt, "", {"INPUT", "-i", cfg.host_if, "-p", "icmp", "-j", "ACCEPT"});
 
     stop.store(false);
+    stop_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     active = true;
     dhcp_thread = std::thread([this]() { run_dhcp_loop(); });
     dns_thread = std::thread([this]() { run_dns_loop(); });
@@ -420,8 +597,17 @@ class SlotNetwork {
   void shutdown() {
     if (!active) return;
     stop.store(true);
+    if (stop_efd >= 0) {
+      uint64_t one = 1;
+      ssize_t wn = ::write(stop_efd, &one, sizeof(one));
+      (void)wn;
+    }
     if (dhcp_thread.joinable()) dhcp_thread.join();
     if (dns_thread.joinable()) dns_thread.join();
+    if (stop_efd >= 0) {
+      ::close(stop_efd);
+      stop_efd = -1;
+    }
 
     std::string ipt = detail::find_iptables();
     detail::delete_iptables_rule(
@@ -433,6 +619,14 @@ class SlotNetwork {
     detail::delete_iptables_rule(
         ipt, "", {"INPUT", "-i", cfg.host_if, "-p", "udp", "--dport", "53", "-j", "ACCEPT"});
     detail::delete_iptables_rule(
+        ipt, "",
+        {"INPUT", "-i", cfg.host_if, "-p", "tcp", "--dport", "853", "-j", "REJECT",
+         "--reject-with", "tcp-reset"});
+    detail::delete_iptables_rule(
+        ipt, "",
+        {"INPUT", "-i", cfg.host_if, "-p", "tcp", "--dport", "53", "-j", "REJECT",
+         "--reject-with", "tcp-reset"});
+    detail::delete_iptables_rule(
         ipt, "", {"INPUT", "-i", cfg.host_if, "-p", "icmp", "-j", "ACCEPT"});
     delete_link_by_name(cfg.host_if);
     active = false;
@@ -441,8 +635,15 @@ class SlotNetwork {
   ~SlotNetwork() { shutdown(); }
 
  private:
+  static uint64_t monotonic_ms() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
+
   void run_dhcp_loop() {
-    int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
     int one = 1;
     (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -461,91 +662,168 @@ class SlotNetwork {
 
     uint8_t buf[1500];
     while (!stop.load()) {
-      fd_set rfds;
-      FD_ZERO(&rfds);
-      FD_SET(fd, &rfds);
-      struct timeval tv{0, 250000};
-      if (::select(fd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-      struct sockaddr_in src{};
-      socklen_t slen = sizeof(src);
-      ssize_t n = ::recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<struct sockaddr *>(&src),
-                             &slen);
-      if (n < 240) continue;
-      uint8_t mtype = parse_dhcp_message_type(buf, static_cast<size_t>(n));
-      uint8_t reply_type = 0;
-      if (mtype == 1) reply_type = 2;       // DISCOVER -> OFFER
-      else if (mtype == 3) reply_type = 5;  // REQUEST -> ACK
-      else continue;
+      struct pollfd pfds[2] = {{fd, POLLIN, 0}, {stop_efd, POLLIN, 0}};
+      int pr = ::poll(pfds, (stop_efd >= 0) ? 2 : 1, -1);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (stop.load() || !(pfds[0].revents & POLLIN)) continue;
+      for (;;) {
+        struct sockaddr_in src{};
+        socklen_t slen = sizeof(src);
+        ssize_t n = ::recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<struct sockaddr *>(&src),
+                               &slen);
+        if (n < 0) break;
+        if (n < 240) continue;
+        uint8_t mtype = parse_dhcp_message_type(buf, static_cast<size_t>(n));
+        uint8_t reply_type = 0;
+        if (mtype == 1) reply_type = 2;       // DISCOVER -> OFFER
+        else if (mtype == 3) reply_type = 5;  // REQUEST -> ACK
+        else continue;
 
-      auto rep = build_dhcp_reply(buf, static_cast<size_t>(n), reply_type, cfg.host_ip,
-                                  cfg.guest_ip);
-      if (rep.empty()) continue;
-      struct sockaddr_in dst{};
-      dst.sin_family = AF_INET;
-      dst.sin_port = htons(68);
-      dst.sin_addr.s_addr = INADDR_BROADCAST;
-      (void)::sendto(fd, rep.data(), rep.size(), 0, reinterpret_cast<struct sockaddr *>(&dst),
-                     sizeof(dst));
+        auto rep = build_dhcp_reply(buf, static_cast<size_t>(n), reply_type, cfg.host_ip,
+                                    cfg.guest_ip);
+        if (rep.empty()) continue;
+        struct sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(68);
+        dst.sin_addr.s_addr = INADDR_BROADCAST;
+        (void)::sendto(fd, rep.data(), rep.size(), 0, reinterpret_cast<struct sockaddr *>(&dst),
+                       sizeof(dst));
+      }
     }
     ::close(fd);
   }
 
   void run_dns_loop() {
-    int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return;
+    int cfd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (cfd < 0) return;
     int one = 1;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    (void)::setsockopt(cfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in bind_addr{};
     bind_addr.sin_family = AF_INET;
     bind_addr.sin_port = htons(53);
     if (::inet_pton(AF_INET, cfg.host_ip.c_str(), &bind_addr.sin_addr) != 1 ||
-        ::bind(fd, reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr)) != 0) {
-      ::close(fd);
+        ::bind(cfd, reinterpret_cast<struct sockaddr *>(&bind_addr), sizeof(bind_addr)) != 0) {
+      ::close(cfd);
       return;
     }
 
-    uint8_t qbuf[2048];
-    uint8_t rbuf[2048];
-    while (!stop.load()) {
-      fd_set rfds;
-      FD_ZERO(&rfds);
-      FD_SET(fd, &rfds);
-      struct timeval tv{0, 250000};
-      if (::select(fd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-      struct sockaddr_in client{};
-      socklen_t clen = sizeof(client);
-      ssize_t qn = ::recvfrom(fd, qbuf, sizeof(qbuf), 0,
-                              reinterpret_cast<struct sockaddr *>(&client), &clen);
-      if (qn < 12) continue;
+    int ufd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (ufd < 0) {
+      ::close(cfd);
+      return;
+    }
+#ifdef IP_RECVERR
+    (void)::setsockopt(ufd, IPPROTO_IP, IP_RECVERR, &one, sizeof(one));
+#endif
 
-      auto upstreams = detail::read_host_upstream_dns();
-      for (const auto &up : upstreams) {
-        int ufd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (ufd < 0) continue;
-        struct timeval rtv{2, 0};
-        (void)::setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-        struct sockaddr_in uaddr{};
-        uaddr.sin_family = AF_INET;
-        uaddr.sin_port = htons(53);
-        if (::inet_pton(AF_INET, up.c_str(), &uaddr.sin_addr) != 1) {
-          ::close(ufd);
-          continue;
+    DnsMuxTable mux;
+    std::vector<struct sockaddr_in> upstreams;
+    uint64_t upstreams_loaded_ms = 0;
+    auto refresh_upstreams = [&](uint64_t now_ms) {
+      if (!upstreams.empty() && now_ms < upstreams_loaded_ms + 5000ULL) return;
+      upstreams_loaded_ms = now_ms;
+      auto ips = detail::read_host_upstream_dns(cfg.host_ip);
+      std::vector<struct sockaddr_in> next;
+      for (const auto &ip : ips) {
+        struct sockaddr_in ua{};
+        ua.sin_family = AF_INET;
+        ua.sin_port = htons(53);
+        if (::inet_pton(AF_INET, ip.c_str(), &ua.sin_addr) == 1) {
+          next.push_back(ua);
         }
-        if (::sendto(ufd, qbuf, static_cast<size_t>(qn), 0,
-                     reinterpret_cast<struct sockaddr *>(&uaddr), sizeof(uaddr)) > 0) {
-          ssize_t rn = ::recv(ufd, rbuf, sizeof(rbuf), 0);
-          ::close(ufd);
-          if (rn >= 12) {
-            (void)::sendto(fd, rbuf, static_cast<size_t>(rn), 0,
-                           reinterpret_cast<struct sockaddr *>(&client), clen);
-            break;
+      }
+      if (!next.empty()) upstreams.swap(next);
+    };
+
+    uint8_t buf[4096];
+    while (!stop.load()) {
+      uint64_t now_ms = monotonic_ms();
+      int timeout_ms = mux.next_timeout_ms(now_ms);
+      struct pollfd pfds[3] = {{cfd, POLLIN, 0}, {ufd, POLLIN | POLLERR, 0}, {stop_efd, POLLIN, 0}};
+      int pr = ::poll(pfds, (stop_efd >= 0) ? 3 : 2, timeout_ms);
+      if (pr < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (stop.load()) break;
+      now_ms = monotonic_ms();
+
+      // 1. Drain any ICMP Port Unreachable errors on ufd (`IP_RECVERR`) for <0.1ms failover
+      int failed_up_idx = -1;
+      if (pfds[1].revents & POLLERR) {
+        for (;;) {
+          struct sockaddr_in err_addr{};
+          struct iovec iov = {buf, sizeof(buf)};
+          char cbuf[256];
+          struct msghdr msg{};
+          msg.msg_name = &err_addr;
+          msg.msg_namelen = sizeof(err_addr);
+          msg.msg_iov = &iov;
+          msg.msg_iovlen = 1;
+          msg.msg_control = cbuf;
+          msg.msg_controllen = sizeof(cbuf);
+          if (::recvmsg(ufd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT) < 0) break;
+          for (size_t i = 0; i < upstreams.size(); ++i) {
+            if (upstreams[i].sin_addr.s_addr == err_addr.sin_addr.s_addr) {
+              failed_up_idx = static_cast<int>(i);
+              break;
+            }
           }
-        } else {
-          ::close(ufd);
+        }
+      }
+
+      // 2. Drain upstream DNS replies and forward back to guest client immediately
+      if (pfds[1].revents & POLLIN) {
+        for (;;) {
+          struct sockaddr_in src{};
+          socklen_t slen = sizeof(src);
+          ssize_t rn = ::recvfrom(ufd, buf, sizeof(buf), 0,
+                                  reinterpret_cast<struct sockaddr *>(&src), &slen);
+          if (rn < 0) break;
+          struct sockaddr_in client{};
+          socklen_t clen = 0;
+          if (mux.complete_reply(buf, static_cast<size_t>(rn), client, clen)) {
+            (void)::sendto(cfd, buf, static_cast<size_t>(rn), 0,
+                           reinterpret_cast<struct sockaddr *>(&client), clen);
+          }
+        }
+      }
+
+      // 3. Drain incoming guest DNS queries and dispatch non-blockingly in parallel
+      if (pfds[0].revents & POLLIN) {
+        refresh_upstreams(now_ms);
+        for (;;) {
+          struct sockaddr_in client{};
+          socklen_t clen = sizeof(client);
+          ssize_t qn = ::recvfrom(cfd, buf, sizeof(buf), 0,
+                                  reinterpret_cast<struct sockaddr *>(&client), &clen);
+          if (qn < 0) break;
+          if (qn < 12 || upstreams.empty()) continue;
+          size_t idx = mux.insert(buf, static_cast<size_t>(qn), client, clen, now_ms);
+          if (idx < DnsMuxTable::kSlots) {
+            (void)::sendto(ufd, buf, static_cast<size_t>(qn), 0,
+                           reinterpret_cast<const struct sockaddr *>(&upstreams[0]),
+                           sizeof(upstreams[0]));
+          }
+        }
+      }
+
+      // 4. Non-blocking failover retries to secondary upstreams
+      auto retries = mux.collect_retries(now_ms, upstreams.size(), failed_up_idx);
+      for (size_t idx : retries) {
+        const auto &e = mux.slot(idx);
+        if (e.active && e.upstream_idx < upstreams.size() && !e.query_pkt.empty()) {
+          (void)::sendto(ufd, e.query_pkt.data(), e.query_pkt.size(), 0,
+                         reinterpret_cast<const struct sockaddr *>(&upstreams[e.upstream_idx]),
+                         sizeof(upstreams[e.upstream_idx]));
         }
       }
     }
-    ::close(fd);
+    ::close(ufd);
+    ::close(cfd);
   }
 };
 

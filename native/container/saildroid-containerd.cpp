@@ -996,6 +996,7 @@ fs::path generate_slot_props(const std::string &slot_id, int api, const HostUser
       << "ro.hardware.egl=" << (has_mesa_drm ? "mesa" : (has_egl_norm ? "gpu" : "angle")) << "\n";
   if (has_kgsl_hw) {
     out << "ro.hardware.vulkan=freedreno\n"
+        << "ro.hwui.use_vulkan=true\n"
         << "debug.renderengine.backend=skiaglthreaded\n"
         << "ro.surface_flinger.use_color_management=false\n"
         << "ro.saildroid.gpu_backend=" << (has_wlegl_zc ? "kgsl-turnip-wlegl" : "kgsl-turnip")
@@ -2089,6 +2090,7 @@ struct ActiveSlot {
   std::atomic<bool> guestd_connected{false};
   std::atomic<uint32_t> guestd_seq{1000};
   std::atomic<bool> cached_boot_completed{false};
+  std::atomic<bool> postboot_settled{false};
   std::atomic<bool> clipboard_sync_enabled{true};
   std::atomic<bool> loop_direct_io{false};
   bool fingerprint_hal_enabled = false;
@@ -2412,8 +2414,8 @@ struct ActiveSlot {
     bool pause_loc = frozen;
     loc_hub.set_paused(pause_loc);
 
-    bool zero_apps = cached_boot_completed.load() && !switching && !queued_act && fg.empty() &&
-                     pending_empty &&
+    bool zero_apps = cached_boot_completed.load() && postboot_settled.load() && !switching &&
+                     !queued_act && fg.empty() && pending_empty &&
                      ((order_empty && parked_empty) || !has_ever_launched_app.load());
     power.set_zero_app_idle(zero_apps);
   }
@@ -2779,6 +2781,40 @@ void serve_broker_client(int cfd, ActiveSlot *raw, uid_t allowed_uid) {
             bool has_bg_card = raw->cards.has_card(pkg) || raw->has_pending_park(pkg);
             raw->mem.notify_app_died(pkg, oom_adj, has_bg_card);
             raw->lifecycle_cv.notify_all();
+
+            // Self-heal Android netd policy routing (`table eth0`) if `system_server` ever
+            // soft-restarts while native `netd` stays alive (`duplicate netId 100`).
+            if (pkg == "system_server") {
+              pid_t ipid = raw->init_pid;
+              std::string sub = raw->net.cfg.subnet;
+              std::string gip = raw->net.cfg.guest_ip;
+              std::string hip = raw->net.cfg.host_ip;
+              std::thread([raw, ipid, sub, gip, hip]() {
+                auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+                while (!raw->stop.load() && std::chrono::steady_clock::now() < dl) {
+                  if (::kill(ipid, 0) != 0) return;
+                  auto chk = exec_in_container(
+                      ipid, {"/system/bin/cmd", "-w", "activity", "get-current-user"}, 2);
+                  if (chk.exit_code == 0) break;
+                  std::unique_lock<std::mutex> llk(raw->lifecycle_mu);
+                  uint64_t lseq = raw->lifecycle_seq;
+                  raw->lifecycle_cv.wait_for(llk, std::chrono::milliseconds(400), [&]() {
+                    return raw->stop.load() || raw->lifecycle_seq != lseq;
+                  });
+                }
+                if (raw->stop.load() || ::kill(ipid, 0) != 0 || sub.empty()) return;
+                (void)exec_in_container(
+                    ipid,
+                    {"/system/bin/sh", "-c",
+                     "if [ -e /data/misc/net/rt_tables ] && [ -z \"$(/system/bin/ip route show table eth0 2>/dev/null)\" ]; then "
+                     "  /system/bin/ip route replace \"$1\" dev eth0 proto static scope link src \"$2\" table eth0 >/dev/null 2>&1 || true; "
+                     "  /system/bin/ip route replace default via \"$3\" dev eth0 proto static table eth0 >/dev/null 2>&1 || true; "
+                     "fi; "
+                     "/system/bin/cmd settings put global private_dns_mode off >/dev/null 2>&1 || true",
+                     "_", sub, gip, hip},
+                    6);
+              }).detach();
+            }
 
             // Instant <1ms foreground process death self-heal (when not mid-switch and not an
             // Android framework cascade reboot): restore Switcher cleanly without waiting!
@@ -4916,10 +4952,14 @@ class ContainerSupervisor {
                "if [ -n \"$2\" ] && [ -z \"$(/system/bin/getprop persist.sys.locale)\" ]; then "
                "  /system/bin/setprop persist.sys.locale \"$2\"; "
                "fi; "
-               "/system/bin/setprop ctl.restart keystore2; "
+               "/system/bin/setprop ctl.stop keystore2; "
+               "/system/bin/setprop ctl.start keystore2; "
+               "/system/bin/setprop ctl.stop installd; "
                "/system/bin/setprop ctl.start installd; "
+               "/system/bin/setprop ctl.stop vendor.sensors-hal-1-0; "
                "/system/bin/setprop ctl.start vendor.sensors-hal-1-0; "
-               "/system/bin/setprop ctl.restart vendor.vibrator-1-0; "
+               "/system/bin/setprop ctl.stop vendor.vibrator-1-0; "
+               "/system/bin/setprop ctl.start vendor.vibrator-1-0; "
                "if [ \"$3\" = \"1\" ] && ! pidof saildroid-fingerprint-hal >/dev/null 2>&1; then "
                "  if [ -x /run/xdg/saildroid-fingerprint-hal ]; then "
                "    /run/xdg/saildroid-fingerprint-hal >/dev/null 2>&1 & "
@@ -4964,6 +5004,8 @@ class ContainerSupervisor {
               {"/system/bin/sh", "-c",
                "/system/bin/setprop ctl.stop adbd; "
                "/system/bin/cmd settings put global captive_portal_mode 0; "
+               "/system/bin/cmd settings put global private_dns_mode off; "
+               "/system/bin/cmd settings put global private_dns_default_mode off; "
                "/system/bin/cmd settings put global hide_error_dialogs 1; "
                "/system/bin/cmd settings put global adb_enabled 0; "
                "/system/bin/cmd settings put global development_settings_enabled 0; "
@@ -5000,8 +5042,14 @@ class ContainerSupervisor {
                "  fi; "
                "fi; "
                "/system/bin/cmd input keyevent 224 >/dev/null 2>&1 || true; "
-               "/system/bin/cmd window dismiss-keyguard >/dev/null 2>&1 || true",
-               "_", host_tz, std::to_string(max_cached)},
+               "/system/bin/cmd window dismiss-keyguard >/dev/null 2>&1 || true; "
+               "if [ -n \"$3\" ] && [ -e /data/misc/net/rt_tables ] && "
+               "   [ -z \"$(/system/bin/ip route show table eth0 2>/dev/null)\" ]; then "
+               "  /system/bin/ip route replace \"$3\" dev eth0 proto static scope link src \"$4\" table eth0 >/dev/null 2>&1 || true; "
+               "  /system/bin/ip route replace default via \"$5\" dev eth0 proto static table eth0 >/dev/null 2>&1 || true; "
+               "fi",
+               "_", host_tz, std::to_string(max_cached), raw->net.cfg.subnet,
+               raw->net.cfg.guest_ip, raw->net.cfg.host_ip},
               15);
           // Auto-install/update and activate Sailfish OS native Maliit IME bridge APK
           // (instant skip if SailDroidBridge.apk is already pre-baked into custom image!)
@@ -5094,6 +5142,13 @@ class ContainerSupervisor {
           raw->cached_boot_completed.store(true);
           raw->lifecycle_cv.notify_all();
           (void)raw->power.disarm_guest_epoll_wakeups();
+          // Drain in-flight BOOT_COMPLETED / LOCKED_BOOT_COMPLETED broadcasts before allowing
+          // zero-app prewarm cgroup.freeze=1, preventing monotonic-clock Broadcast ANR +
+          // crash_dump64 storms on the user's first app launch after thaw.
+          if (!raw->stop.load() && ::kill(cpid, 0) == 0) {
+            (void)exec_in_container(cpid, {"/system/bin/am", "wait-for-broadcast-idle"}, 25);
+          }
+          raw->postboot_settled.store(true);
           if (is_prewarm) {
             bool still_idle = false;
             {
@@ -5110,6 +5165,10 @@ class ContainerSupervisor {
           return;
         }
         wait_guest_prop_event(cpid, raw->stop_efd, 600);
+      }
+      if (!raw->stop.load()) {
+        raw->postboot_settled.store(true);
+        raw->reconcile_zero_app_and_bridges();
       }
     }).detach();
 

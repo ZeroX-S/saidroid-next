@@ -84,6 +84,49 @@ static SdEGLBoolean mock_eglGetConfigAttrib(SdEGLDisplay dpy, SdEGLConfig cfg, S
   }
 }
 
+typedef struct {
+  uint32_t magic;
+  int refcount;
+  int angle_global_mutex_held;
+  int disconnect_calls;
+  int disconnect_saw_angle_lock;
+  int last_disconnect_api;
+  int other_perform_calls;
+  sd_anw_perform_interceptor_fn interceptor;
+} MockAnw;
+
+static int mock_anw_set_interceptor(void *w, sd_anw_perform_interceptor_fn ic, void *d) {
+  (void)d;
+  ((MockAnw *)w)->interceptor = ic;
+  return 0;
+}
+
+static void mock_anw_acquire(void *w) { ((MockAnw *)w)->refcount++; }
+
+static void mock_anw_release(void *w) { ((MockAnw *)w)->refcount--; }
+
+static int mock_anw_passthrough_perform(void *w, int op, __builtin_va_list args) {
+  MockAnw *m = (MockAnw *)w;
+  if (op == SD_NATIVE_WINDOW_API_DISCONNECT) {
+    int api = __builtin_va_arg(args, int);
+    m->disconnect_calls++;
+    m->last_disconnect_api = api;
+    if (m->angle_global_mutex_held) m->disconnect_saw_angle_lock++;
+    return 0;
+  }
+  m->other_perform_calls++;
+  return 0;
+}
+
+static int mock_anw_dispatch_perform(MockAnw *m, int op, ...) {
+  __builtin_va_list ap;
+  __builtin_va_start(ap, op);
+  int rc = m->interceptor ? m->interceptor(m, mock_anw_passthrough_perform, NULL, op, ap)
+                          : mock_anw_passthrough_perform(m, op, ap);
+  __builtin_va_end(ap);
+  return rc;
+}
+
 int main(void) {
   /* Case 1: ANGLE + Turnip Vulkan on Qualcomm Adreno */
   reset_norm();
@@ -147,6 +190,49 @@ int main(void) {
       NULL, &g_mock_cfgs[8], mock_eglGetConfigs, mock_eglGetConfigAttrib);
   assert(r99 && r99->id == 99);
 
-  printf("CONTAINER_EGL_GPU_NORM=PASS|adreno=ok|mali=ok|passthrough=ok|caller_filter=ok|msaa_remap=ok\n");
+  /* Case 6: ANGLE eglDestroySurface vs ConsumerBase::onBuffersReleased AB-BA deadlock breaker */
+  {
+    g_anw_set_perform_interceptor = mock_anw_set_interceptor;
+    g_anw_acquire = mock_anw_acquire;
+    g_anw_release = mock_anw_release;
+
+    MockAnw bad_win = {0x12345678U, 1, 0, 0, 0, 0, 0, NULL};
+    sd_maybe_attach_anw_interceptor(&bad_win);
+    assert(bad_win.interceptor == NULL);
+
+    MockAnw win = {SD_ANW_MAGIC, 1, 0, 0, 0, 0, 0, NULL};
+    sd_maybe_attach_anw_interceptor(&win);
+    assert(win.interceptor == &sd_anw_perform_interceptor);
+
+    /* Non-disconnect ops execute immediately even inside eglDestroySurface */
+    uintptr_t tid = sd_current_tid();
+    sd_anw_defer_begin(tid);
+    sd_anw_defer_begin(tid); /* nested depth=2 */
+    win.angle_global_mutex_held = 1;
+    assert(mock_anw_dispatch_perform(&win, 13 /* NATIVE_WINDOW_API_CONNECT */, 1) == 0);
+    assert(win.other_perform_calls == 1);
+
+    /* NATIVE_WINDOW_API_DISCONNECT (14) during ANGLE lock MUST defer + hold extra ref */
+    assert(mock_anw_dispatch_perform(&win, SD_NATIVE_WINDOW_API_DISCONNECT, 1) == 0);
+    assert(win.disconnect_calls == 0);
+    assert(win.refcount == 2);
+    /* Simulate DestroySurfaceKHR's internal ANativeWindow_release() while ANGLE lock held */
+    mock_anw_release(&win);
+    assert(win.refcount == 1);
+
+    /* Inner depth 2->1 must NOT flush while outer ANGLE call still holds mutex */
+    sd_anw_defer_end_and_flush(tid);
+    assert(win.disconnect_calls == 0 && win.refcount == 1);
+
+    /* Outer ANGLE call unlocks GlobalMutex & GlobalSurfaceMutex, then depth 1->0 flushes */
+    win.angle_global_mutex_held = 0;
+    sd_anw_defer_end_and_flush(tid);
+    assert(win.disconnect_calls == 1);
+    assert(win.last_disconnect_api == 1);
+    assert(win.disconnect_saw_angle_lock == 0);
+    assert(win.refcount == 0);
+  }
+
+  printf("CONTAINER_EGL_GPU_NORM=PASS|adreno=ok|mali=ok|passthrough=ok|caller_filter=ok|msaa_remap=ok|anw_defer_disconnect=ok\n");
   return 0;
 }

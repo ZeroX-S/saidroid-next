@@ -121,12 +121,19 @@ int main() {
     assert(q_boost.tier == "foreground_boost" && q_boost.cpuset == "0-7" &&
            q_boost.uclamp_max_pct == "max");
 
+    // Transient thermal_level=1 die blip must NOT cancel 3s launch_boost; thermal_level>=2 overrides
+    auto q_boost_t1 = compute_cpu_qos_plan(tri, false, 1, true);
+    assert(q_boost_t1.tier == "foreground_boost" && q_boost_t1.cpuset == "0-7" &&
+           q_boost_t1.uclamp_min_pct == "55");
+    auto q_boost_t2 = compute_cpu_qos_plan(tri, false, 2, true);
+    assert(q_boost_t2.tier == "thermal_moderate" && q_boost_t2.cpuset == "0-6");
+
     auto q_fg = compute_cpu_qos_plan(tri, false, 0, false);
-    assert(q_fg.tier == "foreground" && q_fg.cpuset == "0-6" && q_fg.uclamp_max_pct == "85" &&
+    assert(q_fg.tier == "foreground" && q_fg.cpuset == "0-6" && q_fg.uclamp_max_pct == "max" &&
            q_fg.cpu_max == "max 100000");
 
     auto q_t1 = compute_cpu_qos_plan(tri, false, 1, false);
-    assert(q_t1.tier == "thermal_light" && q_t1.cpuset == "0-6" && q_t1.uclamp_max_pct == "72" &&
+    assert(q_t1.tier == "thermal_light" && q_t1.cpuset == "0-6" && q_t1.uclamp_max_pct == "82" &&
            q_t1.cpu_max == "max 100000");
 
     auto q_t2 = compute_cpu_qos_plan(tri, false, 2, false);
@@ -141,8 +148,8 @@ int main() {
     assert(q_t4.tier == "thermal_critical" && q_t4.cpuset == "0-3" && q_t4.uclamp_max_pct == "38");
 
     auto q_bg = compute_cpu_qos_plan(tri, true, 0, true);
-    assert(q_bg.tier == "background" && q_bg.cpuset == "0-3" && q_bg.uclamp_max_pct == "35" &&
-           q_bg.cpu_max == "100000 100000");
+    assert(q_bg.tier == "background" && q_bg.cpuset == "0-3" && q_bg.uclamp_max_pct == "50" &&
+           q_bg.cpu_max == "200000 100000");
 
     // Uniform 4-core CPU fallback (little/mid/big empty)
     SdCpuTopology uni{};
@@ -194,15 +201,25 @@ int main() {
     // Post-switch 3s grace window blocks premature freezing when an active fg_pkg exists
     snap.fg_age_ms = 1500;
     assert(!should_freeze_background_app("org.example.video", 700, snap));
+    // Tracked Switcher app still executing onPause/onStop (oom_score_adj=250 < 700, !stop_settled)
+    // MUST NOT freeze before 12s STOP_TIMEOUT, even if fg_pkg is empty (Home/Switcher minimize),
+    // preventing 10s ActivityTaskManager `Activity stop timeout` stalls!
+    snap.fg_age_ms = 5000;
+    assert(!should_freeze_background_app("org.example.video", 250, snap, false, 4000));
+    assert(should_freeze_background_app("org.example.video", 250, snap, true, 700));
+    assert(should_freeze_background_app("org.example.video", 250, snap, false, 12500));
     // Untracked orphan background apps freeze immediately when freeze_untracked_orphans=true
     snap.fg_age_ms = 4000;
     assert(!should_freeze_background_app("com.orphan.widget", 250, snap));
     snap.freeze_untracked_orphans = true;
     assert(should_freeze_background_app("com.orphan.widget", 250, snap));
-    // When fg_pkg is empty (all apps minimized), freeze_untracked_orphans applies without 3s wait
+    // When fg_pkg is empty (all apps minimized), freeze_untracked_orphans applies without 3s wait,
+    // while newly minimized tracked Switcher apps still wait for stop_settled / 3s grace!
     snap.fg_pkg.clear();
     snap.fg_age_ms = 200;
     assert(should_freeze_background_app("com.orphan.widget", 250, snap));
+    assert(!should_freeze_background_app("org.example.video", 700, snap, false, 200));
+    assert(should_freeze_background_app("org.example.video", 700, snap, true, 200));
   }
 
   // 8. 4-Tier LRU Task-Preserving Cold Eviction & packages.list UID Mapping across 18 apps
@@ -278,7 +295,7 @@ int main() {
       }
     }
     auto asym_bg = compute_cpu_qos_plan(asym_topo, true, 0, false);
-    assert(asym_bg.cpuset == "0-4" && asym_bg.uclamp_max_pct == "35");
+    assert(asym_bg.cpuset == "0-4" && asym_bg.uclamp_max_pct == "50");
     auto asym_crit = compute_cpu_qos_plan(asym_topo, false, 4, false);
     assert(asym_crit.cpuset == "0-4");
   }

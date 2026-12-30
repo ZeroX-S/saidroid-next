@@ -11,6 +11,12 @@
  *    apps requesting MSAA default framebuffers render full 32-bit color instead of
  *    black frames on ANGLE Vulkan Android swapchains (where MSAA swapchain resolve
  *    into linear DMA-BUF ANativeWindow buffers produces black output).
+ * 3. Eliminates ANGLE's process-wide GlobalMutex vs Android BufferQueue/ConsumerBase
+ *    AB-BA deadlock during concurrent `eglDestroySurface` + `SurfaceTexture.updateTexImage`
+ *    (e.g. multi-threaded video players tearing down a surface while a GL filter thread
+ *    updates a SurfaceTexture) via official `ANativeWindow_setPerformInterceptor`:
+ *    defers `NATIVE_WINDOW_API_DISCONNECT` until immediately after ANGLE releases
+ *    `GlobalMutex` / `GlobalSurfaceMutex`, before returning synchronously to the caller.
  * - Built as tiny DT_NEEDED shims (`libEGL_gpu.so`, `libGLESv2_gpu.so`,
  *   `libGLESv1_CM_gpu.so`) referencing the underlying ANGLE/Mesa vendor libraries.
  * - Zero hardcoded device, app, or GPU model names.
@@ -309,6 +315,152 @@ typedef SdEGLBoolean (*sd_eglGetConfigs_fn)(SdEGLDisplay dpy, SdEGLConfig *confi
 typedef SdEGLBoolean (*sd_eglGetConfigAttrib_fn)(SdEGLDisplay dpy, SdEGLConfig config,
                                                  SdEGLint attribute, SdEGLint *value);
 
+#define SD_ANW_MAGIC 0x5f776e64U /* '_wnd' ANDROID_NATIVE_WINDOW_MAGIC */
+#define SD_NATIVE_WINDOW_API_DISCONNECT 14
+#define SD_DEFER_THREAD_SLOTS 32
+#define SD_DEFER_QUEUE_CAP 8
+
+typedef int (*sd_anw_perform_fn)(void *window, int operation, __builtin_va_list args);
+typedef int (*sd_anw_perform_interceptor_fn)(void *window, sd_anw_perform_fn perform, void *data,
+                                             int operation, __builtin_va_list args);
+typedef int (*sd_anw_set_perform_interceptor_fn)(void *window,
+                                                 sd_anw_perform_interceptor_fn interceptor,
+                                                 void *data);
+typedef void (*sd_anw_ref_fn)(void *window);
+
+typedef struct {
+  void *window;
+  sd_anw_perform_fn perform;
+  int api;
+} SdDeferredAnwDisconnect;
+
+typedef struct {
+  uintptr_t tid;
+  int depth;
+  int count;
+  SdDeferredAnwDisconnect items[SD_DEFER_QUEUE_CAP];
+} SdDeferThreadSlot;
+
+static int g_defer_lock = 0;
+static SdDeferThreadSlot g_defer_slots[SD_DEFER_THREAD_SLOTS];
+static sd_anw_set_perform_interceptor_fn g_anw_set_perform_interceptor = NULL;
+static sd_anw_ref_fn g_anw_acquire = NULL;
+static sd_anw_ref_fn g_anw_release = NULL;
+
+static uintptr_t sd_current_tid(void) {
+#if defined(__aarch64__) && !defined(__APPLE__)
+  uintptr_t tp = 0;
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+  return tp ? tp : 1U;
+#elif defined(__aarch64__) && defined(__APPLE__)
+  uintptr_t tp = 0;
+  __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp));
+  return (tp & ~7UL) ? (tp & ~7UL) : 1U;
+#else
+  /* Host fallback for single/multi-threaded tests on non-ARM64 */
+  static __thread char tl_anchor;
+  return (uintptr_t)&tl_anchor;
+#endif
+}
+
+static int sd_invoke_anw_perform(sd_anw_perform_fn fn, void *window, int operation, ...) {
+  __builtin_va_list ap;
+  __builtin_va_start(ap, operation);
+  int rc = fn ? fn(window, operation, ap) : 0;
+  __builtin_va_end(ap);
+  return rc;
+}
+
+static void sd_anw_defer_begin(uintptr_t tid) {
+  if (!tid) return;
+  sd_spin_lock(&g_defer_lock);
+  int free_idx = -1;
+  for (int i = 0; i < SD_DEFER_THREAD_SLOTS; ++i) {
+    if (g_defer_slots[i].tid == tid) {
+      g_defer_slots[i].depth++;
+      sd_spin_unlock(&g_defer_lock);
+      return;
+    }
+    if (free_idx < 0 && g_defer_slots[i].tid == 0) free_idx = i;
+  }
+  if (free_idx >= 0) {
+    g_defer_slots[free_idx].tid = tid;
+    g_defer_slots[free_idx].depth = 1;
+    g_defer_slots[free_idx].count = 0;
+  }
+  sd_spin_unlock(&g_defer_lock);
+}
+
+static void sd_anw_defer_end_and_flush(uintptr_t tid) {
+  if (!tid) return;
+  SdDeferredAnwDisconnect pending[SD_DEFER_QUEUE_CAP];
+  int n = 0;
+  sd_spin_lock(&g_defer_lock);
+  for (int i = 0; i < SD_DEFER_THREAD_SLOTS; ++i) {
+    if (g_defer_slots[i].tid == tid) {
+      g_defer_slots[i].depth--;
+      if (g_defer_slots[i].depth <= 0) {
+        n = g_defer_slots[i].count;
+        for (int k = 0; k < n; ++k) pending[k] = g_defer_slots[i].items[k];
+        g_defer_slots[i].tid = 0;
+        g_defer_slots[i].depth = 0;
+        g_defer_slots[i].count = 0;
+      }
+      break;
+    }
+  }
+  sd_spin_unlock(&g_defer_lock);
+
+  /* Execute deferred NATIVE_WINDOW_API_DISCONNECT + decRef AFTER ANGLE has unlocked
+   * GlobalMutex & GlobalSurfaceMutex so ConsumerBase::onBuffersReleased() never
+   * inverts lock ordering against concurrent SurfaceTexture::updateTexImage(). */
+  for (int i = 0; i < n; ++i) {
+    (void)sd_invoke_anw_perform(pending[i].perform, pending[i].window,
+                                SD_NATIVE_WINDOW_API_DISCONNECT, pending[i].api);
+    if (g_anw_release) g_anw_release(pending[i].window);
+  }
+}
+
+static int sd_anw_perform_interceptor(void *window, sd_anw_perform_fn perform, void *data,
+                                      int operation, __builtin_va_list args) {
+  (void)data;
+  if (operation != SD_NATIVE_WINDOW_API_DISCONNECT) {
+    return perform ? perform(window, operation, args) : 0;
+  }
+  uintptr_t tid = sd_current_tid();
+  int deferred = 0;
+  sd_spin_lock(&g_defer_lock);
+  if (g_anw_acquire && g_anw_release) {
+    for (int i = 0; i < SD_DEFER_THREAD_SLOTS; ++i) {
+      if (g_defer_slots[i].tid == tid && g_defer_slots[i].depth > 0 &&
+          g_defer_slots[i].count < SD_DEFER_QUEUE_CAP) {
+        __builtin_va_list ap_copy;
+        __builtin_va_copy(ap_copy, args);
+        int api = __builtin_va_arg(ap_copy, int);
+        __builtin_va_end(ap_copy);
+        int idx = g_defer_slots[i].count++;
+        g_defer_slots[i].items[idx].window = window;
+        g_defer_slots[i].items[idx].perform = perform;
+        g_defer_slots[i].items[idx].api = api;
+        deferred = 1;
+        break;
+      }
+    }
+  }
+  sd_spin_unlock(&g_defer_lock);
+  if (deferred) {
+    g_anw_acquire(window);
+    return 0;
+  }
+  return perform ? perform(window, operation, args) : 0;
+}
+
+static void sd_maybe_attach_anw_interceptor(void *win) {
+  if (!win || !g_anw_set_perform_interceptor || !g_anw_acquire || !g_anw_release) return;
+  if (*((const uint32_t *)win) != SD_ANW_MAGIC) return;
+  (void)g_anw_set_perform_interceptor(win, &sd_anw_perform_interceptor, NULL);
+}
+
 /* Map a multisampled EGLConfig (EGL_SAMPLES > 0 || EGL_SAMPLE_BUFFERS > 0) to its
  * exact single-sampled sibling config (same R/G/B/A/Depth/Stencil/ColorBufferType,
  * compatible RenderableType/SurfaceType bitmasks, EGL_SAMPLES == 0).
@@ -470,6 +622,11 @@ typedef SdEGLSurface (*sd_eglCreatePlatformSurface_fn)(SdEGLDisplay dpy, SdEGLCo
                                                        void *native_obj, const intptr_t *al);
 typedef SdEGLSurface (*sd_eglCreatePlatformSurfaceEXT_fn)(SdEGLDisplay dpy, SdEGLConfig cfg,
                                                           void *native_obj, const SdEGLint *al);
+typedef SdEGLBoolean (*sd_eglDestroySurface_fn)(SdEGLDisplay dpy, SdEGLSurface surface);
+typedef SdEGLBoolean (*sd_eglMakeCurrent_fn)(SdEGLDisplay dpy, SdEGLSurface draw,
+                                             SdEGLSurface read, SdEGLContext ctx);
+typedef SdEGLBoolean (*sd_eglTerminate_fn)(SdEGLDisplay dpy);
+typedef SdEGLBoolean (*sd_eglReleaseThread_fn)(void);
 
 static int g_egl_init_lock = 0;
 static int g_egl_inited = 0;
@@ -486,12 +643,23 @@ static sd_eglCreatePlatformSurface_fn g_real_create_plat_win = NULL;
 static sd_eglCreatePlatformSurface_fn g_real_create_plat_pix = NULL;
 static sd_eglCreatePlatformSurfaceEXT_fn g_real_create_plat_win_ext = NULL;
 static sd_eglCreatePlatformSurfaceEXT_fn g_real_create_plat_pix_ext = NULL;
+static sd_eglDestroySurface_fn g_real_destroy_surf = NULL;
+static sd_eglMakeCurrent_fn g_real_make_current = NULL;
+static sd_eglTerminate_fn g_real_terminate = NULL;
+static sd_eglReleaseThread_fn g_real_release_thread = NULL;
 static sd_glGetString_fn g_real_gl_via_gpa = NULL;
 
 static void sd_init_egl_ptrs(void) {
   if (__atomic_load_n(&g_egl_inited, __ATOMIC_ACQUIRE)) return;
   sd_spin_lock(&g_egl_init_lock);
   if (!__atomic_load_n(&g_egl_inited, __ATOMIC_RELAXED)) {
+    void *nw = dlopen("libnativewindow.so", SD_RTLD_NOW | SD_RTLD_LOCAL);
+    if (nw) {
+      g_anw_set_perform_interceptor = (sd_anw_set_perform_interceptor_fn)dlsym(
+          nw, "ANativeWindow_setPerformInterceptor");
+      g_anw_acquire = (sd_anw_ref_fn)dlsym(nw, "ANativeWindow_acquire");
+      g_anw_release = (sd_anw_ref_fn)dlsym(nw, "ANativeWindow_release");
+    }
     void *h = dlopen("libEGL_angle.so", SD_RTLD_NOW | SD_RTLD_LOCAL);
     if (h) {
       g_real_gpa = (sd_eglGetProcAddress_fn)dlsym(h, "eglGetProcAddress");
@@ -508,6 +676,10 @@ static void sd_init_egl_ptrs(void) {
           (sd_eglCreatePlatformSurface_fn)dlsym(h, "eglCreatePlatformWindowSurface");
       g_real_create_plat_pix =
           (sd_eglCreatePlatformSurface_fn)dlsym(h, "eglCreatePlatformPixmapSurface");
+      g_real_destroy_surf = (sd_eglDestroySurface_fn)dlsym(h, "eglDestroySurface");
+      g_real_make_current = (sd_eglMakeCurrent_fn)dlsym(h, "eglMakeCurrent");
+      g_real_terminate = (sd_eglTerminate_fn)dlsym(h, "eglTerminate");
+      g_real_release_thread = (sd_eglReleaseThread_fn)dlsym(h, "eglReleaseThread");
       if (g_real_gpa) {
         g_real_create_plat_win_ext =
             (sd_eglCreatePlatformSurfaceEXT_fn)g_real_gpa("eglCreatePlatformWindowSurfaceEXT");
@@ -539,6 +711,7 @@ __attribute__((visibility("default"))) SdEGLSurface eglCreateWindowSurface(SdEGL
                                                                            const SdEGLint *al) {
   sd_init_egl_ptrs();
   if (!g_real_create_win) return NULL;
+  sd_maybe_attach_anw_interceptor(win);
   return g_real_create_win(dpy, sd_remap_cfg(dpy, cfg), win, al);
 }
 
@@ -570,6 +743,7 @@ __attribute__((visibility("default"))) SdEGLSurface eglCreatePlatformWindowSurfa
     SdEGLDisplay dpy, SdEGLConfig cfg, void *native_win, const intptr_t *al) {
   sd_init_egl_ptrs();
   if (!g_real_create_plat_win) return NULL;
+  sd_maybe_attach_anw_interceptor(native_win);
   return g_real_create_plat_win(dpy, sd_remap_cfg(dpy, cfg), native_win, al);
 }
 
@@ -580,10 +754,55 @@ __attribute__((visibility("default"))) SdEGLSurface eglCreatePlatformPixmapSurfa
   return g_real_create_plat_pix(dpy, sd_remap_cfg(dpy, cfg), native_pix, al);
 }
 
+__attribute__((visibility("default"))) SdEGLBoolean eglDestroySurface(SdEGLDisplay dpy,
+                                                                      SdEGLSurface surface) {
+  sd_init_egl_ptrs();
+  if (!g_real_destroy_surf) return 0;
+  uintptr_t tid = sd_current_tid();
+  sd_anw_defer_begin(tid);
+  SdEGLBoolean rc = g_real_destroy_surf(dpy, surface);
+  sd_anw_defer_end_and_flush(tid);
+  return rc;
+}
+
+__attribute__((visibility("default"))) SdEGLBoolean eglMakeCurrent(SdEGLDisplay dpy,
+                                                                   SdEGLSurface draw,
+                                                                   SdEGLSurface read,
+                                                                   SdEGLContext ctx) {
+  sd_init_egl_ptrs();
+  if (!g_real_make_current) return 0;
+  uintptr_t tid = sd_current_tid();
+  sd_anw_defer_begin(tid);
+  SdEGLBoolean rc = g_real_make_current(dpy, draw, read, ctx);
+  sd_anw_defer_end_and_flush(tid);
+  return rc;
+}
+
+__attribute__((visibility("default"))) SdEGLBoolean eglTerminate(SdEGLDisplay dpy) {
+  sd_init_egl_ptrs();
+  if (!g_real_terminate) return 0;
+  uintptr_t tid = sd_current_tid();
+  sd_anw_defer_begin(tid);
+  SdEGLBoolean rc = g_real_terminate(dpy);
+  sd_anw_defer_end_and_flush(tid);
+  return rc;
+}
+
+__attribute__((visibility("default"))) SdEGLBoolean eglReleaseThread(void) {
+  sd_init_egl_ptrs();
+  if (!g_real_release_thread) return 0;
+  uintptr_t tid = sd_current_tid();
+  sd_anw_defer_begin(tid);
+  SdEGLBoolean rc = g_real_release_thread();
+  sd_anw_defer_end_and_flush(tid);
+  return rc;
+}
+
 static SdEGLSurface sd_eglCreatePlatformWindowSurfaceEXT(SdEGLDisplay dpy, SdEGLConfig cfg,
                                                          void *native_win, const SdEGLint *al) {
   sd_init_egl_ptrs();
   if (!g_real_create_plat_win_ext) return NULL;
+  sd_maybe_attach_anw_interceptor(native_win);
   return g_real_create_plat_win_ext(dpy, sd_remap_cfg(dpy, cfg), native_win, al);
 }
 
@@ -614,6 +833,10 @@ __attribute__((visibility("default"))) void *eglGetProcAddress(const char *procn
     if (sd_strcmp(procname, "glGetString") == 0) return (void *)&sd_glGetString_trampoline;
     if (sd_strcmp(procname, "eglCreateContext") == 0) return (void *)&eglCreateContext;
     if (sd_strcmp(procname, "eglCreateWindowSurface") == 0) return (void *)&eglCreateWindowSurface;
+    if (sd_strcmp(procname, "eglDestroySurface") == 0) return (void *)&eglDestroySurface;
+    if (sd_strcmp(procname, "eglMakeCurrent") == 0) return (void *)&eglMakeCurrent;
+    if (sd_strcmp(procname, "eglTerminate") == 0) return (void *)&eglTerminate;
+    if (sd_strcmp(procname, "eglReleaseThread") == 0) return (void *)&eglReleaseThread;
     if (sd_strcmp(procname, "eglCreatePbufferSurface") == 0) {
       return (void *)&eglCreatePbufferSurface;
     }
