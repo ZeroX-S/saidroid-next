@@ -1178,7 +1178,6 @@ class SetupManager {
   Json deactivate(const std::string &release_id) const {
     require(valid_release_id(release_id), "Unsafe release id: " + release_id);
     prepare_dirs(false);
-    stop_permissions_if_idle();
     fs::path link = p(kStableRoot);
     struct stat st{};
     bool active = false;
@@ -1191,6 +1190,7 @@ class SetupManager {
       }
     }
     if (active) {
+      stop_permissions_if_idle();
       ::unlink(link.c_str());
       ::unlink(p("/home/art/bin/saildroid-open").c_str());
       ::unlink(p("/home/art/bin/saildroidctl").c_str());

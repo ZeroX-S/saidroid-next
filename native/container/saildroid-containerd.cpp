@@ -699,20 +699,53 @@ void probe_host_display(int &w, int &h, int &dpi) {
     int d = std::atoi(dp["ro.sf.lcd_density"].c_str());
     if (d >= 120 && d <= 640) dpi = d;
   }
-  // Probe DRM connector mode if present (e.g. "1080x2400")
+  // Probe physical enabled DRM panel mode (e.g. "1080x2400"), skipping Virtual/Writeback connectors
   std::error_code ec;
   if (fs::is_directory("/sys/class/drm", ec)) {
+    auto read_trim = [](const fs::path &p) -> std::string {
+      std::ifstream in(p);
+      std::string s;
+      if (std::getline(in, s)) {
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' '))
+          s.pop_back();
+      }
+      return s;
+    };
+    int best_rank = 999;
+    std::string best_name;
     for (const auto &e : fs::directory_iterator("/sys/class/drm", ec)) {
+      std::string cname = e.path().filename().string();
+      std::string lower = cname;
+      for (char &ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (lower.find("virtual") != std::string::npos ||
+          lower.find("writeback") != std::string::npos) {
+        continue;
+      }
       fs::path modes = e.path() / "modes";
       if (!fs::is_regular_file(modes, ec)) continue;
+      std::string enabled_st = read_trim(e.path() / "enabled");
+      std::string conn_st = read_trim(e.path() / "status");
+      if (conn_st == "disconnected") continue;
+      bool is_enabled = (enabled_st == "enabled");
+      bool is_connected = (conn_st == "connected");
+      if (!is_enabled && !is_connected && !enabled_st.empty()) continue;
+      bool is_internal = (lower.find("-dsi-") != std::string::npos ||
+                          lower.find("-edp-") != std::string::npos ||
+                          lower.find("-lvds-") != std::string::npos ||
+                          lower.find("-dpi-") != std::string::npos);
+      int rank = (is_enabled ? 0 : 10) + (is_internal ? 0 : 5) + (is_connected ? 0 : 2);
       std::ifstream in(modes);
       std::string line;
       if (std::getline(in, line)) {
         int mw = 0, mh = 0;
-        if (std::sscanf(line.c_str(), "%dx%d", &mw, &mh) == 2 && mw >= 320 && mh >= 320) {
-          w = mw;
-          h = mh;
-          break;
+        if (std::sscanf(line.c_str(), "%dx%d", &mw, &mh) == 2 && mw >= 320 && mh >= 320 &&
+            mw <= 4096 && mh <= 4096) {
+          if (rank < best_rank || (rank == best_rank && cname < best_name)) {
+            best_rank = rank;
+            best_name = cname;
+            w = mw;
+            h = mh;
+          }
         }
       }
     }

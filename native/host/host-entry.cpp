@@ -643,9 +643,39 @@ static void environment(const fs::path &root) {
       int detected_w = 0, detected_h = 0;
       std::error_code drm_ec;
       if (fs::is_directory("/sys/class/drm", drm_ec)) {
+        auto read_trim = [](const fs::path &p) -> std::string {
+          std::ifstream in(p);
+          std::string s;
+          if (std::getline(in, s)) {
+            while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' '))
+              s.pop_back();
+          }
+          return s;
+        };
+        int best_rank = 999;
+        std::string best_name;
         for (const auto &entry : fs::directory_iterator("/sys/class/drm", drm_ec)) {
+          std::string cname = entry.path().filename().string();
+          std::string lower = cname;
+          for (char &ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          // Never pick virtual/writeback DRM connectors (e.g. Qualcomm SDE card0-Virtual-1 4096x2160)
+          if (lower.find("virtual") != std::string::npos ||
+              lower.find("writeback") != std::string::npos) {
+            continue;
+          }
           fs::path modes_file = entry.path() / "modes";
           if (!fs::is_regular_file(modes_file, drm_ec)) continue;
+          std::string enabled_st = read_trim(entry.path() / "enabled");
+          std::string conn_st = read_trim(entry.path() / "status");
+          if (conn_st == "disconnected") continue;
+          bool is_enabled = (enabled_st == "enabled");
+          bool is_connected = (conn_st == "connected");
+          if (!is_enabled && !is_connected && !enabled_st.empty()) continue;
+          bool is_internal = (lower.find("-dsi-") != std::string::npos ||
+                              lower.find("-edp-") != std::string::npos ||
+                              lower.find("-lvds-") != std::string::npos ||
+                              lower.find("-dpi-") != std::string::npos);
+          int rank = (is_enabled ? 0 : 10) + (is_internal ? 0 : 5) + (is_connected ? 0 : 2);
           std::ifstream mf(modes_file);
           std::string line;
           if (std::getline(mf, line)) {
@@ -655,9 +685,12 @@ static void environment(const fs::path &root) {
                 int mw = std::stoi(line.substr(0, xpos));
                 int mh = std::stoi(line.substr(xpos + 1));
                 if (mw >= 240 && mw <= 4096 && mh >= 240 && mh <= 4096) {
-                  detected_w = mw;
-                  detected_h = mh;
-                  break;
+                  if (rank < best_rank || (rank == best_rank && cname < best_name)) {
+                    best_rank = rank;
+                    best_name = cname;
+                    detected_w = mw;
+                    detected_h = mh;
+                  }
                 }
               } catch (...) {}
             }

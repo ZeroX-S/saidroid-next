@@ -232,7 +232,8 @@ public final class CompatStatusProbe {
                 slotSummary.toString(),
                 LEVEL_OK));
 
-        if (containerPrimary || daemonOnline) {
+        boolean containerSlotInstalled = hasInstalledSlot(apiPolicyObj, containerProbeSlot);
+        if (containerPrimary || containerSlotInstalled) {
             String sfSvc = containerStatus != null ? containerStatus.optString("surfaceflinger", "") : "";
             String fgPkg = containerStatus != null ? containerStatus.optString("foreground_pkg", "") : "";
             int parkedCount = containerStatus != null ? containerStatus.optInt("parked_count", 0) : 0;
@@ -335,7 +336,9 @@ public final class CompatStatusProbe {
             }
         }
         engineItems.add(new StatusItem("宿主机环境与纯净边界", kernelBadge, kernelDetail, LEVEL_OK));
-        sections.add(new StatusSection("一、主运行引擎与容器调度", engineItems));
+        sections.add(new StatusSection(
+                containerPrimary ? "一、主运行引擎与容器调度" : "一、主运行引擎与宿主环境",
+                engineItems));
 
         // ---------------------------------------------------------------------
         // Section 2: Graphics, Wayland 5:8 Cover, NoNav RRO & Native Input
@@ -361,23 +364,36 @@ public final class CompatStatusProbe {
         File wlSocket = resolveWaylandSocket();
         boolean wlOk = wlSocket != null && wlSocket.exists();
         gfxItems.add(new StatusItem(
-                "Wayland 合成器与 5:8 实时封面",
+                containerPrimary ? "Wayland 合成器与 5:8 实时封面" : "Wayland 窗口合成与多任务封面",
                 wlOk ? "已连接" : "未连接",
                 (wlOk ? wlSocket.getAbsolutePath() : "wayland-0 未就绪")
-                        + " · Lipstick wl_shell 单窗口热切 5:8 实时 Cover 与多应用停靠卡片",
+                        + (containerPrimary
+                            ? " · Lipstick wl_shell 单窗口热切 5:8 实时 Cover 与多应用停靠卡片"
+                            : " · 原生 wl_shell 应用独立窗口、动态缩略 Cover 与手势返回"),
                 wlOk ? LEVEL_OK : LEVEL_ERR));
 
         boolean nonavApk = new File(root, "share/saildroid-nonav.apk").isFile();
         boolean imeApk = new File(root, "share/saildroid-ime.apk").isFile();
         boolean maliitLib = new File(root, "lib/libsdmaliit.so").isFile();
+        boolean wpeHelper = new File(root, "libexec/sdwebviewd").isFile();
         File maliitSock = new File("/run/user/" + android.os.Process.myUid() + "/maliit-server");
-        gfxItems.add(new StatusItem(
-                "Sailfish 原生输入法与无导航栏叠层",
-                (nonavApk && imeApk) ? "全功能就绪" : "部分就绪",
-                "Maliit 输入法桥: " + ((imeApk || maliitLib) ? (maliitSock.exists() ? "在线" : "按需连接") : "缺失")
-                        + " · 底部导航栏隐藏 (静态 RRO): " + (nonavApk ? "已启用 (零 qemu 属性)" : "未启用")
-                        + " · 双向剪贴板: 就绪",
-                (nonavApk && (imeApk || maliitLib)) ? LEVEL_OK : LEVEL_WARN));
+        if (containerPrimary) {
+            gfxItems.add(new StatusItem(
+                    "Sailfish 原生输入法与无导航栏叠层",
+                    (nonavApk && imeApk) ? "全功能就绪" : "部分就绪",
+                    "Maliit 输入法桥: " + ((imeApk || maliitLib) ? (maliitSock.exists() ? "在线" : "按需连接") : "缺失")
+                            + " · 底部导航栏隐藏 (静态 RRO): " + (nonavApk ? "已启用 (零 qemu 属性)" : "未启用")
+                            + " · 双向剪贴板: 就绪",
+                    (nonavApk && (imeApk || maliitLib)) ? LEVEL_OK : LEVEL_WARN));
+        } else {
+            gfxItems.add(new StatusItem(
+                    "Sailfish 原生输入法与 WebView 引擎",
+                    (maliitLib && wpeHelper) ? "全功能就绪" : "部分就绪",
+                    "Maliit 输入法直连: " + (maliitLib ? (maliitSock.exists() ? "在线" : "按需连接") : "缺失")
+                            + " · 隔离式 Qt/WPE WebView: " + (wpeHelper ? "就绪" : "缺失")
+                            + " · 双向剪贴板: 就绪",
+                    (maliitLib && wpeHelper) ? LEVEL_OK : LEVEL_WARN));
+        }
         sections.add(new StatusSection("二、图形合成、封面与交互体验", gfxItems));
 
         // ---------------------------------------------------------------------
